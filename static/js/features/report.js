@@ -1274,7 +1274,7 @@ async function runStats(options = {}) {
         generationCompleted = true;
         completedSteps = totalSteps || completedSteps;
         renderGenerationStatus();
-        state.sessionReport.running = false;
+        state.sessionReport.running = ev.audit_attachment_pending === true;
         resetReportFailureUi();
         if (auditResume && ev.audit_updated && returnToReport) {
           restorePostwriteAuditReport(returnToReport, ev);
@@ -1327,6 +1327,9 @@ async function runStats(options = {}) {
           showToast('当前报告已生成完成，可点击「当前分析」查看', 'success', 7000);
         }
       }
+      if (['report_audit_attached', 'report_audit_attachment_failed'].includes(ev.type)) {
+        applyTargetAuditAttachment(state.sessionReport, ev);
+      }
     };
     if (options.retryFailed || options.regenerate) {
       await consumeSSEPost(`/api/report/${generationSessionId}/${options.retryFailed ? 'retry-failed' : 'versions'}`, {base_version: generationBaseVersion || options.baseVersion, instruction:generationInstruction, ...(options.historyId ? {history_id:options.historyId} : {})}, onReportEvent);
@@ -1335,6 +1338,10 @@ async function runStats(options = {}) {
   } catch (e) {
     if (!isCurrentGeneration()) return;
     state.sessionReport.running = false;
+    if (generationCompleted && state.sessionReport.reportAudit?.protocol === 'postwrite-target-v1.2') {
+      showToast('正文已保存；核验状态连接尚未完成，请刷新查看后台恢复进度。', 'info', 7000);
+      return true;
+    }
     if (auditResume && returnToReport) {
       showToast(`核验未能确认保存成功，报告正文已保留。请刷新查看已保存进度。${e.message || ''}`, 'error', 7000);
       return false;
@@ -1356,6 +1363,7 @@ async function runStats(options = {}) {
     if (generationStatusTimer) window.clearInterval(generationStatusTimer);
     if (auditResume && !generationCompleted && returnToReport) restorePostwriteAuditReport(returnToReport);
     if (isCurrentGeneration()) {
+      if (generationCompleted) state.sessionReport.running = false;
       if (isLinkedRerun && generationCompleted) state.sessionReport.pendingVersionRequest = null;
       state.sessionReport.generatingVersion = null;
       $('btn-report-cancel').disabled = true;
@@ -2202,6 +2210,7 @@ function renderComparisonValidation(validation) {
   }
 }
 
+let postwriteReviewReturnFocus = null;
 function setPostwriteReviewOpen(open, { restoreFocus = true } = {}) {
   const drawer = $('postwrite-review-drawer');
   const trigger = $('btn-report-postwrite-review');
@@ -2209,13 +2218,19 @@ function setPostwriteReviewOpen(open, { restoreFocus = true } = {}) {
   open = !!open && !!activeReportCtx()?.reportAudit;
   if (open && reportInteractionBusy()) return;
   const wasOpen = !drawer.hidden;
+  if (open && !wasOpen) postwriteReviewReturnFocus = document.activeElement;
   drawer.hidden = !open;
   drawer.inert = !open;
   drawer.classList.toggle('drawer--open', open);
   drawer.setAttribute('aria-hidden', String(!open));
   trigger?.setAttribute('aria-expanded', String(open));
   if (open) $('btn-postwrite-review-close')?.focus();
-  else if (wasOpen && restoreFocus && trigger && !trigger.hidden) trigger.focus();
+  else if (wasOpen && restoreFocus) {
+    const previous = postwriteReviewReturnFocus;
+    if (previous?.isConnected && previous.getClientRects().length) previous.focus();
+    else if (trigger && !trigger.hidden) trigger.focus();
+  }
+  if (!open) postwriteReviewReturnFocus = null;
 }
 
 function handlePostwriteReviewKeydown(event) {
@@ -2239,11 +2254,101 @@ function handlePostwriteReviewKeydown(event) {
   }
 }
 
+let targetAuditObservation = {key: '', source: null};
+function applyTargetAuditAttachment(ctx, event) {
+  if (ctx?.reportAudit?.protocol !== 'postwrite-target-v1.2'
+      || ctx.reportAudit.body_hash !== event.body_hash || Number(activeVersionNumber(ctx)) !== Number(event.version)) return false;
+  if (event.type === 'report_audit_attached') {
+    if (event.report_audit?.protocol !== 'postwrite-target-v1.2' || event.report_audit.body_hash !== event.body_hash
+        || !event.report_audit.job_id || Number(event.report_audit.version) !== Number(event.version)
+        || (ctx.reportAudit.job_id && ctx.reportAudit.job_id !== event.report_audit.job_id)) return false;
+    if (Number(event.report_audit.revision || 0) >= Number(ctx.reportAudit.revision || 0)) {
+      ctx.reportAudit = event.report_audit;
+      ctx.comparisonValidation = event.comparison_validation || ctx.comparisonValidation;
+    }
+  } else if (event.type === 'report_audit_attachment_failed') {
+    if (!ctx.reportAudit.job_id) ctx.reportAudit = {...ctx.reportAudit, status:'attachment_pending', reason:event.message};
+  } else return false;
+  ctx.running = false;
+  if (activeReportCtx() === ctx) {
+    renderPostwriteAudit(ctx);
+    renderComparisonValidation(ctx.comparisonValidation);
+    updateReportActionAvailability();
+    applyQAAvailability();
+  }
+  return true;
+}
+function observeTargetAudit(ctx) {
+  const audit = ctx?.reportAudit;
+  const key = audit?.protocol === 'postwrite-target-v1.2' && audit.job_id
+    ? `${state.viewMode}:${ctx.id || state.sessionId || ''}:${activeVersionNumber(ctx)}:${audit.job_id}` : '';
+  if (targetAuditObservation.key === key) return;
+  targetAuditObservation.source?.close();
+  targetAuditObservation = {key, source: null};
+  if (!key || !['queued', 'running', 'waiting_retry', 'registration_pending'].includes(audit.status)) return;
+  const source = new EventSource(`/api/report-audit/${encodeURIComponent(audit.job_id)}/events`);
+  targetAuditObservation.source = source;
+  source.onmessage = event => {
+    if (targetAuditObservation.key !== key || activeReportCtx() !== ctx) { source.close(); return; }
+    let data;
+    try { data = JSON.parse(event.data); } catch (_) { return; }
+    if (data.type === 'audit_observation_done') { source.close(); return; }
+    if (data.type === 'audit_observation_error') {
+      source.close();
+      const banner = $('report-audit-live-status');
+      if (banner) banner.textContent = `${data.message}（HTTP ${data.http_status}）`;
+      return;
+    }
+    if (data.type !== 'audit_state' || data.audit.job_id !== audit.job_id || data.audit.body_hash !== audit.body_hash
+      || Number(data.audit.version) !== Number(activeVersionNumber(ctx))) return;
+    if (Number(data.audit.revision) < Number(ctx.reportAudit.revision || 0)) return;
+    ctx.reportAudit = data.audit;
+    renderPostwriteAudit(ctx);
+  };
+  source.onerror = () => {
+    if (targetAuditObservation.key !== key) { source.close(); return; }
+    const banner = $('report-audit-live-status');
+    if (banner) banner.textContent = source.readyState === EventSource.CLOSED
+      ? '核验进度连接已关闭，请刷新页面查看；正文和后台已有结果保留。'
+      : '核验进度连接暂时中断，浏览器正在重新连接；正文和后台已有结果保留。';
+  };
+}
+async function targetAuditAction(ctx, action) {
+  const audit = ctx.reportAudit;
+  const key = targetAuditObservation.key;
+  try {
+    const response = await fetch(`/api/report-audit/${encodeURIComponent(audit.job_id)}/${action}`, {method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({version: activeVersionNumber(ctx),
+        history_id: state.viewMode === 'history' ? ctx.id : '', expected_revision: audit.revision,
+        idempotency_key: crypto.randomUUID()})});
+    const result = await response.json();
+    if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : '操作未完成，请刷新核验状态');
+    if (activeReportCtx() !== ctx) return;
+    ctx.reportAudit = result;
+    targetAuditObservation.source?.close(); targetAuditObservation = {key: '', source: null};
+    renderPostwriteAudit(ctx);
+  } catch (error) { showToast(error.message || '核验操作暂未完成', 'error'); }
+}
+function decorateTargetAudit(ctx, model) {
+  const review = window.PostwriteReview, content = $('report-content');
+  if (!model.target || !content) return;
+  review.decorateTarget(content, model, keys => {
+    if (activeReportCtx() !== ctx) return;
+    setPostwriteReviewOpen(true);
+    review.focusIssues($('report-postwrite-audit'), keys);
+  });
+}
 function renderPostwriteAudit(ctx = activeReportCtx()) {
   const panel = $('report-postwrite-audit');
   if (!panel) return;
   panel.replaceChildren();
   const audit = ctx?.reportAudit;
+  observeTargetAudit(ctx);
+  const banner = $('report-audit-live-status');
+  if (banner) {
+    banner.hidden = audit?.protocol !== 'postwrite-target-v1.2';
+    banner.textContent = banner.hidden ? '' : window.PostwriteReview?.targetStatus(audit) || '正文已保存，核验状态单独展示';
+  }
   const trigger = $('btn-report-postwrite-review');
   if (trigger) trigger.hidden = !audit;
   const drawer = $('postwrite-review-drawer');
@@ -2268,7 +2373,8 @@ function renderPostwriteAudit(ctx = activeReportCtx()) {
   review.render(panel, model, {
     canEdit: ctx.canEdit !== false && window.PlatformPermissions?.canUse('survey') !== false,
     busy: reportInteractionBusy(), atVersionLimit: ctx.versions?.length >= ctx.maxVersions,
-    onResume: () => action(true), onRegenerate: () => action(false),
+    onResume: () => model.target ? targetAuditAction(ctx, 'continue') : action(true),
+    onStop: () => targetAuditAction(ctx, 'stop'), onRegenerate: () => action(false),
     onLocate: issue => {
       setPostwriteReviewOpen(false, { restoreFocus: false });
       if (!review.locate($('report-content'), issue)) {
@@ -2276,6 +2382,7 @@ function renderPostwriteAudit(ctx = activeReportCtx()) {
       }
     }
   });
+  decorateTargetAudit(ctx, model);
 }
 
 function renderReportWorkspace(md, { preserveQa = true } = {}) {
@@ -2300,7 +2407,10 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
     const previewMd = ctx.reportMode === 'quick' ? String(md || '')
       .replace(/^(\s*[-*] \*\*)反复出现(?=\*\*[：:]| · )/gm, '$1反复提及')
       .replace(/^(\s*[-*] \*\*(?:反复提及|部分提及|零散提及) · )风险待核实(?=\*\*[：:])/gm, '$1风险') : md;
-    reportContent.innerHTML = renderMarkdown(prepareReportMarkdownForPreview(previewMd));
+    if (ctx.reportAudit?.protocol === 'postwrite-target-v1.2' && window.PostwriteReview?.renderTargetMarkdown) {
+      window.PostwriteReview.renderTargetMarkdown(reportContent, String(md || ''),
+        value => renderMarkdown(prepareReportMarkdownForPreview(value)));
+    } else reportContent.innerHTML = renderMarkdown(prepareReportMarkdownForPreview(previewMd));
   } catch (error) {
     console.error('[report] Markdown render failed, falling back to plain text:', error);
     reportContent.textContent = md || '';
@@ -2326,6 +2436,7 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   applyPostwritePlayerCases(reportContent, ctx);
   removeLegacyStatsChartPayloads();
   enhanceReportTables();
+  if (ctx.reportAudit?.protocol === 'postwrite-target-v1.2') decorateTargetAudit(ctx, window.PostwriteReview.build(ctx));
   renderQuickReportNavigation(md, ctx);
   if (ctx.reportAudit) $('report-evidence-tools')?.querySelector('.quick-partial-notice')?.remove();
   buildTOC();
@@ -2340,7 +2451,10 @@ function showReport(md, { notify = true } = {}) {
   ctx.reportMd = md;
   ctx.title = reportTitleFromMarkdown(md);
   renderReportWorkspace(md, { preserveQa: true });
-  if (notify && state.viewMode === 'session') showToast(ctx.reportStatus === 'partial' ? '已保存部分报告，可单独重试未完成题目' : '报告生成完毕！', ctx.reportStatus === 'partial' ? 'info' : 'success');
+  if (notify && state.viewMode === 'session') {
+    if (ctx.reportAudit?.protocol === 'postwrite-target-v1.2') showToast('报告正文已保存，可阅读并查看独立核验状态。', 'success');
+    else showToast(ctx.reportStatus === 'partial' ? '已保存部分报告，可单独重试未完成题目' : '报告生成完毕！', ctx.reportStatus === 'partial' ? 'info' : 'success');
+  }
 }
 
 function switchReportContext(mode) {

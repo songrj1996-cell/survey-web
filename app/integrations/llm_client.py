@@ -9,6 +9,8 @@
 import asyncio
 import inspect
 import json
+import math
+from email.utils import parsedate_to_datetime
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -46,6 +48,8 @@ class _LLMRequestError(RuntimeError):
     endpoint_incompatible: bool = False
     chat_usage_option_incompatible: bool = False
     error_category: str = "llm_error"
+    retry_after_seconds: float | None = None
+    upstream_error_code: str | None = None
 
     def __str__(self) -> str:
         return self.message
@@ -170,7 +174,26 @@ def _normalized_usage(value) -> dict[str, int] | None:
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
+        **_additional_usage(value),
     }
+
+
+def _additional_usage(value) -> dict[str, int]:
+    """Optional service-provided details, never estimates or additive totals."""
+    result = {}
+    for key in ("cache_read_input_tokens", "cache_creation_input_tokens", "cached_input_tokens", "reasoning_tokens"):
+        count = _token_count(value.get(key))
+        if count is not None:
+            result[key] = count
+    for field in ("input_tokens_details", "prompt_tokens_details"):
+        details = value.get(field)
+        if isinstance(details, dict) and _token_count(details.get("cached_tokens")) is not None:
+            result["cached_input_tokens"] = _token_count(details["cached_tokens"])
+    for field in ("output_tokens_details", "completion_tokens_details"):
+        details = value.get(field)
+        if isinstance(details, dict) and _token_count(details.get("reasoning_tokens")) is not None:
+            result["reasoning_tokens"] = _token_count(details["reasoning_tokens"])
+    return result
 
 
 async def _emit_attempt_event(
@@ -250,6 +273,38 @@ def _split_messages(messages: list[dict]) -> tuple[str, list[dict]]:
     return "\n\n".join(system_parts), conversation
 
 
+def _split_messages_with_text_cache(messages: list[dict]) -> tuple[str, list[dict]]:
+    """Keep explicit 5-minute text cache blocks for Messages only.
+
+    Legacy strings and unmarked lists use the exact old normalization. No
+    caller is opted in here; a marked content block is the explicit request.
+    """
+    system, conversation = _split_messages(messages)
+    index = 0
+    for message in messages:
+        if str(message.get("role") or "user") in {"system", "developer"}:
+            continue
+        blocks = message.get("content")
+        if isinstance(blocks, list) and any(isinstance(b, dict) and "cache_control" in b for b in blocks):
+            preserved = []
+            for block in blocks:
+                if (not isinstance(block, dict) or block.get("type") != "text"
+                        or not isinstance(block.get("text"), str)
+                        or set(block) - {"type", "text", "cache_control"}):
+                    raise ValueError("显式缓存只接受完整文本块，不转换或丢弃其他内容")
+                copied = dict(block)
+                if "cache_control" in copied:
+                    marker = copied["cache_control"]
+                    if (not isinstance(marker, dict) or marker.get("type") != "ephemeral"
+                            or set(marker) - {"type", "ttl"} or marker.get("ttl", "5m") != "5m"):
+                        raise ValueError("当前显式文本缓存仅允许5分钟，不隐式扩大缓存时长或费用")
+                    copied["cache_control"] = dict(marker)
+                preserved.append(copied)
+            conversation[index]["content"] = preserved
+        index += 1
+    return system, conversation
+
+
 def _endpoint_incompatible(status: int, body: str) -> bool:
     lowered = body.lower()
     markers = (
@@ -262,15 +317,40 @@ def _endpoint_incompatible(status: int, body: str) -> bool:
     return status in {404, 405} or any(marker in lowered for marker in markers)
 
 
-def _http_error(model: str, protocol: _Protocol, status: int, body: str) -> _LLMRequestError:
+def _http_error(model: str, protocol: _Protocol, status: int, body: str, headers=None) -> _LLMRequestError:
     incompatible = _endpoint_incompatible(status, body)
     retryable = not incompatible and (status in {408, 409, 425, 429} or status >= 500)
+    retry_after = None
+    raw_wait = (headers or {}).get("Retry-After") or (headers or {}).get("retry-after")
+    if raw_wait:
+        try:
+            wait = float(raw_wait)
+        except (ValueError, TypeError):
+            try:
+                wait = (parsedate_to_datetime(str(raw_wait)) - datetime.now(timezone.utc)).total_seconds()
+            except (ValueError, TypeError, OverflowError):
+                wait = -1
+        if math.isfinite(wait) and wait >= 0:
+            retry_after = wait
+    code = None
+    try:
+        payload = json.loads(body)
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, dict):
+            candidate = error.get("code") or error.get("type")
+            if candidate in {"insufficient_quota", "quota_exceeded", "billing_hard_limit_reached",
+                             "rate_limit_exceeded", "rate_limit_error", "overloaded_error"}:
+                code = candidate
+    except (ValueError, TypeError):
+        pass
     return _LLMRequestError(
         f"LLM HTTP {status} model={model} protocol={protocol}: {body or 'empty response'}",
         retryable=retryable,
         status_code=status,
         endpoint_incompatible=incompatible,
         error_category="http_error",
+        retry_after_seconds=retry_after,
+        upstream_error_code=code,
     )
 
 
@@ -357,7 +437,7 @@ async def _request_chat(
                     status_code=response.status_code,
                     chat_usage_option_incompatible=True,
                 )
-            raise _http_error(model, protocol, response.status_code, body)
+            raise _http_error(model, protocol, response.status_code, body, getattr(response, "headers", None))
 
         chunks: list[str] = []
         finish_reason = ""
@@ -442,7 +522,7 @@ async def _request_messages(
     api_key: str,
 ) -> _LLMResult:
     protocol: _Protocol = "messages"
-    system, conversation = _split_messages(messages)
+    system, conversation = _split_messages_with_text_cache(messages)
     payload = {
         "model": model,
         "messages": conversation,
@@ -468,7 +548,7 @@ async def _request_messages(
         observation.http_status = response.status_code
         if response.status_code >= 400:
             body = _safe_error_text(await response.aread(), api_key)
-            raise _http_error(model, protocol, response.status_code, body)
+            raise _http_error(model, protocol, response.status_code, body, getattr(response, "headers", None))
 
         chunks: list[str] = []
         stop_reason = ""
@@ -517,6 +597,7 @@ async def _request_messages(
                     if parsed_output is not None:
                         output_tokens = parsed_output
                     observed_usage = _normalized_usage({
+                        **_additional_usage(observation.usage or {}), **start_usage,
                         "input_tokens": input_tokens,
                         "output_tokens": output_tokens,
                     })
@@ -543,6 +624,7 @@ async def _request_messages(
                         # Anthropic message_delta output usage is cumulative.
                         output_tokens = parsed_output
                     observed_usage = _normalized_usage({
+                        **_additional_usage(observation.usage or {}), **delta_usage,
                         "input_tokens": input_tokens,
                         "output_tokens": output_tokens,
                     })
@@ -567,6 +649,7 @@ async def _request_messages(
                     if parsed_output is not None:
                         output_tokens = parsed_output
                     observed_usage = _normalized_usage({
+                        **_additional_usage(observation.usage or {}), **raw_usage,
                         "input_tokens": input_tokens,
                         "output_tokens": output_tokens,
                     })
@@ -590,6 +673,7 @@ async def _request_messages(
         )
     usage = _normalized_usage(
         {
+            **_additional_usage(observation.usage or {}),
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
         }
@@ -634,7 +718,7 @@ async def _request_responses(
         observation.http_status = response.status_code
         if response.status_code >= 400:
             body = _safe_error_text(await response.aread(), api_key)
-            raise _http_error(model, protocol, response.status_code, body)
+            raise _http_error(model, protocol, response.status_code, body, getattr(response, "headers", None))
 
         chunks: list[str] = []
         final_text = ""
@@ -860,6 +944,8 @@ async def collect_chat_completion(
             "finish_reason": _diagnostic_finish_reason(observation.finish_reason),
             "error_type": type(error).__name__ if error is not None else None,
             "error_category": _attempt_error_category(error),
+            "retry_after_seconds": getattr(error, "retry_after_seconds", None),
+            "upstream_error_code": getattr(error, "upstream_error_code", None),
         }
         response_model = (
             result.response_model if result is not None else observation.response_model

@@ -29,6 +29,7 @@ from app.services.report_versions import (
     append_report_version,
     complete_quick_report_version,
     complete_postwrite_audit_version,
+    update_target_audit_version,
     delete_report_version,
     normalize_report_versions,
     report_version_summaries,
@@ -598,7 +599,9 @@ def quick_session_version_source(session_id: str, sess: dict, *, history_loader=
 
 def postwrite_session_version_source(session_id: str, sess: dict, *, history_loader=None) -> dict:
     """Read an audit's authoritative archive, including session-save recovery."""
-    if not any(v.get("report_audit", {}).get("checkpoint") for v in normalize_report_versions(sess)):
+    if not any(v.get("report_audit", {}).get("checkpoint") or v.get("report_audit", {}).get("job_id")
+               or (v.get("report_audit", {}).get("protocol") == "postwrite-target-v1.2" and v.get("report_audit", {}).get("writer_run_id"))
+               for v in normalize_report_versions(sess)):
         return sess
     history_id = str(sess.get("rerun_target_history_id") or session_id)
     load = history_loader if history_loader is not None else _load_history
@@ -620,6 +623,65 @@ def complete_postwrite_audit_in_history(history_id: str, snapshot: dict, *, expe
         version = complete_postwrite_audit_version(entry, snapshot, expected_base=expected_base)
         return deepcopy(entry), deepcopy(version)
     return mutate_history(persist)
+
+
+def require_target_audit_binding(job, login, *, history_loader=None, write=False):
+    """A detached job cannot outlive access to its authoritative version."""
+    from app.core import config
+    from app.services.feature_access import require_record
+    from app.services.report_postwrite_inputs import fingerprint
+    load = history_loader or _load_history
+    entry = next((row for row in load() if row.get("id") == job["locator"]["history_id"]), None)
+    require_record(entry, login, write=write)
+    owner = _history_owner_key(entry) or ("local:anonymous" if not config.FEISHU_LOGIN_REQUIRED else "")
+    if owner != job["owner_key"]:
+        raise HTTPException(404, "核验所属报告不存在或无权访问")
+    try:
+        version = resolve_report_version(entry, job["locator"]["version"])
+    except ValueError as exc:
+        raise HTTPException(404, "核验所属报告版本已不存在") from exc
+    audit = version.get("report_audit") or {}
+    if (fingerprint(version.get("report_md")) != job["body_hash"]
+            or fingerprint(version.get("input_snapshot")) != fingerprint(job["frozen"])
+            or audit.get("protocol") != job["protocol"] or audit.get("job_id") not in {None, "", job["id"]}):
+        raise HTTPException(409, "核验与当前保存版本不匹配，原固定记录已保留")
+    return version
+
+
+async def publish_target_audit_job(job):
+    """Publish only this exact version's audit; a session need not still exist."""
+    import asyncio
+    from app.services.report_audit_jobs import job_view
+    audit = job_view(job)
+    def persist(history):
+        entry = next((row for row in history if row.get("id") == job["locator"]["history_id"]), None)
+        from app.core import config
+        owner_key = _history_owner_key(entry) or ("local:anonymous" if not config.FEISHU_LOGIN_REQUIRED else "")
+        if not entry or owner_key != job["owner_key"]:
+            raise ValueError("核验所属历史报告不存在或归属已改变")
+        return update_target_audit_version(entry, job["locator"]["version"], audit,
+                                          body_hash=job["body_hash"], job_id=job["id"])
+    return await asyncio.to_thread(mutate_history, persist)
+
+
+async def recover_pending_target_audits():
+    """Recover the save-to-job crash window without regenerating any body."""
+    from app.schemas.report_audit import TARGET_PROTOCOL
+    from app.storage.report_postwrite_runs import RunStore
+    from app.services.report_audit_jobs import create_job
+    for entry in _load_history():
+        for version in normalize_report_versions(entry):
+            audit = version.get("report_audit") or {}
+            if audit.get("protocol") != TARGET_PROTOCOL or audit.get("job_id") or not audit.get("writer_run_id"):
+                continue
+            login = {"email": entry.get("owner_email", ""), "open_id": entry.get("owner_open_id", ""), "name": entry.get("owner_name", "")}
+            try:
+                written = RunStore().load(audit["writer_run_id"])["state"]
+                job = create_job(version, history_id=entry["id"], login=login,
+                                 prompts=audit["target_prompts"], writer_state=written)
+                await publish_target_audit_job(job)
+            except (OSError, ValueError, HTTPException, KeyError) as exc:
+                runtime_log("报告核验", "warning", "固定正文已保留，核验任务附着尚未恢复，请检查权限与运行记录", error_type=type(exc).__name__)
 
 
 def complete_quick_report_in_history(history_id: str, snapshot: dict, *, expected_base: dict, login) -> tuple[dict, dict]:

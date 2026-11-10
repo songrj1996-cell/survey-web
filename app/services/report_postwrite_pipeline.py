@@ -128,7 +128,8 @@ class BoundedCaller:
         self.ledger.append(entry)
         self.reserved += reserve
         async def event(item):
-            safe = {k: deepcopy(item[k]) for k in ("event", "status", "attempt", "model", "protocol", "usage", "usage_complete", "finish_reason", "fallback", "model_config_version", "model_task_key", "reasoning_effort") if k in item}
+            safe = {k: deepcopy(item[k]) for k in ("event", "status", "attempt", "model", "protocol", "usage", "usage_complete", "finish_reason", "fallback", "model_config_version", "model_task_key", "reasoning_effort",
+                    "started_at", "completed_at", "elapsed_seconds", "attempt_kind", "response_model") if k in item}
             capacity = capacity_estimate_metadata(item.get("capacity_estimate"))
             if capacity and capacity["model"] == item.get("model"):
                 safe["capacity_estimate"] = capacity
@@ -194,6 +195,25 @@ def run_identity(frozen, prompts, instruction="", *, source_protocol=SOURCE_UNIT
     if model_configuration_fingerprint():
         identity["model_configuration"] = model_configuration_fingerprint()
     return fingerprint(identity)
+
+
+async def write_target_body(frozen, *, prompts, instruction="", collect=None, on_event=None):
+    """The existing A request, unchanged. No registration or automatic rewrite."""
+    packet = validate_frozen(frozen)
+    caller = BoundedCaller(collect=collect, on_event=on_event, max_calls=0, max_tokens=0, max_seconds=0)
+    request = messages(prompts["writer"], {**packet, "instruction": instruction}, "")
+    state = {"draft": "", "calls": caller.ledger}
+    try:
+        draft = await caller.call("writer", request)
+        if not draft.strip():
+            raise ValueError("写作未返回完整非空正文")
+        state.update(draft=draft, draft_fingerprint=fingerprint(draft),
+                     writer_request_hash=fingerprint(request))
+    except Exception as exc:
+        state["failure"] = deepcopy(caller.ledger[-1].get("failure") or {}) if caller.ledger else {}
+        state["stop_reason"] = state["failure"].get("message") or (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+    state["usage"] = caller.summary()
+    return state
 
 
 def initial_draft_state(frozen, *, prompts, draft, instruction=""):

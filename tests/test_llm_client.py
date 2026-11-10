@@ -11,6 +11,27 @@ from app.integrations import llm_client
 from app.core.llm_context import bind_llm_api_key, bind_llm_attempt_observer
 
 
+class TargetDiagnosticTests(unittest.TestCase):
+    def test_quota_and_retry_after_are_diagnostics_without_changing_retry_policy(self):
+        error = llm_client._http_error("synthetic", "messages", 429,
+            '{"error":{"code":"insufficient_quota"}}', {"Retry-After": "17"})
+        self.assertEqual(error.upstream_error_code, "insufficient_quota")
+        self.assertEqual(error.retry_after_seconds, 17)
+        self.assertTrue(error.retryable)  # Existing callers retain their policy.
+        self.assertEqual(llm_client._attempt_error_category(error), "rate_limited")
+        unknown = llm_client._http_error("synthetic", "messages", 429,
+            '{"error":{"code":"private-user-or-key"}}', {"Retry-After": "NaN"})
+        self.assertIsNone(unknown.upstream_error_code)
+        self.assertIsNone(unknown.retry_after_seconds)
+
+    def test_optional_usage_details_do_not_inflate_totals(self):
+        usage = llm_client._normalized_usage({"prompt_tokens": 100, "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 70}, "completion_tokens_details": {"reasoning_tokens": 8}})
+        self.assertEqual(usage["total_tokens"], 120)
+        self.assertEqual(usage["cached_input_tokens"], 70)
+        self.assertEqual(usage["reasoning_tokens"], 8)
+
+
 def _sse(data: dict) -> str:
     return f"data: {json.dumps(data)}"
 
@@ -920,6 +941,66 @@ class DirectLLMClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[2]["attempt_kind"], "model_fallback")
         self.assertEqual(events[2]["previous_call_id"], events[0]["call_id"])
         self.assertEqual(events[2]["request_id"], events[0]["request_id"])
+
+
+class ExplicitTextCacheTests(unittest.IsolatedAsyncioTestCase):
+    def messages(self):
+        return [{"role": "system", "content": "原规则"}, {"role": "user", "content": [
+            {"type": "text", "text": '{"固定材料":"完整原答"}', "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": '{"本批范围":["F1"]}'},
+        ]}]
+
+    def test_all_unmarked_writer_message_shapes_keep_old_split_exactly(self):
+        cases = [[{"role": "system", "content": "写作要求"}, {"role": "user", "content": "完整材料"}],
+                 [{"role": "developer", "content": [{"text": "系统"}]}, {"role": "other", "content": ["甲", {"text": "乙"}]}],
+                 [{"role": "assistant", "content": None}, {"content": [{"type": "image", "url": "unused"}]}]]
+        for value in cases:
+            self.assertEqual(llm_client._split_messages_with_text_cache(value), llm_client._split_messages(value))
+
+    def test_marked_full_text_blocks_preserve_order_and_do_not_mutate_input(self):
+        value = self.messages(); before = json.dumps(value, ensure_ascii=False)
+        system, conversation = llm_client._split_messages_with_text_cache(value)
+        self.assertEqual(system, "原规则")
+        self.assertEqual(conversation, [value[1]])
+        self.assertEqual(json.dumps(value, ensure_ascii=False), before)
+        self.assertEqual(llm_client._split_messages(value)[1][0]["content"], '{"固定材料":"完整原答"}{"本批范围":["F1"]}')
+
+    def test_unsupported_TTL_or_marker_rejected_before_transport(self):
+        for marker in ({"type": "ephemeral", "ttl": "1h"}, {"type": "persistent"}, True,
+                       {"type": "ephemeral", "extra": "unapproved"}):
+            value = self.messages(); value[1]["content"][0]["cache_control"] = marker
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "5分钟"):
+                llm_client._split_messages_with_text_cache(value)
+
+    def test_marked_mixed_or_non_text_content_is_never_silently_dropped(self):
+        for block in ("plain", {"type": "image", "text": "nottext"}, {"type": "text", "text": 0},
+                      {"type": "text", "text": "完整", "unknown": True}):
+            value = self.messages(); value[1]["content"].append(block)
+            with self.subTest(block=block), self.assertRaisesRegex(ValueError, "完整文本块"):
+                llm_client._split_messages_with_text_cache(value)
+
+    async def test_messages_transport_preserves_marker_and_real_cache_usage_fields(self):
+        lines = [_sse({"type": "message_start", "message": {"model": "claude-test", "usage": {
+            "input_tokens": 2, "output_tokens": 0, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 40}}}),
+            _sse({"type": "content_block_delta", "delta": {"text": "登记"}}),
+            _sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}}),
+            _sse({"type": "message_stop"})]
+        client = _FakeClient([_FakeResponse(lines=lines)]); observation = llm_client._AttemptObservation()
+        result = await llm_client._request_messages(client, self.messages(), "claude-test", 64, None, observation, api_key="synthetic")
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.calls[0]["json"]["messages"], [self.messages()[1]])
+        self.assertEqual(result.answer, "登记")
+        self.assertEqual(result.usage["cache_creation_input_tokens"], 30)
+        self.assertEqual(result.usage["cache_read_input_tokens"], 40)
+        self.assertTrue(result.usage_complete)
+        self.assertEqual(observation.finish_reason, "end_turn")
+
+    async def test_invalid_marker_makes_zero_transport_calls(self):
+        value = self.messages(); value[1]["content"][0]["cache_control"]["ttl"] = "1h"
+        client = _FakeClient([])
+        with self.assertRaisesRegex(ValueError, "5分钟"):
+            await llm_client._request_messages(client, value, "claude-test", 64, None, llm_client._AttemptObservation(), api_key="synthetic")
+        self.assertEqual(client.calls, [])
 
 
 if __name__ == "__main__":

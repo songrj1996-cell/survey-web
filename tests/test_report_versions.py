@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import os
+from pathlib import Path
 import tempfile
 import time
 import unittest
@@ -438,6 +439,93 @@ class HistoryStorageTransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stop"):
             history_storage.mutate_history(failing_mutation)
         self.assertEqual(history_storage._load_history(), original)
+
+    def _windows_replace_error(self, code=5):
+        error = PermissionError(13, "synthetic replace denial")
+        error.winerror = code
+        return error
+
+    @unittest.skipUnless(os.name == "nt", "Windows-specific replace recovery")
+    def test_transient_replace_retries_same_bytes_without_repeating_mutation(self):
+        history_storage._save_history([{"id": "kept"}])
+        real_replace = os.replace; pending = []; mutations = []
+        def replace(source, target):
+            pending.append(Path(source).read_bytes())
+            if len(pending) == 1:
+                raise self._windows_replace_error()
+            return real_replace(source, target)
+        def mutation(history):
+            mutations.append(1); history.append({"id": "new"})
+        with patch.object(history_storage.os, "replace", side_effect=replace), \
+                patch.object(history_storage.time, "sleep") as sleep, \
+                patch.object(history_storage, "runtime_log") as log:
+            history_storage.mutate_history(mutation)
+        self.assertEqual(mutations, [1]); self.assertEqual(len(pending), 2)
+        self.assertEqual(pending[0], pending[1]); sleep.assert_called_once_with(0.0)
+        self.assertEqual(history_storage._load_history(), [{"id": "kept"}, {"id": "new"}])
+        self.assertEqual([c.args[1] for c in log.call_args_list], ["warning", "success"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows-specific replace recovery")
+    def test_persistent_replace_denial_stops_after_four_calls_and_preserves_old_history(self):
+        original = [{"id": "kept"}]; history_storage._save_history(original)
+        for code in (5, 32):
+            captured = []
+            def replace(source, target):
+                captured.append(Path(source).read_bytes()); raise self._windows_replace_error(code)
+            with patch.object(history_storage.os, "replace", side_effect=replace), \
+                    patch.object(history_storage.time, "sleep") as sleep, \
+                    patch.object(history_storage, "runtime_log") as log:
+                with self.assertRaises(PermissionError):history_storage._save_history([{"id": "not-saved"}])
+            self.assertEqual(len(captured), 4); self.assertTrue(all(x == captured[0] for x in captured))
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.0, .02, .05])
+            self.assertEqual(log.call_args_list[-1].args[1], "error")
+            self.assertEqual(history_storage._load_history(), original)
+            self.assertEqual(os.listdir(self.temp_dir.name), ["history.json"])
+
+    def test_other_permission_errors_are_not_retried(self):
+        original = [{"id": "kept"}]; history_storage._save_history(original)
+        error = self._windows_replace_error(87)
+        with patch.object(history_storage.os, "replace", side_effect=error) as replace, \
+                patch.object(history_storage.time, "sleep") as sleep:
+            with self.assertRaises(PermissionError):history_storage._save_history([{"id": "not-saved"}])
+        replace.assert_called_once(); sleep.assert_not_called()
+        self.assertEqual(history_storage._load_history(), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-specific replace recovery")
+    def test_changed_pending_file_stops_before_retrying_replace(self):
+        original = [{"id": "kept"}]; history_storage._save_history(original)
+        sources = []
+        def replace(source, target):sources.append(Path(source)); raise self._windows_replace_error()
+        def changed(_):sources[0].write_bytes(b"different pending content")
+        with patch.object(history_storage.os, "replace", side_effect=replace) as replace_mock, \
+                patch.object(history_storage.time, "sleep", side_effect=changed):
+            with self.assertRaises(PermissionError):history_storage._save_history([{"id": "not-saved"}])
+        replace_mock.assert_called_once()
+        self.assertEqual(history_storage._load_history(), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-specific replace recovery")
+    def test_changed_target_is_not_overwritten_during_retry(self):
+        import json
+        history_storage._save_history([{"id": "kept"}])
+        external = [{"id": "changed-by-another-writer"}]
+        with patch.object(history_storage.os, "replace", side_effect=self._windows_replace_error()) as replace, \
+                patch.object(history_storage.time, "sleep", side_effect=lambda _: Path(self.history_file).write_text(json.dumps(external), encoding="utf-8")):
+            with self.assertRaises(PermissionError):history_storage._save_history([{"id": "stale"}])
+        replace.assert_called_once()
+        self.assertEqual(history_storage._load_history(), external)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-specific replace recovery")
+    def test_logging_failure_does_not_break_same_write_recovery(self):
+        history_storage._save_history([]); real_replace = os.replace; count = []
+        def replace(source, target):
+            count.append(1)
+            if len(count) == 1:raise self._windows_replace_error()
+            return real_replace(source, target)
+        with patch.object(history_storage.os, "replace", side_effect=replace), \
+                patch.object(history_storage.time, "sleep"), \
+                patch.object(history_storage, "runtime_log", side_effect=RuntimeError("synthetic log failure")):
+            history_storage._save_history([{"id": "saved"}])
+        self.assertEqual(history_storage._load_history(), [{"id": "saved"}])
 
     def test_report_number_backfill_preserves_newer_qa_and_versions(self):
         original = [{

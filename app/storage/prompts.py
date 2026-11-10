@@ -7,6 +7,9 @@ import tempfile
 import threading
 
 from app.core.config import (
+    DEFAULT_AUDIT_TARGET_REGISTRATION,
+    DEFAULT_AUDIT_TARGET_SUPPLEMENT,
+    DEFAULT_AUDIT_TARGET_VERIFIER,
     DEFAULT_POSTWRITE_WRITER,
     DEFAULT_POSTWRITE_WRITER_V1,
     DEFAULT_POSTWRITE_REGISTRY,
@@ -97,6 +100,12 @@ def _prompt(
 
 
 DEFAULT_PROMPTS: dict = {
+    "audit_target_registration_system": _prompt("audit_target_registration_system", "目标模式C登记", "仅登记完整准确、来源关联和重要等级，不判断报告正确性",
+        group="报告写作与核验", group_order=30, order=4, kind="system", current=DEFAULT_AUDIT_TARGET_REGISTRATION),
+    "audit_target_supplement_system": _prompt("audit_target_supplement_system", "目标模式A独立补来源", "仅交B前回应核心来源缺口，不修改正文或替换原引用",
+        group="报告写作与核验", group_order=30, order=5, kind="system", current=DEFAULT_AUDIT_TARGET_SUPPLEMENT),
+    "audit_target_verifier_system": _prompt("audit_target_verifier_system", "目标模式B独立核验", "仅按冻结任务和指定材料核验，缺背景不回流补改",
+        group="报告写作与核验", group_order=30, order=6, kind="system", current=DEFAULT_AUDIT_TARGET_VERIFIER),
     "postwrite_writer_system": _prompt("postwrite_writer_system", "自由写作", "基于完整研究背景、问卷及Python统计写作初稿",
         group="报告写作与核验", group_order=30, order=1, kind="system", current=DEFAULT_POSTWRITE_WRITER, version=2),
     "postwrite_registry_system": _prompt("postwrite_registry_system", "初稿观点登记", "登记观点、引用和限定题目的计数任务",

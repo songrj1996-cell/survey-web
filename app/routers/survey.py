@@ -63,11 +63,46 @@ from app.services.survey_service import (
     validate_plan_ready,
     validate_qa_ready,
     validate_report_ready,
+    watch_target_audit,
 )
 
 from app.services.feature_access import legacy_route_access
+from app.schemas.report_audit import AuditActionRequest
+from app.services.report_audit_jobs import authorize_job, job_view, continue_job, stop_job
 
 router = APIRouter(dependencies=[Depends(legacy_route_access)])
+
+
+@router.get("/api/report-audit/{job_id}")
+async def read_target_audit(job_id: str, request: Request):
+    return job_view(authorize_job(job_id, await _current_login(request)))
+
+
+@router.get("/api/report-audit/{job_id}/events")
+async def observe_target_audit(job_id: str, request: Request):
+    authorize_job(job_id, await _current_login(request))
+    return StreamingResponse(watch_target_audit(job_id, request), media_type="text/event-stream")
+
+
+@router.post("/api/report-audit/{job_id}/continue")
+async def continue_target_audit(job_id: str, req: AuditActionRequest, request: Request):
+    login = await _current_login(request)
+    job = authorize_job(job_id, login, write=True)
+    if req.version != job["locator"]["version"] or (req.history_id and req.history_id != job["locator"]["history_id"]):
+        raise HTTPException(409, "核验操作与所选报告版本不一致")
+    try:
+        return continue_job(job_id, login, req)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/api/report-audit/{job_id}/stop")
+async def stop_target_audit(job_id: str, req: AuditActionRequest, request: Request):
+    login = await _current_login(request)
+    job = authorize_job(job_id, login, write=True)
+    if req.version != job["locator"]["version"] or (req.history_id and req.history_id != job["locator"]["history_id"]):
+        raise HTTPException(409, "核验操作与所选报告版本不一致")
+    return stop_job(job_id, login)
 
 
 @router.post("/api/analysis-settings/{session_id}")

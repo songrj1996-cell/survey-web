@@ -7,6 +7,7 @@ import json
 import errno
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 import httpx
@@ -1406,6 +1407,89 @@ class ComparisonReviewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StorageTests(unittest.TestCase):
+    def test_reader_and_writer_instances_wait_without_windows_replace_race(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            reader_store, writer_store = RunStore(folder), RunStore(folder)
+            run_id = writer_store.create({'frozen': 'same'}, {'step': 1})
+            target = reader_store._path(run_id).resolve()
+            ready, release, started, done = (threading.Event() for _ in range(4))
+            original_open = Path.open
+            outcomes, errors = [], []
+
+            @contextmanager
+            def held_read(path, args, kwargs):
+                with original_open(path, *args, **kwargs) as handle:
+                    ready.set()
+                    if not release.wait(5):
+                        raise TimeoutError('synthetic read barrier expired')
+                    yield handle
+
+            def observed_open(path, *args, **kwargs):
+                if threading.current_thread().name == 'held-run-reader' and path.resolve() == target:
+                    return held_read(path, args, kwargs)
+                return original_open(path, *args, **kwargs)
+
+            def read_once():
+                try:
+                    outcomes.append(reader_store.load(run_id))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def save_once():
+                started.set()
+                try:
+                    writer_store.save(run_id, {'inputs': {'frozen': 'same'}, 'state': {'step': 2}})
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    done.set()
+
+            with patch.object(Path, 'open', observed_open):
+                reader = threading.Thread(target=read_once, name='held-run-reader')
+                writer = threading.Thread(target=save_once, name='waiting-run-writer')
+                reader.start()
+                try:
+                    self.assertTrue(ready.wait(3))
+                    writer.start()
+                    self.assertTrue(started.wait(2))
+                    self.assertFalse(done.wait(.1), 'writer must wait until the open reader releases')
+                finally:
+                    release.set()
+                    reader.join(5)
+                    if writer.ident is not None:
+                        writer.join(5)
+            self.assertFalse(reader.is_alive())
+            self.assertFalse(writer.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(outcomes[0]['state'], {'step': 1})
+            self.assertEqual(writer_store.load(run_id)['state'], {'step': 2})
+            self.assertFalse(list(Path(folder).glob('*.tmp')))
+
+    def test_failed_replace_preserves_old_state_and_releases_reader_writer_lock(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            store = RunStore(folder)
+            run_id = store.create({'frozen': 1}, {'step': 1})
+            with patch('app.storage.report_postwrite_runs.os.replace', side_effect=PermissionError('synthetic external holder')) as replace:
+                with self.assertRaises(PermissionError):
+                    store.save(run_id, {'inputs': {'frozen': 1}, 'state': {'step': 2}})
+            self.assertEqual(replace.call_count, 1)
+            self.assertEqual(store.load(run_id)['state'], {'step': 1})
+            store.save(run_id, {'inputs': {'frozen': 1}, 'state': {'step': 3}})
+            self.assertEqual(RunStore(folder).load(run_id)['state'], {'step': 3})
+            self.assertFalse(list(Path(folder).glob('*.tmp')))
+
+    def test_invalid_run_id_does_not_create_root_or_lock_file(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'not-created'
+            store = RunStore(root)
+            for operation in (lambda: store.load('../bad'), lambda: store.save('../bad', {})):
+                with self.assertRaisesRegex(ValueError, '无效的核验运行编号'):
+                    operation()
+            self.assertFalse(root.exists())
+
     def test_explicit_acceptance_budget_reaches_caller_without_changing_defaults(self):
         with patch.multiple(config, POSTWRITE_MAX_CALLS=14, POSTWRITE_MAX_TOKENS=2800000,
                             POSTWRITE_MAX_SECONDS=3300, POSTWRITE_OUTPUT_TOKENS=64000):
@@ -1422,7 +1506,8 @@ class StorageTests(unittest.TestCase):
 
     def test_new_prompt_catalog_preserves_every_legacy_entry(self):
         from tests.test_prompt_settings import EXPECTED_PROMPT_KEYS
-        added = {"postwrite_writer_system", "postwrite_registry_system", "postwrite_auditor_system"}
+        added = {"postwrite_writer_system", "postwrite_registry_system", "postwrite_auditor_system",
+                 "audit_target_registration_system", "audit_target_supplement_system", "audit_target_verifier_system"}
         self.assertEqual(set(DEFAULT_PROMPTS), EXPECTED_PROMPT_KEYS | added)
         for key in added:
             self.assertTrue(DEFAULT_PROMPTS[key]["current"])
@@ -1617,7 +1702,7 @@ class CheckpointRetryTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     RunStore(folder).create({"frozen": True})
             self.assertEqual(replace.call_count, 3)
-            self.assertEqual(list(run_storage.Path(folder).iterdir()), [])
+            self.assertEqual([path.name for path in run_storage.Path(folder).iterdir()], [".lock"])
             self.assertNotIn("已在本地重试后保存", output.getvalue())
 
 
