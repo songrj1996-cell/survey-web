@@ -113,7 +113,7 @@ def _context_previous_fields(payload, item, fields):
         values["required_source_refs"] = sorted(set(expanded))
     return values
 REGISTRATION_REUSE_NOTICE = "本次补登记可用传输短引用：返回registration_template_hash为输入模板hash，未改条目写{item_id,reuse_previous_registration:true}；仅改少数字段时可加changes对象，逐字段完整替换（如context_complete:true或完整quantity对象），不作嵌套合并。也可返回完整条目。程序还原全部字段后严格校验。通常基线为previous_registration.items；baseline_status=unaccepted_candidate时，基线是previous_registration.platform_feedback内candidate_hash与模板相同的candidate.items，来自未接受草稿，引用不表示合格，未修问题仍会拒收。须重新阅读本次完整材料，逐条确认必要背景及关联，不能机械沿用错误、删真实依赖或假称齐备。冻结条目仍只能用原冻结引用，不可用本短引用或changes。B判断不在模板内。"
-_REUSE_PATCH_FIELDS = {"original", "fragment_ids", "target", "kind", "importance", "business_role",
+_REUSE_PATCH_FIELDS = {"original", "original_span", "fragment_ids", "target", "kind", "importance", "business_role",
     "supports_core_ids", "original_citations", "report_internal_links", "required_source_refs", "required_checks",
     "context_complete", "required_context_fragment_ids", "gaps", "quantity", "verification_notes", "comparison_targets", "scope_clarification_checks"}
 
@@ -354,6 +354,7 @@ JSON={"registration_contract":"registration-only-v1","coverage":[{"fragment_id":
 "verification_notes":[{"field":"interpretation|comparison_basis|wording|attribution","detail":"原句尚未明说、交B核验的具体事项"}],
 "scope_clarification_checks":[{"field":"未知口径字段","accepted":true,"reason":"按固定原句核实的理由"}]}],
 "context_requests":{"source_refs":[],"question_keys":[],"fragment_ids":[]}}。
+原句位置必须唯一：同一original在所选fragment_ids内出现多次时，须额外填写original_span={"start":正文中的起点,"end":终点,"offset_unit":"unicode_codepoints"}，起点从完整readonly_report的0开始，终点不含，按Unicode码点计数而非UTF-16单元。只能指定其中一处，程序逐字核对原句及段落范围；不得靠同时绑定多处消除歧义。唯一原句可省略此字段；也可保留必要连续上下文使original本身唯一。不能确定位置时如实保留登记缺口，不猜第一处，不改正文。既有冻结沿用引用仍原样保留。
 新增登记编号必须区分批次：首次新增的item_id使用本次registration_batch_id加冒号和局部编号，例如把本次输入中registration_batch_id的实际值与“:C1”拼接，不得把字段名本身当作前缀；不能在每批重新使用裸C1、C2而与readonly_registered_index中的历史编号重名。JSON结构中的C1只是示意，实际新增编号须带本批前缀。coverage.item_ids及本批条目之间的supports_core_ids使用完全相同的完整编号；跨批必要关联只使用本次已交付readonly_registered_index中能唯一对应的原item_id，不为历史条目重新编号，不猜测同名对象。补登记时已有固定item_id及其关联继续保留原值，不能给旧编号补前缀或改名；冻结沿用引用仍只原样携带规定的三个字段。发现已有编号冲突时保留冲突和真实必要依赖供平台处理，不通过删除关联、漏条目或改写旧登记绕过。
 supports_core_ids只登记正文中核心判断不可缺少的业务/论证依赖，填写对应核心条目的item_id；
 attribution备注只记录待核对的玩家归属或多玩家集合概括事项，原句和指定原答仍完整保留；它不是C作出的支持、不支持或风险结论，B按指定材料独立判断。
@@ -429,7 +430,7 @@ statistics_metadata来源是冻结统计说明，可用其ref关联已有统计�
 
 
 _REUSABLE_REGISTRATION_FIELDS = (
-    "item_id", "original", "fragment_ids", "target", "kind", "importance", "business_role",
+    "item_id", "original", "original_span", "fragment_ids", "target", "kind", "importance", "business_role",
     "supports_core_ids", "original_citations", "report_internal_links", "required_source_refs",
     "required_checks", "context_complete", "required_context_fragment_ids", "comparison_targets",
     "gaps", "quantity", "verification_notes", "scope_clarification_checks", "registration_contract",
@@ -918,6 +919,18 @@ def validate_registration(value, report, owner_ids, packet, *, delivered_refs, f
             start = report.find(original, start + 1)
         if not locations:
             raise ValueError("登记原句不是指定范围中的连续原文")
+        if "original_span" in item:
+            span = item["original_span"]
+            if (not isinstance(span, dict) or set(span) != {"start", "end", "offset_unit"}
+                    or type(span["start"]) is not int or type(span["end"]) is not int
+                    or span["offset_unit"] != "unicode_codepoints"):
+                raise ValueError("登记原句位置须为完整Unicode码点范围")
+            locations = [location for location in locations
+                         if location["start"] == span["start"] and location["end"] == span["end"]]
+            if not locations:
+                raise ValueError("登记原句位置与连续原文或所选段落不一致")
+        if len(locations) != 1:
+            raise ValueError("登记原句在指定范围内重复，须声明所指的唯一位置original_span或保留唯一连续上下文")
         if (not isinstance(item.get("importance"), str) or item["importance"] not in {"core", "supplementary", "undetermined"}
                 or not isinstance(item.get("business_role"), str) or not item["business_role"].strip()):
             raise ValueError("登记缺重要等级及业务作用")

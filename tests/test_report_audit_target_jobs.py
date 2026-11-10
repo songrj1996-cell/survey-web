@@ -41,6 +41,435 @@ def create_fixture(store):
 
 
 class JobTests(unittest.IsolatedAsyncioTestCase):
+    async def test_B15_rejected_ambiguous_registration_never_dispatches_B_then_corrects_one_span(self):
+        from app.services import report_audit_jobs as jobs
+        from tests.test_report_audit_target_contracts import B15OccurrenceContracts
+        body, raw = B15OccurrenceContracts().fixture()
+        job = create_job({'report_md': body, 'input_snapshot': frozen_fixture(), 'version': 1}, history_id='synthetic',
+            login=None, prompts={'registration': 'C登记', 'supplement': 'A补充', 'verifier': 'B核验'},
+            writer_state={'draft': body, 'calls': []}, store=self.store)
+        token = claim_job(job['id'], store=self.store)
+        parent = next(iter(job['registrations']))
+        answers = [deepcopy(raw), deepcopy(raw)]
+        original = raw['items'][0]['original']; start = body.rfind(original)
+        answers[1]['items'][0]['original_span'] = {'start': start, 'end': start + len(original), 'offset_unit': 'unicode_codepoints'}
+        calls = []
+        async def collect(messages, **options):
+            payload = json.loads(messages[1]['content'])
+            self.assertIn('owner_fragments', payload)
+            calls.append(payload)
+            identifier = 'synthetic-C-' + str(len(calls))
+            await options['on_attempt_event']({'status': 'started', 'call_id': identifier, 'protocol': 'messages'})
+            await options['on_attempt_event']({'status': 'completed', 'call_id': identifier, 'protocol': 'messages',
+                'finish_reason': 'end_turn', 'usage_complete': True, 'usage': {'input_tokens': 1, 'output_tokens': 1, 'total_tokens': 2}})
+            return json.dumps(answers.pop(0), ensure_ascii=False), options['models'][0]
+        await jobs._registration_step(job['id'], token, parent, store=self.store, collect=collect, get_key=lambda _: 'synthetic')
+        rejected = self.store.read(job['id'])
+        self.assertEqual(rejected['items'], {})
+        self.assertEqual(rejected['tasks'], {})
+        self.assertIn('唯一位置', json.dumps(rejected['registrations'][parent]['previous'], ensure_ascii=False))
+        await jobs._registration_step(job['id'], token, parent, store=self.store, collect=collect, get_key=lambda _: 'synthetic')
+        accepted = self.store.read(job['id'])
+        self.assertEqual(len(accepted['items']), 1)
+        self.assertTrue(accepted['tasks'])
+        self.assertEqual(next(iter(accepted['items'].values()))['locations'][0]['start'], start)
+        self.assertEqual(accepted['body'], body)
+        self.assertEqual(len(calls), 2)
+
+    async def _b01_ready(self):
+        """Freeze two independent B tasks without dispatching either of them."""
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        token = claim_job(job['id'], store=self.store)
+        parent = next(iter(job['registrations']))
+        await jobs._registration_step(job['id'], token, parent, store=self.store,
+                                      collect=self.collector, get_key=lambda _: 'synthetic')
+        self.store.mutate(job['id'], lambda row: row['lease'].update(expires_at=0))
+        return self.store.read(job['id'])
+
+    def _b01_single_batches(self, tasks, policy, route):
+        from app.services.report_audit_packing import batch_request
+        return [batch_request([task], policy, route) for task in tasks], []
+
+    async def _b01_until(self, predicate):
+        async def poll():
+            while not predicate():
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(poll(), timeout=3)
+
+    async def _b01_stop_while_waiting(self, immediate_resume):
+        from app.services import report_audit_jobs as jobs
+        job = await self._b01_ready()
+        self.store.mutate(jobs._SLOTS_ID, lambda row: row['slots'].update({
+            'synthetic-other-report': {'job_id': 'other', 'token': 'other',
+                                       'expires_at': jobs._timestamp() + 900}}))
+        started, release, requests = asyncio.Event(), asyncio.Event(), []
+        previous = set(asyncio.all_tasks())
+        async def collect(messages, **options):
+            requests.append(json.loads(messages[1]['content'])['tasks'][0]['task_id'])
+            observe = options['on_attempt_event']
+            async def forward(event):
+                await observe(event)
+                if event['status'] == 'started':
+                    started.set()
+                    await release.wait()
+            return await self.collector(messages, **{**options, 'on_attempt_event': forward})
+        with patch.object(jobs, 'pack_tasks', side_effect=self._b01_single_batches), \
+             patch.object(jobs, 'require_background_llm_api_key', return_value='synthetic'):
+            worker = asyncio.create_task(run_job(job['id'], store=self.store, collect=collect,
+                                                  get_key=lambda _: 'synthetic'))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                await self._b01_until(lambda: bool(self.store.read(jobs._SLOTS_ID)['waiting']))
+                stopped = jobs.stop_job(job['id'], None, store=self.store)
+                if immediate_resume:
+                    view = continue_job(job['id'], None, AuditActionRequest(version=1,
+                        expected_revision=stopped['revision'], idempotency_key='B01-immediate'), store=self.store)
+                    self.assertEqual(view['status'], 'cancelled')
+                await asyncio.sleep(0.3)
+                self.assertFalse(worker.done(), 'executor must await its in-flight response')
+                self.assertGreater(self.store.read(job['id'])['lease']['expires_at'], jobs._timestamp())
+                self.assertIsNone(claim_job(job['id'], store=self.store, at=jobs._timestamp() + 10000))
+                release.set()
+                await asyncio.wait_for(asyncio.shield(worker), timeout=3)
+                done = self.store.read(job['id'])
+                self.assertEqual(done['state'], 'cancelled')
+                self.assertEqual(len(requests), 1)
+                self.assertFalse(any(row['status'] == 'started' for row in done['ledger']))
+                self.assertEqual(sum(t['state'] == 'completed' for t in done['tasks'].values()), 1)
+                self.assertTrue(any(c['collection'] == 'tasks' and c.get('response') for c in done['calls']))
+                self.assertEqual(done['lease']['expires_at'], 0)
+                self.assertEqual(done['body_hash'], job['body_hash'])
+                if immediate_resume:
+                    finished = {key: deepcopy(task) for key, task in done['tasks'].items() if task['state'] == 'completed'}
+                    continue_job(job['id'], None, AuditActionRequest(version=1,
+                        expected_revision=done['revision'], idempotency_key='B01-after-drain'), store=self.store)
+                    await run_job(job['id'], store=self.store, collect=collect, get_key=lambda _: 'synthetic')
+                    restored = self.store.read(job['id'])
+                    self.assertEqual(restored['state'], 'ended', restored['reason'])
+                    self.assertEqual(len(requests), 2)
+                    self.assertEqual(len(set(requests)), 2, 'completed frozen task must not be sent twice')
+                    for key, task in finished.items():
+                        self.assertEqual(restored['tasks'][key], task)
+            finally:
+                release.set()
+                await asyncio.gather(worker, return_exceptions=True)
+                pending = set(asyncio.all_tasks()) - previous - {asyncio.current_task()}
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+    async def test_B01_stop_waiting_slot_then_immediate_continue_dispatches_once(self):
+        await self._b01_stop_while_waiting(immediate_resume=True)
+
+    async def test_B01_stopped_inflight_response_is_durably_saved(self):
+        await self._b01_stop_while_waiting(immediate_resume=False)
+
+    async def test_B01_step_exception_drains_other_response_before_releasing_lease(self):
+        from app.services import report_audit_jobs as jobs
+        job = await self._b01_ready()
+        started, release = asyncio.Event(), asyncio.Event()
+        original_step = jobs._b_step
+        calls = []
+        async def collect(messages, **options):
+            calls.append(messages)
+            started.set()
+            await release.wait()
+            return await self.collector(messages, **options)
+        async def step(identifier, token, batch, **options):
+            if batch['task_ids'][0] == next(iter(job['tasks'])):
+                return await original_step(identifier, token, batch, **options)
+            await started.wait()
+            raise ValueError('synthetic independent step failure')
+        with patch.object(jobs, 'pack_tasks', side_effect=self._b01_single_batches), \
+             patch.object(jobs, '_b_step', side_effect=step):
+            worker = asyncio.create_task(run_job(job['id'], store=self.store, collect=collect, get_key=lambda _: 'synthetic'))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                await asyncio.sleep(0.03)
+                self.assertFalse(worker.done())
+                self.assertGreater(self.store.read(job['id'])['lease']['expires_at'], jobs._timestamp())
+            finally:
+                release.set()
+                await asyncio.gather(worker, return_exceptions=True)
+                await asyncio.sleep(0.03)
+            done = self.store.read(job['id'])
+            self.assertEqual(done['state'], 'blocked')
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(sum(t['state'] == 'completed' for t in done['tasks'].values()), 1)
+            self.assertEqual(done['lease']['expires_at'], 0)
+
+    async def test_B01_stop_between_slot_and_prepare_is_cancelled_without_dispatch(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        original = jobs._platform_slot
+        async def stopped_slot(*args, **kwargs):
+            ticket = await original(*args, **kwargs)
+            jobs.stop_job(job['id'], None, store=self.store)
+            return ticket
+        async def forbidden(*args, **kwargs):
+            self.fail('stopped prepare must not dispatch')
+        with patch.object(jobs, '_platform_slot', side_effect=stopped_slot):
+            await run_job(job['id'], store=self.store, collect=forbidden, get_key=lambda _: 'synthetic')
+        done = self.store.read(job['id'])
+        self.assertEqual(done['state'], 'cancelled')
+        self.assertEqual(done['calls'], [])
+
+    async def test_B01_stop_then_preflight_error_cannot_overwrite_cancelled(self):
+        from app.services import report_audit_jobs as jobs
+        for after_slot in (False, True):
+            with self.subTest(after_slot=after_slot):
+                with tempfile.TemporaryDirectory() as folder:
+                    store = JobStore(Path(folder) / 'jobs')
+                    job = create_fixture(store)
+                    attempts = []
+                    def key(_):
+                        attempts.append(True)
+                        if len(attempts) == (2 if after_slot else 1):
+                            jobs.stop_job(job['id'], None, store=store)
+                            raise HTTPException(428, 'synthetic permission check failure after stop')
+                        return 'synthetic'
+                    async def forbidden(*args, **kwargs):
+                        self.fail('stopped preflight must not dispatch')
+                    await run_job(job['id'], store=store, collect=forbidden, get_key=key)
+                    done = store.read(job['id'])
+                    self.assertEqual(done['state'], 'cancelled')
+                    self.assertIn('已停止安排', done['reason'])
+                    self.assertEqual(done['calls'], [])
+
+    async def test_B01_executor_cancellation_waits_for_response_and_keeps_terminal_usage(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        started, release = asyncio.Event(), asyncio.Event()
+        async def collect(messages, **options):
+            observe = options['on_attempt_event']
+            async def forward(event):
+                await observe(event)
+                if event['status'] == 'started':
+                    started.set()
+                    await release.wait()
+            return await self.collector(messages, **{**options, 'on_attempt_event': forward})
+        worker = asyncio.create_task(run_job(job['id'], store=self.store, collect=collect, get_key=lambda _: 'synthetic'))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            worker.cancel()
+            await asyncio.sleep(0.02)
+            worker.cancel()
+            await asyncio.sleep(0.02)
+            self.assertFalse(worker.done())
+            self.assertGreater(self.store.read(job['id'])['lease']['expires_at'], jobs._timestamp())
+        finally:
+            release.set()
+            await asyncio.gather(worker, return_exceptions=True)
+        done = self.store.read(job['id'])
+        self.assertTrue(worker.cancelled())
+        self.assertEqual(done['state'], 'cancelled')
+        self.assertEqual(len(done['calls']), 1)
+        self.assertTrue(done['calls'][0].get('response'))
+        self.assertEqual(done['ledger'][0]['status'], 'completed')
+        self.assertEqual(done['lease']['expires_at'], 0)
+        self.assertIsNone(jobs._execution(self.store, job['id']))
+
+    async def test_B01_cancelled_collect_without_terminal_event_is_unknown_not_started(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        async def cancelled(messages, **options):
+            await options['on_attempt_event']({'status': 'started', 'call_id': uuid.uuid4().hex,
+                                               'protocol': 'messages'})
+            raise asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await run_job(job['id'], store=self.store, collect=cancelled, get_key=lambda _: 'synthetic')
+        done = self.store.read(job['id'])
+        self.assertEqual(done['state'], 'running')
+        self.assertFalse(done['stop_requested'], 'unexpected interruption must remain recoverable')
+        self.assertEqual(done['ledger'][0]['status'], 'unknown')
+        self.assertIsNone(done['ledger'][0]['usage'])
+        self.assertTrue(done['calls'][0]['response_unknown'])
+        self.assertEqual(done['registrations'][next(iter(done['registrations']))]['state'], 'interrupted')
+        self.assertEqual(done['lease']['expires_at'], 0)
+        self.assertIsNone(jobs._execution(self.store, job['id']))
+
+    def test_B01_resume_waits_for_persisted_inflight_lease_without_local_executor(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        def inflight(row):
+            row.update(state='cancelled', stop_requested=True)
+            row['lease'] = {'token': 'synthetic-live-owner', 'epoch': 1, 'expires_at': jobs._timestamp() + 90}
+            row['calls'].append({'logical_id': 'synthetic-inflight', 'phase': 'registration', 'state': 'dispatching'})
+        before = self.store.mutate(job['id'], inflight)[0]
+        with patch.object(jobs, 'require_background_llm_api_key', side_effect=AssertionError('must wait before credential preflight')):
+            view = continue_job(job['id'], None, AuditActionRequest(version=1,
+                expected_revision=before['revision'], idempotency_key='B01-persisted'), store=self.store)
+        self.assertEqual(view['status'], 'cancelled')
+        self.assertEqual(self.store.read(job['id']), before)
+
+    async def test_B02_live_owner_survives_expired_clock_but_replaced_token_stays_fenced(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        started, release = asyncio.Event(), asyncio.Event()
+        async def collect(messages, **options):
+            started.set()
+            await release.wait()
+            return await self.collector(messages, **options)
+        worker = asyncio.create_task(run_job(job['id'], store=self.store, collect=collect, get_key=lambda _: 'synthetic'))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            before = self.store.read(job['id'])
+            token = before['lease']['token']
+            self.store.mutate(job['id'], lambda row: row['lease'].update(expires_at=0))
+            self.assertIsNone(claim_job(job['id'], store=self.store))
+            _mutate(self.store, job['id'], lambda row: None, token=token)
+            self.assertGreater(self.store.read(job['id'])['lease']['expires_at'], jobs._timestamp())
+            takeover = self.store.mutate(job['id'], lambda row: row['lease'].update(token='different-owner'))[0]
+            with self.assertRaisesRegex(ValueError, '租约'):
+                _mutate(self.store, job['id'], lambda row: row.update(reason='must never commit'), token=token)
+            release.set()
+            await asyncio.wait_for(asyncio.shield(worker), timeout=3)
+            self.assertEqual(self.store.read(job['id']), takeover)
+        finally:
+            release.set()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    def test_B03_stop_only_changes_active_states(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        for state in sorted(jobs.ACTIVE):
+            with self.subTest(state=state):
+                self.store.mutate(job['id'], lambda row: row.update(state=state, stop_requested=False))
+                view = jobs.stop_job(job['id'], None, store=self.store)
+                self.assertEqual(view['status'], 'cancelled')
+                self.assertTrue(self.store.read(job['id'])['stop_requested'])
+
+    async def test_B02_one_failed_heartbeat_retries_and_long_response_is_accepted(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        original_write, original_sleep = self.store._write, asyncio.sleep
+        failures, successes = [], []
+        clock = [jobs._timestamp()]
+        first_expiry = clock[0] + 30
+        ready = asyncio.Event()
+        def write(identifier, value):
+            before = self.store._read(identifier)
+            renewal = (identifier == job['id'] and before and value.get('calls')
+                and value['lease']['expires_at'] > before['lease']['expires_at']
+                and not any(c['state'] == 'received' for c in value['calls']))
+            if renewal:
+                if not failures:
+                    failures.append(True)
+                    raise PermissionError('synthetic transient heartbeat write')
+                successes.append(clock[0])
+            result = original_write(identifier, value)
+            if len(successes) >= 4:
+                ready.set()
+            return result
+        async def sleep(seconds):
+            if seconds == 10:
+                await original_sleep(0.01)
+                clock[0] += 10
+            else:
+                await original_sleep(seconds)
+        async def collect(messages, **options):
+            await asyncio.wait_for(ready.wait(), timeout=3)
+            return await self.collector(messages, **options)
+        with patch.object(config, 'REPORT_AUDIT_LEASE_SECONDS', 30), \
+             patch.object(jobs, '_timestamp', side_effect=lambda: clock[0]), \
+             patch.object(jobs.asyncio, 'sleep', side_effect=sleep), \
+             patch.object(self.store, '_write', side_effect=write):
+            await run_job(job['id'], store=self.store, collect=collect, get_key=lambda _: 'synthetic')
+        done = self.store.read(job['id'])
+        self.assertEqual(len(failures), 1)
+        self.assertGreaterEqual(len(successes), 4)
+        self.assertGreater(clock[0], first_expiry)
+        self.assertEqual(done['state'], 'ended', done['reason'])
+        self.assertTrue(all(row['status'] == 'completed' for row in done['ledger']))
+
+    async def test_B02_repeated_heartbeat_failure_blocks_new_steps_and_preserves_inflight(self):
+        from app.services import report_audit_jobs as jobs
+        job = await self._b01_ready()
+        original_write, original_sleep = self.store._write, asyncio.sleep
+        failures, requests = [], []
+        threshold = asyncio.Event()
+        def write(identifier, value):
+            before = self.store._read(identifier)
+            if (identifier == job['id'] and before and len(failures) < 3
+                    and value['lease']['expires_at'] > before['lease']['expires_at']
+                    and len(value['calls']) > len(job['calls'])):
+                failures.append(True)
+                if len(failures) == 3:
+                    threshold.set()
+                raise PermissionError('synthetic repeated heartbeat write')
+            return original_write(identifier, value)
+        async def sleep(seconds):
+            await original_sleep(0.01 if seconds == 30 else seconds)
+        async def collect(messages, **options):
+            requests.append(messages)
+            await asyncio.wait_for(threshold.wait(), timeout=3)
+            await original_sleep(0.03)
+            return await self.collector(messages, **options)
+        with patch.object(jobs, 'pack_tasks', side_effect=self._b01_single_batches), \
+             patch.object(config, 'REPORT_AUDIT_GLOBAL_CONCURRENCY', 1), \
+             patch.object(jobs.asyncio, 'sleep', side_effect=sleep), \
+             patch.object(self.store, '_write', side_effect=write):
+            await run_job(job['id'], store=self.store, collect=collect, get_key=lambda _: 'synthetic')
+        done = self.store.read(job['id'])
+        self.assertEqual(len(failures), 3)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(done['state'], 'blocked')
+        self.assertIn('存储', done['reason'])
+        self.assertEqual(sum(t['state'] == 'completed' for t in done['tasks'].values()), 1)
+        self.assertFalse(any(row['status'] == 'started' for row in done['ledger']))
+
+    async def test_B02_persistent_storage_outage_keeps_lease_then_recovers_usage_as_unknown(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        original_write, original_sleep = self.store._write, asyncio.sleep
+        outage = [False]
+        failed_writes, requests = [], []
+        threshold = asyncio.Event()
+        lease_at_dispatch = []
+        def write(identifier, value):
+            if identifier == job['id'] and outage[0]:
+                failed_writes.append(True)
+                if len(failed_writes) >= 3:
+                    threshold.set()
+                raise PermissionError('synthetic storage remains unavailable')
+            return original_write(identifier, value)
+        async def sleep(seconds):
+            await original_sleep(0.01 if seconds == 30 else seconds)
+        async def collect(messages, **options):
+            requests.append(messages)
+            observe = options['on_attempt_event']
+            async def forward(event):
+                await observe(event)
+                if event['status'] == 'started':
+                    lease_at_dispatch.append(deepcopy(self.store.read(job['id'])['lease']))
+                    outage[0] = True
+                    await asyncio.wait_for(threshold.wait(), timeout=3)
+            return await self.collector(messages, **{**options, 'on_attempt_event': forward})
+        with patch.object(jobs.asyncio, 'sleep', side_effect=sleep), \
+             patch.object(self.store, '_write', side_effect=write):
+            await run_job(job['id'], store=self.store, collect=collect, get_key=lambda _: 'synthetic')
+        interrupted = self.store.read(job['id'])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(interrupted['lease'], lease_at_dispatch[0], 'failed settlement must not claim the lease was released')
+        self.assertIsNone(jobs._execution(self.store, job['id']))
+        self.assertIsNone(claim_job(job['id'], store=self.store))
+        self.assertIsNotNone(claim_job(job['id'], store=self.store, at=jobs._timestamp() + 1000))
+        recovered = self.store.read(job['id'])
+        self.assertEqual(recovered['ledger'][0]['status'], 'unknown')
+        self.assertIsNone(recovered['ledger'][0]['usage'])
+        self.assertFalse(recovered['ledger'][0]['usage_complete'])
+        self.assertEqual(recovered['calls'], interrupted['calls'])
+        self.assertEqual(recovered['body_hash'], job['body_hash'])
+
+    def test_B03_stop_preserves_ended_and_blocked_status_reason_and_revision(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        for state in ('ended', 'blocked', 'partial', 'cancelled'):
+            with self.subTest(state=state):
+                before = self.store.mutate(job['id'], lambda row: row.update(state=state, reason='synthetic original reason'))[0]
+                jobs.stop_job(job['id'], None, store=self.store)
+                self.assertEqual(self.store.read(job['id']), before)
+
     async def test_opted_in_C_fixed_prefix_keeps_native_delivery_proof_and_normal_completion(self):
         from app.services import report_audit_jobs as jobs
         from app.services.report_audit_packing import registration_request_payload
@@ -3994,6 +4423,130 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "不得修改"):
             _mutate(self.store, job["id"], lambda current: current.update(body="替换正文"))
         self.assertEqual(self.store.read(job["id"])["body"], BODY)
+
+
+class B19JobDurabilityTests(unittest.TestCase):
+    def test_B19_job_file_sync_precedes_replace_then_directory_sync(self):
+        from app.storage import report_audit_jobs as storage
+        order = []
+        original_sync, original_replace = storage.os.fsync, storage.os.replace
+        def synced(fd):
+            if storage.os.fstat(fd).st_size > 1: order.append('file-sync')
+            return original_sync(fd)
+        def replaced(*args): order.append('replace'); return original_replace(*args)
+        with tempfile.TemporaryDirectory() as directory, patch.object(storage.os, 'fsync', side_effect=synced), \
+                patch.object(storage.os, 'replace', side_effect=replaced), \
+                patch.object(storage, '_sync_directory', side_effect=lambda path: order.append('directory-sync'), create=True):
+            store = JobStore(directory)
+            result, created = store.create('c' * 32, {'record_type': 'synthetic'})
+            self.assertTrue(created)
+            self.assertEqual(store.read(result['id'])['record_type'], 'synthetic')
+        self.assertEqual(order, ['file-sync', 'replace', 'directory-sync'])
+
+    def test_B19_sync_helpers_skip_windows_and_close_posix_directory_descriptor(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from app.storage import report_audit_jobs, report_postwrite_runs
+        for storage in (report_audit_jobs, report_postwrite_runs):
+            with self.subTest(storage=storage.__name__):
+                helper = getattr(storage, '_sync_directory', None)
+                self.assertIsNotNone(helper)
+                fake = SimpleNamespace(name='nt', O_RDONLY=0, O_DIRECTORY=65536,
+                    open=Mock(return_value=77), fsync=Mock(), close=Mock())
+                with patch.object(storage, 'os', fake):
+                    helper(Path('synthetic-directory'))
+                    fake.open.assert_not_called()
+                    fake.name = 'posix'
+                    helper(Path('synthetic-directory'))
+                    fake.open.assert_called_once_with(str(Path('synthetic-directory')), fake.O_RDONLY | fake.O_DIRECTORY)
+                    fake.fsync.assert_called_once_with(77)
+                    fake.close.assert_called_once_with(77)
+                    fake.fsync.side_effect = OSError('synthetic directory sync failure')
+                    with self.assertRaises(OSError): helper(Path('synthetic-directory'))
+                    self.assertEqual(fake.close.call_count, 2)
+
+
+class B17CoordinatorTests(unittest.IsolatedAsyncioTestCase):
+    async def _cycles(self, count, records, *, recover=None, timeout_type=asyncio.TimeoutError):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from app.services import report_audit_jobs as jobs, report_history
+        tick, ready = [0], asyncio.Event()
+        async def wait(awaitable, timeout):
+            tick[0] += 1
+            if tick[0] >= count:
+                ready.set()
+                return await awaitable
+            awaitable.close()
+            await asyncio.sleep(0)
+            raise timeout_type()
+        fake_asyncio = SimpleNamespace(Event=asyncio.Event, create_task=asyncio.create_task,
+            gather=asyncio.gather, wait_for=wait, TimeoutError=timeout_type)
+        store = unittest.mock.Mock()
+        store.records.side_effect = records
+        collect = AsyncMock()
+        recovery = AsyncMock(side_effect=recover)
+        with patch.object(jobs, 'JobStore', return_value=store), patch.object(jobs, '_LIVE', {}), \
+                patch.object(jobs, 'asyncio', fake_asyncio), patch.object(jobs, 'run_job', collect), \
+                patch.object(jobs, '_timestamp', side_effect=lambda: tick[0] * 1000), \
+                patch.object(jobs, 'time', SimpleNamespace(monotonic=lambda: tick[0] * 0.5)), \
+                patch.object(jobs, 'runtime_log') as logged, \
+                patch.object(report_history, 'recover_pending_target_audits', recovery):
+            async with jobs.audit_jobs_lifespan(None):
+                await asyncio.wait_for(ready.wait(), timeout=1)
+                await asyncio.sleep(0)
+        return store, recovery, collect, logged
+
+    async def test_B17_invalid_JSON_and_ValueError_do_not_end_coordinator(self):
+        for error in (json.JSONDecodeError('synthetic corruption', '{', 1),
+                      ValueError('synthetic invalid record'), RuntimeError('synthetic ordinary exception')):
+            with self.subTest(error=type(error).__name__):
+                job = {'record_type': 'job', 'state': 'queued', 'id': 'a' * 32, 'lease': {}}
+                store, _, dispatched, logged = await self._cycles(3, [error, [], [job]])
+                self.assertEqual(store.records.call_count, 3)
+                dispatched.assert_awaited_once()
+                self.assertEqual(logged.call_count, 1)
+                self.assertEqual(logged.call_args.kwargs['error_type'], type(error).__name__)
+
+    async def test_B17_corrupt_file_can_be_repaired_without_restarting_coordinator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            disk_store = JobStore(directory)
+            path = disk_store.path('b' * 32)
+            path.write_text('{corrupt synthetic JSON', encoding='utf-8')
+            scans = [0]
+            healthy = {'record_type': 'job', 'state': 'queued', 'id': 'b' * 32, 'lease': {}}
+            def records():
+                scans[0] += 1
+                if scans[0] == 2:
+                    # Repair is test setup, never automatic deletion or rewriting.
+                    path.write_text(json.dumps(healthy), encoding='utf-8')
+                return disk_store.records()
+            store, _, dispatched, logged = await self._cycles(2, records)
+            self.assertEqual(store.records.call_count, 2)
+            dispatched.assert_awaited_once()
+            self.assertEqual(logged.call_args.kwargs['error_type'], 'JSONDecodeError')
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8')), healthy)
+
+    async def test_B17_recovery_exception_does_not_end_coordinator(self):
+        _, recovery, _, logged = await self._cycles(3, [[], []],
+            recover=[ValueError('synthetic recovery failure'), None, None])
+        self.assertEqual(recovery.await_count, 3)
+        self.assertEqual(logged.call_count, 1)
+
+    async def test_B17_continuous_storage_failure_is_throttled_without_slowing_scans(self):
+        store, _, dispatched, logged = await self._cycles(250, [OSError('synthetic storage failure')] * 250)
+        self.assertEqual(store.records.call_count, 250)
+        dispatched.assert_not_awaited()
+        self.assertEqual(logged.call_count, 3)  # t=0, 60, 120 seconds, not every 0.5s.
+
+    async def test_B17_asyncio_timeout_compatibility_keeps_loop_alive(self):
+        class LegacyAsyncioTimeout(Exception):
+            pass
+        for timeout_type in (asyncio.TimeoutError, LegacyAsyncioTimeout):
+            with self.subTest(timeout=timeout_type.__name__):
+                store, _, _, logged = await self._cycles(3, [[], [], []], timeout_type=timeout_type)
+                self.assertEqual(store.records.call_count, 3)
+                logged.assert_not_called()
 
 
 class UsageTests(unittest.TestCase):

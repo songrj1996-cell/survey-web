@@ -506,6 +506,298 @@ def result_row(task, *, verdict="supported", risk="none"):
             "precision": snapshot["precision"], "citation_issues": [], "suggestion": "", "interval": None, "comparison_intervals": []}
 
 
+def _B04_scope_tasks(interval, comparison_interval=None, *, scope="多数"):
+    packet = packet_fixture()
+    template = deepcopy(packet['source_units'][0])
+    packet['players'] = [f'P{row:05d}' for row in range(2, 12)]
+    packet['source_units'] = [{**deepcopy(template), 'ref': f'q1/r{row}',
+        'player': f'P{row:05d}', 'source_row': row} for row in range(2, 12)]
+    item = validated_items()[0]
+    item['quantity'] = {'question_keys': ['1'], 'mode': 'subjective', 'count_method': 'semantic',
+        'population': 'all', 'predicate': '明确认可', 'scope_text': scope, 'group': None,
+        'reported_count': None, 'comparison_targets': ['另一观点'] if comparison_interval is not None else []}
+    tasks = [task for task in admit_item(item, BODY, packet, '固定范围规则')[0]
+             if task['snapshot']['stage'] == 'scope']
+    remaining = list(interval)
+    comparison_remaining = list(comparison_interval) if comparison_interval is not None else None
+    for task in tasks:
+        size = len(task['snapshot']['players'])
+        row = result_row(task)
+        row['interval'] = [min(value, size) for value in remaining]
+        remaining = [value - part for value, part in zip(remaining, row['interval'])]
+        if comparison_remaining is not None:
+            bounds = [min(value, size) for value in comparison_remaining]
+            comparison_remaining = [value - part for value, part in zip(comparison_remaining, bounds)]
+            row['comparison_intervals'] = [{'target': '另一观点', 'interval': bounds}]
+        accepted, errors = bind_results({'results': [row]}, [task])
+        if errors:
+            raise AssertionError(errors)
+        task['result'] = accepted[task['id']]
+    if any(remaining) or (comparison_remaining is not None and any(comparison_remaining)):
+        raise AssertionError('synthetic intervals exceed complete population')
+    return tasks
+
+
+class ScopeComparisonConservativeTests(unittest.TestCase):
+    def setUp(self):
+        switch = patch.object(config, 'REPORT_AUDIT_CAPABILITIES', capabilities())
+        switch.start()
+        self.addCleanup(switch.stop)
+
+    def test_B04_range_and_comparison_all_nine_combinations(self):
+        intervals = {'supported': [6, 8], 'issue': [2, 4], 'uncertain': [4, 6]}
+        for range_verdict, interval in intervals.items():
+            comparison_intervals = {'supported': [0, 0], 'issue': [10, 10],
+                                    'uncertain': [sum(interval) // 2] * 2}
+            for comparison_verdict, comparison_interval in comparison_intervals.items():
+                with self.subTest(range=range_verdict, comparison=comparison_verdict):
+                    tasks = _B04_scope_tasks(interval, comparison_interval)
+                    before = deepcopy(tasks)
+                    result = aggregate_scope(tasks)
+                    expected = ('issue' if 'issue' in (range_verdict, comparison_verdict) else
+                                'uncertain' if 'uncertain' in (range_verdict, comparison_verdict) else 'supported')
+                    self.assertEqual(result['verdict'], expected)
+                    self.assertEqual(result['range_result']['verdict'], range_verdict)
+                    self.assertEqual(result['comparison_result']['verdict'], comparison_verdict)
+                    self.assertIn(result['range_result']['reason'], result['reason'])
+                    self.assertIn(result['comparison_result']['reason'], result['reason'])
+                    self.assertEqual(result['interval'], interval)
+                    self.assertEqual(result['denominator'], 10)
+                    self.assertEqual(tasks, before, 'aggregation must not rewrite frozen tasks or B receipts')
+
+    def test_B04_original_absolute_majority_probe_stays_issue_with_supported_comparison(self):
+        result = aggregate_scope(_B04_scope_tasks([2, 4], [0, 0], scope='绝大多数'))
+        self.assertEqual(result['verdict'], 'issue')
+        self.assertEqual(result['range_result']['verdict'], 'issue')
+        self.assertEqual(result['comparison_result']['verdict'], 'supported')
+
+    def test_B04_without_comparison_preserves_range_verdict_and_note(self):
+        for interval, expected in (([6, 8], 'supported'), ([2, 4], 'issue'), ([4, 6], 'uncertain')):
+            with self.subTest(interval=interval):
+                result = aggregate_scope(_B04_scope_tasks(interval))
+                self.assertEqual(result['verdict'], expected)
+                self.assertEqual(result['range_result']['verdict'], expected)
+                self.assertIsNone(result['comparison_result'])
+                self.assertIn('不代表精确人数已验证', result['reason'])
+
+
+class SupportedResultEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        switch = patch.object(config, 'REPORT_AUDIT_CAPABILITIES', capabilities())
+        switch.start()
+        self.addCleanup(switch.stop)
+        self.tasks = [admit_item(item, BODY, packet_fixture(), '固定B规则')[0][0] for item in validated_items()]
+
+    def test_B07_supported_and_inference_without_refs_are_rejected(self):
+        task = self.tasks[0]
+        before = deepcopy(task)
+        self.assertTrue(task['snapshot']['allowed_source_refs'])
+        for verdict in ('supported', 'inference'):
+            with self.subTest(verdict=verdict):
+                row = result_row(task, verdict=verdict)
+                row['source_refs'] = []
+                accepted, errors = bind_results({'results': [row]}, [task])
+                self.assertFalse(accepted)
+                self.assertIn('缺指定材料依据', errors[task['id']])
+        self.assertEqual(task, before)
+
+    def test_B07_allowed_refs_preserve_supported_and_inference(self):
+        task = self.tasks[0]
+        for verdict in ('supported', 'inference'):
+            with self.subTest(verdict=verdict):
+                row = result_row(task, verdict=verdict)
+                accepted, errors = bind_results({'results': [row]}, [task])
+                self.assertFalse(errors)
+                self.assertEqual(accepted[task['id']]['verdict'], verdict)
+                self.assertEqual(accepted[task['id']]['source_refs'], task['snapshot']['allowed_source_refs'])
+
+    def test_B07_out_of_scope_reference_does_not_satisfy_support_requirement(self):
+        task = self.tasks[0]
+        for verdict in ('supported', 'inference'):
+            with self.subTest(verdict=verdict):
+                row = result_row(task, verdict=verdict)
+                row['source_refs'] = ['q99/r999']
+                accepted, errors = bind_results({'results': [row]}, [task])
+                self.assertFalse(accepted)
+                self.assertIn('允许范围外', errors[task['id']])
+
+    def test_B07_empty_ref_row_does_not_discard_independent_valid_row(self):
+        bad, good = [result_row(task) for task in self.tasks]
+        bad['source_refs'] = []
+        accepted, errors = bind_results({'results': [bad, good]}, self.tasks)
+        self.assertEqual(set(accepted), {good['task_id']})
+        self.assertEqual(set(errors), {bad['task_id']})
+
+    def test_B07_scope_support_also_requires_allowed_evidence(self):
+        task = _B04_scope_tasks([6, 8], [0, 0])[0]
+        for verdict in ('supported', 'inference'):
+            with self.subTest(verdict=verdict):
+                row = result_row(task, verdict=verdict)
+                row.update(source_refs=[], interval=[0, len(task['snapshot']['players'])],
+                           comparison_intervals=[{'target': '另一观点', 'interval': [0, 0]}])
+                accepted, errors = bind_results({'results': [row]}, [task])
+                self.assertFalse(accepted)
+                self.assertIn('缺指定材料依据', errors[task['id']])
+
+    def test_B07_does_not_require_support_receipt_for_ambiguity_or_missing_material(self):
+        task = self.tasks[0]
+        ambiguous = result_row(task, verdict='uncertain')
+        ambiguous['source_refs'] = []
+        missing = deepcopy(ambiguous)
+        missing.update(execution_status='unverifiable', verdict=None, risk=None,
+                       missing_context='合成必要背景未提供')
+        for row in (ambiguous, missing):
+            with self.subTest(status=row['execution_status']):
+                accepted, errors = bind_results({'results': [row]}, [task])
+                self.assertFalse(errors)
+                self.assertIn(task['id'], accepted)
+
+    def test_B07_pure_python_quantity_does_not_enter_B_receipt_validation(self):
+        task = {'id': 'synthetic-python-count', 'question_keys': ['1'], 'mode': 'objective',
+                'count_method': 'nonempty', 'population': 'all', 'group': None,
+                'reported_count': 3, 'operation': 'count'}
+        packet = packet_fixture()
+        players, units = quantity_scope(task, packet)
+        with patch('app.services.report_audit_results.bind_results', side_effect=AssertionError('Python count must not ask B')):
+            result = exact_quantity(task, packet, players, units)
+        self.assertEqual(result['count'], 3)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['issues'], [])
+
+
+def _B08_delivery_fixture(*, omitted=True, compact=False):
+    packet = packet_fixture()
+    for unit in packet['source_units']:
+        unit['column_index'] = int(unit['question_key']) - 1
+    frozen = frozen_fixture()
+    frozen.update(postwrite_packet=packet, packet_fingerprint=fingerprint(packet))
+    task = admit_item(validated_items()[0], BODY, packet, '固定B规则')[0][0]
+    request = batch_request([task], '固定B规则', task['snapshot']['route'])['messages']
+    payload = json.loads(request[1]['content'])
+    if omitted:
+        payload['source_pool'] = [deepcopy(packet['source_units'][-1])]
+    if compact:
+        from app.services.report_audit_registration import SOURCE_ROW_COLUMNS, SOURCE_ROW_FORMAT
+        # The production encoder skips compact form for tiny pools when it
+        # costs more bytes. Construct that valid wire form explicitly here.
+        units = payload['source_pool']
+        payload.update(source_pool=[[unit[column] if column != 'question_ref' else 'Q0'
+            for column in SOURCE_ROW_COLUMNS] for unit in units], source_pool_format=SOURCE_ROW_FORMAT,
+            source_pool_columns=SOURCE_ROW_COLUMNS.copy(), source_pool_question_contexts={'Q0': deepcopy(units[0]['question'])})
+    request[1]['content'] = json.dumps(payload, ensure_ascii=False)
+    call = {'logical_id': 'synthetic-B08-delivery', 'collection': 'tasks', 'parent_ids': [task['id']],
+            'state': 'received', 'request': request, 'request_hash': fingerprint(request),
+            'transport_completion': {'verified': True}}
+    return {'frozen': frozen, 'tasks': {task['id']: task}, 'calls': [call]}, task
+
+
+class UnverifiableReceiptTests(unittest.TestCase):
+    def setUp(self):
+        switch = patch.object(config, 'REPORT_AUDIT_CAPABILITIES', capabilities())
+        switch.start()
+        self.addCleanup(switch.stop)
+        self.task = admit_item(validated_items()[0], BODY, packet_fixture(), 'B')[0][0]
+
+    def missing_row(self, task=None):
+        row = result_row(task or self.task)
+        row.update(execution_status='unverifiable', verdict=None, risk=None,
+                   missing_context='合成：必要跨题背景不足')
+        return row
+
+    def test_B08_unverifiable_keeps_valid_citation_issue_and_missing_context(self):
+        row = self.missing_row()
+        row['citation_issues'] = [{'source_refs': ['q1/r2'], 'reason': '合成原引用归属问题'}]
+        before = deepcopy(row)
+        accepted, errors = bind_results({'results': [row]}, [self.task])
+        self.assertFalse(errors)
+        self.assertEqual(accepted[self.task['id']]['citation_issues'], row['citation_issues'])
+        self.assertEqual(accepted[self.task['id']]['missing_context'], row['missing_context'])
+        self.assertFalse(accepted[self.task['id']]['delivery_defect'])
+        self.assertTrue(accepted[self.task['id']]['material_gap'])
+        self.assertEqual(row, before)
+
+    def test_B08_unverifiable_citation_issues_use_normal_validation(self):
+        for citation in ([True], [{'source_refs': ['q2/r3'], 'reason': 'not an original citation'}],
+                         [{'source_refs': [], 'reason': 'empty'}], [{'source_refs': ['q1/r2']} ]):
+            with self.subTest(citation=citation):
+                row = self.missing_row()
+                row['citation_issues'] = citation
+                accepted, errors = bind_results({'results': [row]}, [self.task])
+                self.assertFalse(accepted)
+                self.assertIn(self.task['id'], errors)
+        row = self.missing_row()
+        row.update(source_refs=[], citation_issues=[{'source_refs': ['q1/r2'], 'reason': '合成错引'}])
+        accepted, errors = bind_results({'results': [row]}, [self.task])
+        self.assertFalse(accepted)
+        self.assertIn('缺少本任务指定材料依据', errors[self.task['id']])
+
+    def test_B08_model_cannot_declare_platform_delivery_defect_without_proof(self):
+        row = self.missing_row()
+        row.update(delivery_defect=True, missing_context='合成：冻结材料中没有的背景')
+        accepted, errors = bind_results({'results': [row]}, [self.task])
+        self.assertFalse(errors)
+        result = accepted[self.task['id']]
+        self.assertFalse(result['delivery_defect'])
+        self.assertTrue(result['material_gap'])
+        self.assertNotIn('delivery_evidence', result)
+
+    def test_B08_frozen_source_omitted_from_recorded_delivery_is_proven_defect(self):
+        from app.services import report_audit_jobs as jobs
+        job, task = _B08_delivery_fixture()
+        before = deepcopy(job)
+        evidence = jobs._b_delivery_evidence(job, [task['id']])
+        accepted, errors = bind_results({'results': [self.missing_row(task)]}, [task], delivery_evidence=evidence)
+        self.assertFalse(errors)
+        result = accepted[task['id']]
+        self.assertTrue(result['delivery_defect'])
+        self.assertFalse(result['material_gap'])
+        self.assertEqual(result['delivery_evidence']['missing_source_refs'], task['snapshot']['allowed_source_refs'])
+        self.assertEqual(result['delivery_evidence']['request_hash'], job['calls'][0]['request_hash'])
+        self.assertEqual(job, before)
+
+    def test_B08_full_delivery_and_absent_frozen_material_do_not_prove_omission(self):
+        from app.services import report_audit_jobs as jobs
+        for missing_in_catalog in (False, True):
+            with self.subTest(missing_in_catalog=missing_in_catalog):
+                job, task = _B08_delivery_fixture(omitted=missing_in_catalog)
+                if missing_in_catalog:
+                    packet = job['frozen']['postwrite_packet']
+                    packet['source_units'] = [u for u in packet['source_units'] if u['ref'] not in task['snapshot']['allowed_source_refs']]
+                    job['frozen']['packet_fingerprint'] = fingerprint(packet)
+                self.assertFalse(jobs._b_delivery_evidence(job, [task['id']]))
+
+    def test_B08_untrusted_or_wrong_task_delivery_record_is_not_proof(self):
+        from app.services import report_audit_jobs as jobs
+        for kind in ('request_hash', 'task_hash', 'changed_original', 'wrong_protocol', 'unverified', 'duplicate_source'):
+            with self.subTest(kind=kind):
+                job, task = _B08_delivery_fixture()
+                call = job['calls'][0]
+                if kind == 'request_hash':
+                    call['request_hash'] = 'wrong'
+                elif kind == 'unverified':
+                    call['transport_completion']['verified'] = False
+                else:
+                    payload = json.loads(call['request'][1]['content'])
+                    if kind == 'task_hash':
+                        payload['tasks'][0]['task_snapshot_hash'] = 'wrong'
+                    elif kind == 'changed_original':
+                        payload['tasks'][0]['original'] = 'synthetic wrong original'
+                    elif kind == 'wrong_protocol':
+                        payload['protocol'] = 'synthetic-wrong-protocol'
+                    else:
+                        payload['source_pool'].append(deepcopy(payload['source_pool'][0]))
+                    call['request'][1]['content'] = json.dumps(payload)
+                    call['request_hash'] = fingerprint(call['request'])
+                self.assertFalse(jobs._b_delivery_evidence(job, [task['id']]))
+
+    def test_B08_lossless_compact_delivery_keeps_same_omission_proof(self):
+        from app.services import report_audit_jobs as jobs
+        job, task = _B08_delivery_fixture(compact=True)
+        self.assertEqual(jobs._b_delivery_evidence(job, [task['id']])[task['id']]['missing_source_refs'], ['q1/r2'])
+        complete, complete_task = _B08_delivery_fixture(omitted=False, compact=True)
+        self.assertFalse(jobs._b_delivery_evidence(complete, [complete_task['id']]))
+
+
 class ExplicitMeaningReasonSourceTests(unittest.TestCase):
     def setUp(self):
         switch = patch.object(config, "REPORT_AUDIT_CAPABILITIES", capabilities())
@@ -537,7 +829,9 @@ class ExplicitMeaningReasonSourceTests(unittest.TestCase):
 
     def test_identifier_boundaries_and_player_names_do_not_guess_sources(self):
         task = self.tasks[0]
-        row = result_row(task)
+        # Keep this lexical-boundary control independent of B07's separate
+        # nonempty-evidence requirement for supported/inference receipts.
+        row = result_row(task, verdict="uncertain")
         row.update(source_refs=[], reason="q1/r20和q1/r200不是本条来源；xq1/r2、q1/r2x、path/q1/r2不是独立编号。R2的题号不能猜。")
         accepted, errors = bind_results({"results": [row]}, [task])
         self.assertFalse(errors)
@@ -1452,7 +1746,8 @@ class PacketTests(unittest.TestCase):
         valid, errors = bind_results({"results": [row]}, [task])
         self.assertFalse(errors)
         self.assertFalse(valid[task["id"]]["complete"])
-        self.assertTrue(valid[task["id"]]["delivery_defect"])
+        self.assertFalse(valid[task["id"]]["delivery_defect"])
+        self.assertTrue(valid[task["id"]]["material_gap"])
         row["risk"] = "high"
         self.assertIn(task["id"], bind_results({"results": [row]}, [task])[1])
 
@@ -1668,6 +1963,112 @@ class PacketTests(unittest.TestCase):
 
 
 class WriterBFormatIsolation(unittest.IsolatedAsyncioTestCase):
+    async def test_B08_background_binding_preserves_citation_and_uses_recorded_delivery_proof(self):
+        from pathlib import Path
+        import tempfile
+        from app.services import report_audit_jobs as jobs
+        from app.storage.report_audit_jobs import JobStore
+        from tests.test_report_audit_target_jobs import create_fixture, JobTests
+        phases, snapshots, ids = [], {}, []
+        original_apply = jobs._apply_b_response
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(config, 'REPORT_AUDIT_CAPABILITIES', capabilities()), \
+             patch.object(config, 'FEISHU_LOGIN_REQUIRED', False), \
+             patch.object(config, 'REPORT_AUDIT_RETRY_SECONDS', 0), \
+             patch.object(jobs, '_require_binding'):
+            store = JobStore(Path(folder) / 'jobs')
+            job = create_fixture(store)
+            async def collect(messages, **options):
+                payload = json.loads(messages[1]['content'])
+                answer, model = await JobTests.collector(self, messages, **options)
+                if 'owner_fragments' in payload:
+                    phases.append('C')
+                    return answer, model
+                phases.append('B')
+                response = json.loads(answer)
+                for index, row in enumerate(response['results']):
+                    ids.append(row['task_id'])
+                    row.update(execution_status='unverifiable', verdict=None, risk=None,
+                               missing_context='合成缺背景，同时保留独立来源问题')
+                    if index == 0:
+                        row['source_refs'] = []
+                    else:
+                        original_refs = [ref for record in payload['tasks'][index]['source_records']
+                                         if record['provenance'] == 'original_citation' for ref in record['source_refs']]
+                        self.assertTrue(original_refs)
+                        row['citation_issues'] = [{'source_refs': original_refs, 'reason': '合成独立错引'}]
+                return json.dumps(response, ensure_ascii=False), model
+            def apply_with_synthetic_omission(identifier, token, task_ids, value, *, store):
+                # Inject a recorded sender omission, not a change to the frozen
+                # task or materials. No real model request is made in this test.
+                def omit(current):
+                    snapshots.update({key: deepcopy(current['tasks'][key]['snapshot']) for key in task_ids})
+                    call = next(row for row in reversed(current['calls']) if row['state'] == 'received' and row['collection'] == 'tasks')
+                    payload = json.loads(call['request'][1]['content'])
+                    missing = set(current['tasks'][ids[0]]['snapshot']['allowed_source_refs'])
+                    payload['source_pool'] = [unit for unit in payload['source_pool'] if unit['ref'] not in missing]
+                    call['request'][1]['content'] = json.dumps(payload, ensure_ascii=False)
+                    call['request_hash'] = fingerprint(call['request'])
+                jobs._mutate(store, identifier, omit, token=token)
+                return original_apply(identifier, token, task_ids, value, store=store)
+            with patch.object(jobs, '_apply_b_response', side_effect=apply_with_synthetic_omission):
+                await jobs.run_job(job['id'], store=store, collect=collect, get_key=lambda _: 'synthetic')
+            done = store.read(job['id'])
+        self.assertEqual(phases, ['C', 'B'])
+        self.assertEqual(done['state'], 'ended', done['reason'])
+        self.assertTrue(done['tasks'][ids[0]]['result']['delivery_defect'])
+        self.assertFalse(done['tasks'][ids[0]]['result']['material_gap'])
+        self.assertFalse(done['tasks'][ids[1]]['result']['delivery_defect'])
+        self.assertTrue(done['tasks'][ids[1]]['result']['citation_issues'])
+        self.assertEqual({key: task['snapshot'] for key, task in done['tasks'].items()}, snapshots)
+        self.assertEqual(done['frozen'], job['frozen'])
+        self.assertEqual(done['body_hash'], job['body_hash'])
+
+    async def test_B07_empty_support_retries_only_rejected_frozen_task(self):
+        from pathlib import Path
+        import tempfile
+        from app.services import report_audit_jobs as jobs
+        from app.storage.report_audit_jobs import JobStore
+        from tests.test_report_audit_target_jobs import create_fixture, JobTests
+        phases, batches, rejected = [], [], []
+        completed_before_retry = {}
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(config, 'REPORT_AUDIT_CAPABILITIES', capabilities()), \
+             patch.object(config, 'FEISHU_LOGIN_REQUIRED', False), \
+             patch.object(config, 'REPORT_AUDIT_RETRY_SECONDS', 0), \
+             patch.object(jobs, '_require_binding'):
+            store = JobStore(Path(folder) / 'jobs')
+            job = create_fixture(store)
+            async def collect(messages, **options):
+                payload = json.loads(messages[1]['content'])
+                answer, model = await JobTests.collector(self, messages, **options)
+                if 'owner_fragments' in payload:
+                    phases.append('C')
+                    return answer, model
+                phases.append('B')
+                batches.append([task['task_id'] for task in payload['tasks']])
+                response = json.loads(answer)
+                if len(batches) == 1:
+                    rejected.append(response['results'][0]['task_id'])
+                    response['results'][0]['source_refs'] = []
+                else:
+                    self.assertEqual(batches[-1], rejected)
+                    self.assertIn('缺指定材料依据', payload['tasks'][0]['response_validation_feedback']['reason'])
+                    saved = store.read(job['id'])
+                    completed_before_retry.update({key: deepcopy(task) for key, task in saved['tasks'].items()
+                                                   if task['state'] == 'completed'})
+                return json.dumps(response, ensure_ascii=False), model
+            await jobs.run_job(job['id'], store=store, collect=collect, get_key=lambda _: 'synthetic-key')
+            done = store.read(job['id'])
+        self.assertEqual(done['state'], 'ended', done['reason'])
+        self.assertEqual(phases, ['C', 'B', 'B'])
+        self.assertEqual([len(batch) for batch in batches], [2, 1])
+        self.assertEqual(len(completed_before_retry), 1)
+        for key, task in completed_before_retry.items():
+            self.assertEqual(done['tasks'][key], task)
+        self.assertEqual(done['body_hash'], job['body_hash'])
+        self.assertTrue(all(task['result']['source_refs'] for task in done['tasks'].values()))
+
     async def test_B_format_cannot_change_A_first_request_parameters_or_saved_body(self):
         from app.services import report_audit_packing as packing
         from app.services.report_postwrite_pipeline import write_target_body

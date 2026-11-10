@@ -8,6 +8,11 @@ import tempfile
 import unittest
 import runpy
 from unittest.mock import AsyncMock, Mock, patch
+
+# Whole-process isolation must precede app imports, including on Windows spawn.
+from scripts.run_report_audit_offline_tests import ensure_offline_environment
+ensure_offline_environment()
+
 from fastapi import HTTPException
 
 from app.core import config
@@ -21,6 +26,7 @@ def _concurrent_history_update(target, role, count, start):
     from app.storage import history
     import time
     history.HISTORY_FILE = target
+    history.DATA_DIR = str(Path(target).parent)
     if not start.wait(timeout=10):
         raise RuntimeError("合成启动协调超时")
     for number in range(count):
@@ -59,8 +65,10 @@ class HistoryTransactions(unittest.TestCase):
                     if child.is_alive():
                         child.terminate()
                     child.join(timeout=3)
-            with patch.object(history, "HISTORY_FILE", str(target)):
+            with patch.object(history, "HISTORY_FILE", str(target)), \
+                 patch.object(history, "DATA_DIR", folder):
                 final = history._load_history()[0]
+            self.assertTrue((Path(folder) / "report_history_locks").is_dir())
             self.assertEqual(final["report_md"], BODY)
             self.assertEqual(len(final["report_versions"]), 1)
             version = final["report_versions"][0]
@@ -71,7 +79,9 @@ class HistoryTransactions(unittest.TestCase):
 
     def test_nested_read_is_reentrant_callback_failure_keeps_old_file_and_releases_lock(self):
         from app.storage import history
-        with tempfile.TemporaryDirectory() as folder, patch.object(history, "HISTORY_FILE", str(Path(folder)/"history.json")):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(history, "HISTORY_FILE", str(Path(folder)/"history.json")), \
+             patch.object(history, "DATA_DIR", folder):
             history._save_history([{"id": "synthetic", "counter": 0}])
             target = Path(history.HISTORY_FILE); before = target.read_bytes()
             def failed(rows):
@@ -86,7 +96,9 @@ class HistoryTransactions(unittest.TestCase):
 
     def test_file_lock_failure_never_runs_mutation_or_claims_save(self):
         from app.storage import history
-        with tempfile.TemporaryDirectory() as folder, patch.object(history, "HISTORY_FILE", str(Path(folder)/"history.json")):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(history, "HISTORY_FILE", str(Path(folder)/"history.json")), \
+             patch.object(history, "DATA_DIR", folder):
             history._save_history([{"id": "synthetic"}])
             before = Path(history.HISTORY_FILE).read_bytes()
             callback = Mock()

@@ -316,7 +316,36 @@ def _range_match(scope, count, size):
             "所有": percent == 100, "全部": percent == 100}.get(scope)
 
 
-def bind_results(value, tasks):
+def _citation_issues(snapshot, row, refs):
+    original_refs = {ref for record in snapshot["source_records"] if record["provenance"] == "original_citation"
+                     for ref in record.get("source_refs", [])}
+    citations = row.get("citation_issues") or []
+    if not isinstance(citations, list) or any(not isinstance(citation, dict) for citation in citations):
+        raise ValueError("引用问题结构无效")
+    for citation in citations:
+        if not citation.get("reason") or not citation.get("source_refs") or set(citation["source_refs"]) - original_refs:
+            raise ValueError("引用问题未对应正文原引用")
+    if citations and not refs:
+        raise ValueError("错引判断缺少本任务指定材料依据")
+    return deepcopy(citations)
+
+
+def _delivery_defect_proof(task, delivery_evidence):
+    proof = delivery_evidence.get(task["id"]) if isinstance(delivery_evidence, dict) else None
+    if not isinstance(proof, dict) or proof.get("task_snapshot_hash") != task["snapshot_hash"]:
+        return None
+    missing = proof.get("missing_source_refs")
+    if (not isinstance(missing, list) or not missing or any(not isinstance(ref, str) for ref in missing)
+            or set(missing) - set(task["snapshot"]["allowed_source_refs"])
+            or not isinstance(proof.get("request_hash"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", proof["request_hash"])
+            or not isinstance(proof.get("logical_id"), str) or not proof["logical_id"]):
+        return None
+    return {key: deepcopy(proof[key]) for key in
+            ("task_snapshot_hash", "request_hash", "logical_id", "missing_source_refs")}
+
+
+def bind_results(value, tasks, *, delivery_evidence=None):
     from app.services.report_audit_packing import validate_snapshot
     if not isinstance(value, dict):
         raise ValueError("核验响应必须是JSON对象")
@@ -366,7 +395,12 @@ def bind_results(value, tasks):
                     raise ValueError("无法核对必须说明缺失背景，不能冒充错误结论")
                 result = {key: deepcopy(row.get(key)) for key in
                           ("execution_status", "verdict", "risk", "reason", "missing_context", "source_refs", "precision")}
-                result.update(delivery_defect=True, complete=False)
+                citations = _citation_issues(snapshot, row, refs)
+                proof = _delivery_defect_proof(task, delivery_evidence)
+                result.update(citation_issues=citations, delivery_defect=bool(proof),
+                              material_gap=not bool(proof), complete=False)
+                if proof:
+                    result["delivery_evidence"] = proof
             else:
                 if row.get("execution_status") != "completed" or row.get("verdict") not in {"supported", "inference", "issue", "uncertain"}:
                     raise ValueError("无效执行状态或核验结论")
@@ -375,18 +409,11 @@ def bind_results(value, tasks):
                     raise ValueError("无效问题风险")
                 if row["verdict"] == "issue" and not refs:
                     raise ValueError("问题判断缺指定材料依据")
-                original_refs = {ref for record in snapshot["source_records"] if record["provenance"] == "original_citation"
-                                 for ref in record.get("source_refs", [])}
-                citations = row.get("citation_issues") or []
-                if not isinstance(citations, list) or any(not isinstance(citation, dict) for citation in citations):
-                    raise ValueError("引用问题结构无效")
-                for citation in citations:
-                    if not citation.get("reason") or not citation.get("source_refs") or set(citation["source_refs"]) - original_refs:
-                        raise ValueError("引用问题未对应正文原引用")
+                if row["verdict"] in {"supported", "inference"} and not refs:
+                    raise ValueError("支持或推断判断缺指定材料依据")
+                citations = _citation_issues(snapshot, row, refs)
                 if row["verdict"] != "issue" and row["risk"] in {"high", "medium"} and not citations:
                     raise ValueError("无有效问题不得产生" + ("中" if row["risk"] == "medium" else "高") + "风险标记")
-                if citations and not refs:
-                    raise ValueError("错引判断缺少本任务指定材料依据")
                 result = {key: deepcopy(row.get(key)) for key in
                           ("execution_status", "verdict", "risk", "reason", "source_refs", "precision", "suggestion")}
                 result.update(citation_issues=deepcopy(citations), complete=True)
@@ -455,13 +482,18 @@ def aggregate_scope(tasks):
         verdict, reason = "supported", "提及范围大体相符"
     elif values and all(value is False for value in values):
         verdict, reason = "issue", "完整材料的提及范围与报告概括不相符"
+    range_result = {"verdict": verdict, "reason": reason}
+    comparison_result = None
     if comparisons:
         if all(lower > bound[1] for bound in comparisons.values()):
-            verdict, reason = "supported", "在固定比较范围内主次大体相符"
+            comparison_result = {"verdict": "supported", "reason": "在固定比较范围内主次大体相符"}
         elif any(upper < bound[0] for bound in comparisons.values()):
-            verdict, reason = "issue", "固定比较范围内存在明显反向排序"
+            comparison_result = {"verdict": "issue", "reason": "固定比较范围内存在明显反向排序"}
         else:
-            verdict, reason = "uncertain", "固定比较范围接近并列或区间交叠"
+            comparison_result = {"verdict": "uncertain", "reason": "固定比较范围接近并列或区间交叠"}
+        conclusions = {range_result["verdict"], comparison_result["verdict"]}
+        verdict = "issue" if "issue" in conclusions else "uncertain" if "uncertain" in conclusions else "supported"
+        reason = f"范围：{range_result['reason']}；比较：{comparison_result['reason']}"
     reported = quantity.get("reported_count")
     note = f"；具体{reported}人未作精确核验" if reported is not None else "；不代表精确人数已验证"
     basis = first.get("scope_material_basis")
@@ -469,5 +501,6 @@ def aggregate_scope(tasks):
         note += "；仅按C指定完整材料核验，原计题未披露，未确认作者历史用据"
     return {"complete": True, "status": "completed", "verdict": verdict, "precision": "rough",
             "interval": [lower, upper], "denominator": size, "comparison_intervals": comparisons,
+            "range_result": range_result, "comparison_result": comparison_result,
             "reason": reason + note, "interval_is_model_estimate": True,
             **({"scope_material_basis": deepcopy(basis)} if basis else {})}

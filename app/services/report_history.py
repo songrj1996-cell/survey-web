@@ -12,6 +12,7 @@ from datetime import datetime
 from fastapi import HTTPException
 
 from app.core.config import MAX_REPORT_VERSIONS
+from app.schemas.report_audit import TARGET_PROTOCOL
 from app.core.runtime_logging import runtime_log
 from app.core.security import (
     _assign_session_owner,
@@ -88,6 +89,20 @@ def _supports_report_versions(source: dict) -> bool:
     ) not in _NON_VERSIONED_REPORT_MODES
 
 
+def _history_has_newer_target_audit(persisted: dict, incoming: dict) -> bool:
+    previous = persisted.get("report_audit") or {}
+    current = incoming.get("report_audit") or {}
+    if previous.get("protocol") != TARGET_PROTOCOL or not previous.get("job_id"):
+        return False
+    # Revision counters belong to one job. An ordinary session save cannot
+    # replace history's authoritative binding with another (or absent) job.
+    if current.get("protocol") != TARGET_PROTOCOL or current.get("job_id") != previous["job_id"]:
+        return True
+    before, after = previous.get("revision"), current.get("revision")
+    return (type(before) is int and before >= 0 and
+            (type(after) is not int or after < 0 or before > after))
+
+
 def _history_version_source(
     sess: dict,
     old_entry: dict | None,
@@ -162,7 +177,15 @@ def _history_version_source(
         persisted = merged_by_version.get(version, {})
         if int(persisted.get("quick_completion_revision") or 0) > int(item.get("quick_completion_revision") or 0):
             continue  # An old reader/QA session must not undo a saved completion.
-        if len((persisted.get("report_audit") or {}).get("resume_attempts") or []) > len((item.get("report_audit") or {}).get("resume_attempts") or []):
+        if _history_has_newer_target_audit(persisted, item):
+            for field in ("report_audit", "report_status", "comparison_validation"):
+                if field in persisted:
+                    item[field] = deepcopy(persisted[field])
+                else:
+                    item.pop(field, None)
+        elif ((persisted.get("report_audit") or {}).get("protocol") != TARGET_PROTOCOL
+              and (item.get("report_audit") or {}).get("protocol") != TARGET_PROTOCOL
+              and len((persisted.get("report_audit") or {}).get("resume_attempts") or []) > len((item.get("report_audit") or {}).get("resume_attempts") or [])):
             # Keep newer audit metadata while allowing an independent follow-up
             # or explicit title update from this session to be saved normally.
             for field in ("report_audit", "report_status", "comparison_validation", "report_llm_usage", "qa_context_md"):
@@ -664,24 +687,42 @@ async def publish_target_audit_job(job):
     return await asyncio.to_thread(mutate_history, persist)
 
 
+_TARGET_AUDIT_RECOVERY_WARNINGS = {}
+
+
 async def recover_pending_target_audits():
     """Recover the save-to-job crash window without regenerating any body."""
     from app.schemas.report_audit import TARGET_PROTOCOL
     from app.storage.report_postwrite_runs import RunStore
     from app.services.report_audit_jobs import create_job
+    pending = set()
     for entry in _load_history():
         for version in normalize_report_versions(entry):
             audit = version.get("report_audit") or {}
             if audit.get("protocol") != TARGET_PROTOCOL or audit.get("job_id") or not audit.get("writer_run_id"):
                 continue
+            warning_key = (str(entry.get("id", "")), str(version.get("version", "")),
+                           str(audit["writer_run_id"]), str(audit.get("body_hash", "")))
+            pending.add(warning_key)
             login = {"email": entry.get("owner_email", ""), "open_id": entry.get("owner_open_id", ""), "name": entry.get("owner_name", "")}
             try:
                 written = RunStore().load(audit["writer_run_id"])["state"]
                 job = create_job(version, history_id=entry["id"], login=login,
                                  prompts=audit["target_prompts"], writer_state=written)
                 await publish_target_audit_job(job)
+                _TARGET_AUDIT_RECOVERY_WARNINGS.pop(warning_key, None)
             except (OSError, ValueError, HTTPException, KeyError) as exc:
-                runtime_log("报告核验", "warning", "固定正文已保留，核验任务附着尚未恢复，请检查权限与运行记录", error_type=type(exc).__name__)
+                # Preserve recovery attempts and results; suppress only the same
+                # version/cause warning until recovery succeeds or it is removed.
+                cause = (type(exc).__name__, str(exc))
+                warned = _TARGET_AUDIT_RECOVERY_WARNINGS.setdefault(warning_key, set())
+                if cause not in warned:
+                    warned.add(cause)
+                    runtime_log("报告核验", "warning", "固定正文已保留，核验任务附着尚未恢复，请检查权限与运行记录",
+                                error_type=type(exc).__name__, history_id=entry.get("id"), version=version.get("version"))
+    for key in list(_TARGET_AUDIT_RECOVERY_WARNINGS):
+        if key not in pending:
+            del _TARGET_AUDIT_RECOVERY_WARNINGS[key]
 
 
 def complete_quick_report_in_history(history_id: str, snapshot: dict, *, expected_base: dict, login) -> tuple[dict, dict]:

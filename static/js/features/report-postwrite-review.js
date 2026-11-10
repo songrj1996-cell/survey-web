@@ -247,6 +247,10 @@
         node('span', 'postwrite-review-path', issue.path, summary);
         node('span', 'postwrite-review-sentence', issue.original ? '“' + issue.original + '”' : '人数表述暂未对应到报告原句', summary);
         const body = node('div', 'postwrite-review-detail', null, detail);
+        if (issue.target && issue.risk === 'high' && !issue.canLocate) {
+          node('p', 'postwrite-review-location-notice', issue.locationState === 'pending'
+            ? '正文位置待确认' : '正文位置未能标出，请按章节和原句查看。', body);
+        }
         if (issue.provenances?.length) node('p', '', issue.provenances.join('；') + '。限定材料支持不证明A历史实际用据。', body);
         if (issue.sources.length) {
           node('h4', '', '相关原文', body);
@@ -449,8 +453,9 @@
     }
     const issues = [...grouped.values()].sort((a, b) => rank[a.risk] - rank[b.risk] || (a.locations[0]?.start ?? Infinity) - (b.locations[0]?.start ?? Infinity));
     for (const issue of issues) {
-      issue.canLocate = issue.locations.length === 1;
-      issue.path = issue.canLocate ? issue.locations[0].path.join(' › ') || '对应正文' : '原句定位未确认，请按原句查看';
+      issue.canLocate = false;
+      issue.locationState = issue.locations.length === 1 ? 'pending' : 'unlocated';
+      issue.path = issue.locations.length === 1 ? issue.locations[0].path.join(' › ') || '对应正文' : '原句定位未确认，请按原句查看';
       issue.title = issue.risk === 'high' ? '有依据的高风险问题' : issue.risk === 'medium' ? '明确的原意错误需要修正'
         : issue.risk === 'low' ? '低风险提示，供复核参考' : '歧义或未完成原因需要查看';
       if (issue.unresolved && !['high', 'medium', 'low'].includes(issue.risk)) {
@@ -475,6 +480,46 @@
   }
 
   const sourceMaps = new WeakMap();
+  function sha256(value) {
+    // SHA-256 over UTF-8; works on HTTP IP pages without Web Crypto.
+    const bytes = new TextEncoder().encode(String(value));
+    const data = new Uint8Array(Math.ceil((bytes.length + 9) / 64) * 64);
+    data.set(bytes); data[bytes.length] = 0x80;
+    const view = new DataView(data.buffer);
+    view.setUint32(data.length - 8, Math.floor(bytes.length / 0x20000000));
+    view.setUint32(data.length - 4, (bytes.length * 8) >>> 0);
+    const constants = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    const hash = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    const words = new Uint32Array(64), rotate = (n, bits) => (n >>> bits) | (n << (32 - bits));
+    for (let offset = 0; offset < data.length; offset += 64) {
+      for (let n = 0; n < 16; n++) words[n] = view.getUint32(offset + n * 4);
+      for (let n = 16; n < 64; n++) {
+        const x = words[n - 15], y = words[n - 2];
+        words[n] = words[n - 16] + (rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3))
+          + words[n - 7] + (rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10));
+      }
+      let [a,b,c,d,e,f,g,h] = hash;
+      for (let n = 0; n < 64; n++) {
+        const first = (h + (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25))
+          + ((e & f) ^ (~e & g)) + constants[n] + words[n]) >>> 0;
+        const second = ((rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+        h = g; g = f; f = e; e = (d + first) >>> 0; d = c; c = b; b = a; a = (first + second) >>> 0;
+      }
+      [a,b,c,d,e,f,g,h].forEach((value, index) => {hash[index] = (hash[index] + value) >>> 0;});
+    }
+    return hash.map(value => value.toString(16).padStart(8, '0')).join('');
+  }
+  function overlappingIssueKeys(issues, ranges) {
+    return [...new Set(issues.filter(issue => (issue.locations || []).some(location => ranges.some(range =>
+      location.start < range.end && range.start < location.end))).map(issue => issue.key))];
+  }
   function sanitize(fragment, boundaryPrefix = '') {
     const allowed = new Set(['P','BR','HR','H1','H2','H3','H4','H5','H6','STRONG','EM','DEL','S','BLOCKQUOTE','UL','OL','LI','PRE','CODE','TABLE','THEAD','TBODY','TR','TH','TD','A','SPAN','DIV','SUP','SUB','INPUT']);
     for (const element of [...fragment.querySelectorAll('*')]) {
@@ -585,7 +630,7 @@
         for (const text of nodes) {
           const anchor = doc.createElement('span'); anchor.className = 'postwrite-source-map';
           text.replaceWith(anchor); anchor.appendChild(text);
-          map.entries.push({anchor, points: literal.points.slice(at, at + text.data.length)}); at += text.data.length;
+          map.entries.push({anchor, text: text.data, points: literal.points.slice(at, at + text.data.length)}); at += text.data.length;
         }
       }
       for (const marker of annotated.content.querySelectorAll('[data-audit-boundary]')) marker.remove();
@@ -597,20 +642,29 @@
   function clearTargetMarks(container) {
     for (const mark of container.querySelectorAll('mark.postwrite-target-mark')) mark.replaceWith(...mark.childNodes);
     for (const anchor of container.querySelectorAll('.postwrite-source-map')) anchor.normalize();
+    const map = sourceMaps.get(container);
+    if (map) map.marks = [];
   }
   async function decorateTarget(container, model, onOpen) {
     const map = sourceMaps.get(container);
-    if (!map || map.failed || !host.crypto?.subtle) return false;
+    for (const issue of model.issues) { issue.canLocate = false; issue.locationState = 'unlocated'; }
+    if (!map || map.failed) return false;
     const revision = Number(model.audit.revision || 0);
     if (revision < (map.decorationRevision || 0)) return false;
     map.decorationRevision = revision;
-    const bytes = new TextEncoder().encode(JSON.stringify(map.markdown));
-    const digest = [...new Uint8Array(await host.crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
-    if (sourceMaps.get(container) !== map || digest !== model.audit.body_hash || map.decorationRevision !== revision) return false;
     clearTargetMarks(container);
-    const high = model.issues.filter(issue => issue.risk === 'high' && issue.canLocate);
-    for (const entry of map.entries) {
-      if (!container.contains(entry.anchor)) continue;
+    map.bodyHash ||= sha256(JSON.stringify(map.markdown));
+    if (map.bodyHash !== model.audit.body_hash) return false;
+    const entries = map.entries.filter(entry => container.contains(entry.anchor)
+      && entry.anchor.textContent === entry.text);
+    for (const issue of model.issues) {
+      if (issue.risk !== 'high' && issue.locations.length === 1 && entries.some(entry => entry.points.some(point =>
+        issue.locations[0].start <= point && point < issue.locations[0].end))) {
+        issue.canLocate = true; issue.locationState = 'located';
+      }
+    }
+    const high = model.issues.filter(issue => issue.risk === 'high' && issue.locations.length === 1);
+    for (const entry of entries) {
       const text = entry.anchor.firstChild;
       if (!text || text.nodeType !== 3 || text.data.length !== entry.points.length) continue;
       const groups = [];
@@ -625,16 +679,25 @@
         const mark = container.ownerDocument.createElement('mark'); mark.className = 'postwrite-target-mark';
         mark.tabIndex = 0; mark.setAttribute('role', 'button'); mark.setAttribute('aria-label', '查看这句话的全部关联核验问题'); mark.title = '点击查看全部关联核验问题';
         mark.appendChild(range.extractContents()); range.insertNode(mark);
-        mark.onclick = () => onOpen(group.keys);
-        mark.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(group.keys); } };
+        const ranges = high.filter(issue => group.keys.includes(issue.key)).flatMap(issue => issue.locations);
+        const keys = overlappingIssueKeys(model.issues, ranges);
+        mark.dataset.issueKeys = JSON.stringify(keys);
+        map.marks.push({mark, keys: group.keys});
+        mark.onclick = () => onOpen(keys);
+        mark.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(keys); } };
       }
     }
-    return true;
+    for (const issue of high) {
+      issue.canLocate = map.marks.some(row => row.keys.includes(issue.key) && container.contains(row.mark));
+      issue.locationState = issue.canLocate ? 'marked' : 'unlocated';
+    }
+    return high.every(issue => issue.canLocate);
   }
   function locateTarget(container, issue) {
     const map = sourceMaps.get(container), location = issue.locations[0];
-    if (!map || !location || map.markdown.slice(location.start, location.end) !== issue.original) return false;
-    const entry = map.entries.find(row => row.points.some(point => location.start <= point && point < location.end));
+    if (!map || !issue.canLocate || !location || map.markdown.slice(location.start, location.end) !== issue.original) return false;
+    const entry = map.entries.find(row => container.contains(row.anchor) && row.anchor.textContent === row.text
+      && row.points.some(point => location.start <= point && point < location.end));
     if (!entry || !container.contains(entry.anchor)) return false;
     entry.anchor.scrollIntoView({block: 'center', behavior: 'auto'});
     entry.anchor.tabIndex = -1;
@@ -645,7 +708,8 @@
   }
 
   const api = {build, render, locate, clearHighlights, blockIndex, locations, meaningRisk, plain, degreeOnly,
-    buildTarget, targetStatus, focusIssues, textLeaves, renderTargetMarkdown, decorateTarget, clearTargetMarks};
+    buildTarget, targetStatus, focusIssues, textLeaves, renderTargetMarkdown, decorateTarget, clearTargetMarks,
+    sha256, overlappingIssueKeys};
   host.PostwriteReview = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

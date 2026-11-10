@@ -2320,7 +2320,8 @@ async function targetAuditAction(ctx, action) {
     const response = await fetch(`/api/report-audit/${encodeURIComponent(audit.job_id)}/${action}`, {method: 'POST',
       headers: {'Content-Type': 'application/json'}, body: JSON.stringify({version: activeVersionNumber(ctx),
         history_id: state.viewMode === 'history' ? ctx.id : '', expected_revision: audit.revision,
-        idempotency_key: crypto.randomUUID()})});
+        idempotency_key: globalThis.crypto?.randomUUID?.()
+          || `report-audit-${Date.now()}-${Math.random().toString(16).slice(2)}`})});
     const result = await response.json();
     if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : '操作未完成，请刷新核验状态');
     if (activeReportCtx() !== ctx) return;
@@ -2329,13 +2330,19 @@ async function targetAuditAction(ctx, action) {
     renderPostwriteAudit(ctx);
   } catch (error) { showToast(error.message || '核验操作暂未完成', 'error'); }
 }
-function decorateTargetAudit(ctx, model) {
+function decorateTargetAudit(ctx, model, onDecorated) {
   const review = window.PostwriteReview, content = $('report-content');
-  if (!model.target || !content) return;
-  review.decorateTarget(content, model, keys => {
-    if (activeReportCtx() !== ctx) return;
+  if (!model.target || !content || activeReportCtx() !== ctx || ctx.reportAudit !== model.audit) return;
+  return review.decorateTarget(content, model, keys => {
+    if (activeReportCtx() !== ctx || ctx.reportAudit !== model.audit) return;
     setPostwriteReviewOpen(true);
     review.focusIssues($('report-postwrite-audit'), keys);
+  }).catch(() => {
+    if (activeReportCtx() !== ctx || ctx.reportAudit !== model.audit) return;
+    review.clearTargetMarks(content);
+    for (const issue of model.issues) { issue.canLocate = false; issue.locationState = 'unlocated'; }
+  }).then(() => {
+    if (activeReportCtx() === ctx && ctx.reportAudit === model.audit) onDecorated?.();
   });
 }
 function renderPostwriteAudit(ctx = activeReportCtx()) {
@@ -2370,7 +2377,7 @@ function renderPostwriteAudit(ctx = activeReportCtx()) {
     return runStats({retryFailed, regenerate: !retryFailed, baseVersion: activeVersionNumber(ctx),
       ...(state.viewMode === 'history' ? {historyId: ctx.id} : {})});
   };
-  review.render(panel, model, {
+  const actions = {
     canEdit: ctx.canEdit !== false && window.PlatformPermissions?.canUse('survey') !== false,
     busy: reportInteractionBusy(), atVersionLimit: ctx.versions?.length >= ctx.maxVersions,
     onResume: () => model.target ? targetAuditAction(ctx, 'continue') : action(true),
@@ -2381,8 +2388,9 @@ function renderPostwriteAudit(ctx = activeReportCtx()) {
         showToast('暂未在当前显示内容中唯一定位到这句话，请按面板中的章节和原句查看。', 'info');
       }
     }
-  });
-  decorateTargetAudit(ctx, model);
+  };
+  review.render(panel, model, actions);
+  decorateTargetAudit(ctx, model, () => review.render(panel, model, actions));
 }
 
 function renderReportWorkspace(md, { preserveQa = true } = {}) {
@@ -2391,7 +2399,6 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   else goStep(5);
 
   const ctx = activeReportCtx();
-  renderPostwriteAudit(ctx);
   renderComparisonValidation(ctx.comparisonValidation);
   const title = ctx.title || reportTitleFromMarkdown(md);
   $('report-title-display').textContent = title;
@@ -2436,7 +2443,6 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   applyPostwritePlayerCases(reportContent, ctx);
   removeLegacyStatsChartPayloads();
   enhanceReportTables();
-  if (ctx.reportAudit?.protocol === 'postwrite-target-v1.2') decorateTargetAudit(ctx, window.PostwriteReview.build(ctx));
   renderQuickReportNavigation(md, ctx);
   if (ctx.reportAudit) $('report-evidence-tools')?.querySelector('.quick-partial-notice')?.remove();
   buildTOC();
@@ -2444,6 +2450,7 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   switchReportTab('report');
   renderReportBreadcrumb();
   updateQaBadge();
+  renderPostwriteAudit(ctx);
 }
 
 function showReport(md, { notify = true } = {}) {

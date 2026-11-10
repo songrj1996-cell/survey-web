@@ -34,6 +34,7 @@ from app.storage.report_audit_jobs import JobStore
 
 _SLOTS_ID = "0" * 32
 _LIVE = {}
+_EXECUTIONS = {}
 ACTIVE = {"queued", "running", "waiting_retry", "registration_pending"}
 TERMINAL_TASKS = {"completed", "unverifiable"}
 
@@ -98,6 +99,17 @@ def _timestamp():
     return time.time()
 
 
+def _execution(store, identifier):
+    current = _EXECUTIONS.get((str(store.root.resolve()), identifier))
+    return current if current and not current["task"].done() else None
+
+
+def _resume_must_wait(store, job):
+    return bool(_execution(store, job["id"]) or (
+        job.get("lease", {}).get("expires_at", 0) > _timestamp()
+        and any(call["state"] == "dispatching" for call in job["calls"])))
+
+
 def _guard(job):
     if job.get("protocol") != TARGET_PROTOCOL or fingerprint(job["body"]) != job["body_hash"]:
         raise ValueError("固定正文或目标协议不匹配")
@@ -120,9 +132,18 @@ def _guard(job):
 def _mutate(store, identifier, callback, *, token=None, expected_revision=None, allow_capability_bootstrap=False):
     def guarded(job):
         _guard(job)
-        if token is not None and (job.get("lease", {}).get("token") != token
-                                  or job.get("lease", {}).get("expires_at", 0) <= _timestamp()):
-            raise ValueError("执行租约已失效，拒绝迟到结果")
+        if token is not None:
+            lease = job.get("lease", {})
+            if lease.get("token") != token:
+                raise ValueError("执行租约已失效，拒绝迟到结果")
+            if lease.get("expires_at", 0) <= _timestamp():
+                execution = _execution(store, identifier)
+                if not execution or execution["token"] != token:
+                    raise ValueError("执行租约已失效，拒绝迟到结果")
+                # In this process the owner is still draining actual requests.
+                # claim/resume cannot replace it; a different stored token is
+                # always fenced. Recover the same lease after a storage outage.
+                lease["expires_at"] = _timestamp() + config.REPORT_AUDIT_LEASE_SECONDS
         before = {key: (task["snapshot_hash"], deepcopy(task["snapshot"])) for key, task in job["tasks"].items()}
         item_fields = ("original", "locations", "target", "importance", "source_records", "required_source_refs", "verification_notes", "comparison_targets", "platform_bounded_scope_material")
         frozen_items = {key: {field: deepcopy(item.get(field)) for field in item_fields + (() if item.get("pending_scope") else ("quantity",))}
@@ -250,6 +271,8 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
 
 def claim_job(identifier, *, store=None, at=None):
     store, at = store or JobStore(), _timestamp() if at is None else at
+    if _execution(store, identifier):
+        return None
     token = uuid.uuid4().hex
     def claim(job):
         lease = job.get("lease") or {}
@@ -317,12 +340,15 @@ async def _platform_slot(store, job_id, token, *, call_seconds=None):
             return True
         return False
     try:
-        while not store.mutate(_SLOTS_ID, reserve)[1]:
+        while True:
             current = store.read(job_id)
-            if current.get("stop_requested") or current.get("lease", {}).get("token") != token:
+            execution = _execution(store, job_id)
+            if (current.get("stop_requested") or current.get("lease", {}).get("token") != token
+                    or (execution and execution["halted"])):
                 raise asyncio.CancelledError()
+            if store.mutate(_SLOTS_ID, reserve)[1]:
+                return ticket
             await asyncio.sleep(0.25)
-        return ticket
     except BaseException:
         store.mutate(_SLOTS_ID, lambda record: record.update(waiting=[row for row in record["waiting"] if row["ticket"] != ticket]))
         raise
@@ -361,6 +387,8 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
     except HTTPException as exc:
         reason = _preflight_reason(exc.status_code)
         def no_credential(job):
+            if job["state"] == "cancelled":
+                return
             job.update(state="blocked", reason=reason, stop_requested=True)
             _event(job, reason, stage=phase, status="warning", http_status=exc.status_code)
         _mutate(store, identifier, no_credential, token=token)
@@ -370,6 +398,8 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
     block = (store.read(_SLOTS_ID).get("account_blocks") or {}).get(account)
     if block:
         def account_blocked(job):
+            if job["state"] == "cancelled":
+                return
             job.update(state="blocked", reason=block["reason"], stop_requested=True)
             _event(job, "同一模型凭证已有明确故障，暂停新增请求；正文与有效结果保留", stage=phase,
                    status="warning", http_status=block.get("http_status"))
@@ -400,6 +430,8 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
             key = get_key(latest["owner_login"])
         except HTTPException as exc:
             def revoked(job):
+                if job["state"] == "cancelled":
+                    return
                 job.update(state="blocked", stop_requested=True, reason=_preflight_reason(exc.status_code))
                 _event(job, job["reason"], stage=phase, status="warning", http_status=exc.status_code)
             _mutate(store, identifier, revoked, token=token)
@@ -408,14 +440,17 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
         block = (store.read(_SLOTS_ID).get("account_blocks") or {}).get(account)
         if block:
             def newly_blocked(job):
+                if job["state"] == "cancelled":
+                    return
                 job.update(state="blocked", stop_requested=True, reason=block["reason"])
                 _event(job, "排队期间同一模型凭证出现明确故障，未发起新请求", stage=phase,
                        status="warning", http_status=block.get("http_status"))
             _mutate(store, identifier, newly_blocked, token=token)
             return None
         def prepare(job):
-            if job["stop_requested"]:
-                raise ValueError("核验已停止安排新请求")
+            execution = _execution(store, identifier)
+            if job["stop_requested"] or (execution and execution["halted"]):
+                return False
             if pre_dispatch and not pre_dispatch(job):
                 return False
             budget_keys = {}
@@ -536,7 +571,7 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
                 if collection == "tasks" and isinstance(exc, ValueError) and len(parent_ids) > 1:
                     for parent_id in parent_ids:
                         job[collection][parent_id]["retry_batch_limit"] = max(1, len(parent_ids) // 2)
-                if permanent or isinstance(exc, StorageFailure):
+                if (permanent or isinstance(exc, StorageFailure)) and job["state"] != "cancelled":
                     job.update(state="blocked", reason=reason, stop_requested=True)
                 _event(job, reason, stage=phase, status="warning", http_status=status)
             _mutate(store, identifier, fail, token=token)
@@ -1304,6 +1339,72 @@ async def _b_step(identifier, token, batch, *, store, collect, get_key):
     _apply_b_response(identifier, token, task_ids, value, store=store)
 
 
+def _b_delivery_evidence(job, task_ids):
+    """Prove omissions from the recorded B request, never from B's prose.
+
+    Unknown or inconsistent delivery records are not positive defect evidence.
+    Necessary refs come from this exact frozen task, including its own slice;
+    another task's material is never treated as required for this task.
+    """
+    call = next((row for row in reversed(job["calls"]) if row.get("collection") == "tasks"
+                 and row.get("parent_ids") == list(task_ids) and row.get("state") == "received"), None)
+    if not call or not isinstance(call.get("transport_completion"), dict) or call["transport_completion"].get("verified") is not True:
+        return {}
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("发送包字段重复，不能证明交付缺陷")
+            result[key] = value
+        return result
+    try:
+        if fingerprint(call["request"]) != call.get("request_hash"):
+            return {}
+        payload = json.loads(call["request"][1]["content"], object_pairs_hook=unique_fields)
+        if not isinstance(payload, dict) or payload.get("protocol") != TARGET_PROTOCOL:
+            return {}
+        pool = {"source_units": payload["source_pool"]}
+        if "source_pool_format" in payload:
+            pool.update(source_unit_format=payload["source_pool_format"],
+                        source_unit_columns=payload.get("source_pool_columns"),
+                        source_unit_question_contexts=payload.get("source_pool_question_contexts"))
+        delivered = decode_registration_sources(pool)
+        if not isinstance(delivered, list) or any(not isinstance(unit, dict) or not isinstance(unit.get("ref"), str)
+                                                 for unit in delivered):
+            return {}
+        delivered_refs = {unit["ref"] for unit in delivered}
+        if len(delivered_refs) != len(delivered):
+            return {}
+        packet = validate_frozen(job["frozen"])
+        units = registration_sources(packet)
+        catalog = {unit["ref"]: unit for unit in units}
+        if len(catalog) != len(units) or not isinstance(payload.get("tasks"), list):
+            return {}
+        targets = payload["tasks"]
+        if any(not isinstance(target, dict) for target in targets):
+            return {}
+        output = {}
+        for key in task_ids:
+            task = job["tasks"][key]
+            snapshot = validate_snapshot(task)
+            matches = [target for target in targets if target.get("task_id") == key]
+            if len(matches) != 1:
+                continue
+            expected_target = {k: v for k, v in snapshot.items() if k not in {"sources", "route"}}
+            expected_target["task_snapshot_hash"] = task["snapshot_hash"]
+            actual_target = {k: v for k, v in matches[0].items() if k != "response_validation_feedback"}
+            if actual_target != expected_target:
+                continue
+            missing = sorted(unit["ref"] for unit in snapshot["sources"]
+                             if unit["ref"] not in delivered_refs and catalog.get(unit["ref"]) == unit)
+            if missing:
+                output[key] = {"task_snapshot_hash": task["snapshot_hash"], "request_hash": call["request_hash"],
+                               "logical_id": call["logical_id"], "missing_source_refs": missing}
+        return output
+    except (KeyError, TypeError, ValueError, IndexError):
+        return {}
+
+
 def _apply_b_response(identifier, token, task_ids, value, *, store):
     """Replay a durable received response before any scheduling/repacking."""
     job = store.read(identifier)
@@ -1319,7 +1420,10 @@ def _apply_b_response(identifier, token, task_ids, value, *, store):
         _mutate(store, identifier, incompatible, token=token)
         return
     try:
-        valid, errors = bind_results(value, [job["tasks"][key] for key in task_ids])
+        rows = value.get("results") if isinstance(value, dict) else None
+        evidence = _b_delivery_evidence(job, task_ids) if isinstance(rows, list) and any(
+            isinstance(row, dict) and row.get("execution_status") == "unverifiable" for row in rows) else {}
+        valid, errors = bind_results(value, [job["tasks"][key] for key in task_ids], delivery_evidence=evidence)
     except ValueError as exc:
         valid, errors = {}, {key: str(exc) for key in task_ids}
     def save(current):
@@ -1500,6 +1604,8 @@ def continue_job(identifier, login, request, *, store=None):
     current = authorize_job(identifier, login, write=True, store=store)
     if not request.idempotency_key:
         raise ValueError("继续核验必须提供本次操作编号")
+    if _resume_must_wait(store, current):
+        return job_view(current)
     if request.idempotency_key in current["resume_keys"] or current["state"] in ACTIVE or current["state"] == "ended":
         return job_view(current)
     if request.expected_revision is not None and request.expected_revision != current["revision"]:
@@ -1518,6 +1624,8 @@ def continue_job(identifier, login, request, *, store=None):
     account = fingerprint(key)
     observed_block = deepcopy((slots or {}).get("account_blocks", {}).get(account))
     def resume(job):
+        if _resume_must_wait(store, job):
+            return
         if request.idempotency_key in job["resume_keys"] or job["state"] in ACTIVE:
             return
         if job["state"] == "ended":
@@ -1566,8 +1674,12 @@ def continue_job(identifier, login, request, *, store=None):
 
 def stop_job(identifier, login, *, store=None):
     store = store or JobStore()
-    authorize_job(identifier, login, write=True, store=store)
+    current = authorize_job(identifier, login, write=True, store=store)
+    if current["state"] not in ACTIVE:
+        return job_view(current)
     def stop(job):
+        if job["state"] not in ACTIVE:
+            return
         job.update(stop_requested=True, state="cancelled", reason="已停止安排新核验请求；在途请求可能仍在完成")
         _event(job, job["reason"], stage="stop", status="warning")
     updated, _ = _mutate(store, identifier, stop)
@@ -1580,17 +1692,77 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
     token = claim_job(identifier, store=store)
     if not token:
         return
+    execution_key = (str(store.root.resolve()), identifier)
+    execution = {"task": asyncio.current_task(), "token": token, "halted": False,
+                 "storage_failed": False, "owner": "后台任务"}
+    _EXECUTIONS[execution_key] = execution
+    storage_reason = "核验存储连续续租失败，已暂停新增请求；在途结果尽量保存，请检查存储后继续"
+    def storage_pause(job):
+        if job["state"] != "cancelled" and (job["state"] != "blocked" or job["reason"] != storage_reason):
+            job.update(state="blocked", stop_requested=True, reason=storage_reason)
+            _event(job, storage_reason, stage="lease", status="error")
+    def cancel_execution(job):
+        if job["state"] in ACTIVE:
+            job.update(state="cancelled", stop_requested=True,
+                       reason="核验执行器已停止新增请求，正在等待在途请求保存")
+            _event(job, job["reason"], stage="stop", status="warning")
+    def lease_log(level, message, **fields):
+        operator = bind_runtime_operator(execution["owner"])
+        try:
+            runtime_log("报告核验", level, message, run_id=identifier, stage="lease", **fields)
+        finally:
+            reset_runtime_operator(operator)
     async def heartbeat():
+        failures = 0
         while True:
             await asyncio.sleep(max(1, config.REPORT_AUDIT_LEASE_SECONDS / 3))
-            _mutate(store, identifier, lambda job: job["lease"].update(expires_at=_timestamp() + config.REPORT_AUDIT_LEASE_SECONDS), token=token)
+            try:
+                def renew(job):
+                    job["lease"].update(expires_at=_timestamp() + config.REPORT_AUDIT_LEASE_SECONDS)
+                    if execution["storage_failed"]:
+                        storage_pause(job)
+                _mutate(store, identifier, renew, token=token)
+            except OSError:
+                failures += 1
+                if failures >= 3:
+                    execution.update(halted=True, storage_failed=True)
+                if failures in {1, 3}:
+                    lease_log("error" if failures >= 3 else "warning",
+                              storage_reason if failures >= 3 else "核验续租暂时失败，将继续重试；原在途请求保留",
+                              attempt=failures)
+            else:
+                if failures and not execution["storage_failed"]:
+                    lease_log("progress", "核验租约续期已恢复，原在途请求继续保存，未重复派发")
+                failures = 0
     pulse = asyncio.create_task(heartbeat())
+    work = []
+    async def step(coroutine):
+        try:
+            return await coroutine
+        except BaseException:
+            execution["halted"] = True
+            raise
+    async def wait_steps(group):
+        cancelled = False
+        while True:
+            try:
+                outcomes = await asyncio.shield(group)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+                execution["halted"] = True
+                with suppress(OSError, ValueError):
+                    _mutate(store, identifier, cancel_execution, token=token)
+        if cancelled:
+            raise asyncio.CancelledError()
+        return outcomes
     try:
         while True:
             if pulse.done():
                 raise StorageFailure("核验租约续期失败，停止新增模型请求") from pulse.exception()
             job = store.read(identifier)
-            if job["stop_requested"] or job["state"] == "blocked":
+            execution["owner"] = job.get("owner_name") or "后台任务"
+            if job["stop_requested"] or job["state"] == "blocked" or execution["halted"]:
                 break
             if any(item.get("kind") == "quantity" and not item.get("frozen_at") and item.get("gaps")
                    for item in job["items"].values()):
@@ -1641,10 +1813,25 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
                     await asyncio.sleep(min(1, max(0.05, min(parent.get("next_run_at", 0) for parent in waiting) - _timestamp())))
                     continue
                 break
-            await asyncio.gather(*work)
+            group = asyncio.gather(*(step(coroutine) for coroutine in work), return_exceptions=True)
+            work = []
+            outcomes = await wait_steps(group)
+            failure = next((result for result in outcomes if isinstance(result, Exception)), None)
+            if failure is not None:
+                raise failure
+            if any(isinstance(result, asyncio.CancelledError) for result in outcomes):
+                execution["halted"] = True
+                if not execution["storage_failed"] and not store.read(identifier)["stop_requested"]:
+                    # A cancelled child can represent a crash after durable
+                    # receipt, rather than a user stop. Preserve the active
+                    # recovery state and propagate only after peers drain.
+                    execution["recoverable_interruption"] = True
+                    raise asyncio.CancelledError()
             if publish:
                 await publish(store.read(identifier))
         def finish(current):
+            if execution["storage_failed"]:
+                storage_pause(current)
             view = job_view(current)
             unfinished = sum(tier["unfinished"] for tier in view["tiers"].values())
             if current["state"] not in {"cancelled", "blocked"}:
@@ -1658,19 +1845,56 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
         if publish:
             await publish(store.read(identifier))
     except asyncio.CancelledError:
-        # Leave durable reservations and lease for crash/restart recovery.
+        execution["halted"] = True
+        if not execution.get("recoverable_interruption"):
+            with suppress(OSError, ValueError):
+                _mutate(store, identifier, cancel_execution, token=token)
         raise
     except Exception as exc:
         def failed(job):
-            job.update(state="blocked", reason="核验执行或保存尚未可靠完成，请检查记录后继续")
-            _event(job, job["reason"], stage="blocked", status="error", error_type=type(exc).__name__)
-        _mutate(store, identifier, failed, token=token)
-    finally:
-        pulse.cancel()
-        with suppress(asyncio.CancelledError, OSError, ValueError):
-            await pulse
+            if job["state"] != "cancelled":
+                if execution["storage_failed"]:
+                    storage_pause(job)
+                else:
+                    job.update(state="blocked", reason="核验执行或保存尚未可靠完成，请检查记录后继续")
+                    _event(job, job["reason"], stage="blocked", status="error", error_type=type(exc).__name__)
         with suppress(OSError, ValueError):
-            _mutate(store, identifier, lambda job: job["lease"].update(expires_at=0), token=token)
+            _mutate(store, identifier, failed, token=token)
+    finally:
+        try:
+            for coroutine in work:
+                coroutine.close()
+            pulse.cancel()
+            with suppress(asyncio.CancelledError, OSError, ValueError):
+                await pulse
+            def settle(job):
+                # Every started step has been awaited. Missing terminal proof
+                # now means unknown usage/result, never a still-running call.
+                for row in job["ledger"]:
+                    if row["status"] == "started":
+                        row.update(status="unknown", usage_complete=False,
+                                   reason="本地执行已收尾，响应或最终用量尚未确认")
+                for call in job["calls"]:
+                    if call["state"] == "dispatching":
+                        call.update(state="failed", ended_at=now(), error_category="execution_interrupted",
+                                    response_unknown=True)
+                for collection in ("registrations", "supplements", "tasks"):
+                    for parent in job[collection].values():
+                        if parent["state"] == "running":
+                            parent.update(state="interrupted", reason="本次执行已收尾，尚未形成有效完整结果")
+                job["lease"]["expires_at"] = 0
+            try:
+                _mutate(store, identifier, settle, token=token)
+            except (OSError, ValueError):
+                lease_log("error", "核验收尾尚未可靠保存，保留原租约及未知记录，等待存储恢复后处理")
+            else:
+                if publish:
+                    try:
+                        await publish(store.read(identifier))
+                    except (OSError, ValueError):
+                        lease_log("error", "核验收尾已保存，但报告进度同步尚未完成，请检查存储后恢复同步")
+        finally:
+            _EXECUTIONS.pop(execution_key, None)
 
 
 @asynccontextmanager
@@ -1679,6 +1903,7 @@ async def audit_jobs_lifespan(app_instance):
     stopped = asyncio.Event()
     async def coordinator():
         next_recovery = 0
+        next_error_log = 0
         while not stopped.is_set():
             try:
                 if _timestamp() >= next_recovery:
@@ -1695,11 +1920,18 @@ async def audit_jobs_lifespan(app_instance):
                         continue
                     from app.services.report_history import publish_target_audit_job
                     _LIVE[identifier] = asyncio.create_task(run_job(identifier, store=store, publish=publish_target_audit_job))
-            except OSError:
-                runtime_log("报告核验", "error", "核验存储暂不可用，后台未启动新增请求")
+            except Exception as exc:
+                # Keep ordinary scan/recovery failures from killing the worker.
+                # Throttle logs only; retain the existing scheduling cadence.
+                current_time = time.monotonic()
+                if current_time >= next_error_log:
+                    message = ("核验存储暂不可用，本轮扫描已中断，后台稍后重试"
+                               if isinstance(exc, OSError) else "核验后台扫描未完成，后台稍后重试，请检查任务记录")
+                    runtime_log("报告核验", "error", message, error_type=type(exc).__name__)
+                    next_error_log = current_time + 60
             try:
                 await asyncio.wait_for(stopped.wait(), timeout=0.5)
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 pass
     worker = asyncio.create_task(coordinator())
     try:

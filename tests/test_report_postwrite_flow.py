@@ -6,6 +6,7 @@ import io
 import json
 import errno
 import os
+from pathlib import Path
 import tempfile
 import threading
 import unittest
@@ -206,6 +207,56 @@ class WriterCapacityFlowTests(unittest.IsolatedAsyncioTestCase):
         checking = [e for e in output if e.get("stage") == "writer_capacity"]
         self.assertEqual([e["writer_capacity"]["status"] for e in checking], ["checking", "over_limit"])
         self.assertFalse(any(e["type"] == "error" for e in output))
+
+
+class B19RunDurabilityTests(unittest.TestCase):
+    def test_B19_flush_and_file_sync_precede_replace_and_directory_sync(self):
+        from app.storage import report_postwrite_runs as storage
+        order = []
+        original_open, original_sync, original_replace = Path.open, storage.os.fsync, storage.os.replace
+        class Handle:
+            def __init__(self, handle): self.handle = handle
+            def __enter__(self): return self
+            def __exit__(self, *args): return self.handle.__exit__(*args)
+            def write(self, value): return self.handle.write(value)
+            def fileno(self): return self.handle.fileno()
+            def flush(self): order.append('flush'); return self.handle.flush()
+        def opened(path, *args, **options):
+            handle = original_open(path, *args, **options)
+            return Handle(handle) if path.suffix == '.tmp' else handle
+        def synced(fd):
+            if storage.os.fstat(fd).st_size > 1: order.append('file-sync')
+            return original_sync(fd)
+        def replaced(*args): order.append('replace'); return original_replace(*args)
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, 'open', opened), \
+                patch.object(storage.os, 'fsync', side_effect=synced), patch.object(storage.os, 'replace', side_effect=replaced), \
+                patch.object(storage, '_sync_directory', side_effect=lambda path: order.append('directory-sync'), create=True):
+            store = RunStore(directory)
+            run_id = store.create({'frozen': True}, {'draft': '合成正文'})
+            self.assertEqual(store.load(run_id)['state']['draft'], '合成正文')
+        self.assertEqual(order, ['flush', 'file-sync', 'replace', 'directory-sync'])
+
+    def test_B19_failed_file_sync_keeps_previous_checkpoint(self):
+        from app.storage import report_postwrite_runs as storage
+        with tempfile.TemporaryDirectory() as directory:
+            store = RunStore(directory); run_id = store.create({'frozen': True}, {'draft': 'old'})
+            with patch.object(storage.os, 'fsync', side_effect=OSError('synthetic sync failure')), \
+                    patch.object(storage.os, 'replace') as replace:
+                with self.assertRaises(OSError): store.save(run_id, {'inputs': {'frozen': True}, 'state': {'draft': 'new'}})
+            replace.assert_not_called()
+            self.assertEqual(store.load(run_id)['state']['draft'], 'old')
+            self.assertFalse(list(Path(directory).glob('*.tmp')))
+
+    def test_B19_directory_sync_failure_is_reported_after_replacement(self):
+        from app.storage import report_postwrite_runs as storage
+        with tempfile.TemporaryDirectory() as directory:
+            store = RunStore(directory); run_id = store.create({}, {'draft': 'old'})
+            with patch.object(storage, '_sync_directory', side_effect=OSError('synthetic directory failure'), create=True), \
+                    patch.object(storage, 'runtime_log') as logged:
+                with self.assertRaises(OSError): store.save(run_id, {'inputs': {}, 'state': {'draft': 'new'}})
+            self.assertEqual(store.load(run_id)['state']['draft'], 'new')
+            self.assertIn('目录同步', logged.call_args.args[2])
+            self.assertNotIn('未覆盖', logged.call_args.args[2])
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
@@ -1547,11 +1598,11 @@ class CheckpointRetryTests(unittest.TestCase):
                     target = store._path(run_id)
                     before = target.read_bytes()
                     attempts, writes = [], []
-                    real_write = run_storage.Path.write_text
+                    real_write = run_storage.json.dump
 
-                    def write(path, *args, **kwargs):
-                        writes.append(path)
-                        return real_write(path, *args, **kwargs)
+                    def write(value, handle, *args, **kwargs):
+                        writes.append(Path(handle.name))
+                        return real_write(value, handle, *args, **kwargs)
 
                     def publish(source, destination):
                         source, destination = run_storage.Path(source), run_storage.Path(destination)
@@ -1567,7 +1618,7 @@ class CheckpointRetryTests(unittest.TestCase):
                     output = io.StringIO()
                     with patch.object(run_storage.os, "replace", side_effect=publish), patch.object(
                         run_storage, "sleep"
-                    ) as sleep, patch.object(run_storage.Path, "write_text", new=write), patch.object(
+                    ) as sleep, patch.object(run_storage.json, "dump", new=write), patch.object(
                         runtime_logging, "_timestamp", return_value="2026-10-27 16:20:00.000+08:00"
                     ), patch.object(runtime_logging, "current_runtime_operator", return_value="存储验收员"), redirect_stdout(output):
                         store.save(run_id, {"inputs": {"frozen": "synthetic"}, "state": {"saved": 2}})
@@ -1662,7 +1713,7 @@ class CheckpointRetryTests(unittest.TestCase):
             run_id = store.create({"frozen": True})
             before = store._path(run_id).read_bytes()
             output = io.StringIO()
-            with patch.object(run_storage.Path, "write_text", side_effect=OSError(errno.ENOSPC, "PRIVATE_DISK_FULL")), patch.object(
+            with patch.object(run_storage.json, "dump", side_effect=OSError(errno.ENOSPC, "PRIVATE_DISK_FULL")), patch.object(
                 run_storage.os, "replace"
             ) as replace, patch.object(run_storage, "sleep") as sleep, redirect_stdout(output):
                 with self.assertRaises(OSError):

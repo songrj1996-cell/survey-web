@@ -29,6 +29,76 @@ def representativeness_material_fixture(refs=None):
     return body, packet, raw
 
 
+class B15OccurrenceContracts(unittest.TestCase):
+    def fixture(self, *, separate=False):
+        sentence = 'R2玩家认可玩法。'
+        body = '# 🎮合成报告\n\n' + sentence + ('\n\n' if separate else '随后再次记录：') + sentence
+        raw = registration_fixture(body)
+        raw['items'] = raw['items'][:1]
+        raw['items'][0].update(original=sentence, target=sentence,
+            fragment_ids=[row['id'] for row in fragments(body) if not row['text'].startswith('#')])
+        for row in raw['coverage']:
+            if row['disposition'] == 'registered': row['item_ids'] = [raw['items'][0]['item_id']]
+        return body, raw
+
+    def validate(self, body, raw, **options):
+        packet = packet_fixture()
+        return validate_registration(raw, body, [row['id'] for row in fragments(body)], packet,
+            delivered_refs=[row['ref'] for row in registration_sources(packet)], **options)
+
+    def test_B15_same_paragraph_repetition_is_rejected_without_unique_selection(self):
+        body, raw = self.fixture()
+        before = deepcopy(raw)
+        with self.assertRaisesRegex(ValueError, '唯一位置'):
+            self.validate(body, raw)
+        self.assertEqual(raw, before)
+
+    def test_B15_explicit_second_occurrence_uses_unicode_codepoints(self):
+        body, raw = self.fixture()
+        start = body.rfind(raw['items'][0]['original'])
+        span = {'start': start, 'end': start + len(raw['items'][0]['original']), 'offset_unit': 'unicode_codepoints'}
+        raw['items'][0]['original_span'] = span
+        item = self.validate(body, raw)['items'][0]
+        self.assertEqual(item['original_span'], span)
+        self.assertEqual(item['locations'], [{**span, 'fragment_ids': ['F0002']}])
+
+    def test_B15_selected_paragraph_alone_can_make_repeated_sentence_unique(self):
+        body, raw = self.fixture(separate=True)
+        raw['items'][0]['fragment_ids'] = ['F0003']
+        raw['coverage'][1] = {'fragment_id': 'F0002', 'disposition': 'no_claim', 'item_ids': [], 'reason': '本条另指下一段'}
+        item = self.validate(body, raw)['items'][0]
+        self.assertEqual(len(item['locations']), 1)
+        self.assertEqual(item['locations'][0]['start'], body.rfind(item['original']))
+
+    def test_B15_invalid_or_outside_span_never_falls_back_to_first_match(self):
+        body, raw = self.fixture(separate=True)
+        start = body.rfind(raw['items'][0]['original']); end = start + len(raw['items'][0]['original'])
+        good = {'start': start, 'end': end, 'offset_unit': 'unicode_codepoints'}
+        for span in (None, {}, {**good, 'start': True}, {**good, 'start': float(start)},
+                     {**good, 'end': end + 1}, {**good, 'start': start + 1},
+                     {**good, 'offset_unit': 'utf16'}, {**good, 'extra': 'untrusted'}):
+            with self.subTest(span=span):
+                raw['items'][0]['original_span'] = span
+                with self.assertRaisesRegex(ValueError, '原句位置'):
+                    self.validate(body, raw)
+        raw['items'][0].update(original_span=good, fragment_ids=['F0002'])
+        raw['coverage'][2] = {'fragment_id': 'F0003', 'disposition': 'no_claim', 'item_ids': [], 'reason': '辅助范围'}
+        with self.assertRaisesRegex(ValueError, '原句位置'):
+            self.validate(body, raw)
+
+    def test_B15_unique_context_and_unchanged_frozen_reference_remain_usable(self):
+        body, raw = self.fixture()
+        raw['items'][0]['original'] = fragments(body)[1]['text']
+        item = self.validate(body, raw)['items'][0]
+        self.assertEqual(len(item['locations']), 1)
+        owners = [row['id'] for row in fragments(body)]
+        item.update(frozen_at='synthetic', registration_batch_id=fingerprint(owners)[:24])
+        prior = deepcopy(item)
+        raw['items'] = [frozen_registration_reference(item, body, owners)]
+        self.assertEqual(self.validate(body, raw, frozen_items=[item])['items'][0]['locations'], prior['locations'])
+        self.assertEqual(item, prior)
+
+
 class RepresentativenessMaterialContracts(unittest.TestCase):
     def validate(self, body, packet, raw):
         return validate_registration(raw, body, [b['id'] for b in fragments(body)], packet,

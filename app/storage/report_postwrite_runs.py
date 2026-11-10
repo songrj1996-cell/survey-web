@@ -18,6 +18,21 @@ _RETRYABLE_WINDOWS_ERRORS = {5, 32, 33}
 _thread_lock = threading.RLock()
 
 
+def _sync_directory(path):
+    """Sync rename metadata on POSIX; Python cannot fsync directories on Windows.
+
+    Windows still flushes the file before replacement, but this does not claim
+    that a sudden power loss cannot lose the directory entry.
+    """
+    if os.name == "nt":
+        return
+    descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 class RunStore:
     def __init__(self, root=None):
         self.root = Path(root) if root is not None else Path(DATA_DIR) / "report_postwrite_runs"
@@ -66,7 +81,10 @@ class RunStore:
             attempt = 1
             stage = "写入临时检查点"
             try:
-                temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+                with temporary.open("x", encoding="utf-8") as handle:
+                    json.dump(value, handle, ensure_ascii=False, indent=2)
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 stage = "替换核验检查点"
                 for attempt in range(1, len(_REPLACE_RETRY_DELAYS) + 2):
                     try:
@@ -83,13 +101,18 @@ class RunStore:
                             )
                         sleep(_REPLACE_RETRY_DELAYS[attempt - 1])
                     else:
-                        if attempt > 1:
-                            runtime_log("核验进度", "success", "核验检查点已在本地重试后保存",
-                                        run_id=run_id, stage=stage, attempt=attempt)
                         break
+                stage = "同步检查点目录"
+                _sync_directory(target.parent)
+                if attempt > 1:
+                    runtime_log("核验进度", "success", "核验检查点已在本地重试后保存",
+                                run_id=run_id, stage=stage, attempt=attempt)
             except OSError as exc:
                 runtime_log(
-                    "核验进度", "error", "核验检查点未能保存，未覆盖已有检查点；请稍后补全或联系管理员检查文件访问状态",
+                    "核验进度", "error",
+                    ("检查点已替换，但目录同步未完成，断电持久性尚未确认；请检查文件系统"
+                     if stage == "同步检查点目录" else
+                     "核验检查点未能保存，未覆盖已有检查点；请稍后补全或联系管理员检查文件访问状态"),
                     run_id=run_id, stage=stage, attempt=attempt, error_type=type(exc).__name__,
                     **{"系统错误码": exc.errno, "Windows 错误码": getattr(exc, "winerror", None)},
                 )

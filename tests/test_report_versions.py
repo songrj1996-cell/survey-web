@@ -391,6 +391,115 @@ class HistoryStorageTransactionTests(unittest.TestCase):
         self.path_patch.stop()
         self.temp_dir.cleanup()
 
+    def _B10_session(self):
+        from app.schemas.report_audit import TARGET_PROTOCOL
+        session = {'id': 'B10-synthetic', 'mode': 'standard', 'filename': 'synthetic.xlsx',
+                   'rows': [['id'], ['synthetic']], 'plan': {'parts': []}}
+        first = _snapshot('B10固定正文', created_at='2026-11-10T10:00:00')
+        first.update(report_mode='insight', input_snapshot={'synthetic': True}, report_status='partial',
+                     report_audit={'protocol': TARGET_PROTOCOL, 'job_id': 'a' * 32, 'revision': 1, 'status': 'partial'},
+                     comparison_validation={'status': 'pending', 'marker': 'session-old'})
+        report_versions.append_report_version(session, first)
+        return session
+
+    def _B10_publish(self, session, *, job_id='a' * 32, revision=5):
+        report_history.save_to_history(session['id'], session)
+        def publish(rows):
+            entry = next(row for row in rows if row['id'] == session['id'])
+            old = report_versions.resolve_report_version(entry, 1)
+            report_versions.update_report_version(entry, 1,
+                report_audit={**old['report_audit'], 'job_id': job_id, 'revision': revision, 'status': 'ended'},
+                report_status='complete', comparison_validation={'status': 'passed', 'marker': 'history-new'})
+        history_storage.mutate_history(publish)
+        return history_storage._load_history()[0]
+
+    def test_B10_stale_session_save_preserves_newer_target_audit_and_new_followups(self):
+        session = self._B10_session()
+        published = self._B10_publish(session)
+        messages = session['qa_messages'] + [{'role': 'user', 'content': '合成新增追问'}]
+        report_versions.update_report_version(session, 1, qa_messages=messages, qa_context_md='合成更新后的追问上下文')
+        before_body = session['report_md']
+        report_history.save_to_history(session['id'], session)
+        saved = history_storage._load_history()[0]
+        for field in ('report_audit', 'report_status', 'comparison_validation'):
+            self.assertEqual(saved[field], published[field], field)
+            self.assertEqual(saved['report_versions'][0][field], published['report_versions'][0][field], field)
+        self.assertEqual(saved['qa_messages'], messages)
+        self.assertEqual(saved['qa_context_md'], '合成更新后的追问上下文')
+        self.assertEqual(saved['report_md'], before_body)
+
+    def test_B10_new_V2_save_cannot_undo_V1_audit(self):
+        session = self._B10_session()
+        published = self._B10_publish(session)
+        second = _snapshot('B10第二版', created_at='2026-11-10T11:00:00')
+        report_versions.append_report_version(session, second, kind='regenerate', base_version=1)
+        report_history.save_to_history(session['id'], session)
+        saved = history_storage._load_history()[0]
+        self.assertEqual(saved['active_report_version'], 2)
+        self.assertEqual(report_versions.resolve_report_version(saved, 2)['report_md'], second['report_md'])
+        self.assertEqual(report_versions.resolve_report_version(saved, 1)['report_audit'], published['report_versions'][0]['report_audit'])
+
+    def test_B10_newer_same_job_revision_is_accepted(self):
+        session = self._B10_session()
+        self._B10_publish(session)
+        old = report_versions.resolve_report_version(session, 1)
+        report_versions.update_report_version(session, 1,
+            report_audit={**old['report_audit'], 'revision': 6, 'status': 'ended'}, report_status='complete',
+            comparison_validation={'status': 'passed', 'marker': 'session-newest'})
+        report_history.save_to_history(session['id'], session)
+        saved = history_storage._load_history()[0]
+        self.assertEqual(saved['report_audit']['revision'], 6)
+        self.assertEqual(saved['comparison_validation']['marker'], 'session-newest')
+
+    def test_B10_different_or_missing_job_id_cannot_replace_authoritative_history_job(self):
+        from app.schemas.report_audit import TARGET_PROTOCOL
+        for incoming in ({}, {'protocol': TARGET_PROTOCOL},
+                         {'protocol': TARGET_PROTOCOL, 'job_id': 'a' * 32, 'revision': 999},
+                         {'protocol': 'legacy', 'resume_attempts': []}):
+            with self.subTest(incoming=incoming):
+                history_storage._save_history([])
+                session = self._B10_session()
+                published = self._B10_publish(session, job_id='b' * 32)
+                report_versions.update_report_version(session, 1, report_audit=incoming)
+                report_history.save_to_history(session['id'], session)
+                self.assertEqual(history_storage._load_history()[0]['report_audit'], published['report_audit'])
+
+    def test_B10_legacy_resume_attempt_protection_is_unchanged(self):
+        session = self._B10_session()
+        report_versions.update_report_version(session, 1, report_audit={'protocol': 'legacy', 'resume_attempts': [1, 2]},
+            qa_context_md='合成历史核验上下文', report_status='complete')
+        published = report_history.save_to_history(session['id'], session)
+        report_versions.update_report_version(session, 1, report_audit={'protocol': 'legacy', 'resume_attempts': [1]},
+            qa_context_md='合成旧上下文', report_status='partial')
+        report_history.save_to_history(session['id'], session)
+        saved = history_storage._load_history()[0]
+        self.assertEqual(saved['report_audit'], published['report_audit'])
+        self.assertEqual(saved['qa_context_md'], published['qa_context_md'])
+
+    def test_B10_missing_or_invalid_incoming_revision_keeps_published_target_revision(self):
+        for revision in (None, -1, True, '6'):
+            with self.subTest(revision=revision):
+                history_storage._save_history([])
+                session = self._B10_session()
+                published = self._B10_publish(session)
+                old = report_versions.resolve_report_version(session, 1)
+                report_versions.update_report_version(session, 1, report_audit={**old['report_audit'], 'revision': revision})
+                report_history.save_to_history(session['id'], session)
+                self.assertEqual(history_storage._load_history()[0]['report_audit'], published['report_audit'])
+
+    def test_B10_missing_new_comparison_field_does_not_restore_stale_comparison(self):
+        session = self._B10_session()
+        self._B10_publish(session)
+        def remove(rows):
+            rows[0]['report_versions'][0].pop('comparison_validation', None)
+            report_versions.sync_active_report_version(rows[0])
+        history_storage.mutate_history(remove)
+        report_history.save_to_history(session['id'], session)
+        saved = history_storage._load_history()[0]
+        # Version normalization represents a missing comparison object as {}.
+        # It must not restore the old session's pending result or marker.
+        self.assertEqual(report_versions.resolve_report_version(saved, 1)['comparison_validation'], {})
+
     def test_atomic_save_failure_preserves_original_and_cleans_unique_temp(self):
         original = [{"id": "original", "report_no": "R-001"}]
         history_storage._save_history(original)
@@ -695,6 +804,74 @@ class PostwriteAuditVersionTests(unittest.TestCase):
         self.assertEqual(len(second["report_audit"]["resume_attempts"]), 2)
         self.assertEqual(second["report_audit"]["usage"]["tokens"], 64)
         self.assertEqual(second["report_llm_usage"]["totals"]["total_tokens"], 64)
+
+
+class B17RecoveryWarningTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from app.schemas.report_audit import TARGET_PROTOCOL
+        self.entry = {'id': 'synthetic-history', 'versions': [
+            {'version': number, 'report_md': '# 合成正文', 'report_audit': {
+                'protocol': TARGET_PROTOCOL, 'writer_run_id': 'synthetic-run-' + str(number),
+                'body_hash': 'synthetic-body', 'target_prompts': {}}} for number in (1, 2)]}
+
+    async def _exercise(self, actions):
+        from unittest.mock import AsyncMock
+        from app.storage.report_postwrite_runs import RunStore
+        from app.services import report_audit_jobs as jobs
+        entries = [self.entry]
+        before = deepcopy(entries)
+        with patch.object(report_history, '_load_history', return_value=entries), \
+                patch.object(report_history, 'normalize_report_versions', side_effect=lambda row: row['versions']), \
+                patch.object(report_history, '_TARGET_AUDIT_RECOVERY_WARNINGS', {}, create=True), \
+                patch.object(RunStore, 'load') as load, patch.object(jobs, 'create_job', return_value={'id': 'fake-job'}), \
+                patch.object(report_history, 'publish_target_audit_job', new_callable=AsyncMock) as publish, \
+                patch.object(report_history, 'runtime_log') as logged:
+            await actions(entries, load, publish, logged)
+        self.assertEqual(entries, before)
+
+    async def test_B17_repeated_same_cause_warns_once_for_each_version(self):
+        async def actions(entries, load, publish, logged):
+            load.side_effect = ValueError('synthetic missing writer state')
+            for _ in range(8):
+                await report_history.recover_pending_target_audits()
+            self.assertEqual(load.call_count, 16)  # Only logs are suppressed, not recovery attempts.
+            self.assertEqual(logged.call_count, 2)
+            publish.assert_not_awaited()
+        await self._exercise(actions)
+
+    async def test_B17_new_reason_warns_but_a_previous_reason_is_not_repeated(self):
+        async def actions(entries, load, publish, logged):
+            for reason in ('first reason', 'second reason', 'first reason'):
+                load.side_effect = ValueError(reason)
+                await report_history.recover_pending_target_audits()
+            self.assertEqual(logged.call_count, 4)
+            self.assertEqual({call.kwargs['version'] for call in logged.call_args_list}, {1, 2})
+        await self._exercise(actions)
+
+    async def test_B17_success_clears_suppression_for_later_failure(self):
+        async def actions(entries, load, publish, logged):
+            load.side_effect = OSError('same synthetic failure')
+            await report_history.recover_pending_target_audits()
+            load.side_effect = None
+            load.return_value = {'state': {'draft': '# 合成正文'}}
+            await report_history.recover_pending_target_audits()
+            self.assertEqual(publish.await_count, 2)
+            load.side_effect = OSError('same synthetic failure')
+            await report_history.recover_pending_target_audits()
+            self.assertEqual(logged.call_count, 4)
+        await self._exercise(actions)
+
+    async def test_B17_removed_pending_versions_release_warning_state(self):
+        async def actions(entries, load, publish, logged):
+            load.side_effect = ValueError('synthetic failure')
+            await report_history.recover_pending_target_audits()
+            saved = entries.pop()
+            await report_history.recover_pending_target_audits()
+            self.assertEqual(report_history._TARGET_AUDIT_RECOVERY_WARNINGS, {})
+            entries.append(saved)
+            await report_history.recover_pending_target_audits()
+            self.assertEqual(logged.call_count, 4)
+        await self._exercise(actions)
 
 
 if __name__ == "__main__":

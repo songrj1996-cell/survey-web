@@ -19,6 +19,21 @@ class RevisionConflict(ValueError):
     pass
 
 
+def _sync_directory(path):
+    """Sync POSIX rename metadata; Windows directory fsync is unavailable.
+
+    File fsync still precedes replacement on Windows; power-loss durability of
+    the directory entry is not guaranteed by this implementation.
+    """
+    if os.name == "nt":
+        return
+    descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 class JobStore:
     def __init__(self, root=None):
         self.root = Path(root) if root is not None else Path(DATA_DIR) / "report_audit_jobs"
@@ -66,6 +81,7 @@ class JobStore:
                     if attempt == 3:
                         raise
                     time.sleep((0.02, 0.05, 0.10)[attempt])
+            _sync_directory(target.parent)
         finally:
             temporary.unlink(missing_ok=True)
 

@@ -3,6 +3,130 @@ const assert = require('node:assert/strict');
 const review = require('../static/js/features/report-postwrite-review.js');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const nodeCrypto = require('node:crypto');
+
+function reportFunction(name) {
+  const source = fs.readFileSync(require.resolve('../static/js/features/report.js'), 'utf8');
+  const match = new RegExp('^(?:async )?function ' + name + '\\(', 'm').exec(source);
+  assert.ok(match, name + ' is defined');
+  const end = /^}/m.exec(source.slice(match.index));
+  assert.ok(end, name + ' has a top-level closing brace');
+  return source.slice(match.index, match.index + end.index + 1);
+}
+
+test('B12 pure JavaScript SHA-256 matches independent UTF-8 and block-boundary vectors', () => {
+  assert.equal(typeof review.sha256, 'function');
+  const values = ['', 'abc', '中文 🎮 引号"与\\换行\n', '\u2028\u2029', ...[55, 56, 63, 64, 65, 128, 100000].map(n => 'a'.repeat(n))];
+  for (const value of values) {
+    assert.equal(review.sha256(value), nodeCrypto.createHash('sha256').update(value, 'utf8').digest('hex'));
+  }
+  const body = '# 🎮报告\n\n玩家认可玩法，但不愿继续。';
+  assert.equal(review.sha256(JSON.stringify(body)), nodeCrypto.createHash('sha256').update(JSON.stringify(body), 'utf8').digest('hex'));
+});
+
+test('B12 continue and stop send unique operation keys when crypto is unavailable', async () => {
+  const requests = [], errors = [], ctx = {reportAudit: {job_id: 'synthetic-job', revision: 3}, selectedVersion: 1};
+  let sequence = 0;
+  const sandbox = vm.createContext({state: {viewMode: 'session'}, crypto: undefined,
+    Math: {random: () => (++sequence) / 10}, Date: {now: () => 123456},
+    activeReportCtx: () => ctx, activeVersionNumber: () => 1,
+    targetAuditObservation: {key: 'synthetic'}, renderPostwriteAudit() {}, showToast: message => errors.push(message),
+    fetch: async (url, options) => {
+      requests.push({url, body: JSON.parse(options.body)});
+      return {ok: true, json: async () => ({...ctx.reportAudit, revision: ctx.reportAudit.revision + 1})};
+    }});
+  vm.runInContext(reportFunction('targetAuditAction'), sandbox);
+  await sandbox.targetAuditAction(ctx, 'continue');
+  await sandbox.targetAuditAction(ctx, 'stop');
+  assert.deepEqual(errors, []);
+  assert.equal(requests.length, 2);
+  assert.notEqual(requests[0].body.idempotency_key, requests[1].body.idempotency_key);
+  assert.ok(requests.every(row => typeof row.body.idempotency_key === 'string' && row.body.idempotency_key.length > 0));
+  assert.match(requests[0].url, /\/continue$/);
+  assert.match(requests[1].url, /\/stop$/);
+  assert.equal(requests[0].body.expected_revision, 3);
+  assert.equal(requests[1].body.expected_revision, 4);
+});
+
+test('B12 native randomUUID remains usable for audit actions', async () => {
+  const requests = [], ctx = {reportAudit: {job_id: 'synthetic', revision: 1}};
+  const sandbox = vm.createContext({state: {viewMode: 'session'}, crypto: {randomUUID: () => 'native-synthetic-id'},
+    activeReportCtx: () => ctx, activeVersionNumber: () => 1, targetAuditObservation: {}, renderPostwriteAudit() {},
+    showToast: message => assert.fail(message), fetch: async (url, options) => {
+      requests.push(JSON.parse(options.body)); return {ok: true, json: async () => ctx.reportAudit};
+    }});
+  vm.runInContext(reportFunction('targetAuditAction'), sandbox);
+  await sandbox.targetAuditAction(ctx, 'continue');
+  assert.equal(requests[0].idempotency_key, 'native-synthetic-id');
+});
+
+test('B13 raw source offsets are pending until current DOM mapping succeeds', async () => {
+  const model = review.build(fixture());
+  assert.equal(model.issues[0].canLocate, false);
+  assert.equal(model.issues[0].locationState, 'pending');
+  const container = {querySelectorAll: () => []};
+  assert.equal(await review.decorateTarget(container, model, () => {}), false);
+  assert.equal(model.issues[0].canLocate, false);
+  assert.equal(model.issues[0].locationState, 'unlocated');
+  const node = tag => ({tag, children: [], dataset: {}, textContent: '', appendChild(n) {this.children.push(n);},
+    replaceChildren() {this.children = [];}, setAttribute() {}});
+  const panel = node('section'); panel.ownerDocument = {createElement: node};
+  review.render(panel, model);
+  const flatten = element => [element.textContent, ...element.children.map(flatten)].join('\n');
+  assert.match(flatten(panel), /正文位置未能标出/);
+  assert.doesNotMatch(flatten(panel), /定位到报告原句/);
+});
+
+test('B14 opening a sentence includes all overlapping risks and excludes adjacent locations', () => {
+  assert.equal(typeof review.overlappingIssueKeys, 'function');
+  const issues = [{key: 'high', risk: 'high', locations: [{start: 4, end: 24}]},
+    {key: 'low-clause', risk: 'low', locations: [{start: 10, end: 15}]},
+    {key: 'uncertain-clause', risk: 'uncertain', locations: [{start: 18, end: 24}]},
+    {key: 'adjacent', risk: 'high', locations: [{start: 24, end: 30}]},
+    {key: 'unlocated', risk: 'low', locations: []}];
+  assert.deepEqual(review.overlappingIssueKeys(issues, issues[0].locations), ['high', 'low-clause', 'uncertain-clause']);
+  assert.deepEqual(review.overlappingIssueKeys(issues, []), []);
+});
+
+test('B13 decoration errors become explicit unlocated state and refresh the panel', async () => {
+  const audit = {revision: 1}, ctx = {reportAudit: audit};
+  const model = {target: true, audit, issues: [{risk: 'high', canLocate: true}]};
+  let cleared = 0, rendered = 0;
+  const sandbox = vm.createContext({activeReportCtx: () => ctx, $: () => ({}),
+    window: {PostwriteReview: {decorateTarget: async () => {throw new Error('synthetic DOM failure');},
+      clearTargetMarks: () => {cleared++;}}},
+    setPostwriteReviewOpen() {assert.fail('must not open review on failed marking');}});
+  vm.runInContext(reportFunction('decorateTargetAudit'), sandbox);
+  await sandbox.decorateTargetAudit(ctx, model, () => {rendered++;});
+  assert.equal(cleared, 1);
+  assert.equal(rendered, 1);
+  assert.equal(model.issues[0].canLocate, false);
+  assert.equal(model.issues[0].locationState, 'unlocated');
+});
+
+test('B13 workspace renders audit controls after all report DOM postprocessing', () => {
+  const order = [], content = {textContent: '', innerHTML: ''};
+  const ctx = {reportAudit: {protocol: 'postwrite-target-v1.2'}, reportMode: 'insight'};
+  const generic = {textContent: '', dataset: {}, style: {}, querySelector: () => null};
+  const sandbox = vm.createContext({state: {viewMode: 'session', sessionReport: {}},
+    activeReportCtx: () => ctx, activeReportId: () => '', reportTitleFromMarkdown: () => '合成标题',
+    $: id => id === 'report-content' ? content : ['feishu-link-box', 'feishu-link-inline'].includes(id) ? null : generic,
+    goStep() {}, renderComparisonValidation() {}, normalizeQAMessages: () => [], applyQAAvailability() {},
+    updateReportContextSwitch() {}, updateReportVersionUi() {}, renderReportLlmUsage() {},
+    applyCoreHighlight: () => order.push('core'), applyPostwritePlayerCases: () => order.push('cases'),
+    removeLegacyStatsChartPayloads() {}, enhanceReportTables: () => order.push('tables'),
+    renderQuickReportNavigation: () => order.push('navigation'), buildTOC: () => order.push('toc'),
+    switchReportTab() {}, renderReportBreadcrumb() {}, updateQaBadge() {},
+    renderPostwriteAudit: () => order.push('audit'), decorateTargetAudit: () => order.push('early-decoration'),
+    prepareReportMarkdownForPreview: x => x, renderMarkdown: x => x,
+    window: {PostwriteReview: {renderTargetMarkdown: () => order.push('markdown'), build: () => ({})}}, console});
+  vm.runInContext(reportFunction('renderReportWorkspace'), sandbox);
+  sandbox.renderReportWorkspace('# 合成报告');
+  assert.equal(order.filter(step => step === 'audit').length, 1);
+  assert.ok(order.indexOf('audit') > order.indexOf('tables'));
+  assert.ok(order.indexOf('audit') > order.indexOf('toc'));
+  assert.equal(order.includes('early-decoration'), false);
+});
 
 function fixture() {
   const sentence = '玩家认可玩法，但不愿继续。';
@@ -328,7 +452,8 @@ test('Python codepoint offsets map correctly after emoji to JavaScript DOM offse
     items:[{id:'emoji',original,state:'completed',importance:'core',locations:[{start:pointStart,end:pointStart+[...original].length}],
       results:[{execution_status:'completed',verdict:'issue',risk:'high',reason:'合成反例'}]}]}};
   const issue = review.build(ctx).issues[0];
-  assert.equal(issue.canLocate, true);
+  assert.equal(issue.canLocate, false);
+  assert.equal(issue.locationState, 'pending');
   assert.equal(issue.locations[0].start, report.indexOf(original));
 });
 
