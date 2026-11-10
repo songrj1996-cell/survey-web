@@ -26,6 +26,10 @@ _STAGES = {
     "registry": "整理报告中需要核对的内容",
     "meaning": "核对原意和引用",
     "quantity": "核对人数范围",
+    "registration": "登记固定正文及来源",
+    "supplement": "单独补充核心来源说明",
+    "scope": "核对限定群体的提及范围",
+    "resume": "恢复固定任务的未完成项",
     "quick_statistics": "整理客观题统计",
     "quick_questions": "逐题整理主观回复",
     "finalize": "整理最终结果",
@@ -187,7 +191,9 @@ class SurveyProgressLog:
             else:
                 audit = payload.get("report_audit") or {}
                 status = payload.get("report_status") or audit.get("status")
-                if payload.get("audit_updated"):
+                if payload.get("audit_attachment_pending"):
+                    self.emit("success", "报告正文已保存，可以开始阅读；正在准备独立核验，尚不能视为已核验完成", version=payload.get("version"))
+                elif payload.get("audit_updated"):
                     text = ("原版本核验结果已更新，尚有部分核验未完成；正文已保留，未新增报告版本"
                             if status == "partial" else "原版本核验结果已更新；未新增报告版本，提示仍需人工审阅")
                     self.emit("warning" if status == "partial" else "success", text, version=payload.get("version"))

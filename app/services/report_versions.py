@@ -537,6 +537,28 @@ def complete_postwrite_audit_version(source: dict, snapshot: dict, *, expected_b
     return update_report_version(source, current["version"], **fields)
 
 
+def update_target_audit_version(source: dict, version, audit: dict, *, body_hash: str, job_id: str) -> dict:
+    """Field-level audit merge; preserve newer QA and every other body version."""
+    from app.services.report_postwrite_inputs import fingerprint
+    from app.schemas.report_audit import TARGET_PROTOCOL
+    current = resolve_report_version(source, version)
+    old = current.get("report_audit") or {}
+    if fingerprint(current["report_md"]) != body_hash or old.get("protocol") != TARGET_PROTOCOL:
+        raise ValueError("核验结果与固定正文或协议不一致")
+    if old.get("job_id") not in {None, "", job_id}:
+        raise ValueError("该版本已关联其他核验任务")
+    if old.get("job_id") == job_id and old.get("revision", -1) > audit.get("revision", -1):
+        return current
+    fields = {"report_audit": deepcopy(audit), "report_status": "complete" if audit.get("status") == "ended" else "partial"}
+    comparison = audit.get("comparison_validation")
+    if comparison:
+        if (comparison.get("draft_fingerprint") != body_hash
+                or comparison.get("input_fingerprint") != fingerprint(current.get("input_snapshot"))):
+            raise ValueError("统计比较校验与固定正文或素材不一致")
+        fields["comparison_validation"] = deepcopy(comparison)
+    return update_report_version(source, version, **fields)
+
+
 def update_report_version(source: dict, version, **fields) -> dict:
     """Update one snapshot, materializing a legacy V1 only on this write path."""
     _require_source(source)
