@@ -41,6 +41,117 @@ def create_fixture(store):
 
 
 class JobTests(unittest.IsolatedAsyncioTestCase):
+    def _b20_job(self, history='synthetic-b20'):
+        from app.services import report_audit_jobs as jobs
+        from app.storage import llm_usage as usage_storage
+        for target, name, value in ((usage_storage, 'USER_LLM_USAGE_FILE', str(self.store.root.parent / 'personal.json')),
+                                    (jobs, 'require_permission', lambda *args, **kwargs: None),
+                                    (config, 'REPORT_AUDIT_MAX_ATTEMPTS', 1)):
+            change = patch.object(target, name, value); change.start(); self.addCleanup(change.stop)
+        self.b20_login = {'email': 'offline-b20@example.invalid', 'open_id': 'offline-b20-user', 'name': '离线合成用户'}
+        return create_job({'report_md': BODY, 'input_snapshot': frozen_fixture(), 'version': 1}, history_id=history,
+            login=self.b20_login, prompts={'registration': 'C', 'supplement': 'A', 'verifier': 'B'},
+            writer_state={'draft': BODY, 'calls': []}, store=self.store)
+
+    def _b20_records(self):
+        from app.services import llm_usage
+        return llm_usage.get_user_llm_usage(self.b20_login, period='all')['records']
+
+    async def test_B20_actual_default_adapter_accounts_C_A_B_without_outer_recorder(self):
+        from unittest.mock import AsyncMock
+        from app.core.llm_context import bind_llm_attempt_observer
+        from app.integrations import llm_client
+        job = self._b20_job(); stages = []
+        async def request(client, messages, model, protocol, max_tokens, reasoning, observation, **options):
+            payload = json.loads(messages[1]['content'])
+            if 'owner_fragments' in payload:
+                stages.append('C'); value = registration_fixture()
+                value['items'][0]['gaps'] = [{'gap_id': 'b20', 'kind': 'core_source_unclear', 'detail': '历史实际用据未明确'}]
+            elif 'supplement_id' in payload:
+                stages.append('A')
+                value = {'supplement_id': payload['supplement_id'], 'known_scope': payload['known_scope'],
+                    'disclosure_status': 'unavailable', 'unavailable_reason': '合成来源不可追溯'}
+            else:
+                stages.append('B')
+                value = {'results': [{'task_id': task['task_id'], 'task_snapshot_hash': task['task_snapshot_hash'],
+                    'execution_status': 'completed', 'verdict': 'supported', 'risk': 'none', 'reason': '合成允许来源',
+                    'source_refs': task['allowed_source_refs'], 'precision': task['precision'], 'citation_issues': []}
+                    for task in payload['tasks']]}
+            observation.finish_reason = 'end_turn'; observation.http_status = 200
+            return llm_client._LLMResult(json.dumps(value, ensure_ascii=False), model,
+                {'input_tokens': 10, 'output_tokens': 2, 'total_tokens': 12}, True)
+        outer = AsyncMock()
+        with patch.object(llm_client, '_request_once', side_effect=request), \
+                patch.object(llm_client, 'LLM_API_BASE', 'http://synthetic.invalid'), \
+                patch.object(llm_client, '_protocol_order', return_value=['messages']), bind_llm_attempt_observer(outer):
+            await run_job(job['id'], store=self.store, get_key=lambda _: 'synthetic-key')
+        record, = self._b20_records()
+        self.assertEqual(sorted(stages), ['A', 'B', 'C'])
+        self.assertEqual((record['call_count'], record['total_tokens']), (3, 36))
+        self.assertEqual(len(self.store.read(job['id'])['ledger']), 3)
+        outer.assert_not_awaited()  # A request-scoped recorder must not double-account a durable job.
+        self.assertEqual(self.store.read(job['id'])['body'], BODY)
+
+    async def test_B20_resume_and_process_cache_reset_keep_one_record_and_unknown_usage(self):
+        from app.services import report_audit_jobs as jobs
+        job = self._b20_job()
+        async def fail_B(messages, **options):
+            payload = json.loads(messages[1]['content'])
+            if 'tasks' not in payload: return await self.collector(messages, **options)
+            call_id = uuid.uuid4().hex
+            await options['on_attempt_event']({'status': 'started', 'call_id': call_id, 'protocol': 'messages'})
+            await options['on_attempt_event']({'status': 'failed', 'call_id': call_id, 'protocol': 'messages',
+                                             'usage': None, 'usage_complete': False})
+            raise RuntimeError('synthetic failure')
+        await run_job(job['id'], store=self.store, collect=fail_B, get_key=lambda _: 'synthetic')
+        first, = self._b20_records()
+        self.assertEqual((first['call_count'], first['usage_missing_call_count']), (2, 1))
+        getattr(jobs, '_PERSONAL_USAGE_SYNC', {}).clear()  # No process-local dedup state survives a restart.
+        with patch.object(jobs, 'require_background_llm_api_key', return_value='synthetic'):
+            continue_job(job['id'], self.b20_login, AuditActionRequest(version=1, idempotency_key='b20-resume'), store=self.store)
+        await run_job(job['id'], store=self.store, collect=self.collector, get_key=lambda _: 'synthetic')
+        final, = self._b20_records()
+        self.assertEqual(final['id'], first['id'])
+        self.assertEqual((final['call_count'], final['total_tokens'], final['usage_missing_call_count']), (3, 240, 1))
+        self.assertEqual(final['status'], 'completed')
+        await run_job(job['id'], store=self.store, collect=lambda *args, **kwargs: self.fail('no model replay'))
+        self.assertEqual(self._b20_records(), [final])
+
+    async def test_B20_duplicate_completed_events_count_once(self):
+        job = self._b20_job()
+        async def duplicate(messages, **options):
+            original = options['on_attempt_event']
+            async def forward(event):
+                await original(event)
+                if event['status'] == 'completed': await original(deepcopy(event))
+            return await self.collector(messages, **{**options, 'on_attempt_event': forward})
+        await run_job(job['id'], store=self.store, collect=duplicate, get_key=lambda _: 'synthetic')
+        record, = self._b20_records()
+        self.assertEqual((record['call_count'], record['total_tokens']), (2, 240))
+
+    async def test_B20_terminal_job_reconciles_personal_save_failure_without_model_replay(self):
+        from unittest.mock import AsyncMock
+        from app.services import report_audit_jobs as jobs, report_history
+        from app.storage.llm_usage import UsageStorageError
+        job = self._b20_job()
+        with patch.object(jobs, 'sync_report_audit_usage', side_effect=UsageStorageError('synthetic storage failure'), create=True):
+            await run_job(job['id'], store=self.store, collect=self.collector, get_key=lambda _: 'synthetic')
+        done = self.store.read(job['id'])
+        self.assertEqual(done['state'], 'ended')
+        self.assertEqual(self._b20_records(), [])
+        getattr(jobs, '_PERSONAL_USAGE_SYNC', {}).clear()
+        async def received():
+            while not self._b20_records(): await asyncio.sleep(0.01)
+        with patch.object(jobs, 'JobStore', return_value=self.store), \
+                patch.object(report_history, 'recover_pending_target_audits', new_callable=AsyncMock), \
+                patch.object(jobs, 'run_job', new_callable=AsyncMock) as run:
+            async with jobs.audit_jobs_lifespan(None):
+                await asyncio.wait_for(received(), timeout=2)
+            run.assert_not_awaited()
+        record, = self._b20_records()
+        self.assertEqual((record['call_count'], record['total_tokens']), (2, 240))
+        self.assertEqual(self.store.read(job['id'])['ledger'], done['ledger'])
+
     async def test_B15_rejected_ambiguous_registration_never_dispatches_B_then_corrects_one_span(self):
         from app.services import report_audit_jobs as jobs
         from tests.test_report_audit_target_contracts import B15OccurrenceContracts

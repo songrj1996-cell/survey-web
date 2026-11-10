@@ -9,12 +9,13 @@ import uuid
 
 from fastapi import HTTPException
 from app.core import config
-from app.core.llm_context import bind_llm_api_key
+from app.core.llm_context import bind_llm_api_key, bind_llm_attempt_observer
 from app.core.runtime_logging import runtime_log, bind_runtime_operator, reset_runtime_operator
 from app.schemas.report_audit import TARGET_PROTOCOL
 from app.integrations.llm_client import collect_chat_completion
 from app.services.feature_access import require_permission, require_record
 from app.services.llm_credentials import require_background_llm_api_key
+from app.services.llm_usage import sync_report_audit_usage
 from app.services.report_postwrite_inputs import fingerprint, validate_frozen, check_comparisons
 from app.services.report_postwrite_audit import parse_json
 from app.services.report_audit_registration import (
@@ -35,6 +36,7 @@ from app.storage.report_audit_jobs import JobStore
 _SLOTS_ID = "0" * 32
 _LIVE = {}
 _EXECUTIONS = {}
+_PERSONAL_USAGE_SYNC = {}
 ACTIVE = {"queued", "running", "waiting_retry", "registration_pending"}
 TERMINAL_TASKS = {"completed", "unverifiable"}
 
@@ -102,6 +104,37 @@ def _timestamp():
 def _execution(store, identifier):
     current = _EXECUTIONS.get((str(store.root.resolve()), identifier))
     return current if current and not current["task"].done() else None
+
+
+def _sync_personal_usage(store, identifier, *, job=None):
+    """Retry local accounting independently; never turn this into model retry."""
+    try:
+        job = job if job is not None else store.read(identifier)
+        if not job or job.get("personal_usage_tracking") != "job-ledger-v1":
+            return
+        key = (str(store.root.resolve()), identifier)
+        cached = _PERSONAL_USAGE_SYNC.get(key, {})
+        if cached.get("revision", -1) >= job["revision"] or time.monotonic() < cached.get("retry_at", 0):
+            return
+        sync_report_audit_usage(job)
+    except Exception as exc:
+        if job is None:
+            return  # The owning job/store failure is handled by the normal coordinator.
+        key = (str(store.root.resolve()), identifier)
+        cached = _PERSONAL_USAGE_SYNC.get(key, {})
+        current = time.monotonic()
+        log_at = cached.get("log_at", 0)
+        if current >= log_at:
+            operator = bind_runtime_operator(job.get("owner_name") or "后台任务")
+            try:
+                runtime_log("用量记录", "error", "后台核验个人用量尚未同步；任务账本保留，将只重试本地记账，不重新调用模型",
+                            run_id=identifier, error_type=type(exc).__name__)
+            finally:
+                reset_runtime_operator(operator)
+            log_at = current + 60
+        _PERSONAL_USAGE_SYNC[key] = {"revision": cached.get("revision", -1), "retry_at": current + 30, "log_at": log_at}
+    else:
+        _PERSONAL_USAGE_SYNC[key] = {"revision": job["revision"]}
 
 
 def _resume_must_wait(store, job):
@@ -291,6 +324,8 @@ def claim_job(identifier, *, store=None, at=None):
         job["lease"] = {"token": token, "epoch": lease.get("epoch", 0) + 1,
                         "expires_at": at + config.REPORT_AUDIT_LEASE_SECONDS}
         job["state"] = "running"
+        if (job.get("owner_login") or {}).get("open_id") or (job.get("owner_login") or {}).get("email"):
+            job["personal_usage_tracking"] = "job-ledger-v1"
         return token
     return _mutate(store, identifier, claim)[1]
 
@@ -415,9 +450,11 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
         try:
             def save(job):
                 record_event(job["ledger"], phase, parent_ids, event, logical_id=logical_id)
-            _mutate(store, identifier, save, token=token)
+            saved, _ = _mutate(store, identifier, save, token=token)
         except Exception as exc:
             persistence_fault.append(type(exc).__name__)
+        else:
+            _sync_personal_usage(store, identifier, job=saved)
     try:
         # Permission/credential changes or a shared-account failure may occur
         # while this request waits for a platform slot. Recheck at dispatch.
@@ -493,7 +530,7 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
             return None
         started = time.monotonic()
         try:
-            with bind_llm_api_key(key):
+            with bind_llm_api_key(key), bind_llm_attempt_observer(None):
                 answer, actual_model = await asyncio.wait_for(collect(request, models=[route["model"]],
                     max_tokens=route["output_tokens"], reasoning_effort=route.get("reasoning") or None,
                     max_http_attempts=1, on_attempt_event=observer), timeout=call_seconds)
@@ -1696,6 +1733,7 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
     execution = {"task": asyncio.current_task(), "token": token, "halted": False,
                  "storage_failed": False, "owner": "后台任务"}
     _EXECUTIONS[execution_key] = execution
+    _sync_personal_usage(store, identifier)
     storage_reason = "核验存储连续续租失败，已暂停新增请求；在途结果尽量保存，请检查存储后继续"
     def storage_pause(job):
         if job["state"] != "cancelled" and (job["state"] != "blocked" or job["reason"] != storage_reason):
@@ -1888,6 +1926,7 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
             except (OSError, ValueError):
                 lease_log("error", "核验收尾尚未可靠保存，保留原租约及未知记录，等待存储恢复后处理")
             else:
+                _sync_personal_usage(store, identifier)
                 if publish:
                     try:
                         await publish(store.read(identifier))
@@ -1911,6 +1950,7 @@ async def audit_jobs_lifespan(app_instance):
                     await recover_pending_target_audits()
                     next_recovery = _timestamp() + config.REPORT_AUDIT_LEASE_SECONDS
                 for job in store.records():
+                    _sync_personal_usage(store, job.get("id"), job=job)
                     if job.get("record_type") != "job" or job["state"] not in ACTIVE:
                         continue
                     identifier = job["id"]
