@@ -47,6 +47,7 @@ RELATED_TESTS = DEFAULT_TESTS + (
     "tests.test_report_versions",
     "tests.test_report_postwrite_flow",
     "tests.test_user_llm_usage",
+    "tests.test_report_audit_v13_offline_measure",
 )
 CHANGED_SOURCES = (
     "scripts/run_report_audit_offline_tests.py",
@@ -63,6 +64,8 @@ CHANGED_SOURCES = (
     "static/js/features/report.js",
     "static/js/features/report-postwrite-review.js",
     *FRONTEND_TESTS,
+    "scripts/measure_report_audit_v13_offline.py",
+    "tests/test_report_audit_v13_offline_measure.py",
 )
 
 
@@ -438,6 +441,8 @@ def main(argv=None):
     parser.add_argument("--probe", choices=PROBES)
     parser.add_argument("--checks", action="store_true", help="also run boundaries and compileall")
     parser.add_argument("--frontend", action="store_true", help="run the fixed offline Node test list and syntax checks")
+    parser.add_argument("--measure-v13-source", help="read saved .verification/report-audit-target-v12 fixtures only")
+    parser.add_argument("--measure-v13-review", help="optional previously saved offline review annotations")
     args = parser.parse_args(argv)
     guard = ensure_offline_environment()
     guard.frontend_enabled = args.frontend
@@ -500,6 +505,11 @@ def main(argv=None):
                 summary["checks"]["compileall_app"] = compileall.compile_dir(str(REPO / "app"), quiet=1)
                 summary["checks"]["compileall_changed"] = all(compileall.compile_file(str(REPO / path), quiet=1)
                     for path in CHANGED_SOURCES if path.endswith(".py"))
+    if args.measure_v13_source:
+        from scripts.measure_report_audit_v13_offline import run_measurement
+        summary["measurement"] = run_measurement(REPO, args.measure_v13_source,
+            guard.root / "offline-measure-01", review_path=args.measure_v13_review)
+        summary["checks"]["measurement_sources_unchanged"] = summary["measurement"]["source_unchanged"]
     if args.frontend:
         summary["frontend"] = {"modules": list(FRONTEND_TESTS), "node": NODE,
             "limits": "Node subprocesses do not inherit Python audit hooks; fixed reviewed tests use synthetic data, not an OS sandbox."}
