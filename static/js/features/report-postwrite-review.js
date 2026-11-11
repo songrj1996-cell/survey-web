@@ -480,6 +480,86 @@
   }
 
   const sourceMaps = new WeakMap();
+  function targetMap(element) {
+    for (let node = element; node; node = node.parentNode) {
+      const map = sourceMaps.get(node);
+      if (map && !map.failed) return map;
+    }
+    return null;
+  }
+  function mappedAnchor(map, doc, text, points) {
+    const anchor = doc.createElement('span'); anchor.className = 'postwrite-source-map';
+    anchor.appendChild(doc.createTextNode(text));
+    map.entries.push({anchor, text, points});
+    return anchor;
+  }
+  // Formatting supplies exact visible-text boundaries. Never search for a
+  // similar sentence or manufacture source offsets after a DOM rewrite.
+  function sliceTargetText(element, start, end, destination = element) {
+    const map = targetMap(element);
+    if (!map) return false;
+    const doc = element.ownerDocument, fragment = doc.createDocumentFragment();
+    const walker = doc.createTreeWalker(element, 4);
+    let node, offset = 0;
+    while ((node = walker.nextNode())) {
+      const lo = Math.max(0, start - offset), hi = Math.min(node.data.length, end - offset);
+      if (hi > lo) {
+        const entry = map.entries.find(row => row.anchor === node.parentNode
+          && row.anchor.firstChild === node && row.anchor.childNodes.length === 1
+          && row.text === node.data && row.points.length === node.data.length);
+        fragment.appendChild(entry ? mappedAnchor(map, doc, node.data.slice(lo, hi), entry.points.slice(lo, hi))
+          : doc.createTextNode(node.data.slice(lo, hi)));
+      }
+      offset += node.data.length;
+    }
+    destination.replaceChildren(fragment);
+    map.entries = map.entries.filter(row => row.anchor.parentNode);
+    return true;
+  }
+  function targetTextRange(element, start, end) {
+    const map = targetMap(element), doc = element.ownerDocument;
+    if (!map) return null;
+    // Split anchors before Range.extractContents(), so the range moves whole
+    // registered anchors instead of cloning one half and losing its identity.
+    for (const boundary of [end, start]) {
+      const walker = doc.createTreeWalker(element, 4);
+      let node, offset = 0;
+      while ((node = walker.nextNode())) {
+        const inside = boundary - offset;
+        if (inside > 0 && inside < node.data.length) {
+          const entry = map.entries.find(row => row.anchor === node.parentNode
+            && row.anchor.childNodes.length === 1 && row.text === node.data
+            && row.points.length === node.data.length);
+          if (entry) {
+            const left = mappedAnchor(map, doc, entry.text.slice(0, inside), entry.points.slice(0, inside));
+            const right = mappedAnchor(map, doc, entry.text.slice(inside), entry.points.slice(inside));
+            entry.anchor.replaceWith(left, right);
+            map.entries.splice(map.entries.indexOf(entry), 1);
+          }
+          break;
+        }
+        offset += node.data.length;
+      }
+    }
+    const range = doc.createRange(), walker = doc.createTreeWalker(element, 4);
+    let node, offset = 0, began = false;
+    while ((node = walker.nextNode())) {
+      const next = offset + node.data.length;
+      const entry = map.entries.find(row => row.anchor === node.parentNode && row.text === node.data);
+      if (!began && start < next) {
+        if (entry && start === offset) range.setStartBefore(entry.anchor);
+        else range.setStart(node, start - offset);
+        began = true;
+      }
+      if (began && end <= next) {
+        if (entry && end === next) range.setEndAfter(entry.anchor);
+        else range.setEnd(node, end - offset);
+        return range;
+      }
+      offset = next;
+    }
+    return null;
+  }
   function sha256(value) {
     // SHA-256 over UTF-8; works on HTTP IP pages without Web Crypto.
     const bytes = new TextEncoder().encode(String(value));
@@ -709,7 +789,7 @@
 
   const api = {build, render, locate, clearHighlights, blockIndex, locations, meaningRisk, plain, degreeOnly,
     buildTarget, targetStatus, focusIssues, textLeaves, renderTargetMarkdown, decorateTarget, clearTargetMarks,
-    sha256, overlappingIssueKeys};
+    sha256, overlappingIssueKeys, sliceTargetText, targetTextRange};
   host.PostwriteReview = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

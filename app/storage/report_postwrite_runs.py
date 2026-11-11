@@ -16,6 +16,7 @@ from app.core.file_lock import acquire_exclusive_file_lock, release_file_lock
 _REPLACE_RETRY_DELAYS = (0.02, 0.05)
 _RETRYABLE_WINDOWS_ERRORS = {5, 32, 33}
 _thread_lock = threading.RLock()
+_directory_sync_warned = set()
 
 
 def _sync_directory(path):
@@ -31,6 +32,22 @@ def _sync_directory(path):
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _sync_replaced_directory(path, identifier):
+    """A failed directory sync cannot undo a completed file replacement."""
+    key = str(path.resolve())
+    try:
+        _sync_directory(path)
+    except OSError as exc:
+        if key not in _directory_sync_warned:
+            runtime_log("核验进度", "warning",
+                        "核验文件已替换，但目录同步未完成，断电持久性尚未确认；已保存结果保留，请检查文件系统",
+                        run_id=identifier, stage="目录同步", directory=path.name, error_type=type(exc).__name__,
+                        **{"系统错误码": exc.errno, "Windows 错误码": getattr(exc, "winerror", None)})
+            _directory_sync_warned.add(key)
+    else:
+        _directory_sync_warned.discard(key)
 
 
 class RunStore:
@@ -103,16 +120,14 @@ class RunStore:
                     else:
                         break
                 stage = "同步检查点目录"
-                _sync_directory(target.parent)
+                _sync_replaced_directory(target.parent, run_id)
                 if attempt > 1:
                     runtime_log("核验进度", "success", "核验检查点已在本地重试后保存",
                                 run_id=run_id, stage=stage, attempt=attempt)
             except OSError as exc:
                 runtime_log(
                     "核验进度", "error",
-                    ("检查点已替换，但目录同步未完成，断电持久性尚未确认；请检查文件系统"
-                     if stage == "同步检查点目录" else
-                     "核验检查点未能保存，未覆盖已有检查点；请稍后补全或联系管理员检查文件访问状态"),
+                    "核验检查点未能保存，未覆盖已有检查点；请稍后补全或联系管理员检查文件访问状态",
                     run_id=run_id, stage=stage, attempt=attempt, error_type=type(exc).__name__,
                     **{"系统错误码": exc.errno, "Windows 错误码": getattr(exc, "winerror", None)},
                 )

@@ -1393,6 +1393,12 @@ $('btn-report-retry')?.addEventListener('click', () => {
 function applyCoreHighlight() {
   const content = $('report-content');
   if (!content) return;
+  const review = globalThis.PostwriteReview;
+  const sliceText = (element, start, end, destination = element) => {
+    if (!review?.sliceTargetText?.(element, start, end, destination)) {
+      destination.textContent = element.textContent.slice(start, end);
+    }
+  };
 
   const detailDividerText = '以下为详细信息，各位可以按需查看';
   const isDetailDivider = el => {
@@ -1404,7 +1410,8 @@ function applyCoreHighlight() {
 
   const detailDivider = Array.from(content.querySelectorAll('p')).find(isDetailDivider) || null;
   if (detailDivider) {
-    detailDivider.textContent = detailDividerText;
+    const start = detailDivider.textContent.indexOf(detailDividerText);
+    sliceText(detailDivider, start, start + detailDividerText.length);
     detailDivider.classList.add('report-detail-divider');
   }
 
@@ -1428,13 +1435,17 @@ function applyCoreHighlight() {
     const sampleNote = (match?.[1] || match?.[2] || '').trim();
     // 必须以明确的样本数量开头，避免移动业务限定标题中的普通文字。
     if (!sampleCountPattern.test(sampleNote)) continue;
-    h.textContent = '核心结论';
     const next = h.nextElementSibling;
     if (!['P', 'BLOCKQUOTE'].includes(next?.tagName) || next.textContent.trim() !== sampleNote) {
       const note = document.createElement('p');
-      note.textContent = sampleNote;
+      const raw = h.textContent;
+      const start = raw.indexOf(title) + title.indexOf(match[1] || match[2])
+        + (match[1] || match[2]).indexOf(sampleNote);
+      sliceText(h, start, start + sampleNote.length, note);
       h.parentNode.insertBefore(note, next);
     }
+    const start = h.textContent.indexOf('核心结论');
+    sliceText(h, start, start + '核心结论'.length);
     coreH2 = h;
     break;
   }
@@ -1458,7 +1469,10 @@ function applyCoreHighlight() {
     while (el && el.tagName !== 'H1' && el.tagName !== 'H2') {
       if (isDetailDivider(el)) break;
       if (el.tagName === 'H3') {
-        el.textContent = el.textContent.replace(/\s*[:：]\s*关键发现\s*$/, '').trim();
+        const raw = el.textContent;
+        const kept = raw.replace(/\s*[:：]\s*关键发现\s*$/, '').trim();
+        const start = raw.indexOf(kept);
+        sliceText(el, start, start + kept.length);
       }
       toWrap.push(el);
       el = el.nextElementSibling;
@@ -1534,8 +1548,9 @@ function stylePlayerCaseLabel(element) {
   while ((node = walker.nextNode())) {
     if (!start) start = node;
     if (remaining <= node.textContent.length) {
-      const range = doc.createRange();
-      range.setStart(start, 0); range.setEnd(node, remaining);
+      const mappedRange = globalThis.PostwriteReview?.targetTextRange?.(element, 0, prefix[0].length);
+      const range = mappedRange || doc.createRange();
+      if (!mappedRange) { range.setStart(start, 0); range.setEnd(node, remaining); }
       const label = doc.createElement('span'); label.className = 'report-player-case__label';
       label.appendChild(range.extractContents()); range.insertNode(label);
       if (/[｜|]$/.test(prefix[0])) {
@@ -1545,9 +1560,12 @@ function stylePlayerCaseLabel(element) {
           if (textNode.textContent.length) lastText = textNode;
         }
         if (lastText) {
-          const separatorRange = doc.createRange();
-          separatorRange.setStart(lastText, lastText.textContent.length - 1);
-          separatorRange.setEnd(lastText, lastText.textContent.length);
+          const mappedSeparator = globalThis.PostwriteReview?.targetTextRange?.(label, label.textContent.length - 1, label.textContent.length);
+          const separatorRange = mappedSeparator || doc.createRange();
+          if (!mappedSeparator) {
+            separatorRange.setStart(lastText, lastText.textContent.length - 1);
+            separatorRange.setEnd(lastText, lastText.textContent.length);
+          }
           const separator = doc.createElement('span');
           separator.className = 'report-player-case__separator';
           separator.setAttribute('aria-hidden', 'true');

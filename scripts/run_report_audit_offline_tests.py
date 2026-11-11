@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,14 @@ REPO = Path(__file__).resolve().parents[1]
 EVIDENCE = REPO / ".verification" / "postwrite-target-offline" / "validation"
 ROOT_ENV = "SURVEY_AUDIT_OFFLINE_ROOT"
 _GUARD = None
+NEGATIVE_PROBES = ("real-data-read", "real-data-list", "main-data-read", "http-sync", "http-async")
+PROBES = ("cold-config", "guarded-worker") + NEGATIVE_PROBES
+FRONTEND_TESTS = tuple("tests/" + name for name in (
+    "test_report_audit_target_frontend.js", "test_report_core_layout_frontend.js",
+    "test_report_postwrite_comparison_frontend.js", "test_report_postwrite_frontend.js",
+    "test_report_postwrite_opening_frontend.js", "test_report_postwrite_review_frontend.js",
+    "test_report_postwrite_setting_frontend.js"))
+NODE = shutil.which("node")
 DEFAULT_TESTS = (
     "tests.test_report_audit_offline_isolation",
     "tests.test_report_audit_target_integration",
@@ -37,11 +46,23 @@ RELATED_TESTS = DEFAULT_TESTS + (
     "tests.test_report_audit_target_jobs",
     "tests.test_report_versions",
     "tests.test_report_postwrite_flow",
+    "tests.test_user_llm_usage",
 )
 CHANGED_SOURCES = (
     "scripts/run_report_audit_offline_tests.py",
     "tests/test_report_audit_offline_isolation.py",
     "tests/test_report_audit_target_integration.py",
+    ".gitignore",
+    "app/services/report_audit_jobs.py",
+    "app/core/config.py",
+    ".env.example",
+    "tests/test_report_audit_target_jobs.py",
+    "app/storage/report_audit_jobs.py",
+    "app/storage/report_postwrite_runs.py",
+    "tests/test_report_postwrite_flow.py",
+    "static/js/features/report.js",
+    "static/js/features/report-postwrite-review.js",
+    *FRONTEND_TESTS,
 )
 
 
@@ -56,11 +77,47 @@ def normalized_path(value):
     return Path(path).resolve()
 
 
+def requested_probe():
+    if "--probe" in sys.argv:
+        index = sys.argv.index("--probe")
+        return sys.argv[index + 1] if index + 1 < len(sys.argv) else None
+    return None
+
+
+def repository_data_roots():
+    """Discover worktree data paths from Git metadata; never inspect data itself."""
+    roots = {REPO / "data"}
+    entry = REPO / ".git"
+    if entry.is_file():
+        value = entry.read_text(encoding="utf-8").strip()
+        if not value.startswith("gitdir: "):
+            raise RuntimeError("cannot locate Git metadata for real-data protection")
+        git_dir = (REPO / value[8:]).resolve()
+    else:
+        git_dir = entry
+    common_file = git_dir / "commondir"
+    common = (git_dir / common_file.read_text(encoding="utf-8").strip()).resolve() if common_file.exists() else git_dir
+    if common.name == ".git":
+        roots.add(common.parent / "data")
+    for marker in (common / "worktrees").glob("*/gitdir"):
+        roots.add(Path(marker.read_text(encoding="utf-8").strip()).parent / "data")
+    if os.environ.get("DATA_DIR"):
+        roots.add(Path(os.environ["DATA_DIR"]))
+    return sorted({path.resolve() for path in roots}, key=str)
+
+
 class OfflineGuard:
-    def __init__(self, root):
+    def __init__(self, root, *, data_roots=(), role="validation", probe_name=None):
         self.root = Path(root).resolve()
+        self.pid = os.getpid()
+        self.execution_id = uuid.uuid4().hex
+        self.data_roots = tuple(data_roots)
+        self.role = role
+        self.probe_name = probe_name
         self.blocks = []
         self.writes = set()
+        self.reads = set()
+        self.http_attempts = {"sync": 0, "async": 0}
         self.expected_depth = 0
 
     def block(self, event, target):
@@ -87,15 +144,32 @@ class OfflineGuard:
             self.block(event, path)
         self.writes.add(str(path))
 
+    def check_read(self, event, value):
+        if isinstance(value, int):
+            return  # The opening of a new descriptor is checked separately.
+        path = normalized_path(value if value is not None else os.curdir)
+        if path.is_relative_to(self.root):
+            self.reads.add(str(path))
+        elif any(path.is_relative_to(protected) for protected in self.data_roots):
+            self.block(event, path)
+
+    def deny_http(self, kind):
+        self.http_attempts[kind] += 1
+        self.block("httpx.transport." + kind, "real HTTP transport")
+
     def audit(self, event, args):
         if event == "open":
             path, mode, flags = args
             writing = flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+            if not flags & os.O_WRONLY:
+                self.check_read("real-data-read", path)
             if writing:
                 self.check_path(event, path)
             elif not isinstance(path, int) and Path(os.fsdecode(path)).name == ".env":
                 if not Path(os.fsdecode(path)).resolve().is_relative_to(self.root):
                     self.block("dotenv-read", "external .env")
+        elif event in {"os.listdir", "os.scandir"}:
+            self.check_read("real-data-list", args[0])
         elif event in {"os.mkdir", "os.remove", "os.rmdir", "os.chmod", "os.utime"}:
             index = {"os.mkdir": 2, "os.remove": 1, "os.rmdir": 1,
                      "os.chmod": 2, "os.utime": 3}[event]
@@ -111,7 +185,10 @@ class OfflineGuard:
             command = args[1]
             # Only this guarded entry point may be started by isolation tests.
             allowed = [[sys.executable, "-B", str(Path(__file__).resolve()), "--probe", name]
-                       for name in ("cold-config", "guarded-worker")]
+                       for name in PROBES]
+            if NODE and getattr(self, "frontend_enabled", False):
+                allowed.append([NODE, "--test", *(str(REPO / path) for path in FRONTEND_TESTS)])
+                allowed.extend([NODE, "--check", str(REPO / path)] for path in CHANGED_SOURCES if path.endswith(".js"))
             valid = args[3] is None and any(
                 command == subprocess.list2cmdline(candidate) if isinstance(command, str)
                 else list(command) == candidate for candidate in allowed)
@@ -133,14 +210,129 @@ class OfflineGuard:
                 self.block(event, "network access")
 
     def snapshot(self):
-        return {"pid": os.getpid(), "root": str(self.root), "blocks": self.blocks,
+        return {"pid": self.pid, "execution_id": self.execution_id,
+                "probe_name": self.probe_name, "root": str(self.root), "blocks": self.blocks,
+                "role": self.role, "protected_data_roots": [str(path) for path in self.data_roots],
                 "unexpected_blocks": sum(not row["expected"] for row in self.blocks),
-                "write_paths": sorted(self.writes), "real_http_requests": 0,
-                "limits": "Python audit hooks and HTTPX transport guards; not an OS sandbox"}
+                "write_paths": sorted(self.writes), "isolated_read_paths": sorted(self.reads),
+                "real_http_requests": sum(self.http_attempts.values()), "http_transport_attempts": dict(self.http_attempts),
+                "real_data_read_attempts": sum(row["event"] in {"real-data-read", "real-data-list"} for row in self.blocks),
+                "limits": "Python audit hooks and HTTPX guards, not an OS sandbox; Windows workers rely on inherited environment and guard import, not forced process interception"}
+
+    def evidence_path(self, kind, suffix="json"):
+        return self.root / f"{kind}-{self.pid}-{self.execution_id}.{suffix}"
 
     def save_evidence(self):
-        target = self.root / f"guard-{os.getpid()}.json"
+        target = self.evidence_path("guard")
         target.write_text(json.dumps(self.snapshot(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def inspect_evidence(root):
+    """Match actual probe receipts to guards; incomplete evidence never passes.
+
+    Only the immediate run directory is aggregated. Private test fixtures below
+    sandbox/ are derivatives of receipts, not additional transport attempts.
+    """
+    root = Path(root)
+    errors, guards, receipts = [], {}, {}
+    def reject(path, reason):
+        errors.append(path.name + ": " + reason)
+    def read(path, kind):
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            reject(path, "unreadable " + type(exc).__name__)
+            return None
+        if not isinstance(value, dict):
+            reject(path, "invalid record")
+            return None
+        identity, pid = value.get("execution_id"), value.get("pid")
+        if (not isinstance(identity, str) or len(identity) != 32
+                or any(char not in "0123456789abcdef" for char in identity)
+                or type(pid) is not int or pid <= 0):
+            reject(path, "missing execution identity")
+            return None
+        if path.name != f"{kind}-{pid}-{identity}.json":
+            reject(path, "filename does not match execution identity")
+            return None
+        if value.get("role") not in {"validation", "negative-control"}:
+            reject(path, "invalid role")
+            return None
+        fields = ("real_http_requests", "real_data_read_attempts", "unexpected_blocks")
+        attempts, blocks = value.get("http_transport_attempts"), value.get("blocks")
+        if (any(type(value.get(key)) is not int or value[key] < 0 for key in fields)
+                or not isinstance(attempts, dict) or set(attempts) != {"sync", "async"}
+                or any(type(count) is not int or count < 0 for count in attempts.values())
+                or not isinstance(blocks, list)
+                or any(not isinstance(row, dict) or not isinstance(row.get("event"), str)
+                       or type(row.get("expected")) is not bool for row in blocks)):
+            reject(path, "invalid measured counters")
+            return None
+        if (sum(attempts.values()) != value["real_http_requests"]
+                or any(sum(row["event"] == "httpx.transport." + key for row in blocks) != attempts[key]
+                       for key in ("sync", "async"))
+                or sum(row["event"] in {"real-data-read", "real-data-list"} for row in blocks) != value["real_data_read_attempts"]
+                or sum(not row["expected"] for row in blocks) != value["unexpected_blocks"]):
+            reject(path, "counters disagree with intercepted events")
+            return None
+        return value
+    for kind, records in (("guard", guards), ("probe", receipts)):
+        for path in sorted(root.glob(kind + "-*.json")):
+            value = read(path, kind)
+            if value is None:
+                continue
+            identity = value["execution_id"]
+            if identity in records:
+                reject(path, "duplicate execution identity")
+            else:
+                records[identity] = value
+    paired, seen_probes = set(), set()
+    same_fields = ("pid", "execution_id", "probe_name", "role", "root", "blocks",
+                   "real_http_requests", "http_transport_attempts", "real_data_read_attempts", "unexpected_blocks")
+    for identity, receipt in receipts.items():
+        path = root / f"probe-{receipt['pid']}-{identity}.json"
+        name = receipt.get("probe")
+        if name not in NEGATIVE_PROBES or receipt.get("probe_name") != name:
+            reject(path, "unrecognized or inconsistent probe")
+            continue
+        if name in seen_probes:
+            reject(path, "duplicate negative probe")
+        seen_probes.add(name)
+        guard = guards.get(identity)
+        if guard is None or any(guard.get(key) != receipt.get(key) for key in same_fields):
+            reject(path, "missing or inconsistent guard")
+            continue
+        if (receipt["role"] != "negative-control" or receipt.get("tests_run") != 1
+                or receipt.get("errors") != 1 or receipt.get("failures") != 0
+                or receipt.get("passed") is not False or receipt["unexpected_blocks"] != 1):
+            reject(path, "negative control did not fail its access unittest")
+            continue
+        expected_http = {"sync": int(name == "http-sync"), "async": int(name == "http-async")}
+        if (receipt["http_transport_attempts"] != expected_http
+                or receipt["real_data_read_attempts"] != int(name not in {"http-sync", "http-async"})):
+            reject(path, "negative control did not exercise its declared access")
+            continue
+        test_log = root / f"probe-tests-{receipt['pid']}-{identity}.log"
+        try:
+            output = test_log.read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            reject(test_log, "missing or unreadable access unittest log: " + type(exc).__name__)
+            continue
+        if not all(marker in output for marker in (name, "OfflineViolation", "Ran 1 test", "FAILED (errors=1)")):
+            reject(test_log, "access unittest log disagrees with receipt")
+            continue
+        paired.add(identity)
+    negative_ids = {key for key, guard in guards.items() if guard["role"] == "negative-control"}
+    if negative_ids != paired:
+        errors.append("negative guards and valid receipts do not match")
+    if seen_probes != set(NEGATIVE_PROBES) or len(paired) != len(NEGATIVE_PROBES):
+        errors.append("missing or duplicated required negative probes")
+    for guard in guards.values():
+        if guard["role"] == "validation" and guard.get("probe_name") in NEGATIVE_PROBES:
+            errors.append("negative probe mislabeled as validation: " + guard["execution_id"])
+    return list(guards.values()), {"passed": not errors, "errors": errors,
+        "required_negative_probes": list(NEGATIVE_PROBES), "observed_negative_probes": sorted(seen_probes),
+        "paired_negative_executions": len(paired), "unique_guard_executions": len(guards)}
 
 
 def ensure_offline_environment():
@@ -150,6 +342,7 @@ def ensure_offline_environment():
         return _GUARD
     if "app.core.config" in sys.modules:
         raise RuntimeError("offline isolation must be installed before app.core.config is imported")
+    protected_data = repository_data_roots()
     inherited = os.environ.get(ROOT_ENV)
     root = Path(inherited).resolve() if inherited else (
         EVIDENCE / uuid.uuid4().hex[:8])
@@ -157,8 +350,11 @@ def ensure_offline_environment():
         raise RuntimeError("offline evidence root must be a dedicated run under validation/")
     root.mkdir(parents=True, exist_ok=bool(inherited))
     data, temporary = root / "sandbox" / "data", root / "sandbox" / "tmp"
+    if requested_probe() == "cold-config":
+        data = root / ("cold-" + uuid.uuid4().hex[:8])
     data.mkdir(parents=True, exist_ok=True)
     temporary.mkdir(parents=True, exist_ok=True)
+    initially_empty = not any(data.iterdir())
     os.environ.update({ROOT_ENV: str(root), "DATA_DIR": str(data),
         "TMP": str(temporary), "TEMP": str(temporary), "TMPDIR": str(temporary),
         "INTERVIEW_V2_DATA_DIR": str(data / "interview_v2"),
@@ -170,17 +366,23 @@ def ensure_offline_environment():
         "PYTHON_DOTENV_DISABLED": "1"})
     tempfile.tempdir = str(temporary)
     sys.dont_write_bytecode = True
-    _GUARD = OfflineGuard(root)
+    _GUARD = OfflineGuard(root, data_roots=protected_data,
+                          role="negative-control" if requested_probe() in NEGATIVE_PROBES else "validation",
+                          probe_name=requested_probe())
+    _GUARD.initially_empty = initially_empty
     sys.addaudithook(_GUARD.audit)
     atexit.register(_GUARD.save_evidence)
     # MockTransport and ASGITransport remain available for offline HTTP tests.
     import httpx
     def denied_sync(*args, **kwargs):
-        _GUARD.block("httpx.transport", "real HTTP transport")
+        _GUARD.deny_http("sync")
     async def denied_async(*args, **kwargs):
-        _GUARD.block("httpx.transport", "real HTTP transport")
+        _GUARD.deny_http("async")
     httpx.HTTPTransport.handle_request = denied_sync
     httpx.AsyncHTTPTransport.handle_async_request = denied_async
+    sys.path.insert(0, str(REPO))
+    from app.storage import sessions
+    sessions._SESSION_DIR = data / "sessions"
     return _GUARD
 
 
@@ -189,48 +391,98 @@ def probe(name):
     if name == "cold-config":
         # A fresh process alone is insufficient: prove initialization against
         # an empty synthetic data directory, independent of parent imports.
-        cold_data = guard.root / ("cold-" + uuid.uuid4().hex[:8])
-        cold_data.mkdir()
-        initially_empty = not any(cold_data.iterdir())
-        os.environ["DATA_DIR"] = str(cold_data)
         from app.core import config
-        from app.storage import history
+        from app.storage import history, sessions
         from app.storage.prompts import _load_prompts
         from app.storage.settings import _load_app_settings
         _load_prompts()
         _load_app_settings()
         history._load_history()
-        return {"initially_empty": initially_empty,
+        return {"initially_empty": guard.initially_empty,
                 "data_dir": str(config.DATA_DIR), "history_dir": str(history.DATA_DIR),
+                "sessions_dir": str(sessions._SESSION_DIR),
                 "prompts_exist": Path(config.PROMPTS_FILE).exists(),
                 "settings_exist": Path(config.APP_SETTINGS_FILE).exists(),
                 "locks_exist": (Path(config.DATA_DIR) / "report_history_locks").is_dir()}
     if name == "guarded-worker":
         return {"root": str(guard.root), "data_dir": os.environ["DATA_DIR"]}
+    if name == "real-data-read":
+        (REPO / "data" / "sessions" / "F6-negative-control-no-content.json").read_text(encoding="utf-8")
+    elif name == "main-data-read":
+        main_data = [path for path in guard.data_roots if (path.parent / ".git").is_dir()]
+        if len(main_data) != 1:
+            raise RuntimeError("negative probe cannot uniquely locate the main repository")
+        (main_data[0] / "sessions" / "F6-negative-control-no-content.json").read_text(encoding="utf-8")
+    elif name == "real-data-list":
+        with os.scandir(REPO / "data" / "sessions") as entries:
+            list(entries)
+    elif name == "http-sync":
+        import httpx
+        with httpx.Client(trust_env=False) as client:
+            client.get("https://offline.invalid/")
+    elif name == "http-async":
+        import asyncio
+        import httpx
+        async def request():
+            async with httpx.AsyncClient(trust_env=False) as client:
+                await client.get("https://offline.invalid/")
+        asyncio.run(request())
+    if name in NEGATIVE_PROBES:
+        raise RuntimeError("negative probe was not stopped by the isolation guard")
     raise ValueError("unknown offline probe")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("isolation", "related"), default="isolation")
-    parser.add_argument("--probe", choices=("cold-config", "guarded-worker"))
+    parser.add_argument("--probe", choices=PROBES)
     parser.add_argument("--checks", action="store_true", help="also run boundaries and compileall")
+    parser.add_argument("--frontend", action="store_true", help="run the fixed offline Node test list and syntax checks")
     args = parser.parse_args(argv)
     guard = ensure_offline_environment()
+    guard.frontend_enabled = args.frontend
     sys.path.insert(0, str(REPO))
     if args.probe:
-        print(json.dumps(probe(args.probe), ensure_ascii=False))
+        if args.probe in NEGATIVE_PROBES:
+            # A real failing unittest proves the guard, rather than merely
+            # returning a preselected status from a probe endpoint.
+            with guard.evidence_path("probe-tests", "log").open("w", encoding="utf-8") as stream:
+                control = unittest.FunctionTestCase(lambda: probe(args.probe), description=args.probe)
+                result = unittest.TextTestRunner(stream=stream, verbosity=2).run(control)
+            guard.save_evidence()
+            value = {"probe": args.probe, "tests_run": result.testsRun, "errors": len(result.errors),
+                     "failures": len(result.failures), "passed": result.wasSuccessful()
+                     and not guard.snapshot()["unexpected_blocks"], **guard.snapshot()}
+            guard.evidence_path("probe").write_text(
+                json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(json.dumps(value, ensure_ascii=True))
+            return 0 if value["passed"] else 1
+        try:
+            value = probe(args.probe)
+        except OfflineViolation:
+            guard.save_evidence()
+            value = {"probe": args.probe, "passed": False, **guard.snapshot()}
+            guard.evidence_path("probe").write_text(
+                json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(json.dumps(value, ensure_ascii=True))
+            return 1
+        print(json.dumps(value, ensure_ascii=True))
         return 0
     names = RELATED_TESTS if args.suite == "related" else DEFAULT_TESTS
     started = time.perf_counter()
     summary = {"started_at": datetime.now(timezone(timedelta(hours=8))).isoformat(),
                "operator": "Codex", "suite": args.suite, "modules": list(names),
-               "real_http_requests": 0, "real_model_tokens": 0, "checks": {},
+               "real_model_tokens": 0, "checks": {},
                "source_sha256": {path: hashlib.sha256((REPO / path).read_bytes()).hexdigest()
                                  for path in CHANGED_SOURCES}}
     with (guard.root / "tests.log").open("w", encoding="utf-8") as log:
         with redirect_stdout(log), redirect_stderr(log):
-            suite = unittest.defaultTestLoader.loadTestsFromNames(names)
+            suite = unittest.TestSuite()
+            summary["module_test_counts"] = {}
+            for name in names:
+                module_suite = unittest.defaultTestLoader.loadTestsFromName(name)
+                summary["module_test_counts"][name] = module_suite.countTestCases()
+                suite.addTests(module_suite)
             result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
             summary.update(tests_run=result.testsRun, failures=len(result.failures),
                            errors=len(result.errors), skipped=len(result.skipped))
@@ -247,17 +499,45 @@ def main(argv=None):
                 sys.pycache_prefix = "\\\\?\\" + prefix if os.name == "nt" else prefix
                 summary["checks"]["compileall_app"] = compileall.compile_dir(str(REPO / "app"), quiet=1)
                 summary["checks"]["compileall_changed"] = all(compileall.compile_file(str(REPO / path), quiet=1)
-                    for path in CHANGED_SOURCES)
+                    for path in CHANGED_SOURCES if path.endswith(".py"))
+    if args.frontend:
+        summary["frontend"] = {"modules": list(FRONTEND_TESTS), "node": NODE,
+            "limits": "Node subprocesses do not inherit Python audit hooks; fixed reviewed tests use synthetic data, not an OS sandbox."}
+        if NODE:
+            commands = [[NODE, "--test", *(str(REPO / path) for path in FRONTEND_TESTS)]]
+            commands.extend([NODE, "--check", str(REPO / path)] for path in CHANGED_SOURCES if path.endswith(".js"))
+            receipts = []
+            for index, command in enumerate(commands):
+                completed = subprocess.run(command, cwd=REPO, capture_output=True, text=True, encoding="utf-8", timeout=120)
+                (guard.root / f"frontend-{index}.log").write_text(completed.stdout + completed.stderr, encoding="utf-8")
+                receipts.append({"command": command, "exit_code": completed.returncode, "log": f"frontend-{index}.log"})
+            summary["frontend"]["receipts"] = receipts
+            summary["checks"]["frontend"] = all(row["exit_code"] == 0 for row in receipts)
+        else:
+            summary["checks"]["frontend"] = False
     summary["checks"]["source_unchanged_during_validation"] = all(
         hashlib.sha256((REPO / path).read_bytes()).hexdigest() == expected
         for path, expected in summary["source_sha256"].items())
     guard.save_evidence()
-    evidence = [json.loads(path.read_text(encoding="utf-8")) for path in guard.root.glob("guard-*.json")]
+    evidence, evidence_check = inspect_evidence(guard.root)
+    summary["checks"]["evidence_complete"] = evidence_check["passed"]
+    summary["evidence_validation"] = evidence_check
+    validation = [item for item in evidence if item["role"] == "validation"]
+    controls = [item for item in evidence if item["role"] == "negative-control"]
     summary.update(elapsed_seconds=round(time.perf_counter() - started, 3),
-                   guard_processes=len(evidence), unexpected_blocks=sum(p["unexpected_blocks"] for p in evidence),
+                   guard_processes=len(evidence), validation_processes=len(validation), negative_control_processes=len(controls),
+                   unexpected_blocks=sum(p["unexpected_blocks"] for p in validation),
                    expected_blocks=sum(sum(b["expected"] for b in p["blocks"]) for p in evidence),
+                   real_http_requests=sum(p["real_http_requests"] for p in validation),
+                   real_data_read_attempts=sum(p["real_data_read_attempts"] for p in validation),
+                   negative_control_http_requests=sum(p["real_http_requests"] for p in controls),
+                   negative_control_data_read_attempts=sum(p["real_data_read_attempts"] for p in controls),
+                   all_intercepted_http_requests=sum(p["real_http_requests"] for p in evidence),
+                   http_counter_semantics="counts actual blocked HTTPX transport attempts; workload and deliberately failing control subprocesses are reported separately",
+                   limits=guard.snapshot()["limits"],
                    isolation_root=str(guard.root))
     summary["passed"] = (result.wasSuccessful() and not summary["unexpected_blocks"]
+                         and not summary["real_http_requests"] and not summary["real_data_read_attempts"]
                          and all(summary["checks"].values()))
     (guard.root / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2))

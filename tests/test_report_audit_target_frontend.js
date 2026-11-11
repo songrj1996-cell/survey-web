@@ -5,6 +5,37 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const nodeCrypto = require('node:crypto');
 
+// Invoked by the retained browser harness with the actual workspace renderer,
+// real Document/Range and marked. No DOM emulator or extra dependency required.
+async function verifyF4TargetDom({container, load, currentModel, currentBody, expectedBody}) {
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  await load();
+  const before = container.textContent;
+  for (const id of ['core-cropped', 'core-plain', 'sample', 'player', 'bold-player', 'divider', 'table-number']) {
+    const issue = currentModel().issues.find(row => row.itemIds.includes(id));
+    check(issue?.canLocate, 'F4 missing mark: ' + id);
+    check([...container.querySelectorAll('mark.postwrite-target-mark')].some(mark =>
+      JSON.parse(mark.dataset.issueKeys).includes(issue.key)), 'F4 missing DOM mark: ' + id);
+  }
+  check(currentBody() === expectedBody, 'F4 changed frozen/export body');
+  await load();
+  check(container.textContent === before, 'F4 repeat render changed copy text');
+  return true;
+}
+module.exports.verifyF4TargetDom = verifyF4TargetDom;
+
+test('F4 formatting helpers leave an unregistered DOM unchanged and never guess offsets', () => {
+  const element = {parentNode: null, textContent: '原文'};
+  assert.equal(review.sliceTargetText(element, 0, 1), false);
+  assert.equal(review.targetTextRange(element, 0, 1), null);
+  assert.equal(element.textContent, '原文');
+});
+
+test('F4 browser acceptance fails when an actual required mark is missing', async () => {
+  await assert.rejects(verifyF4TargetDom({container: {textContent: '原文'}, load: async () => {},
+    currentModel: () => ({issues: []}), currentBody: () => '原文', expectedBody: '原文'}), /missing mark: core-cropped/);
+});
+
 function reportFunction(name) {
   const source = fs.readFileSync(require.resolve('../static/js/features/report.js'), 'utf8');
   const match = new RegExp('^(?:async )?function ' + name + '\\(', 'm').exec(source);

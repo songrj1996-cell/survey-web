@@ -319,8 +319,10 @@ def claim_job(identifier, *, store=None, at=None):
                     row.update(status="unknown", usage_complete=False, reason="服务中断，结果或用量尚未确认")
             for collection in ("registrations", "supplements", "tasks"):
                 for target in job[collection].values():
-                    if target["state"] == "running":
+                    if target["state"] == "running" or (
+                            target["state"] == "interrupted" and target.get("recoverable_interruption")):
                         target["state"] = "queued" if target["cycle_attempts"] < config.REPORT_AUDIT_MAX_ATTEMPTS else "interrupted"
+                        target.pop("recoverable_interruption", None)
         job["lease"] = {"token": token, "epoch": lease.get("epoch", 0) + 1,
                         "expires_at": at + config.REPORT_AUDIT_LEASE_SECONDS}
         job["state"] = "running"
@@ -509,6 +511,7 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
                 return False
             for parent_id in parent_ids:
                 target = job[collection][parent_id]
+                target.pop("recoverable_interruption", None)
                 target.update(state="running", attempts=target["attempts"] + 1,
                               cycle_attempts=target["cycle_attempts"] + 1)
             for budget_key in set(budget_keys.values()):
@@ -1741,9 +1744,16 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
             _event(job, storage_reason, stage="lease", status="error")
     def cancel_execution(job):
         if job["state"] in ACTIVE:
-            job.update(state="cancelled", stop_requested=True,
-                       reason="核验执行器已停止新增请求，正在等待在途请求保存")
-            _event(job, job["reason"], stage="stop", status="warning")
+            job.update(state="running", reason="核验执行器已中断；保留原任务和未知记录，重启后自动继续")
+            _event(job, job["reason"], stage="recovery", status="warning")
+    def begin_shutdown():
+        execution["halted"] = True
+        if "shutdown_deadline" not in execution:
+            execution["shutdown_deadline"] = asyncio.get_running_loop().time() + config.REPORT_AUDIT_SHUTDOWN_GRACE_SECONDS
+        if not execution.get("shutdown_recorded"):
+            execution["shutdown_recorded"] = True
+            with suppress(OSError, ValueError):
+                _mutate(store, identifier, cancel_execution, token=token)
     def lease_log(level, message, **fields):
         operator = bind_runtime_operator(execution["owner"])
         try:
@@ -1774,6 +1784,7 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
                 failures = 0
     pulse = asyncio.create_task(heartbeat())
     work = []
+    group = None
     async def step(coroutine):
         try:
             return await coroutine
@@ -1781,19 +1792,29 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
             execution["halted"] = True
             raise
     async def wait_steps(group):
-        cancelled = False
-        while True:
-            try:
-                outcomes = await asyncio.shield(group)
-                break
-            except asyncio.CancelledError:
-                cancelled = True
-                execution["halted"] = True
-                with suppress(OSError, ValueError):
-                    _mutate(store, identifier, cancel_execution, token=token)
-        if cancelled:
-            raise asyncio.CancelledError()
-        return outcomes
+        try:
+            # wait leaves the actual work alive when this executor is
+            # cancelled, without leaving a cancelled shield wrapper behind.
+            await asyncio.wait({group})
+            return group.result()
+        except asyncio.CancelledError:
+            begin_shutdown()
+            # A second cancellation cannot restart the clock. asyncio.wait,
+            # unlike wait_for, never waits indefinitely for child cancellation.
+            while not group.done():
+                remaining = execution["shutdown_deadline"] - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait({group}, timeout=remaining)
+                except asyncio.CancelledError:
+                    continue
+            if not group.done():
+                group.cancel()
+            # A transport may ignore cancellation. Fence its eventual writes
+            # in settle, and observe the detached gather's exception when done.
+            group.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
+            raise
     try:
         while True:
             if pulse.done():
@@ -1883,10 +1904,7 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
         if publish:
             await publish(store.read(identifier))
     except asyncio.CancelledError:
-        execution["halted"] = True
-        if not execution.get("recoverable_interruption"):
-            with suppress(OSError, ValueError):
-                _mutate(store, identifier, cancel_execution, token=token)
+        begin_shutdown()
         raise
     except Exception as exc:
         def failed(job):
@@ -1903,11 +1921,9 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
             for coroutine in work:
                 coroutine.close()
             pulse.cancel()
-            with suppress(asyncio.CancelledError, OSError, ValueError):
-                await pulse
             def settle(job):
-                # Every started step has been awaited. Missing terminal proof
-                # now means unknown usage/result, never a still-running call.
+                # Drained steps retain their receipts. Past the shutdown
+                # deadline a missing terminal proof stays unknown, never zero.
                 for row in job["ledger"]:
                     if row["status"] == "started":
                         row.update(status="unknown", usage_complete=False,
@@ -1919,19 +1935,25 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
                 for collection in ("registrations", "supplements", "tasks"):
                     for parent in job[collection].values():
                         if parent["state"] == "running":
-                            parent.update(state="interrupted", reason="本次执行已收尾，尚未形成有效完整结果")
+                            parent.update(state="interrupted", recoverable_interruption=True,
+                                          reason="本次执行已收尾，尚未形成有效完整结果")
                 job["lease"]["expires_at"] = 0
+                if execution.get("shutdown_recorded"):
+                    # Fence even before a new owner claims the released lease.
+                    job["lease"]["token"] = uuid.uuid4().hex
             try:
                 _mutate(store, identifier, settle, token=token)
             except (OSError, ValueError):
                 lease_log("error", "核验收尾尚未可靠保存，保留原租约及未知记录，等待存储恢复后处理")
             else:
                 _sync_personal_usage(store, identifier)
-                if publish:
+                if publish and not execution.get("shutdown_recorded"):
                     try:
                         await publish(store.read(identifier))
                     except (OSError, ValueError):
                         lease_log("error", "核验收尾已保存，但报告进度同步尚未完成，请检查存储后恢复同步")
+            with suppress(asyncio.CancelledError, OSError, ValueError):
+                await pulse
         finally:
             _EXECUTIONS.pop(execution_key, None)
 
@@ -1943,23 +1965,39 @@ async def audit_jobs_lifespan(app_instance):
     async def coordinator():
         next_recovery = 0
         next_error_log = 0
+        warned_records = set()
+        bad_this_scan = set()
+        def bad_record(identifier, error_type):
+            bad_this_scan.add(identifier)
+            if identifier not in warned_records:
+                runtime_log("报告核验", "warning", "单个核验记录无法读取或缺少调度字段，已跳过；其他任务继续，原文件保留",
+                            run_id=identifier, filename=identifier + ".json", scan_error=True, error_type=error_type)
+                warned_records.add(identifier)
         while not stopped.is_set():
+            bad_this_scan = set()
             try:
                 if _timestamp() >= next_recovery:
                     from app.services.report_history import recover_pending_target_audits
                     await recover_pending_target_audits()
                     next_recovery = _timestamp() + config.REPORT_AUDIT_LEASE_SECONDS
-                for job in store.records():
-                    _sync_personal_usage(store, job.get("id"), job=job)
-                    if job.get("record_type") != "job" or job["state"] not in ACTIVE:
-                        continue
+                for job in store.records(on_error=bad_record):
                     identifier = job["id"]
-                    if identifier in _LIVE and not _LIVE[identifier].done():
-                        continue
-                    if job.get("lease", {}).get("expires_at", 0) > _timestamp():
-                        continue
-                    from app.services.report_history import publish_target_audit_job
-                    _LIVE[identifier] = asyncio.create_task(run_job(identifier, store=store, publish=publish_target_audit_job))
+                    try:
+                        if job.get("record_type") == "slots":
+                            continue
+                        if job.get("record_type") != "job" or not isinstance(job.get("state"), str):
+                            raise ValueError("缺少有效任务类型或调度状态")
+                        _sync_personal_usage(store, identifier, job=job)
+                        if job["state"] not in ACTIVE:
+                            continue
+                        if identifier in _LIVE and not _LIVE[identifier].done():
+                            continue
+                        if job.get("lease", {}).get("expires_at", 0) > _timestamp():
+                            continue
+                        from app.services.report_history import publish_target_audit_job
+                        _LIVE[identifier] = asyncio.create_task(run_job(identifier, store=store, publish=publish_target_audit_job))
+                    except Exception as exc:
+                        bad_record(identifier, type(exc).__name__)
             except Exception as exc:
                 # Keep ordinary scan/recovery failures from killing the worker.
                 # Throttle logs only; retain the existing scheduling cadence.
@@ -1969,6 +2007,10 @@ async def audit_jobs_lifespan(app_instance):
                                if isinstance(exc, OSError) else "核验后台扫描未完成，后台稍后重试，请检查任务记录")
                     runtime_log("报告核验", "error", message, error_type=type(exc).__name__)
                     next_error_log = current_time + 60
+            else:
+                # A successful scan ends the warning episode for repaired or
+                # removed records. Do not clear suppression after a failed scan.
+                warned_records.intersection_update(bad_this_scan)
             try:
                 await asyncio.wait_for(stopped.wait(), timeout=0.5)
             except (TimeoutError, asyncio.TimeoutError):
@@ -1978,8 +2020,30 @@ async def audit_jobs_lifespan(app_instance):
         yield
     finally:
         stopped.set()
-        await worker
+        deadline = asyncio.get_running_loop().time() + config.REPORT_AUDIT_SHUTDOWN_GRACE_SECONDS
         running = [task for task in _LIVE.values() if not task.done()]
+        for execution in _EXECUTIONS.values():
+            if execution["task"] in running:
+                execution.update(halted=True, shutdown_deadline=deadline)
+        # Stop recovery/scanning before awaiting it; a stalled publisher must
+        # not postpone cancellation of the active jobs indefinitely.
+        worker.cancel()
         for task in running:
             task.cancel()
-        await asyncio.gather(*running, return_exceptions=True)
+        pending = {worker, *running}
+        while pending:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            try:
+                _, pending = await asyncio.wait(pending, timeout=remaining)
+            except asyncio.CancelledError:
+                continue
+        for task in pending:
+            task.cancel()
+        for task in {worker, *running}:
+            task.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
+        # Deliver the deadline cancellation so run_job can synchronously settle
+        # and fence its lease. Never await an uncooperative transport here.
+        if pending:
+            await asyncio.sleep(0)

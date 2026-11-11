@@ -253,10 +253,57 @@ class B19RunDurabilityTests(unittest.TestCase):
             store = RunStore(directory); run_id = store.create({}, {'draft': 'old'})
             with patch.object(storage, '_sync_directory', side_effect=OSError('synthetic directory failure'), create=True), \
                     patch.object(storage, 'runtime_log') as logged:
-                with self.assertRaises(OSError): store.save(run_id, {'inputs': {}, 'state': {'draft': 'new'}})
+                store.save(run_id, {'inputs': {}, 'state': {'draft': 'new'}})
             self.assertEqual(store.load(run_id)['state']['draft'], 'new')
+            self.assertEqual(logged.call_args.args[1], 'warning')
             self.assertIn('目录同步', logged.call_args.args[2])
             self.assertNotIn('未覆盖', logged.call_args.args[2])
+
+    def test_F5_run_directory_warning_is_once_until_a_successful_sync(self):
+        from app.storage import report_postwrite_runs as storage
+        with tempfile.TemporaryDirectory() as directory:
+            store = RunStore(directory); run_id = store.create({'frozen': True}, {'draft': 'old'})
+            with patch.object(storage, '_sync_directory', side_effect=OSError('synthetic directory failure')), \
+                    patch.object(storage, 'runtime_log') as logged:
+                for value in ('one', 'two', 'three'):
+                    store.save(run_id, {'inputs': {'frozen': True}, 'state': {'draft': value}})
+                    self.assertEqual(store.load(run_id)['state']['draft'], value)
+                self.assertEqual(logged.call_count, 1)
+                self.assertEqual(logged.call_args.args[1], 'warning')
+            store.save(run_id, {'inputs': {'frozen': True}, 'state': {'draft': 'healed'}})
+            with patch.object(storage, '_sync_directory', side_effect=OSError('new directory failure')), \
+                    patch.object(storage, 'runtime_log') as logged:
+                store.save(run_id, {'inputs': {'frozen': True}, 'state': {'draft': 'new-episode'}})
+                self.assertEqual(logged.call_count, 1)
+                self.assertEqual(logged.call_args.args[1], 'warning')
+            self.assertEqual(store.load(run_id)['state']['draft'], 'new-episode')
+
+    def test_F5_run_pre_replace_write_flush_fsync_and_replace_failures_keep_old_bytes(self):
+        from contextlib import ExitStack
+        from app.storage import report_postwrite_runs as storage
+        original_open = Path.open
+        class FlushFailure:
+            def __init__(self, handle): self.handle = handle
+            def __enter__(self): return self
+            def __exit__(self, *args): return self.handle.__exit__(*args)
+            def write(self, value): return self.handle.write(value)
+            def fileno(self): return self.handle.fileno()
+            def flush(self): raise OSError('synthetic flush failure')
+        def opened(path, *args, **kwargs):
+            handle = original_open(path, *args, **kwargs)
+            return FlushFailure(handle) if path.suffix == '.tmp' else handle
+        for stage in ('write', 'flush', 'fsync', 'replace'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                store = RunStore(directory); run_id = store.create({'frozen': True}, {'draft': 'old'})
+                path = Path(directory) / (run_id + '.json'); before = path.read_bytes()
+                with ExitStack() as changes:
+                    if stage == 'write': changes.enter_context(patch.object(storage.json, 'dump', side_effect=OSError('synthetic write failure')))
+                    elif stage == 'flush': changes.enter_context(patch.object(Path, 'open', opened))
+                    else: changes.enter_context(patch.object(storage.os, stage, side_effect=OSError('synthetic ' + stage + ' failure')))
+                    with self.assertRaises(OSError):
+                        store.save(run_id, {'inputs': {'frozen': True}, 'state': {'draft': 'new'}})
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse(list(Path(directory).glob('*.tmp')))
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):

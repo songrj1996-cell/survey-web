@@ -347,6 +347,281 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('已停止安排', done['reason'])
                     self.assertEqual(done['calls'], [])
 
+    async def test_F5_inflight_B_directory_failure_preserves_response_without_redispatch(self):
+        from app.storage import report_audit_jobs as storage
+        job = await self._b01_ready()
+        target = self.store.path(job['id'])
+        actual_sync = storage._sync_directory
+        started, release = asyncio.Event(), asyncio.Event()
+        requests, failures = [], []
+        async def collect(messages, **options):
+            requests.append(json.loads(messages[1]['content'])['tasks'])
+            started.set()
+            await release.wait()
+            return await self.collector(messages, **options)
+        def failed_directory(path):
+            current = json.loads(target.read_text(encoding='utf-8'))
+            if any(call.get('collection') == 'tasks' and call['state'] == 'received' for call in current['calls']):
+                failures.append(True)
+                raise OSError('synthetic directory sync failed after B receipt replace')
+            return actual_sync(path)
+        worker = asyncio.create_task(run_job(job['id'], store=self.store, collect=collect, get_key=lambda _: 'synthetic'))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            with patch.object(storage, '_sync_directory', side_effect=failed_directory):
+                release.set()
+                await asyncio.wait_for(asyncio.shield(worker), timeout=3)
+        finally:
+            release.set()
+            await asyncio.gather(worker, return_exceptions=True)
+        done = self.store.read(job['id'])
+        self.assertTrue(failures)
+        self.assertEqual(done['state'], 'ended', done['reason'])
+        self.assertEqual(len(requests), 1)
+        call = next(call for call in done['calls'] if call.get('collection') == 'tasks')
+        self.assertEqual(call['state'], 'applied')
+        self.assertTrue(call['response'])
+        self.assertTrue(all(row['state'] == 'completed' for row in done['tasks'].values()))
+        self.assertTrue(all(row['attempts'] == 1 for row in done['tasks'].values()))
+        self.assertEqual([row['status'] for row in done['ledger']], ['completed', 'completed'])
+
+    async def test_F5_saved_B_receipt_reclaim_reuses_cache_after_directory_warning(self):
+        from app.storage import report_audit_jobs as storage
+        job = await self._b01_ready()
+        target = self.store.path(job['id'])
+        actual_sync, actual_replace = storage._sync_directory, storage.os.replace
+        receipt, interrupted, requests = [], [], []
+        async def collect(messages, **options):
+            requests.append(json.loads(messages[1]['content'])['tasks'])
+            return await self.collector(messages, **options)
+        def failed_directory(path):
+            current = json.loads(target.read_text(encoding='utf-8'))
+            call = next((row for row in current['calls'] if row.get('collection') == 'tasks' and row['state'] == 'received'), None)
+            if call and not receipt:
+                receipt.append(deepcopy(call))
+                raise OSError('synthetic directory warning after successful receipt replacement')
+            return actual_sync(path)
+        def crash_before_apply(source, destination):
+            if Path(destination) == target and receipt and not interrupted:
+                pending = json.loads(Path(source).read_text(encoding='utf-8'))
+                if any(row['logical_id'] == receipt[0]['logical_id'] and row['state'] == 'applied' for row in pending['calls']):
+                    interrupted.append(True)
+                    # Cancel at the filesystem boundary before applying the
+                    # saved receipt. Business functions are never patched.
+                    raise asyncio.CancelledError()
+            return actual_replace(source, destination)
+        with patch.object(storage, '_sync_directory', side_effect=failed_directory), \
+                patch.object(storage.os, 'replace', side_effect=crash_before_apply):
+            with self.assertRaises(asyncio.CancelledError):
+                await run_job(job['id'], store=self.store, collect=collect, get_key=lambda _: 'synthetic')
+        saved = self.store.read(job['id'])
+        self.assertTrue(receipt)
+        self.assertEqual(interrupted, [True])
+        self.assertEqual(saved['state'], 'running')
+        self.assertFalse(saved['stop_requested'])
+        self.assertEqual(saved['lease']['expires_at'], 0)
+        call = next(row for row in saved['calls'] if row['logical_id'] == receipt[0]['logical_id'])
+        self.assertEqual(call, receipt[0])
+        self.assertEqual(call['state'], 'received')
+        async def forbidden(*args, **kwargs):
+            self.fail('saved B receipt must be reused without another model dispatch')
+        await run_job(job['id'], store=JobStore(self.store.root), collect=forbidden, get_key=lambda _: 'synthetic')
+        done = self.store.read(job['id'])
+        self.assertEqual(done['state'], 'ended')
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(done['calls']), 2)  # Original C plus the one original B.
+        self.assertEqual(done['cycle'], job['cycle'])
+        self.assertTrue(all(row['attempts'] == 1 for row in done['tasks'].values()))
+        self.assertEqual([row['status'] for row in done['ledger']], ['completed', 'completed'])
+        self.assertEqual({key: row['snapshot'] for key, row in done['tasks'].items()},
+                         {key: row['snapshot'] for key, row in job['tasks'].items()})
+
+    def _f3_coordinator_dependencies(self, store, collect):
+        """Use real storage, coordinator and run_job; fake only external boundaries."""
+        from contextlib import ExitStack
+        from unittest.mock import AsyncMock
+        from app.services import report_audit_jobs as jobs, report_history
+        stack = ExitStack()
+        for replacement in (
+            patch.object(jobs, 'JobStore', return_value=store),
+            patch.object(jobs, '_LIVE', {}),
+            patch.object(jobs, 'collect_chat_completion', side_effect=collect),
+            patch.object(jobs, 'require_background_llm_api_key', return_value='synthetic'),
+            patch.object(report_history, 'recover_pending_target_audits', new_callable=AsyncMock),
+            patch.object(report_history, 'publish_target_audit_job', new_callable=AsyncMock),
+        ):
+            stack.enter_context(replacement)
+        return stack
+
+    async def _f3_wait_for_end(self, store, *identifiers):
+        try:
+            await self._b01_until(lambda: all(store.read(key).get('state') == 'ended' for key in identifiers))
+        except TimeoutError:
+            self.fail('healthy or repaired jobs were not actually dispatched and completed')
+
+    async def test_F3_bad_json_and_missing_state_do_not_block_healthy_job(self):
+        from app.services import report_audit_jobs as jobs
+        for faults in (('json',), ('state',), ('json', 'state')):
+            with self.subTest(faults=faults), tempfile.TemporaryDirectory() as directory:
+                store = JobStore(Path(directory) / 'jobs')
+                job = create_fixture(store)
+                bad = {}
+                for kind in faults:
+                    identifier = ('1' if kind == 'json' else '2') * 32
+                    self.assertLess(identifier, job['id'], 'bad record must precede healthy job in the scan')
+                    path = store.path(identifier)
+                    value = b'{broken synthetic JSON' if kind == 'json' else json.dumps({
+                        'id': identifier, 'record_type': 'job', 'lease': {}}).encode('utf-8')
+                    path.write_bytes(value)
+                    bad[path] = value
+                bad_mtimes = {path: path.stat().st_mtime_ns for path in bad}
+                requests = []
+                async def collect(messages, **options):
+                    requests.append(messages)
+                    return await self.collector(messages, **options)
+                with self._f3_coordinator_dependencies(store, collect), \
+                        patch.object(jobs, 'runtime_log', wraps=jobs.runtime_log) as logged:
+                    async with jobs.audit_jobs_lifespan(None):
+                        await self._f3_wait_for_end(store, job['id'])
+                        for path, value in bad.items():
+                            self.assertEqual(path.read_bytes(), value, 'coordinator must not repair or erase a bad file')
+                        warnings = [row for row in logged.call_args_list if row.kwargs.get('scan_error')]
+                        self.assertEqual({row.kwargs['filename'] for row in warnings}, {path.name for path in bad})
+                        self.assertEqual(len(warnings), len(bad))
+                done = store.read(job['id'])
+                self.assertEqual(len(requests), 2, 'real C and B must both execute')
+                self.assertTrue(done['tasks'])
+                self.assertTrue(all(row['state'] == 'completed' for row in done['tasks'].values()))
+                self.assertEqual(done['body'], job['body'])
+                for path, value in bad.items():
+                    self.assertTrue(path.exists())
+                    self.assertEqual(path.read_bytes(), value)
+                    self.assertEqual(path.stat().st_mtime_ns, bad_mtimes[path])
+
+    async def test_F3_repaired_record_is_dispatched_on_next_scan_without_restart(self):
+        from app.services import report_audit_jobs as jobs
+        healthy = create_fixture(self.store)
+        bad, originals, identifiers = {}, {}, []
+        for kind in ('json', 'state'):
+            job = create_job({'report_md': BODY, 'input_snapshot': frozen_fixture(), 'version': 1},
+                history_id='synthetic-f3-repair-' + kind, login=None,
+                prompts={'registration': 'C', 'supplement': 'A', 'verifier': 'B'},
+                writer_state={'draft': BODY, 'calls': []}, store=self.store)
+            identifier = job['id']; identifiers.append(identifier)
+            path = self.store.path(identifier)
+            originals[path] = path.read_bytes()
+            if kind == 'json':
+                bad[path] = b'{broken synthetic JSON'
+            else:
+                job.pop('state')
+                bad[path] = json.dumps(job, ensure_ascii=False).encode('utf-8')
+            path.write_bytes(bad[path])
+        requests = []
+        async def collect(messages, **options):
+            requests.append(messages)
+            return await self.collector(messages, **options)
+        with self._f3_coordinator_dependencies(self.store, collect), \
+                patch.object(jobs, 'runtime_log', wraps=jobs.runtime_log) as logged:
+            async with jobs.audit_jobs_lifespan(None):
+                await self._f3_wait_for_end(self.store, healthy['id'])
+                for path, value in bad.items():
+                    self.assertEqual(path.read_bytes(), value)
+                self.assertEqual(len([row for row in logged.call_args_list if row.kwargs.get('scan_error')]), 2)
+                # Only the test operator repairs these files. Keep this exact
+                # coordinator alive and require dispatch on its next scans.
+                for path, value in originals.items():
+                    path.write_bytes(value)
+                await self._f3_wait_for_end(self.store, *identifiers)
+                self.assertEqual(len(requests), 6)
+                for identifier in identifiers:
+                    done = self.store.read(identifier)
+                    self.assertTrue(done['tasks'])
+                    self.assertEqual(len(done['ledger']), 2)
+                    self.assertTrue(all(row['attempts'] == 1 for row in done['tasks'].values()))
+                    self.assertTrue(all(row['state'] == 'completed' for row in done['tasks'].values()))
+
+    async def test_F3_bad_record_warnings_are_once_per_failure_episode(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        identifier = '1' * 32
+        path = self.store.path(identifier)
+        path.write_bytes(b'{first invalid JSON')
+        with self._f3_coordinator_dependencies(self.store, self.collector), \
+                patch.object(jobs, 'runtime_log', wraps=jobs.runtime_log) as logged:
+            def warnings():
+                return [row for row in logged.call_args_list if row.kwargs.get('scan_error')]
+            async with jobs.audit_jobs_lifespan(None):
+                await self._f3_wait_for_end(self.store, job['id'])
+                await asyncio.sleep(1.05)  # At least two more real coordinator scans.
+                self.assertEqual(len(warnings()), 1)
+                path.write_bytes(b'{different error text at a different position')
+                await asyncio.sleep(0.55)
+                self.assertEqual(len(warnings()), 1, 'changing exception text cannot evade file-based deduplication')
+                # A repaired terminal record clears suppression without dispatch.
+                repaired = deepcopy(self.store.read(job['id']))
+                repaired.update(id=identifier)
+                path.write_text(json.dumps(repaired, ensure_ascii=False), encoding='utf-8')
+                await asyncio.sleep(0.55)
+                final_bad = b'{new failure after a successful scan'
+                path.write_bytes(final_bad)
+                await self._b01_until(lambda: len(warnings()) == 2)
+                self.assertTrue(all(row.kwargs['filename'] == path.name for row in warnings()))
+                self.assertEqual(path.read_bytes(), final_bad)
+                self.assertEqual(len(self.store.read(job['id'])['calls']), 2, 'completed healthy job must not replay')
+
+    async def test_F2_child_collect_cancellation_reclaim_retries_frozen_B_once(self):
+        job = await self._b01_ready()
+        frozen = {key: (row['snapshot_hash'], deepcopy(row['snapshot'])) for key, row in job['tasks'].items()}
+        requests = []
+        async def collect(messages, **options):
+            requests.append(deepcopy(json.loads(messages[1]['content'])))
+            if len(requests) == 1:
+                await options['on_attempt_event']({'status': 'started', 'call_id': uuid.uuid4().hex,
+                                                   'protocol': 'messages'})
+                raise asyncio.CancelledError()
+            return await self.collector(messages, **options)
+        with self.assertRaises(asyncio.CancelledError):
+            await run_job(job['id'], store=self.store, collect=collect, get_key=lambda _: 'synthetic')
+        interrupted = self.store.read(job['id'])
+        self.assertEqual(interrupted['state'], 'running')
+        self.assertFalse(interrupted['stop_requested'])
+        self.assertEqual(interrupted['lease']['expires_at'], 0)
+        self.assertTrue(all(row['cycle_attempts'] == 1 for row in interrupted['tasks'].values()))
+        self.assertEqual(interrupted['ledger'][-1]['status'], 'unknown')
+        # Fresh execution claims the released persisted record, without continue_job.
+        await run_job(job['id'], store=JobStore(self.store.root), collect=collect, get_key=lambda _: 'synthetic')
+        done = self.store.read(job['id'])
+        self.assertEqual(done['state'], 'ended', done['reason'])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]['tasks'], requests[1]['tasks'])
+        self.assertEqual({key: (row['snapshot_hash'], row['snapshot']) for key, row in done['tasks'].items()}, frozen)
+        self.assertTrue(all((row['attempts'], row['cycle_attempts']) == (2, 2) for row in done['tasks'].values()))
+        self.assertEqual(done['cycle'], job['cycle'])
+        self.assertEqual([row['status'] for row in done['ledger']], ['completed', 'unknown', 'completed'])
+        self.assertTrue(all(budget['total_attempts'] == budget['cycle_attempts'] for budget in done['attempt_budgets'].values()))
+
+    async def test_F2_repeated_child_interruption_stops_at_original_three_attempts(self):
+        job = await self._b01_ready()
+        requests = []
+        async def cancelled(messages, **options):
+            requests.append(json.loads(messages[1]['content'])['tasks'])
+            await options['on_attempt_event']({'status': 'started', 'call_id': uuid.uuid4().hex,
+                                               'protocol': 'messages'})
+            raise asyncio.CancelledError()
+        for attempt in range(1, 4):
+            with self.assertRaises(asyncio.CancelledError):
+                await run_job(job['id'], store=JobStore(self.store.root), collect=cancelled, get_key=lambda _: 'synthetic')
+            saved = self.store.read(job['id'])
+            self.assertTrue(all(row['cycle_attempts'] == attempt for row in saved['tasks'].values()))
+            self.assertTrue(all(row['state'] == 'interrupted' for row in saved['tasks'].values()))
+        await run_job(job['id'], store=self.store, collect=cancelled, get_key=lambda _: 'synthetic')
+        done = self.store.read(job['id'])
+        self.assertEqual(len(requests), 3)
+        self.assertTrue(all(request == requests[0] for request in requests))
+        self.assertTrue(all((row['attempts'], row['cycle_attempts']) == (3, 3) for row in done['tasks'].values()))
+        self.assertEqual(done['state'], 'partial')
+        self.assertEqual([row['status'] for row in done['ledger']], ['completed', 'unknown', 'unknown', 'unknown'])
+
     async def test_B01_executor_cancellation_waits_for_response_and_keeps_terminal_usage(self):
         from app.services import report_audit_jobs as jobs
         job = create_fixture(self.store)
@@ -373,12 +648,185 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(worker, return_exceptions=True)
         done = self.store.read(job['id'])
         self.assertTrue(worker.cancelled())
-        self.assertEqual(done['state'], 'cancelled')
+        # Executor shutdown is recoverable; only stop_job means user cancel.
+        self.assertEqual(done['state'], 'running')
+        self.assertFalse(done['stop_requested'])
         self.assertEqual(len(done['calls']), 1)
         self.assertTrue(done['calls'][0].get('response'))
         self.assertEqual(done['ledger'][0]['status'], 'completed')
         self.assertEqual(done['lease']['expires_at'], 0)
         self.assertIsNone(jobs._execution(self.store, job['id']))
+
+    async def test_F1_shutdown_deadline_fences_late_B_and_restarts_frozen_task(self):
+        from app.services import report_audit_jobs as jobs
+        loop_errors = []
+        loop = asyncio.get_running_loop()
+        original_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+        self.addCleanup(loop.set_exception_handler, original_handler)
+        job = await self._b01_ready()
+        started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        requests = []
+        before_tasks = set(asyncio.all_tasks())
+        async def stubborn(messages, **options):
+            requests.append(json.loads(messages[1]['content'])['tasks'])
+            observe = options['on_attempt_event']
+            async def forward(event):
+                await observe(event)
+                if event['status'] == 'started':
+                    started.set()
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        cancelled.set()
+                        await release.wait()  # Deliberately ignore transport cancellation.
+            return await self.collector(messages, **{**options, 'on_attempt_event': forward})
+        async def recovered(messages, **options):
+            requests.append(json.loads(messages[1]['content'])['tasks'])
+            return await self.collector(messages, **options)
+        with patch.object(config, 'REPORT_AUDIT_SHUTDOWN_GRACE_SECONDS', 0.08):
+            worker = asyncio.create_task(run_job(job['id'], store=self.store, collect=stubborn, get_key=lambda _: 'synthetic'))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                old_token = self.store.read(job['id'])['lease']['token']
+                began = asyncio.get_running_loop().time()
+                worker.cancel()
+                await asyncio.sleep(0.025)
+                worker.cancel()  # Must not renew the grace deadline.
+                results = await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), timeout=1)
+                self.assertIsInstance(results[0], asyncio.CancelledError)
+                self.assertLess(asyncio.get_running_loop().time() - began, 0.68)
+                await asyncio.wait_for(cancelled.wait(), timeout=1)
+                stopped = self.store.read(job['id'])
+                self.assertEqual(stopped['state'], 'running')
+                self.assertFalse(stopped['stop_requested'])
+                self.assertEqual(stopped['lease']['expires_at'], 0)
+                self.assertNotEqual(stopped['lease']['token'], old_token)
+                self.assertEqual(stopped['ledger'][-1]['status'], 'unknown')
+                self.assertIsNone(stopped['ledger'][-1]['usage'])
+                self.assertTrue(stopped['calls'][-1]['response_unknown'])
+                self.assertFalse(any(row['status'] == 'started' for row in stopped['ledger']))
+                with self.assertRaisesRegex(ValueError, '租约'):
+                    _mutate(self.store, job['id'], lambda row: row.update(reason='late'), token=old_token)
+                await run_job(job['id'], store=JobStore(self.store.root), collect=recovered, get_key=lambda _: 'synthetic')
+                done = self.store.read(job['id'])
+                self.assertEqual(done['state'], 'ended')
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(requests[0], requests[1])
+                self.assertEqual({key: row['snapshot'] for key, row in done['tasks'].items()},
+                                 {key: row['snapshot'] for key, row in job['tasks'].items()})
+                self.assertTrue(all(row['attempts'] == 2 for row in done['tasks'].values()))
+                # Let the old transport return after the replacement run ends.
+                release.set()
+                remaining = set(asyncio.all_tasks()) - before_tasks - {asyncio.current_task()}
+                await asyncio.wait_for(asyncio.gather(*remaining, return_exceptions=True), timeout=3)
+                self.assertEqual(self.store.read(job['id']), done, 'late response must not overwrite recovered state')
+                self.assertEqual(loop_errors, [], 'shutdown futures must not leak unhandled exceptions')
+            finally:
+                release.set()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_F1_shutdown_while_waiting_retry_releases_for_automatic_reclaim(self):
+        from app.services import report_audit_jobs as jobs
+        job = create_fixture(self.store)
+        self.store.mutate(job['id'], lambda row: [parent.update(state='waiting_retry', next_run_at=jobs._timestamp() + 100)
+                                                for parent in row['registrations'].values()])
+        worker = asyncio.create_task(run_job(job['id'], store=self.store, collect=self.collector, get_key=lambda _: 'synthetic'))
+        await self._b01_until(lambda: bool(jobs._execution(self.store, job['id'])))
+        worker.cancel()
+        result, = await asyncio.gather(worker, return_exceptions=True)
+        self.assertIsInstance(result, asyncio.CancelledError)
+        saved = self.store.read(job['id'])
+        self.assertEqual(saved['state'], 'running')
+        self.assertFalse(saved['stop_requested'])
+        self.assertEqual(saved['lease']['expires_at'], 0)
+        self.assertEqual(saved['calls'], [])
+        self.store.mutate(job['id'], lambda row: [parent.update(next_run_at=0) for parent in row['registrations'].values()])
+        await run_job(job['id'], store=self.store, collect=self.collector, get_key=lambda _: 'synthetic')
+        self.assertEqual(self.store.read(job['id'])['state'], 'ended')
+
+    async def test_F1_shutdown_during_publish_does_not_reenter_blocked_publisher(self):
+        from app.services import report_audit_jobs as jobs
+        job = await self._b01_ready()
+        started, release = asyncio.Event(), asyncio.Event()
+        published = []
+        async def publish(record):
+            published.append(record['revision'])
+            started.set()
+            await release.wait()
+        worker = asyncio.create_task(run_job(job['id'], store=self.store, collect=self.collector,
+                                              get_key=lambda _: 'synthetic', publish=publish))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            worker.cancel()
+            result, = await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), timeout=1)
+            self.assertIsInstance(result, asyncio.CancelledError)
+            self.assertEqual(len(published), 1)
+            saved = self.store.read(job['id'])
+            self.assertEqual(saved['state'], 'running')
+            self.assertFalse(saved['stop_requested'])
+            self.assertEqual(saved['lease']['expires_at'], 0)
+            self.assertTrue(all(row['state'] == 'completed' for row in saved['tasks'].values()))
+            async def forbidden(*args, **kwargs):
+                self.fail('saved completed tasks must not be dispatched again')
+            await run_job(job['id'], store=self.store, collect=forbidden, get_key=lambda _: 'synthetic')
+            self.assertEqual(self.store.read(job['id'])['state'], 'ended')
+        finally:
+            release.set()
+            await asyncio.gather(worker, return_exceptions=True)
+        self.assertIsNone(jobs._execution(self.store, job['id']))
+
+    async def test_F1_real_coordinator_shutdown_and_new_coordinator_automatically_resume(self):
+        from unittest.mock import AsyncMock
+        from app.services import report_audit_jobs as jobs, report_history
+        loop_errors = []
+        loop = asyncio.get_running_loop()
+        original_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+        self.addCleanup(loop.set_exception_handler, original_handler)
+        job = await self._b01_ready()
+        started, release = asyncio.Event(), asyncio.Event()
+        requests = []
+        async def collect(messages, **options):
+            requests.append(json.loads(messages[1]['content'])['tasks'])
+            if len(requests) == 1:
+                await options['on_attempt_event']({'status': 'started', 'call_id': uuid.uuid4().hex,
+                                                   'protocol': 'messages'})
+                started.set()
+                await release.wait()
+            return await self.collector(messages, **options)
+        try:
+            with patch.object(jobs, 'JobStore', return_value=self.store), \
+                 patch.object(jobs, 'collect_chat_completion', side_effect=collect), \
+                 patch.object(jobs, 'require_background_llm_api_key', return_value='synthetic'), \
+                 patch.object(config, 'REPORT_AUDIT_SHUTDOWN_GRACE_SECONDS', 0.08), \
+                 patch.object(report_history, 'recover_pending_target_audits', new_callable=AsyncMock), \
+                 patch.object(report_history, 'publish_target_audit_job', new_callable=AsyncMock):
+                async with jobs.audit_jobs_lifespan(None):
+                    await asyncio.wait_for(started.wait(), timeout=3)
+                    began = asyncio.get_running_loop().time()
+                self.assertLess(asyncio.get_running_loop().time() - began, 0.68)
+                await self._b01_until(lambda: jobs._execution(self.store, job['id']) is None)
+                saved = self.store.read(job['id'])
+                self.assertEqual(saved['state'], 'running')
+                self.assertFalse(saved['stop_requested'])
+                self.assertEqual(saved['lease']['expires_at'], 0)
+                self.assertEqual(saved['ledger'][-1]['status'], 'unknown')
+                async with jobs.audit_jobs_lifespan(None):
+                    await self._b01_until(lambda: self.store.read(job['id'])['state'] == 'ended')
+                done = self.store.read(job['id'])
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(requests[0], requests[1])
+                self.assertEqual(done['cycle'], job['cycle'])
+                self.assertTrue(all(row['attempts'] == 2 for row in done['tasks'].values()))
+                self.assertEqual([row['status'] for row in done['ledger']], ['completed', 'unknown', 'completed'])
+        finally:
+            release.set()
+            task = jobs._LIVE.pop(job['id'], None)
+            if task:
+                await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+        self.assertEqual(loop_errors, [], 'coordinator shutdown must not leak unhandled exceptions')
 
     async def test_B01_cancelled_collect_without_terminal_event_is_unknown_not_started(self):
         from app.services import report_audit_jobs as jobs
@@ -4537,6 +4985,54 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
 
 
 class B19JobDurabilityTests(unittest.TestCase):
+    def test_F5_job_directory_failure_returns_saved_revision_and_throttles_warnings(self):
+        from app.storage import report_audit_jobs as storage
+        with tempfile.TemporaryDirectory() as directory:
+            store = JobStore(directory); key = 'c' * 32
+            store.create(key, {'record_type': 'synthetic', 'value': 'old'})
+            with patch.object(storage, '_sync_directory', side_effect=OSError('synthetic directory failure')), \
+                    patch.object(storage, 'runtime_log', create=True) as logged:
+                for index, value in enumerate(('one', 'two', 'three'), 1):
+                    saved, result = store.mutate(key, lambda row: row.update(value=value))
+                    self.assertEqual(saved, store.read(key))
+                    self.assertEqual((saved['value'], saved['revision']), (value, index))
+                    self.assertIsNone(result)
+                self.assertEqual(logged.call_count, 1)
+                self.assertEqual(logged.call_args.args[1], 'warning')
+            store.mutate(key, lambda row: row.update(value='healed'))
+            with patch.object(storage, '_sync_directory', side_effect=OSError('new directory failure')), \
+                    patch.object(storage, 'runtime_log', create=True) as logged:
+                store.mutate(key, lambda row: row.update(value='new-episode'))
+                self.assertEqual(logged.call_count, 1)
+            self.assertEqual(store.read(key)['value'], 'new-episode')
+
+    def test_F5_job_pre_replace_write_flush_fsync_and_replace_failures_keep_old_bytes(self):
+        from contextlib import ExitStack
+        from app.storage import report_audit_jobs as storage
+        original_open = Path.open
+        class FlushFailure:
+            def __init__(self, handle): self.handle = handle
+            def __enter__(self): return self
+            def __exit__(self, *args): return self.handle.__exit__(*args)
+            def write(self, value): return self.handle.write(value)
+            def fileno(self): return self.handle.fileno()
+            def flush(self): raise OSError('synthetic flush failure')
+        def opened(path, *args, **kwargs):
+            handle = original_open(path, *args, **kwargs)
+            return FlushFailure(handle) if path.suffix == '.tmp' else handle
+        for stage in ('write', 'flush', 'fsync', 'replace'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                store = JobStore(directory); key = 'c' * 32
+                store.create(key, {'record_type': 'synthetic', 'value': 'old'})
+                path = store.path(key); before = path.read_bytes()
+                with ExitStack() as changes:
+                    if stage == 'write': changes.enter_context(patch.object(storage.json, 'dump', side_effect=OSError('synthetic write failure')))
+                    elif stage == 'flush': changes.enter_context(patch.object(Path, 'open', opened))
+                    else: changes.enter_context(patch.object(storage.os, stage, side_effect=OSError('synthetic ' + stage + ' failure')))
+                    with self.assertRaises(OSError): store.mutate(key, lambda row: row.update(value='new'))
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse(list(Path(directory).glob('*.tmp')))
+
     def test_B19_job_file_sync_precedes_replace_then_directory_sync(self):
         from app.storage import report_audit_jobs as storage
         order = []
@@ -4592,7 +5088,9 @@ class B17CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             raise timeout_type()
         fake_asyncio = SimpleNamespace(Event=asyncio.Event, create_task=asyncio.create_task,
-            gather=asyncio.gather, wait_for=wait, TimeoutError=timeout_type)
+            gather=asyncio.gather, wait_for=wait, TimeoutError=timeout_type,
+            get_running_loop=asyncio.get_running_loop, wait=asyncio.wait,
+            sleep=asyncio.sleep, CancelledError=asyncio.CancelledError)
         store = unittest.mock.Mock()
         store.records.side_effect = records
         collect = AsyncMock()
@@ -4626,12 +5124,12 @@ class B17CoordinatorTests(unittest.IsolatedAsyncioTestCase):
             path.write_text('{corrupt synthetic JSON', encoding='utf-8')
             scans = [0]
             healthy = {'record_type': 'job', 'state': 'queued', 'id': 'b' * 32, 'lease': {}}
-            def records():
+            def records(**scan_options):
                 scans[0] += 1
                 if scans[0] == 2:
                     # Repair is test setup, never automatic deletion or rewriting.
                     path.write_text(json.dumps(healthy), encoding='utf-8')
-                return disk_store.records()
+                return disk_store.records(**scan_options)
             store, _, dispatched, logged = await self._cycles(2, records)
             self.assertEqual(store.records.call_count, 2)
             dispatched.assert_awaited_once()

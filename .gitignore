@@ -18,6 +18,7 @@ data/
 tmp/
 
 # local group/reward acceptance fixtures, login state and evidence
+.verification/
 .verification/group-reward/
 .test-artifacts/
 .test-tmp/
