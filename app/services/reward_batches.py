@@ -1,6 +1,7 @@
 """Fresh roster settlement, immutable batches and atomic source claims."""
 from collections import defaultdict
 from copy import deepcopy
+import re
 import uuid
 
 from fastapi import HTTPException
@@ -61,10 +62,11 @@ def choices(login):
     others = []
     for record in store.list_records("other_rewards"):
         if access.can_read(record):
-            item = deepcopy(record)
-            item["consumed"] = ledger["claims"].get("other:" + item["id"])
-            item["selectable"] = may_write and not item["consumed"]
-            others.append(item)
+            for reward in record["records"] if record.get("kind") == "other_rewards_bulk" else [record]:
+                item = deepcopy(reward)
+                item["consumed"] = ledger["claims"].get("other:" + item["id"])
+                item["selectable"] = may_write and not item["consumed"]
+                others.append(item)
     imports = [{**{key: record.get(key) for key in ("id", "filename", "owner_name", "analysis_request", "created_at")},
                 "can_delete": may_write, "selectable": may_write}
                for record in store.list_records("imports") if not record.get("deleted_at") and access.can_read(record) and import_is_ready(record)]
@@ -87,6 +89,94 @@ async def create_other_reward(request, login):
     record = {**request.model_dump(mode="json"), "id": uuid.uuid4().hex, **owner_identity(login),
               "created_at": tasks.now(), "identity": chosen[0], "snapshot_id": snapshot["id"]}
     return store.create("other_rewards", record["id"], record)
+
+
+async def create_other_rewards_bulk(request, login):
+    require_permission(login, "reward", write=True)
+    owner = owner_identity(login)
+    identifier = "bulk_" + tasks.fingerprint([owner["owner_key"], request.idempotency_key])
+    payload = request.model_dump(mode="json", exclude={"idempotency_key"})
+    payload["reason"] = payload["reason"].strip()
+    if not payload["reason"]:
+        raise HTTPException(422, "请填写奖励内容")
+    fingerprint = tasks.fingerprint(payload)
+
+    def replay(saved):
+        require_record(saved, login, write=True)
+        if saved.get("payload_fingerprint") != fingerprint:
+            raise HTTPException(409, "本次保存内容已变化，请重新打开录入窗口后提交")
+        return {"records": deepcopy(saved["records"]), "count": len(saved["records"]),
+                "total_diamonds": sum(row["amount"] for row in saved["records"])}
+
+    saved = store.read("other_rewards", identifier)
+    if saved:
+        return replay(saved)
+    snapshot = await read_roster_snapshot(login)
+    if request.source_id not in {source["id"] for source in snapshot["sources"]}:
+        raise HTTPException(422, "所属群已停用或不存在，请刷新后重新选择")
+    by_player = defaultdict(list)
+    for row in snapshot["entries"]:
+        if row["source_id"] == request.source_id:
+            by_player[player_identity_key(row["player_id"])].append(row)
+    records, issues, seen = [], [], {}
+    created_at = tasks.now()
+    for line_number, raw in enumerate(request.player_ids_text.splitlines(), 1):
+        player_id = player_identity_key(raw)
+        if not player_id:
+            continue
+        issue = ""
+        if player_id in seen:
+            issue = f"playerid 与第 {seen[player_id]} 行重复"
+        elif len(player_id) > 200:
+            issue = "playerid 过长，请确认每行只有一个玩家"
+        else:
+            candidates = by_player.get(player_id, [])
+            if len(candidates) != 1:
+                issue = "所选群找不到该 playerid" if not candidates else "所选群存在多个匹配身份，请核对名单"
+            elif candidates[0]["identity_error"]:
+                issue = "名单身份或游戏账号错误，请核对名单"
+        seen.setdefault(player_id, line_number)
+        if issue:
+            issues.append({"line_number": line_number, "player_id": raw.strip(), "message": issue})
+            continue
+        identity = candidates[0]
+        records.append({"id": f"{identifier}_{len(records)}", **owner, "payout_date": payload["payout_date"],
+                        "source_id": request.source_id, "player_id": identity["player_id"], "amount": request.amount,
+                        "reason": payload["reason"], "candidate_key": identity["key"], "identity": identity,
+                        "snapshot_id": snapshot["id"], "created_at": created_at})
+    if issues:
+        raise HTTPException(422, {"message": "本次未保存任何奖励，请修正以下行后整批保存", "issues": issues})
+    if not records:
+        raise HTTPException(422, "请填写 playerid，每行一个玩家")
+    # One atomic document prevents partial batches even if a write is interrupted.
+    # Entries keep independent IDs so existing selection and payout claims still apply.
+    with store.locked():
+        saved = store.read("other_rewards", identifier)
+        if saved:
+            return replay(saved)
+        saved = store.create("other_rewards", identifier, {
+            "id": identifier, "kind": "other_rewards_bulk", **owner, "created_at": created_at,
+            "payload_fingerprint": fingerprint, "records": records})
+    return replay(saved)
+
+
+def _other_reward_record(identifier, login, cache):
+    # Legacy UUID records remain untouched; new entry IDs address a batch document.
+    match = re.fullmatch(r"(bulk_[0-9a-f]{64})_([0-9]{1,10})", identifier)
+    if match:
+        document_id, index = match.groups()
+        if document_id not in cache:
+            cache[document_id] = require_record(store.read("other_rewards", document_id), login, write=True)
+        document = cache[document_id]
+        records = document.get("records", [])
+        number = int(index)
+        if number < len(records) and records[number]["id"] == identifier:
+            return records[number]
+        raise HTTPException(404, "其他奖励记录不存在")
+    record = require_record(store.read("other_rewards", identifier), login, write=True)
+    if record.get("kind") == "other_rewards_bulk":
+        raise HTTPException(404, "请选择具体玩家的其他奖励记录")
+    return record
 
 
 def _collect_sources(selection, login):
@@ -112,8 +202,9 @@ def _collect_sources(selection, login):
                          "reward_excluded": player["reward_excluded"],
                          "normal_reward": player["base"], "excellent_reward": player["excellent"], "other_reward": 0,
                          "total_reward": player["total"], "version": version})
+    other_documents = {}
     for identifier in dict.fromkeys(selection["other_reward_ids"]):
-        record = require_record(store.read("other_rewards", identifier), login, write=True)
+        record = _other_reward_record(identifier, login, other_documents)
         if record["payout_date"] not in dates:
             raise HTTPException(422, "其他奖励的日期不在选择范围")
         claims.append("other:" + identifier)

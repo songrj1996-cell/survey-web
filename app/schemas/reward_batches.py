@@ -13,6 +13,16 @@ class OtherRewardCreate(BaseModel):
     candidate_key: str = ""
 
 
+class OtherRewardBulkCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    payout_date: date
+    source_id: str = Field(min_length=1)
+    amount: StrictInt = Field(gt=0, le=2147483647)
+    reason: str = Field(min_length=1, max_length=2000)
+    player_ids_text: str = Field(min_length=1, max_length=2000000)
+    idempotency_key: str = Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
 class RewardSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dates: list[date] = Field(min_length=1, max_length=1000)
