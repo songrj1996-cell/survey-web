@@ -12,6 +12,7 @@ from app.core.config import (
     DEFAULT_AUDIT_TARGET_VERIFIER,
     DEFAULT_POSTWRITE_WRITER,
     DEFAULT_POSTWRITE_WRITER_V1,
+    DEFAULT_POSTWRITE_WRITER_V13,
     DEFAULT_POSTWRITE_REGISTRY,
     DEFAULT_POSTWRITE_AUDITOR,
     DEFAULT_ANNOTATE_AI_SYSTEM_PROMPT,
@@ -617,8 +618,18 @@ def _prompt_update_transaction():
         _atomic_write_json(PROMPTS_FILE, prompts)
 
 
+# Protocol defaults are separate from the unchanged legacy editable catalog.
+# Reading one never creates or overwrites its saved/custom entry.
+VERSIONED_POSTWRITE_PROMPTS = {
+    "postwrite_v13_writer_system": {"version": 1, "current": DEFAULT_POSTWRITE_WRITER_V13},
+}
+
+
 def _get_prompt_text(key: str) -> str:
-    return _load_prompts()[key]["current"]
+    stored = _load_prompts()
+    if key in VERSIONED_POSTWRITE_PROMPTS and key not in stored:
+        return VERSIONED_POSTWRITE_PROMPTS[key]["current"]
+    return stored[key]["current"]
 
 
 def _get_questionnaire_translation_system_prompt() -> str:

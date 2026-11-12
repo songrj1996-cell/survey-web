@@ -48,7 +48,12 @@ RELATED_TESTS = DEFAULT_TESTS + (
     "tests.test_report_postwrite_flow",
     "tests.test_user_llm_usage",
     "tests.test_report_audit_v13_offline_measure",
+    "tests.test_report_postwrite_player_labels",
+    "tests.test_prompt_settings",
+    "tests.test_report_postwrite_audit",
 )
+PLAYER_LABEL_TESTS = DEFAULT_TESTS + (
+    "tests.test_report_postwrite_player_labels", "tests.test_prompt_settings", "tests.test_report_postwrite_audit")
 CHANGED_SOURCES = (
     "scripts/run_report_audit_offline_tests.py",
     "tests/test_report_audit_offline_isolation.py",
@@ -66,6 +71,14 @@ CHANGED_SOURCES = (
     *FRONTEND_TESTS,
     "scripts/measure_report_audit_v13_offline.py",
     "tests/test_report_audit_v13_offline_measure.py",
+    "app/services/report_postwrite_inputs.py",
+    "app/services/report_postwrite_pipeline.py",
+    "app/services/survey_service.py",
+    "app/services/report_audit_packing.py",
+    "app/storage/prompts.py",
+    "tests/test_report_postwrite_player_labels.py",
+    "tests/test_prompt_settings.py",
+    "tests/test_report_postwrite_audit.py",
 )
 
 
@@ -437,12 +450,13 @@ def probe(name):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("isolation", "related"), default="isolation")
+    parser.add_argument("--suite", choices=("isolation", "related", "player-labels"), default="isolation")
     parser.add_argument("--probe", choices=PROBES)
     parser.add_argument("--checks", action="store_true", help="also run boundaries and compileall")
     parser.add_argument("--frontend", action="store_true", help="run the fixed offline Node test list and syntax checks")
     parser.add_argument("--measure-v13-source", help="read saved .verification/report-audit-target-v12 fixtures only")
     parser.add_argument("--measure-v13-review", help="optional previously saved offline review annotations")
+    parser.add_argument("--player-label-fixtures", help="read saved approved-A-live-01 requests for label input comparison")
     args = parser.parse_args(argv)
     guard = ensure_offline_environment()
     guard.frontend_enabled = args.frontend
@@ -473,7 +487,7 @@ def main(argv=None):
             return 1
         print(json.dumps(value, ensure_ascii=True))
         return 0
-    names = RELATED_TESTS if args.suite == "related" else DEFAULT_TESTS
+    names = RELATED_TESTS if args.suite == "related" else PLAYER_LABEL_TESTS if args.suite == "player-labels" else DEFAULT_TESTS
     started = time.perf_counter()
     summary = {"started_at": datetime.now(timezone(timedelta(hours=8))).isoformat(),
                "operator": "Codex", "suite": args.suite, "modules": list(names),
@@ -505,6 +519,11 @@ def main(argv=None):
                 summary["checks"]["compileall_app"] = compileall.compile_dir(str(REPO / "app"), quiet=1)
                 summary["checks"]["compileall_changed"] = all(compileall.compile_file(str(REPO / path), quiet=1)
                     for path in CHANGED_SOURCES if path.endswith(".py"))
+    if args.player_label_fixtures:
+        from tests.test_report_postwrite_player_labels import measure_saved_writer_requests
+        summary["player_label_measurement"] = measure_saved_writer_requests(
+            args.player_label_fixtures, guard.root / "player-labels")
+        summary["checks"]["player_label_sources_unchanged"] = summary["player_label_measurement"]["source_unchanged"]
     if args.measure_v13_source:
         from scripts.measure_report_audit_v13_offline import run_measurement
         summary["measurement"] = run_measurement(REPO, args.measure_v13_source,

@@ -9,7 +9,7 @@ from app.services.llm_model_settings import call_model, model_operation, task_mo
 from app.core import config
 from app.core.llm_model_registry import capacity_estimate_metadata
 from app.integrations.llm_client import collect_chat_completion
-from app.services.report_postwrite_inputs import fingerprint, validate_frozen, check_comparisons
+from app.services.report_postwrite_inputs import fingerprint, validate_frozen, check_comparisons, writer_payload
 from app.services.report_writer_capacity import estimate_writer_capacity, unknown_capacity
 from app.services.report_postwrite_audit import (
     messages, parse_json, registry_payload, validate_registry, REGISTRY_FORMAT,
@@ -198,10 +198,10 @@ def run_identity(frozen, prompts, instruction="", *, source_protocol=SOURCE_UNIT
 
 
 async def write_target_body(frozen, *, prompts, instruction="", collect=None, on_event=None):
-    """The existing A request, unchanged. No registration or automatic rewrite."""
-    packet = validate_frozen(frozen)
+    """Legacy A is unchanged; only explicit v1.3 gets frozen labels. No rewrite."""
+    payload = writer_payload(frozen, instruction)
     caller = BoundedCaller(collect=collect, on_event=on_event, max_calls=0, max_tokens=0, max_seconds=0)
-    request = messages(prompts["writer"], {**packet, "instruction": instruction}, "")
+    request = messages(prompts["writer"], payload, "")
     state = {"draft": "", "calls": caller.ledger}
     try:
         draft = await caller.call("writer", request)
@@ -395,7 +395,9 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
             await checkpoint()
     try:
         if not state["draft"]:
-            writer_request = messages(prompts["writer"], {**packet, "instruction": instruction}, "")
+            payload = (writer_payload(frozen, instruction) if frozen.get("writer_label_contract")
+                       else {**packet, "instruction": instruction})
+            writer_request = messages(prompts["writer"], payload, "")
             await progress("writer_capacity", "正在检查写作容量", writer_capacity={
                 "status": "checking", "message": "容量检查：正在估算本次输入及输出预留…", "impact": ""})
             await asyncio.sleep(0)

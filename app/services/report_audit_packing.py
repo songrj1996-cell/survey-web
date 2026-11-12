@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from app.core import config
 from app.schemas.report_audit import TARGET_PROTOCOL
-from app.services.report_postwrite_inputs import fingerprint
+from app.services.report_postwrite_inputs import fingerprint, PLAYER_LABEL_TARGET_PROTOCOL
 from app.services.report_postwrite_audit import count_method
 from app.services.report_audit_results import quantity_scope, exact_quantity, exact_metadata_quantity, IDENTITY_CHECK_CONTRACT
 
@@ -401,7 +401,12 @@ def pack_tasks(tasks, policy, route):
     return batches, blocked
 
 
-def _personal_value_statement(item, source_map):
+def _player_row_set(text, player_label_protocol=None):
+    values = re.findall(r"(?<![A-Za-z0-9])R(\d+)(?!\d)", text or "")
+    return {int(value) for value in values} if player_label_protocol == PLAYER_LABEL_TARGET_PROTOCOL else set(values)
+
+
+def _personal_value_statement(item, source_map, *, player_label_protocol=None):
     """A single player's attributed game value is not a respondent statistic."""
     from app.services.report_audit_registration import REGISTRATION_CONTRACT
     if (item.get("registration_contract") != REGISTRATION_CONTRACT or item.get("quantity")
@@ -409,8 +414,8 @@ def _personal_value_statement(item, source_map):
             or set(item.get("required_checks") or []) & {"quantity", "scope"}):
         return False
     pattern = r"(?<![A-Za-z0-9])R(\d+)(?!\d)"
-    original_rows = set(re.findall(pattern, item.get("original") or ""))
-    target_rows = set(re.findall(pattern, item.get("target") or ""))
+    original_rows = _player_row_set(item.get("original"), player_label_protocol)
+    target_rows = _player_row_set(item.get("target"), player_label_protocol)
     if len(target_rows) != 1 or (original_rows and target_rows != original_rows):
         return False
     row = next(iter(target_rows))
@@ -421,16 +426,21 @@ def _personal_value_statement(item, source_map):
     quoted_personal_values = bool(values) and all(
         any(quote.start() < value.start() and value.end() < quote.end() for quote in quotes)
         for value in values)
-    if not quoted_personal_values and not re.search(r"(?<![A-Za-z0-9])R" + re.escape(row)
-                     + r"(?:玩家)?(?:认为|表示|说|称|提到|反馈|觉得|希望|建议|描述)", item.get("target") or ""):
+    target = item.get("target") or ""
+    attributed = (any(int(match.group(1)) == row and re.match(
+        r"(?:玩家)?(?:认为|表示|说|称|提到|反馈|觉得|希望|建议|描述)", target[match.end():])
+        for match in re.finditer(pattern, target)) if player_label_protocol == PLAYER_LABEL_TARGET_PROTOCOL else
+        re.search(r"(?<![A-Za-z0-9])R" + re.escape(row)
+                  + r"(?:玩家)?(?:认为|表示|说|称|提到|反馈|觉得|希望|建议|描述)", target))
+    if not quoted_personal_values and not attributed:
         return False
     if original_rows:
         first_value = values[0] if values else None
         if not quoted_personal_values and first_value and first_value.start() < re.search(pattern, original).end():
             return False
     else:
-        citation_rows = {found for citation in item.get("original_citations", [])
-                         for found in re.findall(pattern, citation.get("raw_citation") or "")}
+        citation_rows = set().union(*(_player_row_set(citation.get("raw_citation"), player_label_protocol)
+                                     for citation in item.get("original_citations", [])))
         if citation_rows != target_rows:
             return False
     units = [source_map[ref] for ref in item.get("required_source_refs", []) if ref in source_map]
@@ -440,7 +450,7 @@ def _personal_value_statement(item, source_map):
     return bool(players) and {unit.get("source_row") for unit in players} == {int(row)}
 
 
-def _attributed_winrate_examples(item, source_map):
+def _attributed_winrate_examples(item, source_map, *, player_label_protocol=None):
     """Game-winrate values are distinct from respondent counts and proportions."""
     from app.services.report_audit_registration import REGISTRATION_CONTRACT
     if (item.get("registration_contract") != REGISTRATION_CONTRACT or item.get("quantity")
@@ -449,13 +459,13 @@ def _attributed_winrate_examples(item, source_map):
         return False
     pattern = r"(?<![A-Za-z0-9])R(\d+)(?!\d)"
     original = item.get("original") or ""
-    actors = set(re.findall(pattern, original))
+    actors = _player_row_set(original, player_label_protocol)
     if not actors:
-        actors = {actor for citation in item.get("original_citations", [])
-                  for actor in re.findall(pattern, citation.get("raw_citation") or "")}
+        actors = set().union(*(_player_row_set(citation.get("raw_citation"), player_label_protocol)
+                              for citation in item.get("original_citations", [])))
     # A target may focus on one original claim or omit repeated names. It must
     # not introduce a player absent from the original/citation attribution.
-    if set(re.findall(pattern, item.get("target") or "")) - actors:
+    if _player_row_set(item.get("target"), player_label_protocol) - actors:
         return False
     # Do not exempt counts or a mixed sentence about the respondent population.
     if re.search(r"受访|样本|占比|比例|人数|人群|群体|人口|百分之|(?<![Rr\d])\d+\s*(?:人|份|名玩家|位)", original):
@@ -496,7 +506,7 @@ def _attributed_winrate_examples(item, source_map):
     return bool(players) and {int(row) for row in actors} <= {unit.get("source_row") for unit in players}
 
 
-def _attributed_deduction_percentages(item, source_map):
+def _attributed_deduction_percentages(item, source_map, *, player_label_protocol=None):
     """A player's proposed score-deduction rate is not a respondent share."""
     from app.services.report_audit_registration import REGISTRATION_CONTRACT
     if (item.get("registration_contract") != REGISTRATION_CONTRACT or item.get("quantity")
@@ -505,8 +515,8 @@ def _attributed_deduction_percentages(item, source_map):
         return False
     original = item.get("original") or ""
     actor_pattern = r"(?<![A-Za-z0-9])R(\d+)(?!\d)"
-    actors = set(re.findall(actor_pattern, original))
-    if not actors or set(re.findall(actor_pattern, item.get("target") or "")) - actors:
+    actors = _player_row_set(original, player_label_protocol)
+    if not actors or _player_row_set(item.get("target"), player_label_protocol) - actors:
         return False
     # Every percentage must belong to the deduction domain. A mixed population
     # claim still needs its independently declared count/scope calculation.
@@ -760,10 +770,12 @@ def bounded_scope_material(item, report, packet, *, delivered_refs, delivered_fr
 
 
 def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_prerequisites=(),
-               registration_prerequisites=()):
+               registration_prerequisites=(), player_label_protocol=None):
     """Admission proves delivery completeness, never semantic correctness."""
     if stage_filter not in {"all", "meaning", "quantity"}:
         raise ValueError("未知准入子检查")
+    if player_label_protocol not in {None, "postwrite-target-v1.2", PLAYER_LABEL_TARGET_PROTOCOL}:
+        raise ValueError("未支持的玩家编号比较协议")
     if (item.get("frozen_task_ids") or item.get("frozen_at")) and not (stage_filter == "quantity" and item.get("pending_scope")):
         raise ValueError("已冻结条目不得重新登记或生成替代任务")
     from app.services.report_audit_registration import blocking_gaps, REGISTRATION_CONTRACT
@@ -791,13 +803,13 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
         # Preserve legacy admission. Current C registers the check explicitly;
         # words such as 'most heroes' do not establish a respondent statistic.
         range_pattern += r"|多数|最常见|最普遍|更普遍|几乎所有|绝大多数"
-        personal = len(set(re.findall(r"(?<![A-Za-z0-9])R(\d+)(?!\d)", item["original"]))) == 1
+        personal = len(_player_row_set(item["original"], player_label_protocol)) == 1
         if not personal:
             range_pattern += r"|主要原因"
     if (stage_filter != "meaning" and re.search(range_pattern, respondent_range_text(item)) and not quantity
-            and not _personal_value_statement(item, source_map)
-            and not _attributed_winrate_examples(item, source_map)
-            and not _attributed_deduction_percentages(item, source_map)
+            and not _personal_value_statement(item, source_map, player_label_protocol=player_label_protocol)
+            and not _attributed_winrate_examples(item, source_map, player_label_protocol=player_label_protocol)
+            and not _attributed_deduction_percentages(item, source_map, player_label_protocol=player_label_protocol)
             and not _covered_quantity_literals(item["original"], reused)):
         raise ValueError("范围或主次判断缺必要群体、分母及比较范围")
     contexts = []

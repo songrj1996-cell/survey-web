@@ -2359,6 +2359,17 @@ async def report_stream(session_id: str, request: Request, *, instruction: str =
                         session_id=session_id, stage="报告生成")
 
 
+def _postwrite_prompt_snapshot(frozen):
+    from app.services.report_postwrite_inputs import PLAYER_LABEL_CONTRACT_V1
+    if {"writer_target_protocol", "writer_label_contract", "writer_player_labels",
+            "writer_player_labels_fingerprint"}.intersection(frozen):
+        validate_frozen(frozen)
+    writer_key = ("postwrite_v13_writer_system" if frozen.get("writer_label_contract") == PLAYER_LABEL_CONTRACT_V1
+                  else "postwrite_writer_system")
+    return {"writer": _get_prompt_text(writer_key), "registry": _get_prompt_text("postwrite_registry_system"),
+            "audit": _get_prompt_text("postwrite_auditor_system")}
+
+
 async def _postwrite_report_stream(session_id, request, *, instruction="", base_version=None, generation_kind=None, retry_failed=False):
     started = time.perf_counter()
     if not is_postwrite_report_enabled():
@@ -2404,8 +2415,7 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
         frozen = deepcopy(base["input_snapshot"]) if base else await asyncio.to_thread(freeze_postwrite_inputs, sess)
         validate_frozen(frozen)
         previous = None
-        prompts = {name: _get_prompt_text("postwrite_" + key + "_system") for name, key in
-                   (("writer", "writer"), ("registry", "registry"), ("audit", "auditor"))}
+        prompts = _postwrite_prompt_snapshot(frozen)
         if retry_failed:
             audit = (base or {}).get("report_audit") or {}
             if audit.get("status") != "partial" or not audit.get("checkpoint"):
