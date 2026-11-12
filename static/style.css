@@ -3309,6 +3309,16 @@ body {
   font-style: italic;
 }
 
+.markdown-body blockquote.report-player-case-quote {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
+  background: none;
+  color: inherit;
+  font-style: normal;
+}
+
 .markdown-body hr {
   border: none;
   border-top: 1px solid var(--border);

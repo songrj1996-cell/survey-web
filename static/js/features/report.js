@@ -1553,6 +1553,27 @@ function stylePlayerCaseLabel(element) {
   }
 }
 
+function wrapPlayerCaseQuoteRemainder(quote) {
+  // Keep the original quote and its nodes so disabling presentation can restore it.
+  // Ordinary runs in a mixed quote retain the existing blockquote styles.
+  let run = [];
+  const flush = () => {
+    if (run.some(node => node.nodeType === 1 || (node.textContent || '').trim())) {
+      const remainder = quote.ownerDocument.createElement('blockquote');
+      remainder.className = 'report-player-case-quote__remainder';
+      quote.insertBefore(remainder, run[0]);
+      run.forEach(node => remainder.appendChild(node));
+    }
+    run = [];
+  };
+  for (const node of Array.from(quote.childNodes)) {
+    if (node.nodeType === 1 && node.classList.contains('report-player-case')) flush();
+    else run.push(node);
+  }
+  flush();
+  quote.classList.add('report-player-case-quote');
+}
+
 function applyPostwritePlayerCases(content, ctx) {
   if (!content) return;
   const audit = ctx?.reportAudit;
@@ -1569,12 +1590,22 @@ function applyPostwritePlayerCases(content, ctx) {
     content.querySelectorAll('.report-player-case__separator').forEach(separator => separator.replaceWith(...separator.childNodes));
     content.querySelectorAll('.report-player-case__label').forEach(label => label.replaceWith(...label.childNodes));
     content.querySelectorAll('.report-player-case').forEach(box => box.replaceWith(...box.childNodes));
+    content.querySelectorAll('.report-player-case-quote__remainder').forEach(quote => quote.replaceWith(...quote.childNodes));
+    content.querySelectorAll('.report-player-case-quote').forEach(quote => {
+      quote.classList.remove('report-player-case-quote');
+      if (!quote.getAttribute('class')) quote.removeAttribute('class');
+    });
     content.normalize();
     return;
   }
   const parents = [content, ...content.querySelectorAll('.core-summary-box, .core-highlight-box, .chapter-summary-box')];
+  // Do not interpret table/list/code contents or previously formatted remnants as cases.
+  const quotes = Array.from(content.querySelectorAll('blockquote')).filter(quote =>
+    !quote.closest('.report-player-case, .report-player-case-quote__remainder, pre, code, table, ul, ol'));
+  parents.push(...quotes.reverse());
   for (const parent of parents) {
-    for (const items of playerCaseGroups(Array.from(parent.children))) {
+    const groups = playerCaseGroups(Array.from(parent.children));
+    for (const items of groups) {
       const box = content.ownerDocument.createElement('section');
       box.className = 'report-player-case';
       box.setAttribute('aria-label', '典型玩家案例');
@@ -1589,6 +1620,7 @@ function applyPostwritePlayerCases(content, ctx) {
       }
       stylePlayerCaseLabel(items[0]);
     }
+    if (groups.length && parent.tagName === 'BLOCKQUOTE') wrapPlayerCaseQuoteRemainder(parent);
   }
 }
 // POSTWRITE_PLAYER_CASES_END
