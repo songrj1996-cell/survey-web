@@ -1,5 +1,6 @@
 """Atomic model-settings JSON storage. Reads never create or repair files."""
 from contextlib import contextmanager
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -73,7 +74,10 @@ def _write_lock(path: Path):
 def _update_document(update):
     path = Path(config.LLM_MODEL_SETTINGS_FILE)
     with _write_lock(path):
-        value = update(read_document())
+        previous = read_document()
+        value = update(deepcopy(previous))
+        if value == previous:
+            return previous
         data = json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8")
         if len(data) > config.LLM_MODEL_SETTINGS_MAX_BYTES:
             raise ModelSettingsStorageError("配置历史超过允许大小，未覆盖原文件")

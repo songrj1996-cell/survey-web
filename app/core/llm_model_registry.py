@@ -173,8 +173,8 @@ def check_configuration(configuration: dict, baseline: dict) -> dict:
         context, output = m["context_tokens"], m["max_output_tokens"]
         if context is not None and output is not None and output >= context:
             problems.append(f"{m['id']}：最大输出必须小于上下文容量")
-        if m["verified"] and (context is None or output is None or not m["verification_note"].strip()):
-            problems.append(f"{m['id']}：标记已核实前，请填写容量、输出限制与核实依据")
+        if m["verified"] and not m["verification_note"].strip():
+            problems.append(f"{m['id']}：标记已核实前，请填写核实依据")
         if not m["verified"]:
             warnings.append(f"{m['id']}：模型能力尚未核实，环境原配置可保留；新增的模型选择须先核实")
     labels = {s.key: s.label for s in TASKS}

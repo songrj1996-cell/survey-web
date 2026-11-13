@@ -14043,3 +14043,25 @@ body {
   #group-tasks-panel .gw-result-tabs { gap:12px; }
   #group-tasks-panel .gw-result-tabs button { padding:12px; }
 }
+.ms-picker{position:relative;display:flex;flex-direction:column;gap:6px;min-width:0}
+.ms-picker>[role=combobox]{text-align:left;border:1px solid var(--border,#d5d9e2);border-radius:8px;padding:10px;background:var(--surface,#fff);color:inherit;overflow-wrap:anywhere;cursor:pointer}
+.ms-picker-panel{position:absolute;top:58px;left:0;right:0;min-width:260px;z-index:30;border:1px solid var(--border,#d5d9e2);border-radius:10px;background:var(--surface,#fff);box-shadow:0 10px 30px #0002;padding:8px}
+.ms-picker-panel input{width:100%;box-sizing:border-box}
+#ms-picker-list{max-height:340px;overflow-y:auto;margin-top:6px}
+#ms-picker-list [role=option]{display:flex;flex-direction:column;gap:5px;text-align:left;width:100%;padding:10px;border:0;border-radius:6px;background:transparent;color:inherit;cursor:pointer;overflow-wrap:anywhere}
+#ms-picker-list [role=option]:disabled{opacity:.6;cursor:not-allowed}
+#ms-picker-list [role=option]:hover,#ms-picker-list .ms-option-active{background:var(--surface-2,#eaf2ff);outline:2px solid var(--accent,#447bd8);outline-offset:-2px}
+.ms-tags{display:flex;flex-wrap:wrap;gap:6px;font-size:12px;align-items:center}
+.ms-tags>span{padding:2px 6px;border-radius:4px;background:var(--surface-2,#f1f3f6)}
+.ms-warning{color:var(--amber,#946020);font-size:13px;overflow-wrap:anywhere}
+.ms-health{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:4px;background:#8b9099}
+.ms-health--good{background:#27835d}.ms-health--bad{background:#c34b49}
+.ms-sync-bar{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;border:1px solid var(--border,#d5d9e2);border-radius:10px;padding:16px;margin:16px 0}
+.ms-sync-bar p{margin:5px 0;font-size:13px}
+.ms-sync-report{margin:12px 0;padding:12px;border:1px solid var(--border,#d5d9e2);border-radius:8px;max-height:360px;overflow:auto}
+.ms-sync-report section h4{margin:12px 0 4px}.ms-sync-report li{font-size:13px;overflow-wrap:anywhere}
+.ms-catalog-search{display:flex;flex-direction:column;gap:6px;margin:12px 0}
+.model-settings-catalog article[hidden]{display:none}
+.ms-price{border:1px solid var(--border,#d5d9e2);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px;margin:12px 0}
+.ms-price small{font-size:12px}.ms-price button{align-self:flex-start}
+@media(max-width:600px){.ms-sync-bar{flex-direction:column}.ms-picker-panel{min-width:0}.ms-picker-panel small{overflow-wrap:anywhere}}

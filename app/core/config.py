@@ -684,6 +684,11 @@ LLM_MODEL_SETTINGS_FILE = os.getenv("LLM_MODEL_SETTINGS_FILE", "").strip() or os
 LLM_MODEL_SETTINGS_HISTORY_LIMIT = min(1000, max(2, _env_int("LLM_MODEL_SETTINGS_HISTORY_LIMIT", 20)))
 LLM_MODEL_SETTINGS_LOCK_SECONDS = max(1.0, _env_float("LLM_MODEL_SETTINGS_LOCK_SECONDS", 5.0))
 LLM_MODEL_SETTINGS_MAX_BYTES = max(65536, _env_int("LLM_MODEL_SETTINGS_MAX_BYTES", 4 * 1024 * 1024))
+LLM_MODEL_CATALOG_SYNC_URL = os.getenv("LLM_MODEL_CATALOG_SYNC_URL", "").strip() or LLM_API_BASE + "/models?include=context"
+LLM_MODEL_CATALOG_SYNC_ENABLED = os.getenv("LLM_MODEL_CATALOG_SYNC_ENABLED", "false").strip().lower() in {"true", "1", "yes"}
+LLM_MODEL_CATALOG_SYNC_INTERVAL_HOURS = min(8760, max(6, _env_int("LLM_MODEL_CATALOG_SYNC_INTERVAL_HOURS", 168)))
+LLM_MODEL_CATALOG_SYNC_FILE = os.getenv("LLM_MODEL_CATALOG_SYNC_FILE", "").strip() or os.path.join(DATA_DIR, "llm_model_catalog_sync.json")
+LLM_MODEL_CATALOG_SYNC_TIMEOUT_SECONDS = min(120.0, max(1.0, _env_float("LLM_MODEL_CATALOG_SYNC_TIMEOUT_SECONDS", 20.0)))
 UI_TEXTS_FILE = os.path.join(DATA_DIR, "ui_texts.json")
 GLOSSARY_FILE = os.path.join(DATA_DIR, "glossary.json")
 USER_LLM_CREDENTIALS_FILE = os.path.join(DATA_DIR, "user_llm_credentials.json")

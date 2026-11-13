@@ -17,6 +17,8 @@ from app.schemas.requests import (
     UiTextUpdateRequest,
 )
 from app.services.audit import audit_log
+from app.schemas.llm_model_catalog_sync import ManualPriceRequest
+from app.services.llm_model_catalog_sync import synchronize_catalog, update_manual_price
 from app.services.auth import _require_feature, _require_admin
 from app.schemas.llm_model_settings import (
     CheckModelSettingsRequest, PublishModelSettingsRequest, RestoreModelSettingsRequest,
@@ -66,6 +68,22 @@ async def get_model_settings_endpoint(request: Request):
 async def check_model_settings_endpoint(req: CheckModelSettingsRequest, request: Request):
     await _require_admin(request)
     return await check_model_settings(req)
+
+
+@router.post("/api/model-settings/sync")
+async def synchronize_model_catalog_endpoint(request: Request):
+    login = await _require_admin(request)
+    result = await synchronize_catalog((login or {}).get("name") or "管理员")
+    await audit_log(request, "settings", "同步模型目录", f"同步完成；当前配置 v{result['version']}")
+    return result
+
+
+@router.put("/api/model-settings/sync/models/{model_id:path}/price")
+async def update_model_price_endpoint(model_id: str, req: ManualPriceRequest, request: Request):
+    await _require_admin(request)
+    result = await update_manual_price(model_id, req)
+    await audit_log(request, "settings", "修改模型显示价格", f"{model_id}；未改变配置版本")
+    return result
 
 
 @router.post("/api/model-settings/publish")

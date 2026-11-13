@@ -214,6 +214,22 @@ class ModelSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("先在模型目录核实" in e for e in result["errors"]))
         self.assertFalse(self.path.exists())
 
+    async def test_verified_unknown_capacities_require_note_only_and_can_be_newly_selected(self):
+        state = await service.get_model_settings()
+        for context, output in ((None, None), (1000000, None), (None, 64000)):
+            cfg = deepcopy(state["configuration"])
+            cfg["models"].append({"id": "verified-no-capacity", "name": "已确认的合成模型", "efforts": ["default"],
+                                  "context_tokens": context, "max_output_tokens": output,
+                                  "verified": True, "verification_note": "合成来源依据"})
+            cfg["tasks"]["insight.writer"]["primary"] = {"model": "verified-no-capacity", "reasoning": "default", "max_tokens": 1024}
+            request = CheckModelSettingsRequest(expected_revision=state["revision"], configuration=cfg)
+            self.assertTrue((await service.check_model_settings(request))["valid"])
+            cfg["models"][-1]["verification_note"] = " "
+            missing = await service.check_model_settings(CheckModelSettingsRequest(expected_revision=state["revision"], configuration=cfg))
+            self.assertFalse(missing["valid"])
+            self.assertIn("verified-no-capacity：标记已核实前，请填写核实依据", missing["errors"])
+        self.assertFalse(self.path.exists())
+
     async def test_verified_candidate_settings_are_independent(self):
         state = await service.get_model_settings()
         value = deepcopy(state["configuration"])

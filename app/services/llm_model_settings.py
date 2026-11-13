@@ -58,7 +58,10 @@ async def get_model_settings() -> dict:
         document, configuration, version, revision = _state(await asyncio.to_thread(storage.read_document))
     except storage.ModelSettingsStorageError as exc:
         _storage_failure(exc)
+    from app.services.llm_model_catalog_sync import sync_view
+    sync = await asyncio.to_thread(sync_view, configuration, version)
     return {
+        "sync": sync,
         "version": version, "revision": revision, "configuration": deepcopy(configuration),
         "tasks": task_catalog(), "history": deepcopy(([document["current"], *document["history"]]) if document else []),
         "runtime_active": True, "source": "saved" if document else "environment",
@@ -120,7 +123,9 @@ async def publish_model_settings(request, actor_name: str) -> dict:
     runtime_log("模型管理", "success", f"模型配置版本 v{document['current']['version']} 已发布；新任务使用此版本，进行中及恢复的任务沿用原配置")
     # Return the exact version written, rather than rereading a concurrent publication.
     _, saved, version, revision = _state(document)
-    return {"version": version, "revision": revision, "configuration": deepcopy(saved),
+    from app.services.llm_model_catalog_sync import sync_view
+    return {"sync": await asyncio.to_thread(sync_view, saved, version),
+            "version": version, "revision": revision, "configuration": deepcopy(saved),
             "tasks": task_catalog(), "history": [document["current"], *document["history"]],
             "runtime_active": True, "source": "saved", "message": "配置版本已发布；新任务使用此版本，进行中及恢复的任务沿用原配置。",
             "check": check_configuration(saved, saved)}
