@@ -7,7 +7,8 @@ import re
 import statistics
 import time
 
-from app.services.report_postwrite_inputs import fingerprint
+from app.schemas.report_audit import TARGET_PROTOCOL
+from app.services.report_postwrite_inputs import fingerprint, target_protocol_options
 
 IDENTITY_CHECK_CONTRACT = "explicit-single-player-citation-v1"
 
@@ -191,7 +192,8 @@ def quantity_scope(task, packet):
     return sorted(players), units
 
 
-def exact_quantity(task, packet, players, units):
+def exact_quantity(task, packet, players, units, *, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
+    options = target_protocol_options(target_protocol, protocol_contract)
     started = time.monotonic()
     questions = {question["key"]: question for question in packet["questions"]}
     method, operation = task.get("count_method"), task.get("operation", "count")
@@ -278,13 +280,15 @@ def exact_quantity(task, packet, players, units):
             if _range_match(task["scope_text"], count, denominator) is None:
                 raise ValueError("范围词尚无已确认规则，不能临时编造阈值")
             issues.append(f"范围词“{task['scope_text']}”与Python核算{count}/{denominator}不符")
-    snapshot = {"task": deepcopy(task), "players": players, "sources": units, "rules": "postwrite-target-v1.2"}
+    snapshot = {"task": deepcopy(task), "players": players, "sources": units, "rules": target_protocol,
+                **({"protocol_contract": deepcopy(protocol_contract)} if options else {})}
     return {"id": task["id"], "complete": True, "reviewed": True, "exact": True, "precision": "exact", "count": count,
             "denominator": len(players), "computed": computed, "issues": issues,
             "input_snapshot": snapshot, "input_hash": fingerprint(snapshot), "elapsed_seconds": round(time.monotonic() - started, 6)}
 
 
-def exact_metadata_quantity(task, packet):
+def exact_metadata_quantity(task, packet, *, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
+    options = target_protocol_options(target_protocol, protocol_contract)
     """Check explicitly named sample fields against the frozen controlled header."""
     from app.services.report_audit_registration import statistics_metadata, registration_sources, STATISTICS_METADATA_REF, _validate_quantity
     started = time.monotonic()
@@ -301,7 +305,8 @@ def exact_metadata_quantity(task, packet):
         if row["reported_count"] != actual:
             issues.append(f"{field}:报告为{row['reported_count']}，冻结统计说明为{actual}")
     snapshot = {"task": deepcopy(task), "players": [], "sources": [deepcopy(source)],
-                "metadata": metadata, "rules": "postwrite-target-v1.2"}
+                "metadata": metadata, "rules": target_protocol,
+                **({"protocol_contract": deepcopy(protocol_contract)} if options else {})}
     return {"id": task["id"], "complete": True, "reviewed": True, "exact": True, "precision": "exact",
             "count": None, "denominator": None, "computed": computed, "issues": issues,
             "input_snapshot": snapshot, "input_hash": fingerprint(snapshot),

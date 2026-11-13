@@ -258,13 +258,13 @@ def sync_report_audit_usage(job: dict) -> bool:
     A supplements and B are projected here. A revision guard and stable record
     ID survive retries/restarts; no current request/model context is inferred.
     """
-    from app.schemas.report_audit import TARGET_PROTOCOL
+    from app.schemas.report_audit import TARGET_PROTOCOLS
     login = job.get("owner_login") or {}
     owner_id = _owner_id(login)
     if not owner_id:
         return False
     identifier, revision = job.get("id"), job.get("revision")
-    if (job.get("protocol") != TARGET_PROTOCOL or not isinstance(identifier, str)
+    if (job.get("protocol") not in TARGET_PROTOCOLS or not isinstance(identifier, str)
             or not re.fullmatch(r"[a-f0-9]{32}", identifier)
             or type(revision) is not int or revision < 0
             or job.get("owner_key") != _owner_from_login(login)["owner_key"]):

@@ -144,15 +144,19 @@ def registration_reuse_base(previous, body_hash, owner_ids):
     return None, None
 
 
-def registration_template_hash(report, owner_ids, packet, previous, frozen_ids):
+def registration_template_hash(report, owner_ids, packet, previous, frozen_ids, *, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     baseline, status = registration_reuse_base(previous, fingerprint(report), owner_ids)
     if baseline is None:
         raise ValueError("C沿用登记缺少完整且绑定当前正文父项的草稿")
+    from app.services.report_postwrite_inputs import target_protocol_options
+    options = target_protocol_options(target_protocol, protocol_contract)
     return fingerprint({"body_hash": fingerprint(report), "owner_ids": owner_ids,
-        "packet_hash": fingerprint(packet), "items": baseline["items"], "frozen_item_ids": frozen_ids, **(status or {})})
+        "packet_hash": fingerprint(packet), "items": baseline["items"], "frozen_item_ids": frozen_ids,
+        **(status or {}), **options})
 
 
-def decode_registration_reuse(value, report, owner_ids, packet, *, previous=None, template=None):
+def decode_registration_reuse(value, report, owner_ids, packet, *, previous=None, template=None,
+                              target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     """Transport references expand into exactly C's old fields, never defaults."""
     result = deepcopy(value)
     rows = result.get("items")
@@ -165,7 +169,8 @@ def decode_registration_reuse(value, report, owner_ids, packet, *, previous=None
     if (baseline is None or not isinstance(template, dict) or template.get("format") != "reuse-previous-v1"
             or not isinstance(template.get("frozen_item_ids"), list)):
         raise ValueError("C沿用登记缺少本次传输模板")
-    expected = registration_template_hash(report, owner_ids, packet, previous, template["frozen_item_ids"])
+    expected = registration_template_hash(report, owner_ids, packet, previous, template["frozen_item_ids"],
+        target_protocol=target_protocol, protocol_contract=protocol_contract)
     if template.get("hash") != expected or result.get("registration_template_hash") != expected:
         raise ValueError("C沿用登记模板哈希不一致，不能沿用过期草稿")
     if (template.get("baseline_status") != (status or {}).get("baseline_status")
@@ -752,7 +757,9 @@ def expand_registration_source_groups(value, packet):
 
 
 def registration_payload(report, owner_ids, packet, *, previous=None, requested=None, registered_index=None, registration_batch_id=None,
-                         delivery_source_refs=()):
+                         delivery_source_refs=(), target_protocol=TARGET_PROTOCOL, protocol_contract=None):
+    from app.services.report_postwrite_inputs import target_protocol_options
+    options = target_protocol_options(target_protocol, protocol_contract)
     blocks = fragments(report)
     owned = [block for block in blocks if block["id"] in owner_ids]
     if len(owned) != len(set(owner_ids)):
@@ -808,7 +815,7 @@ def registration_payload(report, owner_ids, packet, *, previous=None, requested=
                 "scope_completion_allowed": bool(item.get("pending_scope")),
                 "reuse_reference": (None if item.get("pending_scope") else
                                     frozen_registration_reference(item, report, owner_ids))})
-    payload = {"protocol": TARGET_PROTOCOL, "body_hash": fingerprint(report), "owner_fragment_ids": owner_ids,
+    payload = {"protocol": target_protocol, "body_hash": fingerprint(report), "owner_fragment_ids": owner_ids,
             "owner_fragments": owned, "readonly_report": report, "research_task": packet.get("research_task"),
             "readonly_report_fragments": blocks,
             "report_context_notice": "完整固定正文及全部段落可读；owner_fragment_ids仅限定新增登记主负责范围，不限定背景阅读范围。正文段落不替代玩家原答。",
@@ -831,13 +838,15 @@ def registration_payload(report, owner_ids, packet, *, previous=None, requested=
         payload["literal_source_candidates"] = {
             "notice": "平台按本条正文明确英文名称查找冻结原答，完整交付全部同词命中；仅是定位线索，不代表支持或作者实际用据。C阅读完整原答后登记必要材料，真假与风险仍由B独立判断。",
             "matches": matches, "additional_source_refs": sorted(additional_refs)}
+    if options:
+        payload["protocol_contract"] = deepcopy(protocol_contract)
     baseline, status = registration_reuse_base(previous, payload["body_hash"], owner_ids)
     prior_items = (baseline or {}).get("items")
     if isinstance(prior_items, list) and prior_items and all(isinstance(row, dict) and isinstance(row.get("item_id"), str) for row in prior_items):
         frozen_ids = sorted(row["item_id"] for row in frozen)
         if any("original" in row and row["item_id"] not in frozen_ids for row in prior_items):
             payload["registration_reuse_template"] = {"format": "reuse-previous-v1", "frozen_item_ids": frozen_ids,
-                "hash": registration_template_hash(report, owner_ids, packet, previous, frozen_ids), **(status or {})}
+                "hash": registration_template_hash(report, owner_ids, packet, previous, frozen_ids, **options), **(status or {})}
     return payload
 
 
@@ -862,12 +871,14 @@ def registration_context_requests(value, report, packet):
 
 
 def validate_registration(value, report, owner_ids, packet, *, delivered_refs, frozen_items=None,
-                          previous_registration=None, reuse_template=None):
+                          previous_registration=None, reuse_template=None, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
+    from app.services.report_postwrite_inputs import target_protocol_options
+    options = target_protocol_options(target_protocol, protocol_contract)
     if not isinstance(value, dict) or not isinstance(value.get("items"), list):
         raise ValueError("C必须返回登记条目数组")
     if any(not isinstance(item, dict) for item in value["items"]):
         raise ValueError("C登记条目必须是对象")
-    value = decode_registration_reuse(value, report, owner_ids, packet, previous=previous_registration, template=reuse_template)
+    value = decode_registration_reuse(value, report, owner_ids, packet, previous=previous_registration, template=reuse_template, **options)
     _reject_judgment(value)
     contract = value.get("registration_contract")
     if contract is not None and contract != REGISTRATION_CONTRACT:

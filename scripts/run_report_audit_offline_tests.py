@@ -34,7 +34,7 @@ FRONTEND_TESTS = tuple("tests/" + name for name in (
     "test_report_audit_target_frontend.js", "test_report_core_layout_frontend.js",
     "test_report_postwrite_comparison_frontend.js", "test_report_postwrite_frontend.js",
     "test_report_postwrite_opening_frontend.js", "test_report_postwrite_review_frontend.js",
-    "test_report_postwrite_setting_frontend.js"))
+    "test_report_postwrite_setting_frontend.js", "test_report_audit_v13_protocol_frontend.js"))
 NODE = shutil.which("node")
 DEFAULT_TESTS = (
     "tests.test_report_audit_offline_isolation",
@@ -51,7 +51,9 @@ RELATED_TESTS = DEFAULT_TESTS + (
     "tests.test_report_postwrite_player_labels",
     "tests.test_prompt_settings",
     "tests.test_report_postwrite_audit",
+    "tests.test_report_audit_v13_protocol",
 )
+PROTOCOL_V13_TESTS = DEFAULT_TESTS + ("tests.test_report_audit_v13_protocol", "tests.test_report_postwrite_player_labels")
 PLAYER_LABEL_TESTS = DEFAULT_TESTS + (
     "tests.test_report_postwrite_player_labels", "tests.test_prompt_settings", "tests.test_report_postwrite_audit")
 CHANGED_SOURCES = (
@@ -79,7 +81,30 @@ CHANGED_SOURCES = (
     "tests/test_report_postwrite_player_labels.py",
     "tests/test_prompt_settings.py",
     "tests/test_report_postwrite_audit.py",
+    "app/schemas/report_audit.py",
+    "app/services/report_audit_registration.py",
+    "app/services/report_audit_results.py",
+    "app/services/report_versions.py",
+    "app/services/report_history.py",
+    "app/services/llm_usage.py",
+    "tests/test_report_audit_v13_protocol.py",
 )
+
+PROTOCOL_BASELINE_REF = "fa7d57d411780f38ca636414665e8c20177e2cd1"
+PROTOCOL_BASELINE_PATHS = tuple("app/services/" + name + ".py" for name in (
+    "report_postwrite_inputs", "report_audit_registration", "report_audit_packing", "report_audit_results", "report_audit_jobs")) + (
+    "static/js/features/report-postwrite-review.js",)
+
+
+def read_protocol_baseline():
+    """Fixed read-only Git objects, before any app import or guarded execution.
+
+    Do not expand the guard's subprocess allowlist to run Git inside tests.
+    """
+    if _GUARD is not None:
+        raise RuntimeError("baseline extraction must precede app imports")
+    return {path: subprocess.check_output(["git", "show", PROTOCOL_BASELINE_REF + ":" + path], cwd=REPO)
+            for path in PROTOCOL_BASELINE_PATHS}
 
 
 class OfflineViolation(PermissionError):
@@ -450,7 +475,7 @@ def probe(name):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("isolation", "related", "player-labels"), default="isolation")
+    parser.add_argument("--suite", choices=("isolation", "related", "player-labels", "protocol-v13"), default="isolation")
     parser.add_argument("--probe", choices=PROBES)
     parser.add_argument("--checks", action="store_true", help="also run boundaries and compileall")
     parser.add_argument("--frontend", action="store_true", help="run the fixed offline Node test list and syntax checks")
@@ -458,6 +483,8 @@ def main(argv=None):
     parser.add_argument("--measure-v13-review", help="optional previously saved offline review annotations")
     parser.add_argument("--player-label-fixtures", help="read saved approved-A-live-01 requests for label input comparison")
     args = parser.parse_args(argv)
+    needs_baseline = not args.probe and (args.suite in {"related", "protocol-v13"} or args.frontend)
+    baseline = read_protocol_baseline() if needs_baseline and _GUARD is None else None
     guard = ensure_offline_environment()
     guard.frontend_enabled = args.frontend
     sys.path.insert(0, str(REPO))
@@ -487,7 +514,18 @@ def main(argv=None):
             return 1
         print(json.dumps(value, ensure_ascii=True))
         return 0
-    names = RELATED_TESTS if args.suite == "related" else PLAYER_LABEL_TESTS if args.suite == "player-labels" else DEFAULT_TESTS
+    if needs_baseline:
+        folder = guard.root / "protocol-v13" / "baseline"
+        if baseline:
+            folder.mkdir(parents=True, exist_ok=False)
+            for path, content in baseline.items():
+                (folder / Path(path).name).write_bytes(content)
+            (folder / "manifest.json").write_text(json.dumps({"ref": PROTOCOL_BASELINE_REF,
+                "source_sha256": {path: hashlib.sha256(content).hexdigest() for path, content in baseline.items()}}, indent=2), encoding="utf-8")
+        if not (folder / "manifest.json").is_file():
+            raise RuntimeError("protocol validation requires retained baseline sources")
+    names = (RELATED_TESTS if args.suite == "related" else PLAYER_LABEL_TESTS if args.suite == "player-labels"
+             else PROTOCOL_V13_TESTS if args.suite == "protocol-v13" else DEFAULT_TESTS)
     started = time.perf_counter()
     summary = {"started_at": datetime.now(timezone(timedelta(hours=8))).isoformat(),
                "operator": "Codex", "suite": args.suite, "modules": list(names),
@@ -505,6 +543,9 @@ def main(argv=None):
             result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
             summary.update(tests_run=result.testsRun, failures=len(result.failures),
                            errors=len(result.errors), skipped=len(result.skipped))
+            if needs_baseline:
+                from tests.test_report_audit_v13_protocol import write_browser_fixture
+                summary["protocol_v13_browser_fixture"] = write_browser_fixture(guard.root / "protocol-v13")
             if args.checks:
                 import runpy
                 import compileall

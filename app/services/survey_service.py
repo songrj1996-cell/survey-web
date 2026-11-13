@@ -2412,7 +2412,12 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
             raise ValueError("当前任务已有报告，请选择重新生成")
         if base and not is_postwrite(base):
             raise ValueError("已有版本必须沿用其原始引擎")
-        frozen = deepcopy(base["input_snapshot"]) if base else await asyncio.to_thread(freeze_postwrite_inputs, sess)
+        if base:
+            frozen = deepcopy(base["input_snapshot"])
+        else:
+            from app.schemas.report_audit import TARGET_PROTOCOL_V13
+            freeze_options = {"target_protocol": TARGET_PROTOCOL_V13} if _use_target_audit(sess, retry_failed=retry_failed) else {}
+            frozen = await asyncio.to_thread(freeze_postwrite_inputs, sess, **freeze_options)
         validate_frozen(frozen)
         previous = None
         prompts = _postwrite_prompt_snapshot(frozen)
@@ -2587,16 +2592,16 @@ async def watch_target_audit(job_id, request):
 
 async def _target_postwrite_save_and_start(session_id, *, login, frozen, prompts, instruction, base, target_id, started):
     """Save the original A output before durable C/A/B work is made visible."""
-    from app.schemas.report_audit import TARGET_PROTOCOL
-    from app.services.report_postwrite_inputs import fingerprint
+    from app.services.report_postwrite_inputs import fingerprint, frozen_target_protocol
     from app.services.report_postwrite_pipeline import write_target_body
     from app.services.report_audit_jobs import create_job, job_view
     from app.services.report_history import publish_target_audit_job
     from app.services.report_versions import update_target_audit_version
+    protocol = frozen_target_protocol(frozen)
     tracker = _ReportLLMUsageTracker()
     store = PostwriteRunStore()
     inputs = {"frozen": frozen, "writer_prompt": prompts["writer"], "instruction": instruction,
-              "protocol": TARGET_PROTOCOL, "base_version": base["version"] if base else None}
+              "protocol": protocol, "base_version": base["version"] if base else None}
     run_id = store.create(inputs)
     report_log_run(run_id)
     yield sse_event({"type": "analysis_progress", "phase": "postwrite", "stage": "writer", "status": "running",
@@ -2610,7 +2615,7 @@ async def _target_postwrite_save_and_start(session_id, *, login, frozen, prompts
                          "run_id": run_id, "usage": written["usage"], "failure": written.get("failure", {})})
         return
     target_prompts = {key: _get_prompt_text("audit_target_" + key + "_system") for key in ("registration", "supplement", "verifier")}
-    pending_audit = {"protocol": TARGET_PROTOCOL, "status": "registration_pending", "body_hash": fingerprint(written["draft"]),
+    pending_audit = {"protocol": protocol, "status": "registration_pending", "body_hash": fingerprint(written["draft"]),
                      "writer_run_id": run_id, "target_prompts": target_prompts,
                      "reason": "正文已保存，正在准备核验登记"}
     snapshot = {"report_mode": "insight", "report_style": "full", "report_status": "partial",

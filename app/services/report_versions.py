@@ -544,10 +544,12 @@ def complete_postwrite_audit_version(source: dict, snapshot: dict, *, expected_b
 def update_target_audit_version(source: dict, version, audit: dict, *, body_hash: str, job_id: str) -> dict:
     """Field-level audit merge; preserve newer QA and every other body version."""
     from app.services.report_postwrite_inputs import fingerprint
-    from app.schemas.report_audit import TARGET_PROTOCOL
+    from app.schemas.report_audit import TARGET_PROTOCOLS
     current = resolve_report_version(source, version)
     old = current.get("report_audit") or {}
-    if fingerprint(current["report_md"]) != body_hash or old.get("protocol") != TARGET_PROTOCOL:
+    if fingerprint(current["report_md"]) != body_hash or old.get("protocol") not in TARGET_PROTOCOLS:
+        raise ValueError("核验结果与固定正文或协议不一致")
+    if audit.get("protocol") != old["protocol"]:
         raise ValueError("核验结果与固定正文或协议不一致")
     if old.get("job_id") not in {None, "", job_id}:
         raise ValueError("该版本已关联其他核验任务")

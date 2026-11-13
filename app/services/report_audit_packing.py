@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from app.core import config
 from app.schemas.report_audit import TARGET_PROTOCOL
-from app.services.report_postwrite_inputs import fingerprint, PLAYER_LABEL_TARGET_PROTOCOL
+from app.services.report_postwrite_inputs import fingerprint, PLAYER_LABEL_TARGET_PROTOCOL, target_protocol_options
 from app.services.report_postwrite_audit import count_method
 from app.services.report_audit_results import quantity_scope, exact_quantity, exact_metadata_quantity, IDENTITY_CHECK_CONTRACT
 
@@ -82,7 +82,7 @@ class CapacityBlocked(ValueError):
     pass
 
 
-def stage_contract(phase):
+def stage_contract(phase, *, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     """Stage-specific compatibility; changing C must not invalidate B work."""
     from app.services.report_audit_registration import REGISTRATION_FORMAT, SUPPLEMENT_FORMAT
     formats = {"registration": REGISTRATION_FORMAT, "supplement": SUPPLEMENT_FORMAT,
@@ -90,7 +90,9 @@ def stage_contract(phase):
     # Bump the relevant revision for validation/aggregation changes even when
     # their JSON shape stays the same. Prompt and route identity are separate.
     revisions = {"registration": "20261110.1-selection-literal-coverage", "supplement": "20261023.1", "meaning": "20261110.2-identity-applicable-only", "scope": "20261023.1"}
-    return fingerprint({"protocol": TARGET_PROTOCOL, "phase": phase, "format": formats[phase], "revision": revisions[phase]})
+    options = target_protocol_options(target_protocol, protocol_contract)
+    return fingerprint({"protocol": target_protocol, "phase": phase, "format": formats[phase], "revision": revisions[phase],
+                        **({"protocol_contract": protocol_contract} if options else {})})
 
 
 def call_seconds_for(phase, route):
@@ -275,18 +277,21 @@ def registration_request(report, owner_ids, packet, policy, route, *, delivery_p
     return {"payload": full, "messages": messages, "delivery_mode": "all_frozen_sources"}
 
 
-def _snapshot(item, *, stage, sources, questions, route, extra=None):
+def _snapshot(item, *, stage, sources, questions, route, extra=None, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
+    options = target_protocol_options(target_protocol, protocol_contract)
     relevant = {unit["question_key"] for unit in sources}
-    snapshot = {"protocol": TARGET_PROTOCOL, "stage": stage, "item_id": item["id"],
+    snapshot = {"protocol": target_protocol, "stage": stage, "item_id": item["id"],
                 "body_hash": item["body_hash"], "registration_revision": item["registration_revision"],
                 "original": item["original"], "locations": deepcopy(item["locations"]), "target": item["target"],
                 "kind": item["kind"], "importance": item["importance"], "business_role": item["business_role"],
                 "source_records": deepcopy(item["source_records"]), "source_defects": deepcopy(item.get("source_defects") or []),
                 "sources": deepcopy(sources), "allowed_source_refs": [unit["ref"] for unit in sources],
                 "questions": deepcopy([question for question in questions if question["key"] in relevant]), "precision": "rough" if stage == "scope" else "meaning",
-                "route": deepcopy(route), "rules_version": TARGET_PROTOCOL,
-                "stage_contract_hash": stage_contract(stage),
+                "route": deepcopy(route), "rules_version": target_protocol,
+                "stage_contract_hash": stage_contract(stage, **options),
                 "historical_usage_verified": False, **deepcopy(extra or {})}
+    if options:
+        snapshot["protocol_contract"] = deepcopy(protocol_contract)
     if stage == "meaning":
         snapshot["identity_check_contract"] = IDENTITY_CHECK_CONTRACT
     if item.get("registration_contract"):
@@ -311,6 +316,9 @@ def validate_snapshot(task):
     if fingerprint(task["snapshot"]) != task["snapshot_hash"] or task["id"] != task["snapshot"]["task_id"]:
         raise ValueError("冻结任务快照或身份不匹配，已阻止发送")
     snapshot = task["snapshot"]
+    options = target_protocol_options(snapshot.get("protocol"), snapshot.get("protocol_contract"))
+    if options and snapshot.get("rules_version") != snapshot["protocol"]:
+        raise ValueError("冻结任务规则协议不一致")
     refs = [unit["ref"] for unit in snapshot["sources"]]
     if len(refs) != len(set(refs)) or set(refs) != set(snapshot["allowed_source_refs"]):
         raise ValueError("冻结任务原文与允许来源不一致")
@@ -339,14 +347,19 @@ def _payload(tasks):
             target["response_validation_feedback"] = {"previous_response_status": "rejected",
                 "reason": feedback["reason"], "task_id": task["id"], "task_snapshot_hash": task["snapshot_hash"]}
         targets.append(target)
-    return {"protocol": TARGET_PROTOCOL, "tasks": targets, "source_pool": list(pool.values())}
+    protocol = tasks[0]["snapshot"]["protocol"]
+    contract = tasks[0]["snapshot"].get("protocol_contract")
+    if any(task["snapshot"]["protocol"] != protocol or task["snapshot"].get("protocol_contract") != contract for task in tasks):
+        raise ValueError("不同目标协议或规则版本不能混批")
+    return {"protocol": protocol, "tasks": targets, "source_pool": list(pool.values())}
 
 
 def batch_request(tasks, policy, route):
     if not tasks:
         raise ValueError("空批次不能发送")
     for task in tasks:
-        if task["snapshot"].get("stage_contract_hash") != stage_contract(task["snapshot"]["stage"]):
+        if task["snapshot"].get("stage_contract_hash") != stage_contract(task["snapshot"]["stage"],
+                **target_protocol_options(task["snapshot"].get("protocol"), task["snapshot"].get("protocol_contract"))):
             raise CapacityBlocked("当前核验规则与固定任务不兼容；保留原任务和结果，不改材料继续")
         if task["snapshot"]["route"] != route or task["snapshot"]["stage"] != tasks[0]["snapshot"]["stage"]:
             raise ValueError("不同路由或语义阶段不能混批")
@@ -592,7 +605,8 @@ def linked_quantity_registration(item, candidate, report):
         for prior in candidate["locations"]) for current in item["locations"])
 
 
-def _linked_quantity_material(item, report, packet, prerequisites, *, include_quantity=False):
+def _linked_quantity_material(item, report, packet, prerequisites, *, include_quantity=False,
+                              target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     """Validate supplied platform calculations; C cannot supply this argument."""
     from app.services.report_audit_registration import REGISTRATION_CONTRACT
     if (item.get("registration_contract") != REGISTRATION_CONTRACT or (not include_quantity and
@@ -609,7 +623,8 @@ def _linked_quantity_material(item, report, packet, prerequisites, *, include_qu
                 or not linked_quantity_registration(item, candidate, report) or candidate.get("id") == item["id"]
                 or result.get("id") != candidate.get("id") or not result.get("complete") or result.get("exact") is not True
                 or result.get("precision") != "exact" or result.get("issues")
-                or fingerprint(saved) != result.get("input_hash") or saved.get("rules") != TARGET_PROTOCOL
+                or fingerprint(saved) != result.get("input_hash") or saved.get("rules") != target_protocol
+                or (target_protocol != TARGET_PROTOCOL and saved.get("protocol_contract") != protocol_contract)
                 or provenance.get("body_hash") != fingerprint(report)
                 or provenance.get("question_definitions_hash") != fingerprint(packet["questions"])
                 or not provenance.get("request_hash") or not provenance.get("logical_id")
@@ -651,7 +666,7 @@ def _linked_quantity_material(item, report, packet, prerequisites, *, include_qu
     return checked, list(sources.values())
 
 
-def complete_objective_quantity_material(item, report, packet, prerequisites):
+def complete_objective_quantity_material(item, report, packet, prerequisites, *, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     """Expand an explicit repeated count's material, never copy its old verdict."""
     from app.services.report_audit_registration import REGISTRATION_CONTRACT
     quantity = item.get("quantity") or {}
@@ -672,7 +687,8 @@ def complete_objective_quantity_material(item, report, packet, prerequisites):
         value["operation"] = value.get("operation", "count")
         value["count_method"] = count_method(value)
         return value
-    verified, _ = _linked_quantity_material(item, report, packet, prerequisites, include_quantity=True)
+    verified, _ = _linked_quantity_material(item, report, packet, prerequisites, include_quantity=True,
+        **target_protocol_options(target_protocol, protocol_contract))
     players, units = quantity_scope(quantity, packet)
     source_map = {unit["ref"]: unit for unit in units}
     question_keys = set(quantity.get("question_keys") or [])
@@ -770,8 +786,13 @@ def bounded_scope_material(item, report, packet, *, delivered_refs, delivered_fr
 
 
 def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_prerequisites=(),
-               registration_prerequisites=(), player_label_protocol=None):
+               registration_prerequisites=(), player_label_protocol=None, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     """Admission proves delivery completeness, never semantic correctness."""
+    options = target_protocol_options(target_protocol, protocol_contract)
+    if options:
+        if player_label_protocol not in (None, target_protocol):
+            raise ValueError("玩家编号比较协议与任务协议不一致")
+        player_label_protocol = target_protocol
     if stage_filter not in {"all", "meaning", "quantity"}:
         raise ValueError("未知准入子检查")
     if player_label_protocol not in {None, "postwrite-target-v1.2", PLAYER_LABEL_TARGET_PROTOCOL}:
@@ -789,7 +810,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
     if set(required) - source_map.keys():
         raise ValueError("任务必要来源不存在")
     quantity = deepcopy(item.get("quantity")) if stage_filter != "meaning" else None
-    reused, prerequisite_sources = _linked_quantity_material(item, report, packet, quantity_prerequisites)
+    reused, prerequisite_sources = _linked_quantity_material(item, report, packet, quantity_prerequisites, **options)
     if stage_filter == "quantity" and not quantity:
         raise ValueError("待补数量子检查不得通过删除数量口径规避")
     if quantity:
@@ -887,12 +908,12 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
             scope_notice += "前置数量记录是平台已完成的客观计算，只按其原题目、群体、条件及声称值复用；不是玩家发言，也不证明本条归属、解释或措辞成立。仍按全部指定原答独立核对当前原句，不能把不同群体的同值统计当作支持。"
         extra["scope_notice"] = scope_notice
         task = _snapshot(item, stage="meaning", sources=list(meaning_sources.values()), questions=questions,
-                         route=route_for("meaning"), extra=extra)
+                         route=route_for("meaning"), extra=extra, **options)
         batch_request([task], policy, task["snapshot"]["route"])
         tasks.append(task)
     if quantity:
         if quantity.get("basis") == "statistics_metadata":
-            local.append({"kind": "quantity", "precision": "exact", "result": exact_metadata_quantity(quantity, packet)})
+            local.append({"kind": "quantity", "precision": "exact", "result": exact_metadata_quantity(quantity, packet, **options)})
             if stage_filter != "quantity":
                 local.append({"kind": "source", "precision": "exact", "source_defects": item.get("source_defects", []),
                               "verified_refs": required, "complete": True})
@@ -901,7 +922,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
         if not players:
             raise ValueError("群体为空，不能猜测范围")
         if count_method(quantity) != "semantic" or quantity.get("operation", "count") != "count":
-            result = exact_quantity(quantity, packet, players, units)
+            result = exact_quantity(quantity, packet, players, units, **options)
             if quantity.get("scope_restriction_item_ids"):
                 result.update(excluded_checks=["exclusive_scope"],
                     scope_restriction_item_ids=deepcopy(quantity["scope_restriction_item_ids"]),
@@ -919,7 +940,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
                 candidate_units = [unit for unit in units if unit["player"] in candidate]
                 sample = _snapshot(item, stage="scope", sources=candidate_units, questions=questions, route=route,
                                    extra={"players": candidate, "quantity": quantity, "report_context": contexts,
-                                          "expected_population": players, "required_checks": ["quantity"], "audit_mode": "bounded_material_support"})
+                                          "expected_population": players, "required_checks": ["quantity"], "audit_mode": "bounded_material_support"}, **options)
                 try:
                     batch_request([sample], policy, route)
                     group = candidate
@@ -934,7 +955,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
                 task = _snapshot(item, stage="scope", sources=[unit for unit in units if unit["player"] in group],
                                  questions=questions, route=route,
                                  extra={"players": group, "quantity": quantity, "report_context": contexts,
-                                        "expected_population": players, "required_checks": ["quantity"], "audit_mode": "bounded_material_support"})
+                                        "expected_population": players, "required_checks": ["quantity"], "audit_mode": "bounded_material_support"}, **options)
                 batch_request([task], policy, route)
                 tasks.append(task)
     if stage_filter != "quantity":

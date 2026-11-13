@@ -12,7 +12,7 @@ from datetime import datetime
 from fastapi import HTTPException
 
 from app.core.config import MAX_REPORT_VERSIONS
-from app.schemas.report_audit import TARGET_PROTOCOL
+from app.schemas.report_audit import TARGET_PROTOCOLS
 from app.core.runtime_logging import runtime_log
 from app.core.security import (
     _assign_session_owner,
@@ -92,11 +92,11 @@ def _supports_report_versions(source: dict) -> bool:
 def _history_has_newer_target_audit(persisted: dict, incoming: dict) -> bool:
     previous = persisted.get("report_audit") or {}
     current = incoming.get("report_audit") or {}
-    if previous.get("protocol") != TARGET_PROTOCOL or not previous.get("job_id"):
+    if previous.get("protocol") not in TARGET_PROTOCOLS or not previous.get("job_id"):
         return False
     # Revision counters belong to one job. An ordinary session save cannot
     # replace history's authoritative binding with another (or absent) job.
-    if current.get("protocol") != TARGET_PROTOCOL or current.get("job_id") != previous["job_id"]:
+    if current.get("protocol") != previous["protocol"] or current.get("job_id") != previous["job_id"]:
         return True
     before, after = previous.get("revision"), current.get("revision")
     return (type(before) is int and before >= 0 and
@@ -183,8 +183,8 @@ def _history_version_source(
                     item[field] = deepcopy(persisted[field])
                 else:
                     item.pop(field, None)
-        elif ((persisted.get("report_audit") or {}).get("protocol") != TARGET_PROTOCOL
-              and (item.get("report_audit") or {}).get("protocol") != TARGET_PROTOCOL
+        elif ((persisted.get("report_audit") or {}).get("protocol") not in TARGET_PROTOCOLS
+              and (item.get("report_audit") or {}).get("protocol") not in TARGET_PROTOCOLS
               and len((persisted.get("report_audit") or {}).get("resume_attempts") or []) > len((item.get("report_audit") or {}).get("resume_attempts") or [])):
             # Keep newer audit metadata while allowing an independent follow-up
             # or explicit title update from this session to be saved normally.
@@ -623,7 +623,7 @@ def quick_session_version_source(session_id: str, sess: dict, *, history_loader=
 def postwrite_session_version_source(session_id: str, sess: dict, *, history_loader=None) -> dict:
     """Read an audit's authoritative archive, including session-save recovery."""
     if not any(v.get("report_audit", {}).get("checkpoint") or v.get("report_audit", {}).get("job_id")
-               or (v.get("report_audit", {}).get("protocol") == "postwrite-target-v1.2" and v.get("report_audit", {}).get("writer_run_id"))
+               or (v.get("report_audit", {}).get("protocol") in TARGET_PROTOCOLS and v.get("report_audit", {}).get("writer_run_id"))
                for v in normalize_report_versions(sess)):
         return sess
     history_id = str(sess.get("rerun_target_history_id") or session_id)
@@ -692,14 +692,14 @@ _TARGET_AUDIT_RECOVERY_WARNINGS = {}
 
 async def recover_pending_target_audits():
     """Recover the save-to-job crash window without regenerating any body."""
-    from app.schemas.report_audit import TARGET_PROTOCOL
+    from app.schemas.report_audit import TARGET_PROTOCOLS
     from app.storage.report_postwrite_runs import RunStore
     from app.services.report_audit_jobs import create_job
     pending = set()
     for entry in _load_history():
         for version in normalize_report_versions(entry):
             audit = version.get("report_audit") or {}
-            if audit.get("protocol") != TARGET_PROTOCOL or audit.get("job_id") or not audit.get("writer_run_id"):
+            if audit.get("protocol") not in TARGET_PROTOCOLS or audit.get("job_id") or not audit.get("writer_run_id"):
                 continue
             warning_key = (str(entry.get("id", "")), str(version.get("version", "")),
                            str(audit["writer_run_id"]), str(audit.get("body_hash", "")))

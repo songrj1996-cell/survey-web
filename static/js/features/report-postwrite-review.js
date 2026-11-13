@@ -98,7 +98,7 @@
   }
   function build(ctx) {
     const audit = ctx?.reportAudit || ctx?.report_audit || {};
-    if (audit.protocol === 'postwrite-target-v1.2') return buildTarget(ctx, audit);
+    if (['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(audit.protocol)) return buildTarget(ctx, audit);
     const report = String(ctx?.reportMd ?? ctx?.report_md ?? '');
     const registry = audit.checkpoint?.registry || {};
     const index = blockIndex(report), claims = new Map((registry.claims || []).map(claim => [claim.id, claim]));

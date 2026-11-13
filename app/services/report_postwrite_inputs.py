@@ -9,15 +9,52 @@ import survey_plan
 import survey_stats
 from app.core.column_roles import question_type
 from app.services.report_modes import analysis_columns, freeze_report_inputs, question_key
+from app.schemas import report_audit as audit_contracts
 
 ENGINE = "postwrite-v1"
-PLAYER_LABEL_TARGET_PROTOCOL = "postwrite-target-v1.3"
+PLAYER_LABEL_TARGET_PROTOCOL = audit_contracts.TARGET_PROTOCOL_V13
 PLAYER_LABEL_CONTRACT_V1 = "player-report-labels-v1"
 COMPARISON_COVERAGE = "量表均值的最高/最低、两两关系、排序、名次和并列关系"
 
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def target_rule_contract(version=None):
+    version = version or audit_contracts.CURRENT_TARGET_RULES_CONTRACT
+    if not isinstance(version, str) or version not in audit_contracts.TARGET_RULE_CONTRACTS:
+        raise ValueError("未知目标核验规则契约")
+    # JSON shape survives save/load (tuple constants become arrays).
+    return {"version": version, **json.loads(json.dumps(audit_contracts.TARGET_RULE_CONTRACTS[version], ensure_ascii=False))}
+
+
+def target_rule_descriptor(contract):
+    if not isinstance(contract, dict) or contract != target_rule_contract(contract.get("version")):
+        raise ValueError("目标核验规则契约不完整或已变化")
+    return {"version": contract["version"], "fingerprint": fingerprint(contract)}
+
+
+def validate_rule_descriptor(descriptor):
+    if not isinstance(descriptor, dict) or descriptor != target_rule_descriptor(target_rule_contract(descriptor.get("version"))):
+        raise ValueError("冻结规则版本或摘要不匹配")
+    return descriptor
+
+
+def target_protocol_options(protocol, descriptor=None):
+    if protocol == audit_contracts.TARGET_PROTOCOL and descriptor is None:
+        return {}
+    if protocol != PLAYER_LABEL_TARGET_PROTOCOL:
+        raise ValueError("未知或不一致的目标核验协议")
+    return {"target_protocol": protocol, "protocol_contract": deepcopy(validate_rule_descriptor(descriptor))}
+
+
+def frozen_target_protocol(frozen):
+    validate_frozen(frozen)
+    protocol = frozen.get("writer_target_protocol", audit_contracts.TARGET_PROTOCOL)
+    if protocol == PLAYER_LABEL_TARGET_PROTOCOL and "target_protocol_contract" not in frozen:
+        raise ValueError("新目标核验任务缺协议契约；不能把预置写作快照自动升级为任务")
+    return protocol
 
 
 def is_postwrite(snapshot):
@@ -83,6 +120,8 @@ def freeze_inputs(source, *, target_protocol=None):
         frozen.update(writer_target_protocol=target_protocol,
                       writer_label_contract=PLAYER_LABEL_CONTRACT_V1,
                       writer_player_labels=labels, writer_player_labels_fingerprint=fingerprint(labels))
+        contract = target_rule_contract()
+        frozen.update(target_protocol_contract=contract, target_protocol_contract_hash=fingerprint(contract))
     return frozen
 
 
@@ -90,6 +129,11 @@ def validate_frozen(frozen):
     packet = frozen.get("postwrite_packet")
     if frozen.get("report_engine") != ENGINE or not isinstance(packet, dict) or fingerprint(packet) != frozen.get("packet_fingerprint"):
         raise ValueError("所选版本的冻结来源不完整或已变化，未发起模型调用")
+    if {"target_protocol_contract", "target_protocol_contract_hash"}.intersection(frozen):
+        descriptor = target_rule_descriptor(frozen.get("target_protocol_contract"))
+        if (frozen.get("writer_target_protocol") != PLAYER_LABEL_TARGET_PROTOCOL
+                or descriptor["fingerprint"] != frozen.get("target_protocol_contract_hash")):
+            raise ValueError("冻结协议与规则契约不一致，不能混用检查点")
     label_fields = {"writer_target_protocol", "writer_label_contract", "writer_player_labels", "writer_player_labels_fingerprint"}
     if label_fields.intersection(frozen):
         if (frozen.get("writer_target_protocol") != PLAYER_LABEL_TARGET_PROTOCOL

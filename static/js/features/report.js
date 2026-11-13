@@ -1338,7 +1338,7 @@ async function runStats(options = {}) {
   } catch (e) {
     if (!isCurrentGeneration()) return;
     state.sessionReport.running = false;
-    if (generationCompleted && state.sessionReport.reportAudit?.protocol === 'postwrite-target-v1.2') {
+    if (generationCompleted && ['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(state.sessionReport.reportAudit?.protocol)) {
       showToast('正文已保存；核验状态连接尚未完成，请刷新查看后台恢复进度。', 'info', 7000);
       return true;
     }
@@ -2274,10 +2274,10 @@ function handlePostwriteReviewKeydown(event) {
 
 let targetAuditObservation = {key: '', source: null};
 function applyTargetAuditAttachment(ctx, event) {
-  if (ctx?.reportAudit?.protocol !== 'postwrite-target-v1.2'
+  if (!['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(ctx?.reportAudit?.protocol)
       || ctx.reportAudit.body_hash !== event.body_hash || Number(activeVersionNumber(ctx)) !== Number(event.version)) return false;
   if (event.type === 'report_audit_attached') {
-    if (event.report_audit?.protocol !== 'postwrite-target-v1.2' || event.report_audit.body_hash !== event.body_hash
+    if (event.report_audit?.protocol !== ctx.reportAudit.protocol || event.report_audit.body_hash !== event.body_hash
         || !event.report_audit.job_id || Number(event.report_audit.version) !== Number(event.version)
         || (ctx.reportAudit.job_id && ctx.reportAudit.job_id !== event.report_audit.job_id)) return false;
     if (Number(event.report_audit.revision || 0) >= Number(ctx.reportAudit.revision || 0)) {
@@ -2298,7 +2298,7 @@ function applyTargetAuditAttachment(ctx, event) {
 }
 function observeTargetAudit(ctx) {
   const audit = ctx?.reportAudit;
-  const key = audit?.protocol === 'postwrite-target-v1.2' && audit.job_id
+  const key = ['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(audit?.protocol) && audit.job_id
     ? `${state.viewMode}:${ctx.id || state.sessionId || ''}:${activeVersionNumber(ctx)}:${audit.job_id}` : '';
   if (targetAuditObservation.key === key) return;
   targetAuditObservation.source?.close();
@@ -2317,7 +2317,7 @@ function observeTargetAudit(ctx) {
       if (banner) banner.textContent = `${data.message}（HTTP ${data.http_status}）`;
       return;
     }
-    if (data.type !== 'audit_state' || data.audit.job_id !== audit.job_id || data.audit.body_hash !== audit.body_hash
+    if (data.type !== 'audit_state' || data.audit.protocol !== audit.protocol || data.audit.job_id !== audit.job_id || data.audit.body_hash !== audit.body_hash
       || Number(data.audit.version) !== Number(activeVersionNumber(ctx))) return;
     if (Number(data.audit.revision) < Number(ctx.reportAudit.revision || 0)) return;
     ctx.reportAudit = data.audit;
@@ -2371,7 +2371,7 @@ function renderPostwriteAudit(ctx = activeReportCtx()) {
   observeTargetAudit(ctx);
   const banner = $('report-audit-live-status');
   if (banner) {
-    banner.hidden = audit?.protocol !== 'postwrite-target-v1.2';
+    banner.hidden = !['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(audit?.protocol);
     banner.textContent = banner.hidden ? '' : window.PostwriteReview?.targetStatus(audit) || '正文已保存，核验状态单独展示';
   }
   const trigger = $('btn-report-postwrite-review');
@@ -2432,7 +2432,7 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
     const previewMd = ctx.reportMode === 'quick' ? String(md || '')
       .replace(/^(\s*[-*] \*\*)反复出现(?=\*\*[：:]| · )/gm, '$1反复提及')
       .replace(/^(\s*[-*] \*\*(?:反复提及|部分提及|零散提及) · )风险待核实(?=\*\*[：:])/gm, '$1风险') : md;
-    if (ctx.reportAudit?.protocol === 'postwrite-target-v1.2' && window.PostwriteReview?.renderTargetMarkdown) {
+    if (['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(ctx.reportAudit?.protocol) && window.PostwriteReview?.renderTargetMarkdown) {
       window.PostwriteReview.renderTargetMarkdown(reportContent, String(md || ''),
         value => renderMarkdown(prepareReportMarkdownForPreview(value)));
     } else reportContent.innerHTML = renderMarkdown(prepareReportMarkdownForPreview(previewMd));
@@ -2477,7 +2477,7 @@ function showReport(md, { notify = true } = {}) {
   ctx.title = reportTitleFromMarkdown(md);
   renderReportWorkspace(md, { preserveQa: true });
   if (notify && state.viewMode === 'session') {
-    if (ctx.reportAudit?.protocol === 'postwrite-target-v1.2') showToast('报告正文已保存，可阅读并查看独立核验状态。', 'success');
+    if (['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(ctx.reportAudit?.protocol)) showToast('报告正文已保存，可阅读并查看独立核验状态。', 'success');
     else showToast(ctx.reportStatus === 'partial' ? '已保存部分报告，可单独重试未完成题目' : '报告生成完毕！', ctx.reportStatus === 'partial' ? 'info' : 'success');
   }
 }

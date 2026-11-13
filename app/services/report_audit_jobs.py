@@ -1,4 +1,4 @@
-"""Durable v1.2 coordinator. Browsers observe; task snapshots own execution."""
+"""Durable versioned coordinator. Browsers observe; task snapshots own execution."""
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
@@ -11,12 +11,13 @@ from fastapi import HTTPException
 from app.core import config
 from app.core.llm_context import bind_llm_api_key, bind_llm_attempt_observer
 from app.core.runtime_logging import runtime_log, bind_runtime_operator, reset_runtime_operator
-from app.schemas.report_audit import TARGET_PROTOCOL
+from app.schemas.report_audit import TARGET_PROTOCOL, TARGET_PROTOCOL_V13, TARGET_PROTOCOLS
 from app.integrations.llm_client import collect_chat_completion
 from app.services.feature_access import require_permission, require_record
 from app.services.llm_credentials import require_background_llm_api_key
 from app.services.llm_usage import sync_report_audit_usage
-from app.services.report_postwrite_inputs import fingerprint, validate_frozen, check_comparisons
+from app.services.report_postwrite_inputs import (fingerprint, validate_frozen, check_comparisons,
+    frozen_target_protocol, target_rule_descriptor, target_protocol_options)
 from app.services.report_postwrite_audit import parse_json
 from app.services.report_audit_registration import (
     fragments, registration_payload, validate_registration, supplement_request, apply_supplement,
@@ -143,12 +144,27 @@ def _resume_must_wait(store, job):
         and any(call["state"] == "dispatching" for call in job["calls"])))
 
 
+def _protocol_options(job):
+    # Legacy helper contexts may omit the formerly global v1.2 value. Stored
+    # records still require an explicit supported protocol in _guard below.
+    return target_protocol_options(job.get("protocol", TARGET_PROTOCOL), job.get("protocol_contract"))
+
+
 def _guard(job):
-    if job.get("protocol") != TARGET_PROTOCOL or fingerprint(job["body"]) != job["body_hash"]:
+    options = _protocol_options(job)
+    if job.get("protocol") not in TARGET_PROTOCOLS or fingerprint(job["body"]) != job["body_hash"]:
         raise ValueError("固定正文或目标协议不匹配")
     validate_frozen(job["frozen"])
+    if job["frozen"].get("writer_target_protocol", TARGET_PROTOCOL) != job["protocol"]:
+        raise ValueError("固定来源不能跨协议挂载")
+    # The complete source/table validation above is already sufficient. Do not
+    # hash and deep-copy the large packet again on every checkpoint mutation.
+    if options and target_rule_descriptor(job["frozen"].get("target_protocol_contract")) != job["protocol_contract"]:
+        raise ValueError("目标任务与冻结协议契约不匹配")
     for task in job["tasks"].values():
         validate_snapshot(task)
+        if task["snapshot"].get("protocol") != job["protocol"] or task["snapshot"].get("protocol_contract") != job.get("protocol_contract"):
+            raise ValueError("固定子任务不能跨协议挂载")
     for item in job["items"].values():
         saved_scope = item.get("scope_result")
         if saved_scope and saved_scope.get("task_snapshot_hashes"):
@@ -186,7 +202,9 @@ def _mutate(store, identifier, callback, *, token=None, expected_revision=None, 
         prior_deliveries = {key: {field: deepcopy(item.get(field, [])) for field in ("local_results", "frozen_task_ids")}
                             for key, item in job["items"].items() if item.get("frozen_at")}
         pending_scopes = {key for key, item in job["items"].items() if item.get("frozen_at") and item.get("pending_scope")}
-        fixed_keys = ("body", "body_hash", "frozen", "prompts", "locator", "routes")
+        fixed_keys = ("protocol", "body", "body_hash", "frozen", "prompts", "locator", "routes")
+        if "protocol_contract" in job:
+            fixed_keys += ("protocol_contract",)
         if "stage_contracts" in job:
             fixed_keys += ("stage_contracts",)
         if "comparison_validation" in job:
@@ -231,8 +249,14 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
     if not body.strip() or writer_state.get("draft") != body:
         raise ValueError("只有完整保存的固定正文才能登记")
     packet = validate_frozen(frozen)
+    protocol = frozen_target_protocol(frozen)
+    descriptor = target_rule_descriptor(frozen["target_protocol_contract"]) if protocol == TARGET_PROTOCOL_V13 else None
+    options = target_protocol_options(protocol, descriptor)
+    declared = (version.get("report_audit") or {}).get("protocol")
+    if declared is not None and declared != protocol:
+        raise ValueError("保存正文的协议与冻结输入不一致，不能自动升级")
     locator = {"history_id": history_id, "version": version["version"]}
-    identifier = fingerprint({"locator": locator, "body": fingerprint(body), "protocol": TARGET_PROTOCOL})[:32]
+    identifier = fingerprint({"locator": locator, "body": fingerprint(body), "protocol": protocol})[:32]
     routes, capability_error = {}, ""
     for phase in ("registration", "supplement", "meaning", "scope"):
         try:
@@ -249,7 +273,7 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
         try:
             for owner_ids in candidates:
                 request = registration_request(body, owner_ids, packet, prompts["registration"], routes["registration"],
-                                               delivery_policy=C_MATERIAL_DELIVERY_POLICY)
+                                               delivery_policy=C_MATERIAL_DELIVERY_POLICY, **options)
                 measure(request["messages"], routes["registration"])
         except CapacityBlocked:
             pass  # Keep the original greedy capacity split for an oversized parent.
@@ -262,7 +286,7 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
             candidate = current + [block["id"]]
             try:
                 request = registration_request(body, candidate, packet, prompts["registration"], routes["registration"],
-                                               delivery_policy=C_MATERIAL_DELIVERY_POLICY)
+                                               delivery_policy=C_MATERIAL_DELIVERY_POLICY, **options)
                 measure(request["messages"], routes["registration"])
                 current = candidate
             except CapacityBlocked:
@@ -288,7 +312,7 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
     owner = _owner_from_login(login)
     if not owner.get("owner_key") and not config.FEISHU_LOGIN_REQUIRED:
         owner = {"owner_key": "local:anonymous", "owner_name": "本地操作者"}
-    job = {"protocol": TARGET_PROTOCOL, "record_type": "job", **owner, "locator": locator,
+    job = {"protocol": protocol, "record_type": "job", **owner, "locator": locator,
            "owner_login": {key: (login or {}).get(key, "") for key in ("open_id", "email", "name")},
            "body": body, "body_hash": fingerprint(body), "frozen": deepcopy(frozen), "prompts": deepcopy(prompts),
            "routes": routes, "state": "blocked" if capability_error else "queued", "reason": capability_error,
@@ -296,7 +320,9 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
            "registrations": registrations, "coverage": {}, "items": {}, "supplements": {}, "tasks": {},
            "ledger": ledger, "calls": [], "events": [], "lease": {}, "resume_keys": [], "stop_requested": False,
            "attempt_budgets": {}}
-    job["stage_contracts"] = {phase: stage_contract(phase) for phase in ("registration", "supplement", "meaning", "scope")}
+    if options:
+        job["protocol_contract"] = descriptor
+    job["stage_contracts"] = {phase: stage_contract(phase, **options) for phase in ("registration", "supplement", "meaning", "scope")}
     job["comparison_validation"] = check_comparisons(frozen, body)
     record, _ = store.create(identifier, job)
     return record
@@ -407,7 +433,7 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
     current = store.read(identifier)
     if pre_dispatch and not _mutate(store, identifier, pre_dispatch, token=token)[1]:
         return None
-    if (current.get("stage_contracts") or {}).get(phase) != stage_contract(phase):
+    if (current.get("stage_contracts") or {}).get(phase) != stage_contract(phase, **_protocol_options(current)):
         raise CapacityBlocked("当前阶段规则与固定核验协议不兼容，保留原记录；未新增模型请求")
     cached = next((call for call in reversed(current["calls"]) if call["state"] == "received"
                    and call.get("collection") == collection and call["parent_ids"] == list(parent_ids)
@@ -667,7 +693,7 @@ def _complete_registered_objective_quantities(job):
             continue
         try:
             completed = complete_objective_quantity_material(item, job["body"], packet,
-                _quantity_prerequisites(job, item, include_quantity=True))
+                _quantity_prerequisites(job, item, include_quantity=True), **_protocol_options(job))
         except (ValueError, KeyError, TypeError):
             continue
         if completed is None:
@@ -751,7 +777,7 @@ def _admit(job, item, *, scope_only=False):
         supports = _declared_local_supports(job, item) if not scope_only else ()
         tasks, local = admit_item(item, job["body"], packet, policy, stage_filter="quantity" if scope_only else "all",
                                   quantity_prerequisites=_quantity_prerequisites(job, item) if not scope_only else (),
-                                  registration_prerequisites=supports)
+                                  registration_prerequisites=supports, **_protocol_options(job))
         item["local_results"] = item.get("local_results", []) + local if scope_only else local
         item["frozen_task_ids"] = item.get("frozen_task_ids", []) + [task["id"] for task in tasks] if scope_only else [task["id"] for task in tasks]
         item["pending_scope"] = False
@@ -770,7 +796,7 @@ def _admit(job, item, *, scope_only=False):
         if not scope_only and can_split_meaning(item):
             try:
                 tasks, local = admit_item(item, job["body"], packet, policy, stage_filter="meaning",
-                                         registration_prerequisites=_declared_local_supports(job, item))
+                                         registration_prerequisites=_declared_local_supports(job, item), **_protocol_options(job))
             except (ValueError, CapacityBlocked):
                 return
             if tasks:
@@ -805,11 +831,12 @@ def _admit_bounded_scope_material(job, item):
 
 
 def registration_validation_feedback(value, report, owner_ids, packet, *, delivered_refs, previous=None, reason,
-                                     frozen_items=None, reuse_template=None):
+                                     frozen_items=None, reuse_template=None, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     """Return C-only rejected-candidate feedback; never accept or alter a job."""
     try:
         validate_registration(value, report, owner_ids, packet, delivered_refs=delivered_refs,
-                              frozen_items=frozen_items, previous_registration=previous, reuse_template=reuse_template)
+                              frozen_items=frozen_items, previous_registration=previous, reuse_template=reuse_template,
+                              **target_protocol_options(target_protocol, protocol_contract))
     except CapacityBlocked:
         raise
     except ValueError as exc:
@@ -850,12 +877,12 @@ def _frozen_registration_conflict(old, item):
 
 
 def registration_frozen_feedback(value, report, owner_ids, packet, *, registered_items, registration_batch_id,
-                                 delivered_refs, previous=None, conflict):
+                                 delivered_refs, previous=None, conflict, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     """Prove the same save rejection and return an explicitly unaccepted C draft."""
     if not isinstance(conflict, FrozenRegistrationConflict) or registration_batch_id != fingerprint(owner_ids)[:24]:
         raise ValueError("冻结拒收反馈缺少同父项的明确冲突，不能猜测补记")
     registered = validate_registration(value, report, owner_ids, packet, delivered_refs=delivered_refs,
-                                       frozen_items=registered_items)
+                                       frozen_items=registered_items, **target_protocol_options(target_protocol, protocol_contract))
     if (not isinstance(registered_items, list) or any(not isinstance(row, dict) or not row.get("id") for row in registered_items)
             or len({row["id"] for row in registered_items}) != len(registered_items)):
         raise ValueError("已有冻结登记身份缺失或不唯一，不能猜测补记")
@@ -1015,7 +1042,7 @@ def _accepted_item_delivery(job, item):
             accepted = validate_registration(parse_json(call["response"]), job["body"], parent["owner_ids"],
                                              packet, delivered_refs=refs, frozen_items=list(job["items"].values()),
                                              previous_registration=payload.get("previous_registration"),
-                                             reuse_template=payload.get("registration_reuse_template"))
+                                             reuse_template=payload.get("registration_reuse_template"), **_protocol_options(job))
             if accepted == revision:
                 matches.append(payload)
         except (ValueError, KeyError, TypeError, IndexError):
@@ -1090,7 +1117,7 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
     route = job["routes"]["registration"]
     request = registration_request(job["body"], batch["owner_ids"], packet, job["prompts"]["registration"], route,
         delivery_policy=batch.get("material_delivery_policy"), previous=batch["previous"], requested=batch["requested"],
-        registered_index=list(job["items"].values()), registration_batch_id=batch_id)
+        registered_index=list(job["items"].values()), registration_batch_id=batch_id, **_protocol_options(job))
     payload, messages = request["payload"], request["messages"]
     if isinstance(messages[1]["content"], list):
         _mutate(store, identifier, lambda current: _event(current,
@@ -1118,7 +1145,7 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
             registered = validate_registration(value, job["body"], batch["owner_ids"], packet,
                                                delivered_refs=delivered_refs, frozen_items=list(job["items"].values()),
                                                previous_registration=payload.get("previous_registration"),
-                                               reuse_template=payload.get("registration_reuse_template"))
+                                               reuse_template=payload.get("registration_reuse_template"), **_protocol_options(job))
         except CapacityBlocked:
             raise
         except ValueError as exc:
@@ -1127,7 +1154,7 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                 parent = current["registrations"][batch_id]
                 parent["previous"] = registration_validation_feedback(value, current["body"], parent["owner_ids"],
                     packet, delivered_refs=delivered_refs, previous=parent["previous"], reason=reason,
-                    frozen_items=list(current["items"].values()), reuse_template=payload.get("registration_reuse_template"))
+                    frozen_items=list(current["items"].values()), reuse_template=payload.get("registration_reuse_template"), **_protocol_options(job))
                 try:
                     requested = registration_context_requests(value, current["body"], packet)
                 except ValueError as request_error:
@@ -1150,7 +1177,7 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
             _mutate(store, identifier, rejected, token=token)
             return
         value = decode_registration_reuse(value, job["body"], batch["owner_ids"], packet,
-            previous=payload.get("previous_registration"), template=payload.get("registration_reuse_template"))
+            previous=payload.get("previous_registration"), template=payload.get("registration_reuse_template"), **_protocol_options(job))
         def save(current):
             parent = current["registrations"][batch_id]
             prior_targets = _prior_registration_targets(current, payload, batch_id)
@@ -1303,7 +1330,7 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                 parent = current["registrations"][batch_id]
                 parent["previous"] = registration_frozen_feedback(value, current["body"], parent["owner_ids"], packet,
                     registered_items=list(current["items"].values()), registration_batch_id=batch_id,
-                    delivered_refs=delivered_refs, previous=parent["previous"], conflict=exc)
+                    delivered_refs=delivered_refs, previous=parent["previous"], conflict=exc, **_protocol_options(current))
                 _consume(current, "registrations", [batch_id])
                 _fail_parent(current, "registrations", [batch_id], str(exc), retryable=True)
                 event = {"at": now(), "stage": "registration", "status": "warning",
@@ -1401,7 +1428,7 @@ def _b_delivery_evidence(job, task_ids):
         if fingerprint(call["request"]) != call.get("request_hash"):
             return {}
         payload = json.loads(call["request"][1]["content"], object_pairs_hook=unique_fields)
-        if not isinstance(payload, dict) or payload.get("protocol") != TARGET_PROTOCOL:
+        if not isinstance(payload, dict) or payload.get("protocol") != job.get("protocol", TARGET_PROTOCOL):
             return {}
         pool = {"source_units": payload["source_pool"]}
         if "source_pool_format" in payload:
@@ -1449,7 +1476,7 @@ def _apply_b_response(identifier, token, task_ids, value, *, store):
     """Replay a durable received response before any scheduling/repacking."""
     job = store.read(identifier)
     phase = job["tasks"][task_ids[0]]["snapshot"]["stage"]
-    if any(job["tasks"][key]["snapshot"].get("stage_contract_hash") != stage_contract(phase) for key in task_ids):
+    if any(job["tasks"][key]["snapshot"].get("stage_contract_hash") != stage_contract(phase, **_protocol_options(job)) for key in task_ids):
         def incompatible(current):
             for key in task_ids:
                 if current["tasks"][key]["state"] not in TERMINAL_TASKS:
@@ -1486,7 +1513,7 @@ def _apply_b_response(identifier, token, task_ids, value, *, store):
             scope = [current["tasks"][key] for key in item.get("frozen_task_ids", [])
                      if current["tasks"][key]["snapshot"]["stage"] == "scope"]
             if scope and all(task["state"] in TERMINAL_TASKS for task in scope) and not item.get("scope_result", {}).get("complete"):
-                item["scope_result"] = {**aggregate_scope(scope), "stage_contract_hash": stage_contract("scope"),
+                item["scope_result"] = {**aggregate_scope(scope), "stage_contract_hash": stage_contract("scope", **_protocol_options(current)),
                     "task_snapshot_hashes": {task["id"]: task["snapshot_hash"] for task in scope}, "aggregated_at": now()}
         message = (f"本批已保存{len(valid)}项有效返回；{len(errors)}项返回未通过校验，后续仅向原固定任务反馈填写问题"
                    if errors else "本批独立有效结果已保存，只恢复未完成的固定任务")
@@ -1507,7 +1534,7 @@ def job_view(job):
         tasks = [job["tasks"][key] for key in item.get("frozen_task_ids", [])]
         results = [deepcopy(task["result"]) for task in tasks if task.get("result")]
         scope_tasks = [task for task in tasks if task["snapshot"]["stage"] == "scope"]
-        compatible_scope = all(task["snapshot"].get("stage_contract_hash") == stage_contract("scope") for task in scope_tasks)
+        compatible_scope = all(task["snapshot"].get("stage_contract_hash") == stage_contract("scope", **_protocol_options(job)) for task in scope_tasks)
         row["scope_result"] = (deepcopy(item["scope_result"]) if item.get("scope_result") else
             aggregate_scope(scope_tasks) if scope_tasks and compatible_scope else
             {"complete": False, "status": "compatibility_blocked", "precision": "rough", "reason": "旧范围规则与当前版本不兼容，原始结果保留"}
@@ -1553,7 +1580,7 @@ def job_view(job):
     blocks = fragments(job["body"])
     registration_complete = (len(job["coverage"]) == len(blocks) and
                              all(parent["state"] == "completed" for parent in job["registrations"].values()))
-    return {"protocol": TARGET_PROTOCOL, "job_id": job["id"], "revision": job["revision"], "body_hash": job["body_hash"],
+    return {"protocol": job["protocol"], "job_id": job["id"], "revision": job["revision"], "body_hash": job["body_hash"],
             "version": job["locator"]["version"], "offset_unit": "unicode_codepoints", "status": job["state"], "reason": job["reason"], "items": items,
             "tiers": tiers, "registration_complete": registration_complete, "registered_fragments": len(job["coverage"]),
             "total_fragments": len(blocks) if registration_complete else None, "usage": summary(job["ledger"], job["calls"]),
