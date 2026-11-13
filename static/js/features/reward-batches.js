@@ -1,6 +1,6 @@
 window.RewardBatches = (() => {
   const root=$('reward-batches-panel'),h=value=>esc(String(value??''));
-  let scopeEpoch=0,lifecycleBusy=false;
+  let scopeEpoch=0,lifecycleBusy=false,otherDraft=null;
   const request=window.workflowRequest;
   const api=async(...args)=>{
     const epoch=scopeEpoch;
@@ -116,8 +116,45 @@ window.RewardBatches = (() => {
     $('rb-body').insertAdjacentHTML('beforeend',`<section class="workflow-card"><h2>来源后续修改</h2><p class="workflow-notice">${batchStatus(batch)==='voided'?'以下任务在原批次生成后有改动。原批次已作废，重新生成时请核对当前任务结果。':'以下任务在生成批次后有改动。历史 TXT 保持原样，这些来源不能再次全额发放；差额或冲正需要另行核对处理。'}</p>${differences.map(d=>`<div class="workflow-subcard"><strong>${h(d.task_name)} · V${d.old_version} → V${d.current_version}</strong><p>任务计算总额：${d.old_total} → ${d.current_total??'待补齐'} 钻 · 玩家：${d.old_player_count} → ${d.current_player_count}</p>${Object.entries(d.rule_changes).map(([key,change])=>`<p>${h(labels[key]||key)}：${h(value(change.before))} → ${h(value(change.after))}</p>`).join('')}<p class="workflow-muted">任务计算总额包含当时因群内状态等原因未发放的部分，不等于应补发金额。</p></div>`).join('')}</section>`);
   }
   function otherForm(){
-    $('rb-other').innerHTML=`<dialog id="rb-other-dialog" class="workflow-dialog" aria-label="录入独立其他奖励"><h2>录入独立其他奖励</h2><p class="workflow-muted">用于抽奖、小活动等，不改变反馈质量或任务基础奖励资格。</p><div class="workflow-form-grid"><label class="workflow-field">奖励发放日期<input id="rb-other-date" type="date"></label><label class="workflow-field">所属群<select id="rb-other-group"><option value="">请选择</option>${data.groups.map(g=>`<option value="${g.id}">${h(g.name)}</option>`).join('')}</select></label><label class="workflow-field">playerid<input id="rb-other-player"></label><label class="workflow-field">奖励金额（正整数钻石）<input id="rb-other-amount" type="number" min="1" step="1"></label></div><label class="workflow-field">奖励原因<textarea id="rb-other-reason"></textarea></label><div id="rb-other-identity"></div><div class="workflow-toolbar">${button('cancel-other','取消')}${button('save-other','保存其他奖励',true)}</div></dialog>`;
-    $('rb-other-dialog').showModal();
+    otherDraft={busy:false,submission:null};
+    $('rb-other').innerHTML=`<dialog id="rb-other-dialog" class="workflow-dialog" aria-label="录入独立其他奖励"><h2>录入独立其他奖励</h2><p class="workflow-muted">用于抽奖、小活动等。同批玩家使用相同奖励内容和每人金额，不改变反馈质量或任务基础奖励资格。</p><form id="rb-other-form"><div class="workflow-form-grid"><label class="workflow-field">奖励发放日期<input id="rb-other-date" type="date" required></label><label class="workflow-field">所属群<select id="rb-other-group" required><option value="">请选择</option>${data.groups.map(g=>`<option value="${h(g.id)}">${h(g.name)}</option>`).join('')}</select></label><label class="workflow-field">奖励内容<input id="rb-other-reason" maxlength="2000" placeholder="例如：每周活动参与奖" required></label><label class="workflow-field">奖励金额（每人，正整数钻石）<input id="rb-other-amount" type="number" min="1" max="2147483647" step="1" required></label></div><label class="workflow-field">玩家 playerid（每行一个）<textarea id="rb-other-players" rows="8" maxlength="2000000" placeholder="粘贴 playerid，每行一个玩家" aria-describedby="rb-other-summary" spellcheck="false" required></textarea></label><p id="rb-other-summary" class="workflow-muted" aria-live="polite"></p><div id="rb-other-errors" class="workflow-error" role="alert"></div><div class="workflow-toolbar">${button('cancel-other','取消')}${button('save-other','保存其他奖励',true)}</div></form></dialog>`;
+    $('rb-other-form').onsubmit=event=>event.preventDefault();
+    $('rb-other-form').oninput=()=>{$('rb-other-errors').innerHTML='';otherSummary();};
+    $('rb-other-dialog').oncancel=event=>{
+      event.preventDefault();
+      if(!otherDraft?.busy){otherDraft=null;$('rb-other').innerHTML='';}
+    };
+    otherSummary();$('rb-other-dialog').showModal();
+  }
+  function otherSummary(){
+    const count=$('rb-other-players').value.split(/\r\n|\r|\n/).filter(line=>line.trim()).length;
+    const amount=Number($('rb-other-amount').value);
+    $('rb-other-summary').textContent=Number.isInteger(amount)&&amount>0?`已填 ${count} 行 · 每人 ${amount} 钻 · 合计 ${count*amount} 钻；保存时核对名单，空行会忽略。`:`已填 ${count} 行 · 请填写每人奖励金额。空行会忽略。`;
+  }
+  async function saveOther(){
+    if(!otherDraft||otherDraft.busy||!PlatformPermissions.canUse('reward')||!$('rb-other-form').reportValidity())return;
+    const draft=otherDraft,form=$('rb-other-form');
+    const body={payout_date:$('rb-other-date').value,source_id:$('rb-other-group').value,
+      reason:$('rb-other-reason').value,amount:Number($('rb-other-amount').value),player_ids_text:$('rb-other-players').value};
+    const fingerprint=JSON.stringify(body);
+    if(draft.submission?.fingerprint!==fingerprint)draft.submission={fingerprint,key:createGenerationKey()};
+    draft.busy=true;$('rb-other-errors').innerHTML='';
+    form.querySelectorAll('input,select,textarea,button').forEach(input=>input.disabled=true);
+    const saveButton=form.querySelector('[data-rb="save-other"]');saveButton.textContent='正在核对并保存…';
+    try{
+      const result=await api('/api/reward-batches/other-rewards/bulk',{method:'POST',body:{...body,idempotency_key:draft.submission.key}});
+      $('rb-other-dialog').close();$('rb-other').innerHTML='';otherDraft=null;
+      showToast(`已保存 ${result.count} 位玩家的其他奖励，共 ${result.total_diamonds} 钻`,'success');await open();
+    }catch(err){
+      if(!err.scopeChanged&&otherDraft===draft){
+        const issues=err.detail?.issues||[];
+        $('rb-other-errors').innerHTML=`<p>${h(err.message)}</p>${issues.length?`<ul>${issues.map(issue=>`<li>第 ${issue.line_number} 行：${h(issue.player_id)} · ${h(issue.message)}</li>`).join('')}</ul>`:''}`;
+      }
+      throw err;
+    }finally{
+      draft.busy=false;
+      if(otherDraft===draft){form.querySelectorAll('input,select,textarea,button').forEach(input=>input.disabled=false);saveButton.textContent='保存其他奖励';}
+    }
   }
   async function acceptImport(identifier,explicitDates){
     const epoch=scopeEpoch;
@@ -127,7 +164,7 @@ window.RewardBatches = (() => {
     showToast('已保留导入映射和所选日期，请核对奖励来源后预览最新名单','success');
   }
   root.addEventListener('click',async e=>{
-    const b=e.target.closest('[data-rb]');if(!b||b.disabled||lifecycleBusy)return;b.disabled=true;
+    const b=e.target.closest('[data-rb]');if(!b||b.disabled||lifecycleBusy||otherDraft?.busy)return;b.disabled=true;
     try{
       const action=b.dataset.rb;
       if(action==='void'||action==='confirm-paid'){
@@ -160,11 +197,8 @@ window.RewardBatches = (() => {
       if(action==='choices'){preview=null;batch=null;generationKey=null;await open();}
       if(action==='import'){root.classList.add('panel--hidden');rrGoStep(rrState.sessionId?2:1);}
       if(action==='other')otherForm();
-      if(action==='cancel-other')$('rb-other').innerHTML='';
-      if(action==='save-other'){
-        await api('/api/reward-batches/other-rewards',{method:'POST',body:{payout_date:$('rb-other-date').value,source_id:$('rb-other-group').value,player_id:$('rb-other-player').value,amount:Number($('rb-other-amount').value),reason:$('rb-other-reason').value,candidate_key:$('rb-other-candidate')?.value||''}});
-        showToast('其他奖励已保存','success');await open();
-      }
+      if(action==='cancel-other'){otherDraft=null;$('rb-other').innerHTML='';}
+      if(action==='save-other')await saveOther();
       if(action==='preview'){
         const selection={dates:[...dates].sort(),task_versions:Object.fromEntries(data.tasks.filter(t=>t.selectable&&selectedTasks.has(t.id)&&dates.has(t.rules.payout_date)).map(t=>[t.id,t.version])),other_reward_ids:data.other_rewards.filter(r=>r.selectable&&selectedOthers.has(r.id)&&dates.has(r.payout_date)).map(r=>r.id),imported_session_ids:data.imports.filter(i=>selectedImports.has(i.id)&&(i.analysis_request?.reward_dates||[]).some(date=>dates.has(date))).map(i=>i.id)};
         preview=await api('/api/reward-batches/previews',{method:'POST',body:selection});generationKey=createGenerationKey();batch=null;render();
@@ -182,14 +216,13 @@ window.RewardBatches = (() => {
         try{batch=await api(`/api/reward-batches/${batch.id}`);render();}catch(refreshError){if(refreshError.scopeChanged)return;}
       }
       if(err.detail?.preview){preview=err.detail.preview;generationKey=createGenerationKey();render();}
-      if(err.detail?.candidates?.length&&$('rb-other-identity'))$('rb-other-identity').innerHTML=`<label class="workflow-field">选择匹配身份<select id="rb-other-candidate"><option value="">请选择</option>${err.detail.candidates.map(c=>`<option value="${c.key}">${h(c.group_name)} · ${h(c.ori)} · 第 ${c.row_number} 行</option>`).join('')}</select></label>`;
       if(!err.scopeChanged)showToast(err.message,'error',7000);
     }finally{if(['void','confirm-paid'].includes(b.dataset.rb))lifecycleBusy=false;if(b.isConnected)b.disabled=false;}
   });
   window.addEventListener?.('group-management-scope-changed',()=>{
     scopeEpoch++;data={tasks:[],other_rewards:[],imports:[],groups:[],batches:[]};
     dates.clear();selectedTasks.clear();selectedOthers.clear();selectedImports.clear();
-    preview=null;batch=null;generationKey=null;root.innerHTML='';
+    preview=null;batch=null;generationKey=null;otherDraft=null;root.innerHTML='';
     if(!root.classList.contains('panel--hidden'))open();
   });
   return {open,acceptImport};

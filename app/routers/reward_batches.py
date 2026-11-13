@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Request
 from app.core.responses import _make_download_response
-from app.schemas.reward_batches import BatchAction, BatchGenerate, BatchResolution, OtherRewardCreate, RewardSelection
+from app.schemas.reward_batches import BatchAction, BatchGenerate, BatchResolution, OtherRewardCreate, OtherRewardBulkCreate, RewardSelection
 from app.services.auth import _current_login
 from app.services import reward_batches as service
 
@@ -15,6 +15,11 @@ async def choices(request: Request):
 @router.post("/other-rewards")
 async def other_rewards(body: OtherRewardCreate, request: Request):
     return await service.create_other_reward(body, await _current_login(request))
+
+
+@router.post("/other-rewards/bulk")
+async def other_rewards_bulk(body: OtherRewardBulkCreate, request: Request):
+    return await service.create_other_rewards_bulk(body, await _current_login(request))
 
 
 @router.delete("/imports/{import_id}")

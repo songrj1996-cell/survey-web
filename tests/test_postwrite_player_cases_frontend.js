@@ -13,7 +13,10 @@ const renderer = core.slice(core.indexOf('function renderMarkdown(md)'), core.in
 const review = fs.readFileSync(path.join(root, 'static/js/features/report-postwrite-review.js'), 'utf8');
 const marked = fs.readFileSync(path.join(path.dirname(require.resolve('marked')), 'marked.umd.js'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'static/style.css'), 'utf8');
-const artifacts = path.join(root, '.test-artifacts/player-case-typography');
+const artifacts = path.join(root, '.test-artifacts/player-case-quote');
+fs.mkdirSync(path.join(artifacts, 'tmp'), {recursive: true});
+process.env.TEMP = path.join(artifacts, 'tmp');
+process.env.TMP = process.env.TEMP;
 let browser;
 
 test.before(async () => {
@@ -35,6 +38,7 @@ async function fixture(t, md, audit = {status: 'complete'}, width = 1100) {
     const container = document.getElementById('report-content');
     container.innerHTML = renderMarkdown(md);
     window.beforeCaseText = container.textContent;
+    window.beforeCaseHtml = container.innerHTML;
     applyPostwritePlayerCases(container, caseContext);
   }, {md, audit});
   return page;
@@ -53,7 +57,16 @@ const examples = [
   ['mixed-list', '典型玩家案例\n\n- R73：案例。\n- 这是分析，不是玩家。', 0],
   ['heading-boundary', '典型玩家案例\n\n## 下个章节\n\nR73：原文。', 0],
   ['existing-code', '```text\n典型玩家案例｜R73：代码内容。\n```', 0],
-  ['evidence-quote', '> 典型玩家案例｜R73：证据原文。', 0],
+  ['evidence-quote', '> 典型玩家案例｜R73：证据原文。', 1],
+  ['quote-bold-inline', '> **典型玩家案例 | R21：** 合成案例。', 1],
+  ['quote-standalone', '> **典型玩家案例**\n>\n> R21：第一段。\n>\n> R40 玩家补充经历。', 1],
+  ['quote-heading-list', '> #### 典型玩家案例\n>\n> - R21：第一位。\n> - R40 玩家补充经历。', 1],
+  ['quote-soft-break', '> 典型玩家案例\n> R21：合成案例。', 1],
+  ['quote-two-cases', '> 典型玩家案例｜R21：第一位。\n>\n> 典型玩家案例：R40：第二位。', 2],
+  ['quote-id-only', '> **R64 玩家**谈文字。\n\n> **R88 玩家**谈声音。', 0],
+  ['quote-mere-mention', '> 下面通过典型玩家案例说明差异。\n>\n> R21：合成原文。', 0],
+  ['quote-label-only', '> **典型玩家案例**', 0],
+  ['quote-ambiguous', '> 典型玩家案例\n>\n> 总体而言需要改进。\n>\n> R21：合成原文。', 0],
   ['table', '| 典型玩家案例 | 其他 |\n| --- | --- |\n| R73 | 表格 |', 0],
 ];
 for (const [name, md, count] of examples) {
@@ -75,6 +88,53 @@ test('only selected-version metadata enables cases, including interrupted verifi
   for (const status of ['complete', 'partial', 'cancelled']) {
     const page = await fixture(t, '典型玩家案例｜R73：合成案例。', {status});
     assert.equal(await page.locator('.report-player-case').count(), 1);
+  }
+});
+
+test('quoted cases preserve ordinary quote boundaries, exact text and original quote nodes on disabling', async t => {
+  const md = '> **R64 玩家**：只有编号的引用。\n\n普通分析。\n\n'
+    + '> 前面的普通引用。\n>\n> **典型玩家案例｜R21：**合成经历。\n>\n> R40 玩家补充经历。\n>\n> 普通结论。\n>\n> R88 玩家：后面的普通引用。\n\n'
+    + '> **R99 玩家**：另一个独立引用。';
+  const page = await fixture(t, md);
+  assert.equal(await page.locator('.report-player-case').count(), 1);
+  assert.match(await page.locator('.report-player-case').innerText(), /R21[\s\S]*R40/);
+  assert.doesNotMatch(await page.locator('.report-player-case').innerText(), /R64|R88|R99|普通/);
+  assert.equal(await page.locator('.report-player-case-quote__remainder').count(), 2);
+  assert.equal(await page.locator('blockquote').first().getAttribute('class'), null);
+  const restored = await page.evaluate(() => {
+    const el = document.getElementById('report-content');
+    const paragraphs = [...el.querySelectorAll('p')];
+    const quotes = [...el.querySelectorAll('blockquote:not(.report-player-case-quote__remainder)')];
+    applyPostwritePlayerCases(el, caseContext);
+    const once = el.innerHTML;
+    applyPostwritePlayerCases(el, caseContext);
+    const stable = el.innerHTML === once;
+    applyPostwritePlayerCases(el, {reportAudit: null});
+    return {stable, text: el.textContent === beforeCaseText,
+      sameQuotes: [...el.querySelectorAll('blockquote')].every((quote, i) => quote === quotes[i]),
+      sameParagraphs: [...el.querySelectorAll('p')].every((p, i) => p === paragraphs[i]),
+      quoteCount: el.querySelectorAll('blockquote').length};
+  });
+  assert.deepEqual(restored, {stable: true, text: true, sameQuotes: true, sameParagraphs: true, quoteCount: 3});
+  await page.evaluate(() => applyPostwritePlayerCases(document.getElementById('report-content'), caseContext));
+  assert.equal(await page.locator('.report-player-case').count(), 1);
+});
+
+test('quoted cases respect version metadata and work inside the existing core container', async t => {
+  const md = '> **典型玩家案例｜R21：** 合成经历。\n\n> R64 玩家：普通引用。';
+  const page = await fixture(t, md, null);
+  assert.equal(await page.locator('.report-player-case').count(), 0);
+  assert.equal(await page.locator('#report-content').innerHTML(), await page.evaluate(() => beforeCaseHtml));
+  for (const status of ['complete', 'partial', 'cancelled']) {
+    await page.evaluate(({md, status}) => {
+      const el = document.getElementById('report-content');
+      el.innerHTML = '<div class="core-summary-box">' + renderMarkdown(md) + '</div>';
+      applyPostwritePlayerCases(el, {reportAudit: {status}});
+    }, {md, status});
+    assert.equal(await page.locator('.core-summary-box .report-player-case').count(), 1);
+    assert.equal(await page.locator('.core-summary-box > blockquote:not(.report-player-case-quote)').count(), 1);
+    await page.evaluate(() => applyPostwritePlayerCases(document.getElementById('report-content'), {reportAudit: null}));
+    assert.equal(await page.locator('.report-player-case, .report-player-case-quote').count(), 0);
   }
 });
 
@@ -265,9 +325,10 @@ test('hiding a label separator preserves body punctuation and restores ordinary 
   assert.equal(await page.locator('.report-postwrite-subheading').count(), 1);
 });
 
-test('real review panel button locates a case containing the hidden separator and a repeated sentence', async t => {
+for (const quoted of [false, true]) test((quoted ? 'quoted' : 'plain') + ' real review panel button locates a case containing the hidden separator and a repeated sentence', async t => {
   const original = '典型玩家案例｜R73：**合成玩家**需要时间熟悉规则。';
-  const md = '# 合成报告\n\n## 定位章节\n\n### 4.1 合成小节\n\n' + original + '\n\n## 对照章节\n\n' + original;
+  const displayed = (quoted ? '> ' : '') + original;
+  const md = '# 合成报告\n\n## 定位章节\n\n### 4.1 合成小节\n\n' + displayed + '\n\n## 对照章节\n\n' + displayed;
   const page = await fixture(t, md);
   const model = await page.evaluate(({md, original}) => {
     const ctx = {reportMd: md, reportAudit: {status: 'complete', checks: [{id: 'C001', verdict: 'issue', complete: true,
@@ -289,4 +350,78 @@ test('real review panel button locates a case containing the hidden separator an
   assert.equal(await page.locator('.report-player-case__separator').first().evaluate(node => getComputedStyle(node).display), 'none');
   await page.evaluate(() => PostwriteReview.clearHighlights(document.getElementById('report-content')));
   assert.equal(await page.locator('#report-content').textContent(), await page.evaluate(() => beforeCaseText));
+});
+
+test('quoted case visual evidence keeps numbered quotes unchanged on desktop and narrow light/dark pages', async t => {
+  const md = '# 合成案例展示验证\n\n## 四、设计理解\n\n### 4.1 有标签的引用案例\n\n'
+    + '> **典型玩家案例｜R21：** ' + '这是明确标注的合成案例，保留玩家编号和完整经历。'.repeat(5)
+    + '见[合成证据](https://example.invalid/source)。\n>\n> 普通分析应留在引用里。\n\n'
+    + '### 4.2 只有编号的普通引用\n\n> **R64 玩家**从另一个角度提出观点。\n\n> **R88 玩家**补充了自己的理由。\n\n'
+    + '### 4.3 原有普通案例\n\n典型玩家案例｜R40：普通段落的灰框继续正常。';
+  const evidence = [];
+  for (const width of [1100, 390]) {
+    const page = await fixture(t, md, {status: 'complete'}, width);
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
+      await page.locator('body').evaluate(async body => {
+        await Promise.all(body.getAnimations().map(animation => animation.finished.catch(() => {})));
+      });
+      const metrics = await page.evaluate(() => {
+        const el = document.getElementById('report-content');
+        const styles = node => {
+          const s = getComputedStyle(node);
+          return {border: s.borderLeftWidth, italic: s.fontStyle, size: s.fontSize,
+            color: s.color, background: s.backgroundColor, padding: s.padding};
+        };
+        const cases = [...el.querySelectorAll('.report-player-case')];
+        const numberedQuotes = [...el.querySelectorAll(':scope > blockquote:not(.report-player-case-quote)')];
+        return {width: innerWidth, theme: document.documentElement.dataset.theme,
+          cases: cases.map(styles), labels: [...el.querySelectorAll('.report-player-case__label')].map(styles),
+          neutralQuote: styles(el.querySelector('.report-player-case-quote')),
+          remainder: styles(el.querySelector('.report-player-case-quote__remainder')),
+          ordinary: numberedQuotes.map(styles),
+          numberedInCase: cases.some(node => /R64|R88/.test(node.textContent)),
+          textUnchanged: el.textContent === beforeCaseText,
+          noOverflow: document.documentElement.scrollWidth <= innerWidth
+            && cases.every(box => box.scrollWidth <= box.clientWidth + 1)};
+      });
+      assert.equal(metrics.width, width);
+      assert.equal(metrics.cases.length, 2);
+      assert(metrics.cases.every(s => s.italic === 'normal' && s.size === '13px' && s.border === '1px'));
+      assert(metrics.labels.every(s => s.size === '15px'));
+      assert.equal(metrics.neutralQuote.border, '0px');
+      assert.equal(metrics.neutralQuote.italic, 'normal');
+      assert.equal(metrics.ordinary.length, 2);
+      assert(metrics.ordinary.every(s => s.border === '3px' && s.italic === 'italic' && s.size === '14px'));
+      assert.deepEqual(metrics.remainder, metrics.ordinary[0]);
+      assert.equal(metrics.numberedInCase, false);
+      assert(metrics.textUnchanged && metrics.noOverflow);
+      evidence.push(metrics);
+      await page.screenshot({path: path.join(artifacts, `quote-${width}-${theme}.png`), fullPage: true});
+    }
+  }
+  fs.writeFileSync(path.join(artifacts, 'quote-metrics.json'), JSON.stringify(evidence, null, 2));
+});
+
+test('quoted case scan has bounded local timing with mixed ordinary quotes and unchanged Markdown', async t => {
+  const md = '# 合成引用性能样本\n\n' + Array.from({length: 40}, (_, i) =>
+    '## 主题' + i + '\n\n> **典型玩家案例｜R' + (i + 1) + '：** ' + '合成案例文字。'.repeat(30)
+    + '\n>\n> 普通分析留在引用。\n\n> R' + (i + 101) + ' 玩家：只有编号的独立引用。').join('\n\n');
+  const page = await fixture(t, md);
+  const metrics = await page.evaluate(md => {
+    const el = document.getElementById('report-content'), samplesMs = [];
+    for (let i = 0; i < 5; i++) {
+      el.innerHTML = renderMarkdown(md);
+      const start = performance.now();
+      applyPostwritePlayerCases(el, caseContext);
+      samplesMs.push(performance.now() - start);
+    }
+    return {characters: md.length, cases: el.querySelectorAll('.report-player-case').length,
+      ordinaryQuotes: el.querySelectorAll(':scope > blockquote:not(.report-player-case-quote)').length,
+      samplesMs, markdownUnchanged: caseContext.reportMd === md};
+  }, md);
+  assert.equal(metrics.cases, 40);
+  assert.equal(metrics.ordinaryQuotes, 40);
+  assert(metrics.markdownUnchanged);
+  fs.writeFileSync(path.join(artifacts, 'quote-timing.json'), JSON.stringify(metrics, null, 2));
 });
