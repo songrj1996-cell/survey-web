@@ -382,7 +382,13 @@
     const offsets = [0];
     for (const char of report) offsets.push(offsets.at(-1) + char.length);
     const provenance = {original_citation: '正文原引用', report_internal_link: 'C报告内部关联', a_posthoc_supplement: 'A事后补充'};
-    for (const item of audit.items || []) {
+    const registrationRows = audit.protocol === 'postwrite-target-v1.3' ? (audit.registration_gaps || []).map(gap => ({
+      id: 'registration-gap:' + gap.key, original: gap.text, importance: 'undetermined', state: 'registration_blocked',
+      reason: gap.reason, gaps: [{detail: gap.reason}], results: [],
+      locations: [{start: gap.start, end: gap.end, offset_unit: gap.offset_unit}],
+      registrationAttempts: gap.total_attempts
+    })) : [];
+    for (const item of [...(audit.items || []), ...registrationRows]) {
       if (item.scope_result?.complete === true && item.scope_result.precision === 'rough') {
         const count = item.quantity?.reported_count;
         precisionNotices.push({itemId: item.id, original: item.original,

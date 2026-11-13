@@ -757,10 +757,16 @@ def expand_registration_source_groups(value, packet):
 
 
 def registration_payload(report, owner_ids, packet, *, previous=None, requested=None, registered_index=None, registration_batch_id=None,
-                         delivery_source_refs=(), target_protocol=TARGET_PROTOCOL, protocol_contract=None):
+                         delivery_source_refs=(), target_protocol=TARGET_PROTOCOL, protocol_contract=None,
+                         body_manifest=None, correction_targets=None):
     from app.services.report_postwrite_inputs import target_protocol_options
     options = target_protocol_options(target_protocol, protocol_contract)
-    blocks = fragments(report)
+    if uses_item_acceptance(protocol_contract):
+        if not isinstance(body_manifest, dict) or body_manifest.get("body_hash") != fingerprint(report):
+            raise ValueError("逐条接收必须使用持久保存的固定正文块清单")
+        blocks = deepcopy(body_manifest["blocks"])
+    else:
+        blocks = fragments(report)
     owned = [block for block in blocks if block["id"] in owner_ids]
     if len(owned) != len(set(owner_ids)):
         raise ValueError("未知登记主范围")
@@ -799,8 +805,9 @@ def registration_payload(report, owner_ids, packet, *, previous=None, requested=
             if item.get("registration_batch_id") != registration_batch_id or not item.get("frozen_at"):
                 continue
             local_id = item.get("item_id")
+            identity_owners = item.get("registration_identity_owner_ids", owner_ids) if uses_item_acceptance(protocol_contract) else owner_ids
             if (item.get("body_hash") != body_hash or not isinstance(local_id, str) or not local_id
-                    or item.get("id") != fingerprint({"body": body_hash, "owner_ids": owner_ids, "local_id": local_id})[:24]):
+                    or item.get("id") != fingerprint({"body": body_hash, "owner_ids": identity_owners, "local_id": local_id})[:24]):
                 raise ValueError("冻结登记条目身份与当前正文或父项不一致")
             fields = ["original", "target", "kind", "original_citations", "report_internal_links", "required_source_refs"]
             if "verification_notes" in item:
@@ -813,7 +820,7 @@ def registration_payload(report, owner_ids, packet, *, previous=None, requested=
                 "registration_batch_id": deepcopy(item.get("registration_batch_id")),
                 "protected_fields": {key: deepcopy(item.get(key)) for key in fields},
                 "scope_completion_allowed": bool(item.get("pending_scope")),
-                "reuse_reference": (None if item.get("pending_scope") else
+                "reuse_reference": (None if item.get("pending_scope") or uses_item_acceptance(protocol_contract) else
                                     frozen_registration_reference(item, report, owner_ids))})
     payload = {"protocol": target_protocol, "body_hash": fingerprint(report), "owner_fragment_ids": owner_ids,
             "owner_fragments": owned, "readonly_report": report, "research_task": packet.get("research_task"),
@@ -840,6 +847,12 @@ def registration_payload(report, owner_ids, packet, *, previous=None, requested=
             "matches": matches, "additional_source_refs": sorted(additional_refs)}
     if options:
         payload["protocol_contract"] = deepcopy(protocol_contract)
+    if uses_item_acceptance(protocol_contract):
+        if body_manifest is None or body_manifest["body_hash"] != fingerprint(report):
+            raise ValueError("逐条接收必须交付已持久保存的固定正文块清单")
+        payload["fixed_body_manifest"] = deepcopy(body_manifest)
+        payload["correction_targets"] = deepcopy(correction_targets or [])
+        payload["item_acceptance_notice"] = "已接收条目只读，不重报、不修改。纠正轮次仅处理correction_targets中的位置；改item_id、拆批或重启不恢复额度。仍返回本轮涉及正文块的coverage；原句歧义须明确original_span。"
     baseline, status = registration_reuse_base(previous, payload["body_hash"], owner_ids)
     prior_items = (baseline or {}).get("items")
     if isinstance(prior_items, list) and prior_items and all(isinstance(row, dict) and isinstance(row.get("item_id"), str) for row in prior_items):
@@ -868,6 +881,152 @@ def registration_context_requests(value, report, packet):
         if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs) or set(refs) - available[field]:
             raise ValueError("C请求了冻结范围外的上下文")
     return deepcopy(requested)
+
+
+def uses_item_acceptance(protocol_contract):
+    """Dispatch by the frozen immutable contract, not just the v1.3 name."""
+    from app.services.report_postwrite_inputs import target_rule_contract, validate_rule_descriptor
+    if protocol_contract is None:
+        return False
+    validate_rule_descriptor(protocol_contract)
+    return target_rule_contract(protocol_contract["version"]).get("registration_acceptance") == "per-item-v1"
+
+
+def registration_position(report, block, start, end, registration_type):
+    """Canonical gap identity, independent of C IDs, batches and processes."""
+    if (type(start) is not int or type(end) is not int or not block["start"] <= start < end <= block["end"]
+            or not isinstance(registration_type, str) or not registration_type):
+        raise ValueError("纠正位置必须属于固定正文块")
+    position = {"start": start, "end": end, "registration_type": registration_type, "block_id": block["id"]}
+    return {"key": fingerprint({"body_hash": fingerprint(report), **position}), **position,
+            "offset_unit": "unicode_codepoints", "text": report[start:end]}
+
+
+def registration_manifest(report):
+    """Persist before first dispatch. Numeric anchors locate wholly omitted work.
+
+    These anchors only detect missing registrations; numeric categories and D1
+    admission rules are not activated in batch 3.
+    """
+    blocks = fragments(report)
+    positions = []
+    for block in blocks:
+        positions.append(registration_position(report, block, block["start"], block["end"], "coverage"))
+        for match in re.finditer(r"[0-9０-９]+(?:[.．][0-9０-９]+)?[%％]?|[零〇一二两三四五六七八九十百千万亿]+", block["text"]):
+            positions.append(registration_position(report, block, block["start"] + match.start(), block["start"] + match.end(), "numeric"))
+    return {"body_hash": fingerprint(report), "blocks": deepcopy(blocks), "positions": positions}
+
+
+def candidate_positions(raw, report, blocks, owner_ids):
+    """Invalid/ambiguous rows retain every possible original location (S2)."""
+    selected = raw.get("fragment_ids") if isinstance(raw, dict) else None
+    owned = [b for b in blocks if b["id"] in owner_ids and (not isinstance(selected, list) or b["id"] in selected)]
+    original = raw.get("original") if isinstance(raw, dict) else None
+    found = []
+    if isinstance(original, str) and original:
+        at = report.find(original)
+        while at >= 0:
+            end = at + len(original)
+            span = raw.get("original_span")
+            if not isinstance(span, dict) or (span.get("start"), span.get("end")) == (at, end):
+                for block in owned:
+                    lo, hi = max(at, block["start"]), min(end, block["end"])
+                    if lo < hi:
+                        found.append(registration_position(report, block, lo, hi, "item"))
+            at = report.find(original, at + 1)
+    # Malformed text/span cannot be assigned a made-up row ID. Its fixed block
+    # remains the correction target until C supplies a real location.
+    return found or [registration_position(report, b, b["start"], b["end"], "coverage") for b in owned]
+
+
+def validate_registration_items(value, report, owner_ids, packet, *, delivered_refs, accepted_items=(),
+                                correction_targets=(), accepted_coverage=(), exhausted_targets=(), body_manifest=None, **options):
+    """Use the existing full validator per candidate, retaining valid siblings.
+
+    The synthetic single-row coverage is for validation only. Actual response
+    coverage is independently checked below; it is never proof of completion.
+    """
+    blocks = deepcopy(body_manifest["blocks"]) if body_manifest is not None else fragments(report)
+    errors, items, rejected, coverage, readonly_rejections = [], [], [], [], []
+    if not isinstance(value, dict) or not isinstance(value.get("items"), list):
+        value = {"items": [], "coverage": []}
+    rows = value["items"]
+    local_ids = [r.get("item_id") for r in rows if isinstance(r, dict)]
+    accepted_by_local = {r["item_id"]: r for r in accepted_items if set(r["fragment_ids"]).intersection(owner_ids)}
+    pending = list(correction_targets)
+    for raw in rows:
+        positions = candidate_positions(raw, report, blocks, owner_ids)
+        try:
+            if not isinstance(raw, dict):
+                raise ValueError("C登记条目必须是对象")
+            if set(raw) & {"submitted_item_id", "registration_delivery_revision", "registration_identity_owner_ids"}:
+                raise ValueError("C不得提供平台接收轮次或内部身份字段")
+            if raw.get("item_id") in accepted_by_local:
+                raise ValueError("已接收条目不在本轮纠正对象内，不得重写或重验")
+            if local_ids.count(raw.get("item_id")) > 1:
+                raise ValueError("C条目编号重复，仅拒收相关条目")
+            if any(p["block_id"] == t["block_id"] and p["start"] < t["end"] and p["end"] > t["start"]
+                   for p in positions for t in exhausted_targets):
+                raise ValueError("该固定位置三次总额度已用尽，本轮不得继续纠正")
+            # Corrections may repair a target, not introduce unrelated claims
+            # or replace a previously accepted row using another C item ID.
+            if pending and not any(p["block_id"] == t["block_id"] and p["start"] < t["end"] and p["end"] > t["start"]
+                                   for p in positions for t in pending):
+                raise ValueError("纠正条目不属于请求的失败位置")
+            if any(p["start"] < loc["end"] and p["end"] > loc["start"]
+                   for p in positions for old in accepted_items for loc in old["locations"]):
+                raise ValueError("纠正回执不得覆盖已接收条目，换编号也不允许")
+            single = {**{k: deepcopy(v) for k, v in value.items() if k not in {"items", "coverage", "context_requests"}},
+                      "context_requests": {}, "items": [deepcopy(raw)], "coverage": [
+                {"fragment_id": block_id, "disposition": "registered", "item_ids": [raw.get("item_id")]} if block_id in raw.get("fragment_ids", [])
+                else {"fragment_id": block_id, "disposition": "no_claim", "item_ids": [], "reason": "单条校验不处理此块"}
+                for block_id in owner_ids]}
+            checked = validate_registration(single, report, owner_ids, packet, delivered_refs=delivered_refs, **options)["items"][0]
+            _validate_scope_restrictions([*accepted_items, *items, checked], packet)
+            items.append(checked)
+        except (ValueError, TypeError, KeyError) as exc:
+            protected = any(p["start"] < loc["end"] and p["end"] > loc["start"]
+                            for p in positions for old in accepted_items for loc in old["locations"])
+            if protected:
+                readonly_rejections.append({"candidate": deepcopy(raw), "reason": str(exc)})
+                continue
+            rejected.append(deepcopy(raw))
+            if pending:
+                positions = [t for t in pending if any(p["block_id"] == t["block_id"] and p["start"] < t["end"] and p["end"] > t["start"] for p in positions)] or pending
+            errors.extend({**position, "reason": str(exc), "candidate_item_id": raw.get("item_id") if isinstance(raw, dict) else None}
+                          for position in positions)
+    # Coverage errors belong to their fixed block, not the whole response.
+    response_coverage = value.get("coverage")
+    response_coverage = response_coverage if isinstance(response_coverage, list) else []
+    known = {r["item_id"]: r for r in [*accepted_items, *items] if set(r["fragment_ids"]).intersection(owner_ids)}
+    for block in blocks:
+        if block["id"] not in owner_ids:
+            continue
+        matches = [r for r in response_coverage if isinstance(r, dict) and r.get("fragment_id") == block["id"]]
+        if block["id"] in accepted_coverage and pending and not any(t["block_id"] == block["id"] for t in pending):
+            continue
+        row = matches[0] if len(matches) == 1 else {}
+        if not matches and block["id"] in accepted_coverage:
+            continue  # Never require accepted sibling coverage to be resubmitted.
+        ids = row.get("item_ids")
+        valid = (row.get("disposition") == "no_claim" and not ids and isinstance(row.get("reason"), str) and bool(row["reason"].strip()))
+        if row.get("disposition") == "registered" and isinstance(ids, list) and ids:
+            # Failed sibling IDs do not invalidate accepted sibling coverage.
+            valid = all(isinstance(i, str) and (i in local_ids or i in known) for i in ids)
+            valid = valid and all(block["id"] in known[i]["fragment_ids"] for i in ids if i in known)
+        if valid:
+            coverage.append(deepcopy(row))
+        else:
+            errors.append({**registration_position(report, block, block["start"], block["end"], "coverage"),
+                           "reason": "此固定正文块缺合法覆盖处置"})
+    try:
+        requested = registration_context_requests(value, report, packet)
+    except ValueError as exc:
+        requested = {"source_refs": [], "question_keys": [], "fragment_ids": []}
+        errors.extend({**registration_position(report, b, b["start"], b["end"], "coverage"), "reason": str(exc)}
+                      for b in blocks if b["id"] in owner_ids)
+    return {"items": items, "coverage": coverage, "context_requests": requested,
+            "item_errors": errors, "rejected_items": rejected, "readonly_rejections": readonly_rejections}
 
 
 def validate_registration(value, report, owner_ids, packet, *, delivered_refs, frozen_items=None,

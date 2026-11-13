@@ -2373,6 +2373,9 @@ function renderPostwriteAudit(ctx = activeReportCtx()) {
   if (banner) {
     banner.hidden = !['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(audit?.protocol);
     banner.textContent = banner.hidden ? '' : window.PostwriteReview?.targetStatus(audit) || '正文已保存，核验状态单独展示';
+    if (!banner.hidden && audit?.protocol === 'postwrite-target-v1.3' && audit.registration_gaps?.length) {
+      banner.textContent += `；${audit.registration_gaps.length}处登记缺口待处理，已接收条目保留`;
+    }
   }
   const trigger = $('btn-report-postwrite-review');
   if (trigger) trigger.hidden = !audit;

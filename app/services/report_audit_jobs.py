@@ -24,6 +24,7 @@ from app.services.report_audit_registration import (
     REGISTRATION_FORMAT, SUPPLEMENT_FORMAT, REGISTRATION_CONTRACT, can_split_meaning,
     preserve_disclosed_scope, registration_sources, STATISTICS_METADATA_REF, decode_registration_sources, decode_registration_context,
     decode_registration_reuse, registration_context_requests,
+    uses_item_acceptance, registration_manifest, registration_position, validate_registration_items,
 )
 from app.services.report_audit_packing import (
     route_for, request_messages, measure, admit_item, pack_tasks, validate_snapshot, CapacityBlocked,
@@ -161,6 +162,26 @@ def _guard(job):
     # hash and deep-copy the large packet again on every checkpoint mutation.
     if options and target_rule_descriptor(job["frozen"].get("target_protocol_contract")) != job["protocol_contract"]:
         raise ValueError("目标任务与冻结协议契约不匹配")
+    if uses_item_acceptance(job.get("protocol_contract")):
+        manifest = job.get("registration_manifest")
+        if not isinstance(manifest, dict) or fingerprint(manifest) != job.get("registration_manifest_hash") or manifest["body_hash"] != job["body_hash"]:
+            raise ValueError("固定正文块清单缺失或已变化")
+        blocks = {b["id"]: b for b in manifest["blocks"]}
+        for key, entry in job.get("registration_item_budgets", {}).items():
+            position = registration_position(job["body"], blocks[entry["block_id"]], entry["start"], entry["end"], entry["registration_type"])
+            if key != position["key"] or any(entry.get(k) != v for k, v in position.items()):
+                raise ValueError("纠正键与固定正文位置不一致")
+            if entry["total_attempts"] != len(set(entry["attempt_ids"])) or len(entry["attempt_ids"]) != len(set(entry["attempt_ids"])):
+                raise ValueError("逐条纠正计次与派发台账不一致")
+        for parent in job["registrations"].values():
+            for index, revision in enumerate(parent.get("revisions", []), 1):
+                proof = parent.get("accepted_deliveries", {}).get(str(index), {})
+                if proof.get("accepted_registration_hash") != fingerprint(revision):
+                    raise ValueError("已接收逐条登记的交付证明已变化")
+        for item in job["items"].values():
+            identity_owners = item.get("registration_identity_owner_ids")
+            if not isinstance(identity_owners, list) or item["id"] != fingerprint({"body": job["body_hash"], "owner_ids": identity_owners, "local_id": item["item_id"]})[:24]:
+                raise ValueError("已接收条目的内部身份起点不一致")
     for task in job["tasks"].values():
         validate_snapshot(task)
         if task["snapshot"].get("protocol") != job["protocol"] or task["snapshot"].get("protocol_contract") != job.get("protocol_contract"):
@@ -195,6 +216,8 @@ def _mutate(store, identifier, callback, *, token=None, expected_revision=None, 
                 lease["expires_at"] = _timestamp() + config.REPORT_AUDIT_LEASE_SECONDS
         before = {key: (task["snapshot_hash"], deepcopy(task["snapshot"])) for key, task in job["tasks"].items()}
         item_fields = ("original", "locations", "target", "importance", "source_records", "required_source_refs", "verification_notes", "comparison_targets", "platform_bounded_scope_material")
+        if uses_item_acceptance(job.get("protocol_contract")):
+            item_fields += ("registration_identity_owner_ids",)
         frozen_items = {key: {field: deepcopy(item.get(field)) for field in item_fields + (() if item.get("pending_scope") else ("quantity",))}
                         for key, item in job["items"].items() if item.get("frozen_at")}
         completed_scope = {key: deepcopy(item["scope_result"]) for key, item in job["items"].items()
@@ -209,12 +232,24 @@ def _mutate(store, identifier, callback, *, token=None, expected_revision=None, 
             fixed_keys += ("stage_contracts",)
         if "comparison_validation" in job:
             fixed_keys += ("comparison_validation",)
+        if "registration_manifest" in job:
+            fixed_keys += ("registration_manifest", "registration_manifest_hash")
         if allow_capability_bootstrap and not job["calls"] and not job["tasks"]:
             fixed_keys = tuple(key for key in fixed_keys if key != "routes")
         immutable = {key: deepcopy(job[key]) for key in fixed_keys}
+        lifetime_attempts = {key: list(row["attempt_ids"]) for key, row in job.get("registration_item_budgets", {}).items()}
+        accepted_prefixes = {key: (deepcopy(parent["revisions"]), deepcopy(parent.get("accepted_deliveries", {})))
+                             for key, parent in job["registrations"].items()} if uses_item_acceptance(job.get("protocol_contract")) else {}
         delivery_policies = {key: ("material_delivery_policy" in parent, parent.get("material_delivery_policy"))
                              for key, parent in job["registrations"].items()}
         result = callback(job)
+        if any(job.get("registration_item_budgets", {}).get(key, {}).get("attempt_ids", [])[:len(attempts)] != attempts
+               for key, attempts in lifetime_attempts.items()):
+            raise ValueError("固定位置的终身纠正计次不得清零或删除")
+        for key, (revisions, proofs) in accepted_prefixes.items():
+            parent = job["registrations"].get(key, {})
+            if parent.get("revisions", [])[:len(revisions)] != revisions or any(parent.get("accepted_deliveries", {}).get(k) != v for k, v in proofs.items()):
+                raise ValueError("已接收登记及其逐条交付证明不得替换或删除")
         if any(key not in job["registrations"] or ("material_delivery_policy" in job["registrations"][key],
                 job["registrations"][key].get("material_delivery_policy")) != policy
                 for key, policy in delivery_policies.items()):
@@ -273,7 +308,8 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
         try:
             for owner_ids in candidates:
                 request = registration_request(body, owner_ids, packet, prompts["registration"], routes["registration"],
-                                               delivery_policy=C_MATERIAL_DELIVERY_POLICY, **options)
+                                               delivery_policy=C_MATERIAL_DELIVERY_POLICY,
+                                               **({"body_manifest": registration_manifest(body)} if uses_item_acceptance(descriptor) else {}), **options)
                 measure(request["messages"], routes["registration"])
         except CapacityBlocked:
             pass  # Keep the original greedy capacity split for an oversized parent.
@@ -286,7 +322,8 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
             candidate = current + [block["id"]]
             try:
                 request = registration_request(body, candidate, packet, prompts["registration"], routes["registration"],
-                                               delivery_policy=C_MATERIAL_DELIVERY_POLICY, **options)
+                                               delivery_policy=C_MATERIAL_DELIVERY_POLICY,
+                                               **({"body_manifest": registration_manifest(body)} if uses_item_acceptance(descriptor) else {}), **options)
                 measure(request["messages"], routes["registration"])
                 current = candidate
             except CapacityBlocked:
@@ -322,6 +359,9 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
            "attempt_budgets": {}}
     if options:
         job["protocol_contract"] = descriptor
+    if uses_item_acceptance(descriptor):
+        manifest = registration_manifest(body)
+        job.update(registration_manifest=manifest, registration_manifest_hash=fingerprint(manifest), registration_item_budgets={})
     job["stage_contracts"] = {phase: stage_contract(phase, **options) for phase in ("registration", "supplement", "meaning", "scope")}
     job["comparison_validation"] = check_comparisons(frozen, body)
     record, _ = store.create(identifier, job)
@@ -374,6 +414,12 @@ def _fail_parent(job, collection, parent_ids, reason, *, retryable, wait=0):
         parent = job[collection][key]
         if parent["state"] in TERMINAL_TASKS:
             continue
+        if collection == "registrations" and uses_item_acceptance(job.get("protocol_contract")):
+            pending = _registration_targets(job, parent)
+            can_retry = any(row["total_attempts"] < 3 for row in pending)
+            parent.update(state="waiting_retry" if retryable and can_retry else "interrupted",
+                          next_run_at=_timestamp() + wait, reason=reason)
+            continue
         if retryable and parent["cycle_attempts"] < config.REPORT_AUDIT_MAX_ATTEMPTS:
             parent.update(state="waiting_retry", next_run_at=_timestamp() + wait)
         else:
@@ -402,6 +448,7 @@ async def _platform_slot(store, job_id, token, *, call_seconds=None):
                 "expires_at": at + slot_seconds + config.REPORT_AUDIT_LEASE_SECONDS}
             return True
         return False
+
     try:
         while True:
             current = store.read(job_id)
@@ -415,6 +462,105 @@ async def _platform_slot(store, job_id, token, *, call_seconds=None):
     except BaseException:
         store.mutate(_SLOTS_ID, lambda record: record.update(waiting=[row for row in record["waiting"] if row["ticket"] != ticket]))
         raise
+
+
+def _registration_targets(job, parent):
+    owned = set(parent["owner_ids"])
+    return [deepcopy(row) for row in job.get("registration_item_budgets", {}).values()
+            if row["block_id"] in owned and row["state"] == "pending"]
+
+
+def _reserve_registration_items(job, parent, logical_id):
+    """Reserve before HTTP dispatch. Lifetime counts never depend on cycle."""
+    budgets = job["registration_item_budgets"]
+    if not parent.get("item_first_dispatch"):
+        for position in job["registration_manifest"]["positions"]:
+            if position["block_id"] in parent["owner_ids"]:
+                budgets.setdefault(position["key"], {**deepcopy(position), "state": "pending", "total_attempts": 0, "attempt_ids": [], "reason": "尚未登记"})
+    targets = _registration_targets(job, parent)
+    eligible = [row for row in targets if row["total_attempts"] < 3]
+    if not eligible:
+        parent.update(state="interrupted", reason="这些固定位置的三次总额度已用尽，换编号、批次或重启不恢复")
+        return None
+    keys = [row["key"] for row in eligible]
+    for key in keys:
+        budgets[key]["total_attempts"] += 1
+        budgets[key]["attempt_ids"].append(logical_id)
+    parent["item_first_dispatch"] = True
+    return keys
+
+
+def _finish_registration_items(job, parent, registered, call):
+    """Reconcile persisted gaps after independently storing valid siblings."""
+    budgets = job["registration_item_budgets"]
+    blocks = {b["id"]: b for b in job["registration_manifest"]["blocks"]}
+    owned = set(parent["owner_ids"])
+    errors = deepcopy(registered["item_errors"])
+    known_items = list(job["items"].values())
+    # A wholly absent C row still has an anchor saved before the first HTTP.
+    for position in job["registration_manifest"]["positions"]:
+        if position["block_id"] not in owned or position["registration_type"] != "numeric":
+            continue
+        if not any(loc["start"] <= position["start"] and loc["end"] >= position["end"] for item in known_items for loc in item["locations"]):
+            errors.append({**position, "reason": "固定正文数字片段完全漏登记，未声明分类齐全"})
+    for item in registered["items"]:
+        saved = job["items"][item["id"]]
+        if (any(gap["kind"] in {"registration_missing", "scope_unclear"} for gap in saved.get("gaps", []))
+                or saved.get("pending_scope") or saved.get("state") == "registration_blocked"):
+            for loc in saved["locations"]:
+                for bid in loc["fragment_ids"]:
+                    block = blocks[bid]
+                    position = registration_position(job["body"], block, max(block["start"], loc["start"]), min(block["end"], loc["end"]), "item")
+                    errors.append({**position, "reason": saved.get("reason") or "登记仍缺必要材料或背景"})
+    attempted = [budgets[k] for k in call.get("registration_item_keys", [])]
+    for error in errors:
+        key = error["key"]
+        if key not in budgets:
+            attempts = {call["logical_id"]}
+            for prior in attempted:
+                if prior["block_id"] == error["block_id"] and prior["start"] < error["end"] and prior["end"] > error["start"]:
+                    attempts.update(prior["attempt_ids"])
+            position = registration_position(job["body"], blocks[error["block_id"]], error["start"], error["end"], error["registration_type"])
+            budgets[key] = {**position, "total_attempts": len(attempts), "attempt_ids": sorted(attempts)}
+        budgets[key].update(state="pending", reason=error["reason"])
+    error_keys = {row["key"] for row in errors}
+    for key, entry in budgets.items():
+        if entry["block_id"] not in owned or key in error_keys:
+            continue
+        if entry["registration_type"] == "coverage":
+            resolved = entry["block_id"] in job["coverage"]
+        else:
+            resolved = any(loc["start"] <= entry["start"] and loc["end"] >= entry["end"]
+                           for item in registered["items"] for loc in item["locations"])
+        if resolved:
+            entry.update(state="resolved", reason="")
+    pending = _registration_targets(job, parent)
+    parent["previous"] = {"items": deepcopy(registered["rejected_items"]),
+                          "platform_feedback": errors, "readonly_rejections": deepcopy(registered["readonly_rejections"])}
+    signature = fingerprint({"gaps": [{k: v for k, v in row.items() if k not in {"attempt_ids", "total_attempts"}} for row in pending],
+                             "requested": parent["requested"]})
+    unchanged = parent.get("item_gap_signature") == signature
+    parent["item_gap_signature"] = signature
+    if pending:
+        _fail_parent(job, "registrations", [parent["id"]], "仅失败位置尚需纠正；合格条目已保存", retryable=not unchanged)
+    else:
+        parent.update(state="completed", reason="")
+    call["registration_item_errors"] = errors
+    call["readonly_rejections"] = deepcopy(registered["readonly_rejections"])
+
+
+def _open_item_correction(job, item, reason):
+    """A disclosure opens only its C item, retaining the original C attempt."""
+    parent = job["registrations"][item["registration_batch_id"]]
+    proof = parent["accepted_deliveries"][str(_item_registration_revision(job, item))]
+    blocks = {b["id"]: b for b in job["registration_manifest"]["blocks"]}
+    for loc in item["locations"]:
+        for block_id in loc["fragment_ids"]:
+            block = blocks[block_id]
+            position = registration_position(job["body"], block, max(block["start"], loc["start"]), min(block["end"], loc["end"]), "item")
+            entry = job["registration_item_budgets"].setdefault(position["key"], {
+                **position, "total_attempts": 1, "attempt_ids": [proof["logical_id"]]})
+            entry.update(state="pending", reason=reason)
 
 
 def _b_response_value(answer):
@@ -519,11 +665,18 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
             if pre_dispatch and not pre_dispatch(job):
                 return False
             budget_keys = {}
+            item_budget_keys = []
             exhausted = []
             for parent_id in parent_ids:
                 target = job[collection][parent_id]
                 if target["state"] in TERMINAL_TASKS:
                     raise ValueError("已完成目标不得重复调用")
+                if collection == "registrations" and uses_item_acceptance(job.get("protocol_contract")):
+                    reserved = _reserve_registration_items(job, target, logical_id)
+                    if reserved is None:
+                        return False
+                    item_budget_keys.extend(reserved)
+                    continue
                 budget_key = phase + ":" + target.get("stage_parent_id", target["id"])
                 budget_keys[parent_id] = budget_key
                 budget = job.setdefault("attempt_budgets", {}).setdefault(budget_key, {"cycle": job["cycle"], "cycle_attempts": 0, "total_attempts": 0})
@@ -547,6 +700,8 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
             call = {"logical_id": logical_id, "phase": phase, "collection": collection, "parent_ids": list(parent_ids),
                     "request": request, "request_hash": fingerprint(request), "route": route,
                     "state": "dispatching", "started_at": now(), "queue_wait_seconds": queue_seconds}
+            if item_budget_keys:
+                call["registration_item_keys"] = item_budget_keys
             message = {"registration": "登记员正在整理固定正文中的待核验内容", "supplement": "正在单独请求写作员补充核心来源说明",
                        "meaning": "正在按固定材料核对原意和引用", "scope": "正在核对固定群体的提及范围"}[phase]
             if phase == "registration" and "call_seconds" in route:
@@ -672,7 +827,7 @@ def _quantity_prerequisites(job, item, *, include_quantity=False):
         except ValueError:
             continue
         parent = job["registrations"][candidate["registration_batch_id"]]
-        delivery = parent.get("accepted_deliveries", {}).get(str(len(parent["revisions"])))
+        delivery = parent.get("accepted_deliveries", {}).get(str(_item_registration_revision(job, candidate)))
         if not delivery:
             continue
         provenance = {"body_hash": payload["body_hash"], "question_definitions_hash": fingerprint(payload["questions"]),
@@ -927,12 +1082,13 @@ def _prior_registration_targets(job, payload, batch_id):
     fields = ("id", "item_id", "original", "target", "fragment_ids")
     for indexed in payload.get("readonly_registered_index", []):
         parent_id = indexed.get("registration_batch_id")
-        if parent_id == batch_id:
+        if parent_id == batch_id and not uses_item_acceptance(job.get("protocol_contract")):
             continue
         current = job["items"].get(indexed.get("id"))
         parent = job["registrations"].get(parent_id)
         revisions = (parent or {}).get("revisions") or []
-        accepted = [row for row in revisions[-1]["items"] if row.get("id") == indexed.get("id")] if revisions else []
+        number = _item_registration_revision(job, current) if current and revisions else 0
+        accepted = [row for row in revisions[number - 1]["items"] if row.get("id") == indexed.get("id")] if number else []
         valid = bool(parent_id and current and current.get("registration_batch_id") == parent_id
                      and current.get("body_hash") == job["body_hash"] and len(accepted) == 1
                      and all(indexed.get(key) == current.get(key) == accepted[0].get(key) for key in fields))
@@ -1006,18 +1162,29 @@ def _same_registration_materials(registered, current):
     return all(registered.get(key) == current.get(key) for key in fields)
 
 
+def _item_registration_revision(job, item):
+    parent = job["registrations"].get(item.get("registration_batch_id"))
+    if uses_item_acceptance(job.get("protocol_contract")):
+        number = item.get("registration_delivery_revision")
+        if type(number) is not int or not parent or not 1 <= number <= len(parent["revisions"]):
+            raise ValueError("条目缺少其独立接收轮次，不能以本批最后回执替代")
+        return number
+    return len((parent or {}).get("revisions", []))
+
+
 def _accepted_item_delivery(job, item):
     """Prove historical delivery from an accepted C revision, never a rebuilt payload."""
     parent = job["registrations"].get(item.get("registration_batch_id"))
     if not parent or not parent["revisions"]:
         raise ValueError("缺少本条已接受C登记的历史交付证据")
-    revision = parent["revisions"][-1]
+    number = _item_registration_revision(job, item)
+    revision = parent["revisions"][number - 1]
     registered = next((row for row in revision["items"] if row["id"] == item["id"]), None)
     if not registered or not _same_registration_materials(registered, item):
         raise ValueError("当前条目不能对应最后已接受C登记，不能猜测交付情况")
     packet = validate_frozen(job["frozen"])
     sources = {unit["ref"]: unit for unit in registration_sources(packet)}
-    evidence = (parent.get("accepted_deliveries") or {}).get(str(len(parent["revisions"])))
+    evidence = (parent.get("accepted_deliveries") or {}).get(str(number))
     matches = []
     for call in job["calls"]:
         if (call.get("collection") != "registrations" or call.get("parent_ids") != [parent["id"]]
@@ -1038,6 +1205,15 @@ def _accepted_item_delivery(job, item):
                     or payload.get("statistics") != packet.get("statistics")
                     or payload.get("research_task") != packet.get("research_task")
                     or len(refs) != len(set(refs)) or any(sources.get(unit["ref"]) != unit for unit in units)):
+                continue
+            if uses_item_acceptance(job.get("protocol_contract")):
+                # The immutable accepted subset is the proof. Re-running the
+                # original partly invalid response as one batch would reject
+                # accepted siblings and violate their independent acceptance.
+                if (evidence and evidence.get("accepted_registration_hash") == fingerprint(revision)
+                        and evidence.get("response_hash") == fingerprint(call["response"])
+                        and _transport_completion(job, call["logical_id"], call["route"])):
+                    matches.append(payload)
                 continue
             accepted = validate_registration(parse_json(call["response"]), job["body"], parent["owner_ids"],
                                              packet, delivered_refs=refs, frozen_items=list(job["items"].values()),
@@ -1062,7 +1238,7 @@ def _supplement_gate(job, key):
     if item:
         try:
             payload = _accepted_item_delivery(job, item)
-            revision = job["registrations"][item["registration_batch_id"]]["revisions"][-1]
+            revision = job["registrations"][item["registration_batch_id"]]["revisions"][_item_registration_revision(job, item) - 1]
             revision_items = revision["items"]
             prior_targets = _prior_registration_targets(job, payload, item["registration_batch_id"])
             for needed in _necessary_registration_items(item, revision_items, prior_targets=prior_targets):
@@ -1115,9 +1291,14 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
     batch = job["registrations"][batch_id]
     packet = validate_frozen(job["frozen"])
     route = job["routes"]["registration"]
+    per_item = uses_item_acceptance(job.get("protocol_contract"))
+    pending_positions = _registration_targets(job, batch) if per_item else []
+    eligible_positions = [row for row in pending_positions if row["total_attempts"] < 3]
     request = registration_request(job["body"], batch["owner_ids"], packet, job["prompts"]["registration"], route,
         delivery_policy=batch.get("material_delivery_policy"), previous=batch["previous"], requested=batch["requested"],
-        registered_index=list(job["items"].values()), registration_batch_id=batch_id, **_protocol_options(job))
+        registered_index=list(job["items"].values()), registration_batch_id=batch_id,
+        **({"body_manifest": job["registration_manifest"], "correction_targets": eligible_positions} if per_item else {}),
+        **_protocol_options(job))
     payload, messages = request["payload"], request["messages"]
     if isinstance(messages[1]["content"], list):
         _mutate(store, identifier, lambda current: _event(current,
@@ -1142,7 +1323,44 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
             return
         delivered_refs = [unit["ref"] for unit in payload["source_units"]]
         try:
-            registered = validate_registration(value, job["body"], batch["owner_ids"], packet,
+            if per_item:
+                fixed_items = [item for item in job["items"].values() if not any(
+                    p["registration_type"] == "item" and loc["start"] <= p["start"] and loc["end"] >= p["end"]
+                    for p in eligible_positions for loc in item["locations"])]
+                registered = validate_registration_items(value, job["body"], batch["owner_ids"], packet,
+                    delivered_refs=delivered_refs, accepted_items=fixed_items, correction_targets=eligible_positions,
+                    body_manifest=job["registration_manifest"],
+                    exhausted_targets=[row for row in pending_positions if row["total_attempts"] >= 3],
+                    accepted_coverage=job["coverage"], **_protocol_options(job))
+                aliases = {}
+                for item in registered["items"]:
+                    item["registration_identity_owner_ids"] = deepcopy(batch["owner_ids"])
+                    prior = [old for old in job["items"].values() if old["locations"] == item["locations"]
+                             and any(p["registration_type"] == "item" and loc["start"] <= p["start"] and loc["end"] >= p["end"]
+                                     for p in eligible_positions for loc in old["locations"])]
+                    if len(prior) == 1 and prior[0]["id"] != item["id"]:
+                        aliases[item["item_id"]] = prior[0]["item_id"]
+                        item.update(submitted_item_id=item["item_id"], item_id=prior[0]["item_id"], id=prior[0]["id"])
+                        item["registration_identity_owner_ids"] = deepcopy(prior[0]["registration_identity_owner_ids"])
+                    elif len(prior) == 1:
+                        item["registration_identity_owner_ids"] = deepcopy(prior[0]["registration_identity_owner_ids"])
+                if aliases:
+                    registered["item_id_aliases"] = aliases
+                    for item in registered["items"]:
+                        item["supports_core_ids"] = [aliases.get(key, key) for key in item.get("supports_core_ids", [])]
+                    for row in registered["coverage"]:
+                        row["item_ids"] = [aliases.get(key, key) for key in row.get("item_ids", [])]
+                for item in list(registered["items"]):
+                    conflict = _frozen_registration_conflict(job["items"].get(item["id"]), item)
+                    if conflict:
+                        registered["items"].remove(item)
+                        raw = next(r for r in value["items"] if r.get("item_id") == item.get("submitted_item_id", item["item_id"]))
+                        registered["rejected_items"].append(deepcopy(raw))
+                        for position in eligible_positions:
+                            if any(loc["start"] <= position["start"] and loc["end"] >= position["end"] for loc in item["locations"]):
+                                registered["item_errors"].append({**position, "reason": str(conflict)})
+            else:
+                registered = validate_registration(value, job["body"], batch["owner_ids"], packet,
                                                delivered_refs=delivered_refs, frozen_items=list(job["items"].values()),
                                                previous_registration=payload.get("previous_registration"),
                                                reuse_template=payload.get("registration_reuse_template"), **_protocol_options(job))
@@ -1176,11 +1394,15 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                 _event(current, "本批登记未通过结构检查；完整未接受候选与原原因已保留，供登记员修正", stage="registration", status="warning")
             _mutate(store, identifier, rejected, token=token)
             return
-        value = decode_registration_reuse(value, job["body"], batch["owner_ids"], packet,
-            previous=payload.get("previous_registration"), template=payload.get("registration_reuse_template"), **_protocol_options(job))
+        if not per_item:
+            value = decode_registration_reuse(value, job["body"], batch["owner_ids"], packet,
+                previous=payload.get("previous_registration"), template=payload.get("registration_reuse_template"), **_protocol_options(job))
         def save(current):
             parent = current["registrations"][batch_id]
             prior_targets = _prior_registration_targets(current, payload, batch_id)
+            if per_item:
+                for candidate in registered["items"]:
+                    prior_targets.pop(candidate["item_id"], None)
             confirmed_prior_links = set()
             parent["revisions"].append(deepcopy(registered))
             call = next((row for row in reversed(current["calls"]) if row.get("collection") == "registrations"
@@ -1191,12 +1413,18 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                     "logical_id": call["logical_id"], "request_hash": call["request_hash"],
                     "source_refs": delivered_refs, "body_hash": payload["body_hash"],
                     "owner_fragment_ids": deepcopy(payload["owner_fragment_ids"])}
+                if per_item:
+                    parent["accepted_deliveries"][str(len(parent["revisions"]))].update(
+                        accepted_registration_hash=fingerprint(parent["revisions"][-1]), response_hash=fingerprint(call["response"]))
             parent["previous"] = deepcopy(value)
             needs_c = bool(any(registered["context_requests"].values()))
             requested_refs = set(parent["requested"].get("source_refs") or [])
             c_material_roots = set()
             for item in registered["items"]:
                 old = current["items"].get(item["id"])
+                if per_item and old and not any(p["registration_type"] == "item" and loc["start"] <= p["start"] and loc["end"] >= p["end"]
+                                               for p in eligible_positions for loc in old["locations"]):
+                    continue
                 if old and old.get("frozen_at"):
                     conflict = _frozen_registration_conflict(old, item)
                     if conflict:
@@ -1208,6 +1436,8 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                                    scope_context_complete=item.get("context_complete"),
                                    scope_context_fragment_ids=deepcopy(item.get("required_context_fragment_ids", [])),
                                    registration_revision=old["registration_revision"] + 1)
+                        if per_item:
+                            old["registration_delivery_revision"] = len(parent["revisions"])
                         _admit(current, old, scope_only=True)
                         if old.get("pending_scope"):
                             needs_c = True
@@ -1224,6 +1454,8 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                             item["source_records"].append(deepcopy(record))
                     item["required_source_refs"] = sorted(set(item["required_source_refs"]) | set(old["required_source_refs"]))
                 item["registration_batch_id"] = batch_id
+                if per_item:
+                    item["registration_delivery_revision"] = len(parent["revisions"])
                 item["registration_revision"] = (old or {}).get("registration_revision", 0) + 1
                 current["items"][item["id"]] = item
                 if _admit_bounded_scope_material(current, item):
@@ -1299,21 +1531,30 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                     if feedback not in records:
                         records.append(feedback)
             for row in registered["coverage"]:
-                current["coverage"][row["fragment_id"]] = row
+                if per_item:
+                    # Coverage is cumulative for accepted siblings, rather
+                    # than the last correction response's subset of C IDs.
+                    ids = sorted({item["item_id"] for item in current["items"].values() if row["fragment_id"] in item["fragment_ids"]})
+                    current["coverage"][row["fragment_id"]] = ({"fragment_id": row["fragment_id"], "disposition": "registered", "item_ids": ids}
+                                                                if ids else deepcopy(row))
+                else:
+                    current["coverage"][row["fragment_id"]] = row
             requests = registered["context_requests"]
             requests["source_refs"] = sorted(requested_refs | set(requests.get("source_refs") or []))
             signature = fingerprint({"requests": requests, "gaps": [item["gaps"] for item in registered["items"]],
                                      "feedback": parent["previous"].get("platform_feedback")})
             no_progress = parent.get("gap_signature") == signature
             parent.update(requested=requests, gap_signature=signature)
-            if needs_c:
+            if per_item:
+                _finish_registration_items(current, parent, registered, call)
+            elif needs_c:
                 _fail_parent(current, "registrations", [batch_id], "登记仍需补齐材料或背景", retryable=not no_progress)
             else:
                 parent["state"] = "completed"
             message = ("本批登记已保存，已有冻结统计说明已关联；完整合格条目可独立进入核验"
                        if any(STATISTICS_METADATA_REF in item["required_source_refs"] for item in registered["items"])
                        else "本批登记已保存；完整合格条目可独立进入核验")
-            reused = sum(item.get("reuse_frozen_registration") is True for item in value["items"])
+            reused = sum(item.get("reuse_frozen_registration") is True for item in value.get("items", []) if isinstance(item, dict))
             if reused:
                 message += f"；已沿用{reused}条原冻结登记，仅补齐未完成项"
             _event(current, message, stage="registration")
@@ -1374,6 +1615,9 @@ async def _supplement_step(identifier, token, key, *, store, collect, get_key):
                 batch = current["registrations"][item["registration_batch_id"]]
                 batch["requested"]["source_refs"] = sorted(set(batch["requested"].get("source_refs") or []) | set(revised["required_source_refs"]))
                 batch["state"] = "queued" if batch["cycle_attempts"] < config.REPORT_AUDIT_MAX_ATTEMPTS else "interrupted"
+                if uses_item_acceptance(current.get("protocol_contract")):
+                    _open_item_correction(current, revised, "A事后补充已保存，仅此条需C独立确认")
+                    batch["state"] = "queued" if any(row["total_attempts"] < 3 for row in _registration_targets(current, batch)) else "interrupted"
                 batch["previous"]["a_posthoc_supplements"] = deepcopy(revised["a_supplements"])
                 revised["state"] = "registration_pending"
             else:
@@ -1580,9 +1824,13 @@ def job_view(job):
     blocks = fragments(job["body"])
     registration_complete = (len(job["coverage"]) == len(blocks) and
                              all(parent["state"] == "completed" for parent in job["registrations"].values()))
+    if uses_item_acceptance(job.get("protocol_contract")) and any(row["state"] == "pending" for row in job["registration_item_budgets"].values()):
+        registration_complete = False
     return {"protocol": job["protocol"], "job_id": job["id"], "revision": job["revision"], "body_hash": job["body_hash"],
             "version": job["locator"]["version"], "offset_unit": "unicode_codepoints", "status": job["state"], "reason": job["reason"], "items": items,
             "tiers": tiers, "registration_complete": registration_complete, "registered_fragments": len(job["coverage"]),
+            **({"registration_gaps": [deepcopy(row) for row in job["registration_item_budgets"].values() if row["state"] == "pending"]}
+               if uses_item_acceptance(job.get("protocol_contract")) else {}),
             "total_fragments": len(blocks) if registration_complete else None, "usage": summary(job["ledger"], job["calls"]),
             "queue_wait_seconds": sum(call.get("queue_wait_seconds", 0) for call in job["calls"]),
             **({"comparison_validation": deepcopy(job["comparison_validation"])} if "comparison_validation" in job else {}),
@@ -1660,6 +1908,8 @@ def _retry_complete_registration_admission(job):
         if any((row.get("gaps") or row.get("context_complete") is not True)
                and not (row.get("platform_bounded_scope_material") and row.get("frozen_at"))
                or row.get("pending_scope") or row.get("state") in {"registration_blocked", "registration_pending"} for row in rows):
+            continue
+        if uses_item_acceptance(job.get("protocol_contract")) and _registration_targets(job, parent):
             continue
         parent.update(state="completed", reason="")
         _event(job, "已按原完整材料恢复未交B的登记；原有口径说明、已接受C记录和既有B任务保持不变，未再次请求C",

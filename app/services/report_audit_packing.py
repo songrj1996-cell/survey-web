@@ -90,6 +90,9 @@ def stage_contract(phase, *, target_protocol=TARGET_PROTOCOL, protocol_contract=
     # Bump the relevant revision for validation/aggregation changes even when
     # their JSON shape stays the same. Prompt and route identity are separate.
     revisions = {"registration": "20261110.1-selection-literal-coverage", "supplement": "20261023.1", "meaning": "20261110.2-identity-applicable-only", "scope": "20261023.1"}
+    from app.services.report_audit_registration import uses_item_acceptance
+    if uses_item_acceptance(protocol_contract):
+        revisions["registration"] = "20261113.1-per-item-persistent-quota"
     options = target_protocol_options(target_protocol, protocol_contract)
     return fingerprint({"protocol": target_protocol, "phase": phase, "format": formats[phase], "revision": revisions[phase],
                         **({"protocol_contract": protocol_contract} if options else {})})

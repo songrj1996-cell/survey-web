@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 TARGET_PROTOCOL = "postwrite-target-v1.2"
 TARGET_PROTOCOL_V13 = "postwrite-target-v1.3"
 TARGET_PROTOCOLS = frozenset((TARGET_PROTOCOL, TARGET_PROTOCOL_V13))
-CURRENT_TARGET_RULES_CONTRACT = "target-rules-v1.3.1"
+CURRENT_TARGET_RULES_CONTRACT = "target-rules-v1.3.2"
 
 # Data definitions only. No recognition, admission, or threshold evaluation is
 # activated by this contract. Keep a published version's contents immutable.
@@ -32,6 +32,12 @@ TARGET_RULE_CONTRACTS = {
                              "少数": {"operator": "lt", "numerator": 1, "denominator": 2, "minimum_count": 1}},
         "range_aliases": {"所有": "全部", "大多数": "多数"},
     },
+}
+# Append a published contract; never edit the v1.3.1 snapshot in place.
+TARGET_RULE_CONTRACTS["target-rules-v1.3.2"] = {
+    **TARGET_RULE_CONTRACTS["target-rules-v1.3.1"],
+    "registration_schema": "registration-fields-v1.3.2",
+    "registration_acceptance": "per-item-v1",
 }
 Importance = Literal["core", "supplementary", "undetermined"]
 Provenance = Literal["original_citation", "report_internal_link", "a_posthoc_supplement"]

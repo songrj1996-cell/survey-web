@@ -32,7 +32,12 @@ PROMPTS = {'registration': 'C登记', 'supplement': 'A独立补充', 'verifier':
 
 
 def new_frozen():
-    return freeze_inputs(session(), target_protocol=V13)
+    frozen = freeze_inputs(session(), target_protocol=V13)
+    # This suite protects the already reviewed batch-2 contract, not whatever
+    # rule version is selected for newly created M1 tasks.
+    frozen['target_protocol_contract'] = target_rule_contract('target-rules-v1.3.1')
+    frozen['target_protocol_contract_hash'] = fingerprint(frozen['target_protocol_contract'])
+    return frozen
 
 
 def options(frozen=None):
