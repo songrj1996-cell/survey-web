@@ -149,6 +149,23 @@ DEFAULT_AUDIT_TARGET_VERIFIER_V133 = DEFAULT_AUDIT_TARGET_VERIFIER + (
 )
 
 POSTWRITE_OPENING_SECTIONS = ("调研背景", "样本说明", "核心结论")
+DEFAULT_AUDIT_TARGET_REGISTRATION_V134 = DEFAULT_AUDIT_TARGET_REGISTRATION_V133 + (
+    "\nD2：每条另填identity_mentions数组，无称谓也返回[]。每个称谓填写mention_id、span{start,end,"
+    "offset_unit:unicode_codepoints}、text、identifier_system、declared_identity、source_refs、relationship。"
+    "R编号体系用source_row，声明身份保留R写法；数字等于冻结source_row，按整数比较。"
+    "平台内部ID只有与冻结player逐字对应时可用platform_player；玩家3/#3等自定义称谓无已有映射时明确留归属缺口，不猜行号。"
+    "source_refs列本条实际指定且已交付的绑定来源，relationship只用attribution/comparison/background/collective。"
+    "真正的集合概括用collective，不把多个本人的独立陈述改称集合以隐藏差异。"
+    "无论关系标签如何，不一致事实都由Python保留交B；本人归属不一致另存来源问题，不能靠根据/相比等关键词豁免。"
+    "纯结构标题如确实没有业务观点可保持coverage=no_claim，在该coverage中填写identity_mentions和required_source_refs，"
+    "称谓本身仍须登记；不要编造业务观点。"
+)
+DEFAULT_AUDIT_TARGET_VERIFIER_V134 = DEFAULT_AUDIT_TARGET_VERIFIER_V133 + (
+    "\n身份整数比对已经由Python完成。identity_mismatches是正文编号与所绑定来源行号的机械事实，"
+    "关系标签不抹去事实；结合完整原句判断该差异是合理的集合/比较背景，还是实际归属错误。"
+    "source_identity_issues是按C登记的本人归属保留的独立来源结果，不等于整句原意不成立，也不自动指定高风险。"
+    "原意支持、引用问题和实际风险分别说明；不得以整体内容支持覆盖局部来源错配。"
+)
 POSTWRITE_OPENING_REQUIREMENTS = (
     "开篇结构补充：仅补充报告的开篇组织方式，其余写作要求保持不变。\n"
     "报告总标题及必要的引语意译说明之后，前三个正文部分固定依次为（允许沿用原有章节编号样式）：\n"

@@ -985,7 +985,7 @@ def classification_literals(report, protocol_contract):
     return result
 
 
-def _mention_position(row, report, item, expected, *, custom_quantifier=False):
+def _mention_position(row, report, item, expected, *, custom_quantifier=False, custom_type=None):
     if not isinstance(row, dict) or not isinstance(row.get("mention_id"), str) or not row["mention_id"]:
         raise ValueError("分类片段缺唯一mention_id")
     span = row.get("span")
@@ -998,10 +998,10 @@ def _mention_position(row, report, item, expected, *, custom_quantifier=False):
         raise ValueError("分类片段与本条连续原文位置不一致")
     position = next((p for p in expected if (p["start"], p["end"]) == (start, end)), None)
     if position is None:
-        if custom_quantifier:
+        if custom_quantifier or custom_type:
             block = next((b for b in fragments(report) if b["start"] <= start < end <= b["end"]), None)
             if block:
-                return registration_position(report, block, start, end, "quantifier")
+                return registration_position(report, block, start, end, custom_type or "quantifier")
         raise ValueError("分类位置不在本条字面清单中，不能用同值其他位置替代")
     return position
 
@@ -1018,6 +1018,81 @@ def quantity_registrations(items, *, batch_id=None):
         for name in names:
             aliases.setdefault(name, {})[item["id"]] = item
     return {name: next(iter(matches.values())) for name, matches in aliases.items() if len(matches) == 1}
+
+
+def mention_fields(protocol_contract):
+    fields = [("numeric_mentions", "numeric"), ("quantifier_mentions", "quantifier")]
+    if classification_rule(protocol_contract, "identity_registration"):
+        fields.append(("identity_mentions", "identity"))
+    return fields
+
+
+def identity_literals(report, protocol_contract):
+    if not classification_rule(protocol_contract, "identity_registration"):
+        return []
+    pattern = r"(?<![A-Za-z0-9])(?:R\d+|#\d+|玩家\d+|编号\d+|P\d{5,})(?!\d)"
+    return [registration_position(report, block, block["start"]+m.start(), block["start"]+m.end(), "identity")
+            for block in fragments(report) for m in re.finditer(pattern, block["text"])]
+
+
+def validate_identities(item, report, packet, protocol_contract):
+    """Record every source-row mismatch independently of C's relationship."""
+    rows = item.get("identity_mentions")
+    if not isinstance(rows, list):
+        raise ValueError("identity_mentions须显式返回数组")
+    expected = [p for p in identity_literals(report, protocol_contract)
+                if any(loc["start"] <= p["start"] and p["end"] <= loc["end"] for loc in item["locations"])]
+    source_map = {u["ref"]: u for u in packet["source_units"]}
+    seen, ids, output, facts, issues = set(), set(), [], [], []
+    used_ids = {r["mention_id"] for field in ("numeric_mentions", "quantifier_mentions") for r in item.get(field, [])}
+    for row in rows:
+        position = _mention_position(row, report, item, expected, custom_type="identity")
+        if position["key"] in seen or row["mention_id"] in ids | used_ids:
+            raise ValueError("称谓位置或mention_id重复")
+        seen.add(position["key"]); ids.add(row["mention_id"])
+        text, system, declared = row["text"], row.get("identifier_system"), row.get("declared_identity")
+        if re.fullmatch(_R_IDENTITY, text) and system in {"source_row", "R"}:
+            if not isinstance(declared, str) or not re.fullmatch(r"R\d+", declared) or int(declared[1:]) != int(text[1:]):
+                raise ValueError("声明身份与正文R编号不一致")
+            report_row = int(text[1:])
+            basis = "R数字等于冻结source_row；按整数比较"
+        elif system == "platform_player" and text in packet["players"] and declared == text:
+            mapped = {u["source_row"] for u in packet["source_units"] if u.get("player") == text}
+            if len(mapped) != 1:
+                raise ValueError("冻结平台身份缺少唯一来源行映射")
+            report_row = next(iter(mapped)); basis = "冻结player逐字映射source_row"
+        else:
+            raise ValueError("自定义身份未声明既有冻结映射，保留归属缺口，不猜数字行号")
+        relationship = row.get("relationship")
+        if relationship not in {"attribution", "comparison", "background", "collective"}:
+            raise ValueError("身份关系缺失或无效")
+        refs = row.get("source_refs")
+        if (not isinstance(refs, list) or not refs or any(not isinstance(ref, str) for ref in refs)
+                or len(refs) != len(set(refs)) or set(refs) - source_map.keys()
+                or set(refs) - set(item.get("required_source_refs", []))):
+            raise ValueError("身份绑定须使用本条真实指定且可定位的原答ref")
+        bindings = []
+        for ref in refs:
+            source = source_map[ref]
+            source_row = source.get("source_row")
+            if type(source_row) is not int:
+                raise ValueError("来源缺冻结整数source_row，不能猜身份")
+            equal = report_row == source_row
+            binding = {"report_identity": text, "report_source_row": report_row, "source_ref": ref,
+                "source_row": source_row, "source_player": source.get("player"), "identity_matches": equal,
+                "relationship": relationship, "mapping_basis": basis, "span": deepcopy(row["span"]),
+                "position_key": position["key"], "mention_id": row["mention_id"]}
+            bindings.append(binding)
+            if not equal:
+                facts.append(deepcopy(binding))
+                if relationship == "attribution":
+                    issues.append({**deepcopy(binding), "kind": "source_identity",
+                        "reason": f"本人归属编号不一致：正文{text}，指定来源{ref}属于来源行{source_row}；原意支持和风险另核"})
+        output.append({**deepcopy(row), "position_key": position["key"], "registration_type": "identity",
+                       "mapping_basis": basis, "report_source_row": report_row, "source_bindings": bindings})
+    if any(p["key"] not in seen for p in expected):
+        raise ValueError("正文称谓漏登记，不能只登记部分身份")
+    return {"identity_mentions": output, "identity_mismatches": facts, "source_identity_issues": issues}
 
 
 def validate_classifications(item, report, protocol_contract, quantities, *, fields=("numeric_mentions", "quantifier_mentions")):
@@ -1115,6 +1190,7 @@ def registration_manifest(report, *, protocol_contract=None):
             positions.append(registration_position(report, block, block["start"] + match.start(), block["start"] + match.end(), "numeric"))
     if classification_rule(protocol_contract):
         positions = [p for p in positions if p["registration_type"] != "numeric"] + classification_literals(report, protocol_contract)
+        positions += identity_literals(report, protocol_contract)
     return {"body_hash": fingerprint(report), "blocks": deepcopy(blocks), "positions": positions}
 
 
@@ -1221,6 +1297,8 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
                     if item["item_id"] in collisions:
                         raise ValueError("同一数字位置被多个条目重复分类，不能冒充多个类别")
                     item.update(validate_classifications(item, report, options["protocol_contract"], quantities))
+                    if classification_rule(options["protocol_contract"], "identity_registration"):
+                        item.update(validate_identities(item, report, packet, options["protocol_contract"]))
                 except (ValueError, TypeError) as exc:
                     items.remove(item)
                     quantities = {name: q for name, q in quantities.items() if q["id"] != item["id"]}
@@ -1229,7 +1307,7 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
                     rejected.append(deepcopy(raw))
                     errors.extend({**p, "reason": str(exc), "candidate_item_id": item["item_id"]}
                                   for p in candidate_positions(raw, report, blocks, owner_ids))
-                    for field, kind in (("numeric_mentions", "numeric"), ("quantifier_mentions", "quantifier")):
+                    for field, kind in mention_fields(options["protocol_contract"]):
                         for record in raw.get(field, []) if isinstance(raw.get(field), list) else []:
                             span = record.get("span", {}) if isinstance(record, dict) else {}
                             lo, hi = span.get("start"), span.get("end")
@@ -1282,13 +1360,13 @@ def coverage_classifications(rows, report, blocks, owner_ids, packet, delivered_
     items, errors = [], []
     known = {u["ref"] for u in registration_sources(packet)}
     quantities = quantity_registrations(accepted, batch_id=fingerprint(owner_ids)[:24])
-    literals = classification_literals(report, contract)
-    existing = {r["position_key"] for i in accepted for field in ("numeric_mentions", "quantifier_mentions") for r in i.get(field, [])}
+    literals = classification_literals(report, contract) + identity_literals(report, contract)
+    existing = {r["position_key"] for i in accepted for field, _ in mention_fields(contract) for r in i.get(field, [])}
     for coverage in rows if isinstance(rows, list) else []:
         if not isinstance(coverage, dict) or coverage.get("fragment_id") not in owner_ids:
             continue
         block = next(b for b in blocks if b["id"] == coverage["fragment_id"])
-        for field, kind in (("numeric_mentions", "numeric"), ("quantifier_mentions", "quantifier")):
+        for field, kind in mention_fields(contract):
             entries = coverage.get(field, [])
             if not isinstance(entries, list):
                 entries = [None]
@@ -1296,7 +1374,7 @@ def coverage_classifications(rows, report, blocks, owner_ids, packet, delivered_
                 span = row.get("span", {}) if isinstance(row, dict) else {}
                 position = next((p for p in literals if p["block_id"] == block["id"] and p["registration_type"] == kind
                                  and (p["start"], p["end"]) == (span.get("start"), span.get("end"))), None)
-                if position is None and kind == "quantifier" and type(span.get("start")) is int and type(span.get("end")) is int:
+                if position is None and kind in {"quantifier", "identity"} and type(span.get("start")) is int and type(span.get("end")) is int:
                     lo, hi = span["start"], span["end"]
                     if block["start"] <= lo < hi <= block["end"] and row.get("text") == report[lo:hi]:
                         position = registration_position(report, block, lo, hi, kind)
@@ -1326,6 +1404,9 @@ def coverage_classifications(rows, report, blocks, owner_ids, packet, delivered_
                         "registration_contract": REGISTRATION_CONTRACT, "numeric_mentions": [], "quantifier_mentions": []}
                     item[field] = [deepcopy(row)]
                     item.update(validate_classifications(item, report, contract, quantities, fields=(field,)))
+                    if classification_rule(contract, "identity_registration"):
+                        item.setdefault("identity_mentions", [])
+                        item.update(validate_identities(item, report, packet, contract))
                     item["id"] = fingerprint({"body": item["body_hash"], "owner_ids": owner_ids, "local_id": local})[:24]
                     items.append(item); existing.add(position["key"])
                 except (ValueError, TypeError, KeyError) as exc:
@@ -1359,6 +1440,8 @@ def validate_registration(value, report, owner_ids, packet, *, delivered_refs, f
             raise ValueError("C不得提供平台执行状态、冻结状态或已核验结果")
         if classification_rule(protocol_contract) and set(raw) & {"classification_only", "classification_sentence"}:
             raise ValueError("C不能伪造平台独立分类条目")
+        if classification_rule(protocol_contract, "identity_registration") and set(raw) & {"identity_mismatches", "source_identity_issues"}:
+            raise ValueError("C不能伪造Python身份比对事实")
         item = deepcopy(raw)
         local_id = item.get("item_id")
         if not isinstance(local_id, str) or not local_id or local_id in ids:
@@ -1518,7 +1601,8 @@ def validate_registration(value, report, owner_ids, packet, *, delivered_refs, f
         unread = (required & sources.keys()) - set(delivered_refs)
         explicit_rows = {int(match.group(1)) for match in re.finditer(r"(?<![A-Za-z0-9])R(\d+)(?!\d)", original)}
         literal_refs = set(re.findall(r"q\d+/r\d+", original))
-        if len(explicit_rows) == 1 and not item.get("quantity") and item["kind"] != "comparison":
+        if (len(explicit_rows) == 1 and not item.get("quantity") and item["kind"] != "comparison"
+                and not classification_rule(protocol_contract, "identity_registration")):
             non_player_refs = {ref for ref in required & sources.keys()
                               if sources[ref].get("kind") in {"statistics_metadata", "question_definition"}}
             player_refs = (required & sources.keys()) - non_player_refs

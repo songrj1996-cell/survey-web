@@ -72,3 +72,48 @@ test('B4 a B classification error stays a finding independently of C gaps', () =
   assert.match(model.issues[0].reasons.join('；'), /误分/);
   assert.equal(ctx.reportAudit.registration_gaps.length, 0);
 });
+
+function identityFixture() {
+  const body = '# 报告\n\nR006认为操作复杂。', original = 'R006认为操作复杂。', start = body.indexOf(original);
+  return {reportMd: body, reportAudit: {protocol: 'postwrite-target-v1.3', protocol_contract: {version: 'target-rules-v1.3.4'},
+    status: 'ended', registration_complete: true, items: [{id: 'who', original, importance: 'core', state: 'completed',
+      locations: [{start, end: start+original.length, offset_unit: 'unicode_codepoints'}],
+      results: [{task_id: 'meaning', execution_status: 'completed', verdict: 'supported', risk: 'none', reason: '指定材料支持操作复杂'}],
+      local_results: [{kind: 'source_identity', issues: [{reason: '正文R006绑定来源行7', source_ref: 'q1/r7'}]}]}]}};
+}
+
+test('B5 source identity mismatch survives a supported meaning without automatic high risk', () => {
+  const ctx = identityFixture(), before = JSON.stringify(ctx), model = review.build(ctx);
+  assert.equal(model.issues.length, 1);
+  assert.equal(model.issues[0].title, '来源归属编号不一致');
+  assert.equal(model.issues[0].sourceIdentityIssues.length, 1);
+  assert.match(model.issues[0].reasons.join('；'), /来源归属/);
+  assert.match(model.issues[0].reasons.join('；'), /原意核验：指定材料支持/);
+  assert.equal(model.counts.high, 0);
+  assert.equal(JSON.stringify(ctx), before);
+});
+
+test('B5 source identity result survives unverifiable meaning and missing material', () => {
+  const ctx = identityFixture(); ctx.reportAudit.items[0].results[0] = {execution_status: 'unverifiable', missing_context: '必要材料缺失', risk: null};
+  const issue = review.build(ctx).issues[0];
+  assert.equal(issue.title, '来源归属编号不一致');
+  assert.match(issue.reasons.join('；'), /来源行7/);
+  assert.match(issue.reasons.join('；'), /必要材料缺失/);
+});
+
+test('B5 older contracts do not reinterpret future identity fields', () => {
+  const ctx = identityFixture(); ctx.reportAudit.protocol_contract.version = 'target-rules-v1.3.3';
+  assert.equal(review.build(ctx).issues.length, 0);
+});
+
+test('B5 persisted identity facts stay visible before B admission when C material is missing', () => {
+  const ctx = identityFixture(), item = ctx.reportAudit.items[0];
+  item.source_identity_issues = item.local_results[0].issues;
+  item.local_results = []; item.results = []; item.state = 'registration_blocked';
+  item.gaps = [{detail: '必要原答尚未送达登记员'}];
+  const model = review.build(ctx);
+  assert.equal(model.issues.length, 1);
+  assert.match(model.issues[0].reasons.join('；'), /来源行7/);
+  assert.match(model.issues[0].reasons.join('；'), /必要原答尚未送达/);
+  assert.equal(model.counts.high, 0);
+});

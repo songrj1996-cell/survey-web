@@ -67,14 +67,19 @@ scope分片输出interval=[可能提及人数下界,上界]，范围在本片人
 '''
 
 
-def result_format(phase):
+def result_format(phase, *, protocol_contract=None):
     """Only expose the response instructions for the already-homogeneous batch."""
     precision, rules = {"meaning": ("meaning", MEANING_RESULT_RULES),
                         "scope": ("rough", SCOPE_RESULT_RULES)}[phase]
     formatted = RESULT_FORMAT.replace('"meaning|exact|rough"', json.dumps(precision))
+    from app.services.report_audit_registration import classification_rule
+    python_identity = classification_rule(protocol_contract, "identity_registration")
     if phase == "meaning":
         formatted = formatted.replace('"high|low|none"', '"high|medium|low|none"')
-        formatted = formatted.replace('"source_refs":[],"precision"', '"source_refs":[],"identity_checks":[],"precision"')
+        if not python_identity:
+            formatted = formatted.replace('"source_refs":[],"precision"', '"source_refs":[],"identity_checks":[],"precision"')
+        else:
+            rules = "\n".join(line for line in rules.splitlines() if "identity_check" not in line)
     return formatted + rules
 
 
@@ -86,7 +91,7 @@ def stage_contract(phase, *, target_protocol=TARGET_PROTOCOL, protocol_contract=
     """Stage-specific compatibility; changing C must not invalidate B work."""
     from app.services.report_audit_registration import REGISTRATION_FORMAT, SUPPLEMENT_FORMAT
     formats = {"registration": REGISTRATION_FORMAT, "supplement": SUPPLEMENT_FORMAT,
-               "meaning": result_format("meaning"), "scope": result_format("scope")}
+               "meaning": result_format("meaning", protocol_contract=protocol_contract), "scope": result_format("scope", protocol_contract=protocol_contract)}
     # Bump the relevant revision for validation/aggregation changes even when
     # their JSON shape stays the same. Prompt and route identity are separate.
     revisions = {"registration": "20261110.1-selection-literal-coverage", "supplement": "20261023.1", "meaning": "20261110.2-identity-applicable-only", "scope": "20261023.1"}
@@ -96,6 +101,8 @@ def stage_contract(phase, *, target_protocol=TARGET_PROTOCOL, protocol_contract=
     from app.services.report_audit_registration import classification_rule
     if classification_rule(protocol_contract):
         revisions.update(registration="20261116.1-literal-classification", meaning="20261116.1-classification-review")
+    if classification_rule(protocol_contract, "identity_registration"):
+        revisions.update(registration="20261116.2-identity-registration", meaning="20261116.2-python-identity-facts")
     options = target_protocol_options(target_protocol, protocol_contract)
     return fingerprint({"protocol": target_protocol, "phase": phase, "format": formats[phase], "revision": revisions[phase],
                         **({"protocol_contract": protocol_contract} if options else {})})
@@ -299,8 +306,13 @@ def _snapshot(item, *, stage, sources, questions, route, extra=None, target_prot
     if options:
         snapshot["protocol_contract"] = deepcopy(protocol_contract)
     if stage == "meaning":
-        snapshot["identity_check_contract"] = IDENTITY_CHECK_CONTRACT
         from app.services.report_audit_registration import classification_rule
+        if not classification_rule(protocol_contract, "identity_registration"):
+            snapshot["identity_check_contract"] = IDENTITY_CHECK_CONTRACT
+        else:
+            snapshot.update(identity_mentions=deepcopy(item.get("identity_mentions", [])),
+                identity_mismatches=deepcopy(item.get("identity_mismatches", [])),
+                source_identity_issues=deepcopy(item.get("source_identity_issues", [])))
         if classification_rule(protocol_contract):
             snapshot.update(numeric_mentions=deepcopy(item.get("numeric_mentions", [])),
                 quantifier_mentions=deepcopy(item.get("quantifier_mentions", [])),
@@ -378,7 +390,7 @@ def batch_request(tasks, policy, route):
         if task["snapshot"]["route"] != route or task["snapshot"]["stage"] != tasks[0]["snapshot"]["stage"]:
             raise ValueError("不同路由或语义阶段不能混批")
     payload = _payload(tasks)
-    protocol = result_format(tasks[0]["snapshot"]["stage"])
+    protocol = result_format(tasks[0]["snapshot"]["stage"], protocol_contract=tasks[0]["snapshot"].get("protocol_contract"))
     if any(task["snapshot"].get("classification_review") for task in tasks):
         protocol += '\n每个result补classification_checks:[{mention_id,verdict:"correct|incorrect|uncertain",reason}]；按classification_review逐个判断，不漏项，不回流C。classification_only可仅用固定正文判断，不需要编造source_refs。'
     request = request_messages(policy, payload, protocol)
@@ -841,6 +853,12 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
         quantities = quantity_registrations([*classification_prerequisites, item], batch_id=item.get("registration_batch_id"))
         fields = tuple(field for field in ("numeric_mentions", "quantifier_mentions") if item.get(field)) if item.get("classification_only") else ("numeric_mentions", "quantifier_mentions")
         validate_classifications(item, report, protocol_contract, quantities, fields=fields)
+    python_identity = classification_rule(protocol_contract, "identity_registration")
+    if python_identity:
+        from app.services.report_audit_registration import validate_identities
+        checked_identity = validate_identities(item, report, packet, protocol_contract)
+        if any(item.get(field) != value for field, value in checked_identity.items()):
+            raise ValueError("身份事实与已接收登记不一致，不能在交B时改写")
     range_pattern = r"\d+\s*[%％]|(?<![Rr\d])\d+\s*(?:人|份|名玩家|位)"
     if item.get("registration_contract") != REGISTRATION_CONTRACT:
         # Preserve legacy admission. Current C registers the check explicitly;
@@ -863,8 +881,12 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
             contexts.append(block)
     questions = packet["questions"]
     tasks, local = [], []
+    if python_identity and item.get("source_identity_issues") and stage_filter != "quantity":
+        local.append({"kind": "source_identity", "complete": True, "issues": deepcopy(item["source_identity_issues"]),
+                      "risk": None, "basis": "frozen-source-row-identities-v1"})
     checks = set(item.get("required_checks") or []) | {"source"}
-    if item["kind"] != "quantity" or (d1 and any(not r.get("automatic") for field in ("numeric_mentions", "quantifier_mentions") for r in item.get(field, []))):
+    if (item["kind"] != "quantity" or (d1 and any(not r.get("automatic") for field in ("numeric_mentions", "quantifier_mentions") for r in item.get(field, [])))
+            or (python_identity and item.get("identity_mentions"))):
         checks.add("meaning")
     else:
         checks.discard("meaning")

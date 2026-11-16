@@ -24,7 +24,7 @@ from app.services.report_audit_registration import (
     REGISTRATION_FORMAT, SUPPLEMENT_FORMAT, REGISTRATION_CONTRACT, can_split_meaning,
     preserve_disclosed_scope, registration_sources, STATISTICS_METADATA_REF, decode_registration_sources, decode_registration_context,
     decode_registration_reuse, registration_context_requests,
-    uses_item_acceptance, registration_manifest, registration_position, validate_registration_items, classification_rule,
+    uses_item_acceptance, registration_manifest, registration_position, validate_registration_items, classification_rule, mention_fields,
 )
 from app.services.report_audit_packing import (
     route_for, request_messages, measure, admit_item, pack_tasks, validate_snapshot, CapacityBlocked,
@@ -220,6 +220,8 @@ def _mutate(store, identifier, callback, *, token=None, expected_revision=None, 
             item_fields += ("registration_identity_owner_ids",)
         if classification_rule(job.get("protocol_contract")):
             item_fields += ("numeric_mentions", "quantifier_mentions", "classification_only", "classification_sentence", "category_label", "population_id")
+        if classification_rule(job.get("protocol_contract"), "identity_registration"):
+            item_fields += ("identity_mentions", "identity_mismatches", "source_identity_issues")
         frozen_items = {key: {field: deepcopy(item.get(field)) for field in item_fields + (() if item.get("pending_scope") else ("quantity",))}
                         for key, item in job["items"].items() if item.get("frozen_at")}
         completed_scope = {key: deepcopy(item["scope_result"]) for key, item in job["items"].items()
@@ -501,11 +503,11 @@ def _finish_registration_items(job, parent, registered, call):
     known_items = list(job["items"].values())
     # A wholly absent C row still has an anchor saved before the first HTTP.
     for position in job["registration_manifest"]["positions"]:
-        if position["block_id"] not in owned or position["registration_type"] not in {"numeric", "quantifier"}:
+        if position["block_id"] not in owned or position["registration_type"] not in {kind for _, kind in mention_fields(job.get("protocol_contract"))}:
             continue
         if classification_rule(job.get("protocol_contract")):
             covered = position.get("automatic") or any(r.get("position_key") == position["key"] for item in known_items
-                for field in ("numeric_mentions", "quantifier_mentions") for r in item.get(field, []))
+                for field, _ in mention_fields(job.get("protocol_contract")) for r in item.get(field, []))
         else:
             covered = any(loc["start"] <= position["start"] and loc["end"] >= position["end"] for item in known_items for loc in item["locations"])
         if not covered:
@@ -522,7 +524,7 @@ def _finish_registration_items(job, parent, registered, call):
     attempted = [budgets[k] for k in call.get("registration_item_keys", [])]
     if classification_rule(job.get("protocol_contract")):
         for item in registered["items"]:
-            for field in ("numeric_mentions", "quantifier_mentions"):
+            for field, _ in mention_fields(job.get("protocol_contract")):
                 for record in item.get(field, []):
                     if record.get("automatic") or record["position_key"] in budgets:
                         continue
@@ -548,8 +550,8 @@ def _finish_registration_items(job, parent, registered, call):
             continue
         if entry["registration_type"] == "coverage":
             resolved = entry["block_id"] in job["coverage"]
-        elif classification_rule(job.get("protocol_contract")) and entry["registration_type"] in {"numeric", "quantifier"}:
-            resolved = any(r.get("position_key") == key for item in known_items for field in ("numeric_mentions", "quantifier_mentions") for r in item.get(field, []))
+        elif classification_rule(job.get("protocol_contract")) and entry["registration_type"] in {kind for _, kind in mention_fields(job.get("protocol_contract"))}:
+            resolved = any(r.get("position_key") == key for item in known_items for field, _ in mention_fields(job.get("protocol_contract")) for r in item.get(field, []))
         else:
             resolved = any(loc["start"] <= entry["start"] and loc["end"] >= entry["end"]
                            for item in registered["items"] for loc in item["locations"])
@@ -1045,6 +1047,8 @@ def _frozen_registration_conflict(old, item, *, protocol_contract=None):
     protected = ("original", "target", "kind", "original_citations", "report_internal_links", "required_source_refs")
     if classification_rule(protocol_contract):
         protected += ("numeric_mentions", "quantifier_mentions", "category_label", "population_id")
+    if classification_rule(protocol_contract, "identity_registration"):
+        protected += ("identity_mentions", "identity_mismatches", "source_identity_issues")
     fields = [field for field in protected
               if old.get(field) != item.get(field)]
     if old.get("verification_notes", []) != item.get("verification_notes", []):
@@ -1189,6 +1193,8 @@ def _same_registration_materials(registered, current, *, protocol_contract=None)
               "required_context_fragment_ids", "context_complete", "quantity", "verification_notes", "comparison_targets", "registration_contract")
     if classification_rule(protocol_contract):
         fields += ("numeric_mentions", "quantifier_mentions", "classification_only", "classification_sentence", "category_label", "population_id")
+    if classification_rule(protocol_contract, "identity_registration"):
+        fields += ("identity_mentions", "identity_mismatches", "source_identity_issues")
     return all(registered.get(key) == current.get(key) for key in fields)
 
 
