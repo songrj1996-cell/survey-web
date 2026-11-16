@@ -64,6 +64,8 @@ def choices(login):
         if access.can_read(record):
             for reward in record["records"] if record.get("kind") == "other_rewards_bulk" else [record]:
                 item = deepcopy(reward)
+                if record.get("kind") == "other_rewards_bulk":
+                    item["bulk_id"] = record["id"]
                 item["consumed"] = ledger["claims"].get("other:" + item["id"])
                 item["selectable"] = may_write and not item["consumed"]
                 others.append(item)

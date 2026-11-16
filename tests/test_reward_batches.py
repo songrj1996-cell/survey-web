@@ -539,6 +539,23 @@ class OtherRewardBulkTests(WorkflowCase):
         self.assertEqual({r['id'] for r in choices}, {legacy['id'], *[r['id'] for r in result['records']]})
         self.assertTrue(all(row['selectable'] for row in choices))
 
+    def test_choices_keep_each_recording_separate_and_do_not_rewrite_saved_rewards(self):
+        first = self.save()
+        second = self.save(self.request(idempotency_key='same-name-second-recording'))
+        legacy = asyncio.run(self._legacy())
+        before = store.list_records('other_rewards')
+        choices = rewards.choices(LOGIN)['other_rewards']
+        by_id = {row['id']: row for row in choices}
+        first_group = {by_id[row['id']]['bulk_id'] for row in first['records']}
+        second_group = {by_id[row['id']]['bulk_id'] for row in second['records']}
+        self.assertEqual(len(first_group), 1)
+        self.assertEqual(len(second_group), 1)
+        self.assertNotEqual(first_group, second_group, 'same name/date/group still represents two recordings')
+        self.assertTrue(all(by_id[row['id']]['reason'] == '每周活动参与奖'
+                            for row in first['records'] + second['records']))
+        self.assertNotIn('bulk_id', by_id[legacy['id']])
+        self.assertEqual(store.list_records('other_rewards'), before, 'group metadata is read-only; no migration')
+
     async def _legacy(self):
         with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=self.roster())):
             return await rewards.create_other_reward(OtherRewardCreate(payout_date='2026-11-13', source_id='group_a',
@@ -659,7 +676,10 @@ class OtherRewardBulkTests(WorkflowCase):
         with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=self.roster())):
             single = asyncio.run(rewards.create_preview(partial, LOGIN))
         self.generate(single, key='partial-claim-request', roster=self.roster())
-        self.assertEqual(sum(r['selectable'] for r in rewards.choices(LOGIN)['other_rewards']), 1)
+        remaining = rewards.choices(LOGIN)['other_rewards']
+        self.assertEqual(sum(r['selectable'] for r in remaining), 1)
+        self.assertEqual(len({r['bulk_id'] for r in remaining}), 1)
+        self.assertEqual(sum(bool(r['consumed']) for r in remaining), 1)
 
     def test_bulk_is_scoped_to_owner_and_requires_write_permission(self):
         result = self.save()

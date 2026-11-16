@@ -74,12 +74,42 @@ window.RewardBatches = (() => {
     tree.querySelectorAll('[data-rb-date-group]').forEach(input=>input.onchange=()=>{dateBranchDates(input).forEach(date=>input.checked?dates.add(date):dates.delete(date));syncDates();});
     syncDates();
   }
+  function otherRewardGroups(){
+    const groups=new Map();
+    data.other_rewards.filter(row=>dates.has(row.payout_date)).forEach(row=>{
+      const key=row.bulk_id||row.id;
+      if(!groups.has(key))groups.set(key,{id:key,bulk:Boolean(row.bulk_id),rows:[]});
+      groups.get(key).rows.push(row);
+    });
+    return [...groups.values()];
+  }
+  function otherRewardChoices(groups){
+    return groups.map(group=>{
+      const first=group.rows[0];
+      if(!group.bulk)return `<label class="workflow-source-choice"><input type="checkbox" data-rb-other="${h(first.id)}" ${selectedOthers.has(first.id)?'checked':''} ${!first.selectable?'disabled':''}><span>${h(first.player_id)} · ${first.amount} 钻<small>${h(first.reason)} · ${h(first.identity.group_name)} · ${first.payout_date}${first.consumed?' · 已进入批次':''}</small></span></label>`;
+      const selectable=group.rows.filter(row=>row.selectable),consumed=group.rows.filter(row=>row.consumed).length;
+      const total=group.rows.reduce((sum,row)=>sum+row.amount,0),remaining=selectable.reduce((sum,row)=>sum+row.amount,0);
+      return `<div class="workflow-subcard" data-rb-other-recording="${h(group.id)}"><label class="workflow-source-choice"><input type="checkbox" data-rb-other-group="${h(group.id)}" ${!selectable.length?'disabled':''}><span><strong>${h(first.reason)}</strong><small>${h(first.identity.group_name)} · ${h(first.payout_date)} · 共 ${group.rows.length} 人 · 总额 ${total} 钻</small><small>${selectable.length?`本次可选 ${selectable.length} 人 · ${remaining} 钻`:'当前无可选奖励'}${consumed?` · 已进入批次 ${consumed} 人`:''}</small><small>录入人：${h(first.owner_name)}${first.created_at?` · 录入时间：${h(workflowTime(first.created_at))}`:''}</small></span></label><details class="reward-disclosure"><summary>查看玩家明细 · ${group.rows.length} 人</summary><div class="reward-detail-scroll">${group.rows.map(row=>`<div class="reward-detail-row"><strong>${h(row.player_id)}</strong><p class="workflow-muted">${row.amount} 钻${row.consumed?' · 已进入批次':!row.selectable?' · 当前仅可查看':''}</p></div>`).join('')}</div></details></div>`;
+    }).join('')||'<p class="workflow-muted">所选日期没有其他奖励。</p>';
+  }
   function renderSources(){
+    const otherGroups=otherRewardGroups();
     $('rb-sources').innerHTML=`<section class="workflow-card"><h2>2. 选择奖励来源</h2><h3>质量标注任务</h3>${data.tasks.filter(t=>dates.has(t.rules.payout_date)).map(t=>`<label class="workflow-source-choice"><input type="checkbox" data-rb-task="${t.id}" ${selectedTasks.has(t.id)?'checked':''} ${!t.selectable?'disabled':''}><span><strong>${h(t.rules.name)}</strong><small>${t.rules.group_name?h(t.rules.group_name)+' · ':''}${t.rules.payout_date} · ${h(t.owner_name)} · ${t.summary.base+t.summary.excellent} 钻${t.consumed?' · 已进入历史批次':!t.selectable?' · 标注未完成或无操作权限':''}</small></span>${t.consumed?button('batch','查看原批次',false,false,`data-id="${t.consumed}"`):''}</label>`).join('')||'<p class="workflow-muted">所选日期没有任务。完成所选标注和必要人工确认后即可选择，名单在此统一核对。</p>'}
-      <h3>其他奖励</h3>${data.other_rewards.filter(r=>dates.has(r.payout_date)).map(r=>`<label class="workflow-source-choice"><input type="checkbox" data-rb-other="${r.id}" ${selectedOthers.has(r.id)?'checked':''} ${!r.selectable?'disabled':''}><span>${h(r.player_id)} · ${r.amount} 钻<small>${h(r.reason)} · ${h(r.identity.group_name)} · ${r.payout_date}${r.consumed?' · 已进入批次':''}</small></span></label>`).join('')||'<p class="workflow-muted">所选日期没有其他奖励。</p>'}
+      <h3>其他奖励</h3>${otherRewardChoices(otherGroups)}
       <h3>已有表格导入</h3>${data.imports.filter(i=>(i.analysis_request?.reward_dates||[]).some(date=>dates.has(date))).map(i=>`<div class="workflow-source-choice"><label class="workflow-import-label"><input type="checkbox" data-rb-import="${i.id}" ${selectedImports.has(i.id)?'checked':''} ${i.selectable===false||!(i.analysis_request?.reward_dates||[]).some(date=>dates.has(date))?'disabled':''}><span>${h(i.filename)}<small>上传人：${h(i.owner_name)} · 导入时间：${typeof i.created_at==='string'?h(workflowTime(i.created_at)):'旧记录未记录时间'}</small><small>发奖日期：${h((i.analysis_request?.reward_dates||[]).join('、'))}${i.selectable===false?' · 当前仅可查看':''}</small></span></label>${i.can_delete?button('delete-import','删除',false,false,`data-id="${i.id}" aria-label="删除导入 ${h(i.filename)}"`):''}</div>`).join('')||'<p class="workflow-muted">所选日期没有已检查通过的导入记录。</p>'}</section>
       <div class="workflow-toolbar">${button('preview','读取最新名单并预览',true,!dates.size||!PlatformPermissions.canUse('reward'))}<span class="workflow-muted">预览不占用奖励来源，生成批次时才保存来源使用记录。</span></div>`;
     [['task',selectedTasks],['other',selectedOthers],['import',selectedImports]].forEach(([name,set])=>root.querySelectorAll(`[data-rb-${name}]`).forEach(input=>input.onchange=()=>{input.checked?set.add(input.dataset['rb'+name[0].toUpperCase()+name.slice(1)]):set.delete(input.dataset['rb'+name[0].toUpperCase()+name.slice(1)]);}));
+    const groupById=new Map(otherGroups.map(group=>[group.id,group]));
+    root.querySelectorAll('[data-rb-other-group]').forEach(input=>{
+      const rows=groupById.get(input.dataset.rbOtherGroup).rows.filter(row=>row.selectable);
+      const selected=rows.filter(row=>selectedOthers.has(row.id)).length;
+      input.checked=rows.length>0&&selected===rows.length;
+      input.indeterminate=selected>0&&selected<rows.length;
+      input.onchange=()=>{
+        rows.forEach(row=>input.checked?selectedOthers.add(row.id):selectedOthers.delete(row.id));
+        input.indeterminate=false;
+      };
+    });
   }
   function renderPreview(){
     const p=preview;
