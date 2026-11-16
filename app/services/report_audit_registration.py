@@ -1024,6 +1024,8 @@ def mention_fields(protocol_contract):
     fields = [("numeric_mentions", "numeric"), ("quantifier_mentions", "quantifier")]
     if classification_rule(protocol_contract, "identity_registration"):
         fields.append(("identity_mentions", "identity"))
+    if classification_rule(protocol_contract, "ranking_registration"):
+        fields.append(("ranking_mentions", "ranking"))
     return fields
 
 
@@ -1093,6 +1095,126 @@ def validate_identities(item, report, packet, protocol_contract):
     if any(p["key"] not in seen for p in expected):
         raise ValueError("正文称谓漏登记，不能只登记部分身份")
     return {"identity_mentions": output, "identity_mismatches": facts, "source_identity_issues": issues}
+
+
+def ranking_literals(report, protocol_contract):
+    rule = classification_rule(protocol_contract, "ranking_registration")
+    if not rule:
+        return []
+    words = [word for group in rule["ranking"].values() for word in group]
+    positions = []
+    for block in fragments(report):
+        text = block["text"]
+        excluded = _longest_literals(text, rule["ranking_exclusions"])
+        for match in _longest_literals(text, words):
+            if any(m.start() <= match.start() and match.end() <= m.end() for m in excluded):
+                continue
+            positions.append(registration_position(report, block, block["start"]+match.start(), block["start"]+match.end(), "ranking"))
+    return positions
+
+
+def _ranking_population_definition(row):
+    return {key: deepcopy(row.get(key)) for key in ("question_keys", "population", "mode", "group")}
+
+
+def validate_rankings(item, report, packet, protocol_contract, *, prior_items=()):
+    """Validate coverage and full frozen material, leaving semantic rank to B."""
+    rows = item.get("ranking_mentions")
+    if not isinstance(rows, list):
+        raise ValueError("ranking_mentions须显式返回数组")
+    expected = [p for p in ranking_literals(report, protocol_contract)
+                if any(loc["start"] <= p["start"] and p["end"] <= loc["end"] for loc in item["locations"])]
+    seen, ids, output = set(), set(), []
+    used_ids = {r["mention_id"] for field in ("numeric_mentions", "quantifier_mentions", "identity_mentions") for r in item.get(field, [])}
+    source_map = {u["ref"]: u for u in packet["source_units"]}
+    definitions = {}
+    for prior in prior_items:
+        for mention in prior.get("ranking_mentions", []) if isinstance(prior.get("ranking_mentions"), list) else []:
+            if not isinstance(mention, dict) or not mention.get("position_key") or mention.get("category") != "group_ranking":
+                continue
+            for population in mention.get("comparison_populations", []):
+                definitions.setdefault(population["population_id"], _ranking_population_definition(population))
+    def refs(value):
+        if (not isinstance(value, list) or any(not isinstance(r, str) for r in value)
+                or len(value) != len(set(value)) or set(value) - source_map.keys()
+                or set(value) - set(item["required_source_refs"])):
+            raise ValueError("主次材料须逐个指定本条冻结原答ref，不得借用其他任务材料")
+        return set(value)
+    for row in rows:
+        position = _mention_position(row, report, item, expected)
+        if position["key"] in seen or row["mention_id"] in ids | used_ids:
+            raise ValueError("主次命中位置或mention_id重复")
+        seen.add(position["key"]); ids.add(row["mention_id"])
+        if row.get("category") not in {"group_ranking", "non_group_usage"}:
+            raise ValueError("主次命中缺唯一合法分类")
+        if not isinstance(row.get("reason"), str) or not row["reason"].strip():
+            raise ValueError("主次分类须说明原因并交B复核")
+        designated = refs(row.get("source_refs"))
+        normalized = deepcopy(row)
+        if row["category"] == "group_ranking":
+            targets, compared = row.get("comparison_targets"), row.get("comparison_set")
+            for values in (targets, compared):
+                if (not isinstance(values, list) or len(values) < 2 or any(not isinstance(v, str) or not v.strip() for v in values)
+                        or len(values) != len(set(values))):
+                    raise ValueError("群体主次缺明确比较对象或比较集合，不能只交支持案例")
+            if set(targets) - set(compared):
+                raise ValueError("比较对象不在已登记比较集合内")
+            populations = row.get("comparison_populations")
+            if (not isinstance(populations, list) or any(not isinstance(p, dict) for p in populations)
+                    or len(populations) != len(compared) or {p.get("target") for p in populations} != set(compared)):
+                raise ValueError("比较集合的每个对象均须有完整群体及必要题目")
+            checked_populations = []
+            from app.services.report_audit_results import quantity_scope
+            for population in populations:
+                identifier = population.get("population_id")
+                if not isinstance(identifier, str) or not identifier.strip():
+                    raise ValueError("比较群体缺固定population_id")
+                definition = _ranking_population_definition(population)
+                keys = definition["question_keys"]
+                if (not isinstance(keys, list) or any(not isinstance(k, str) for k in keys)
+                        or len(keys) != len(set(keys)) or "group" not in population):
+                    raise ValueError("比较群体须明确题目及筛选定义，不猜分母")
+                if identifier in definitions and definitions[identifier] != definition:
+                    raise ValueError("不同题目或群体不得共用同一population_id及分母")
+                definitions[identifier] = definition
+                players, _ = quantity_scope(definition, packet)
+                material_keys = set(keys)
+                if definition.get("group"):
+                    material_keys.add(definition["group"]["question_key"])
+                needed = {u["ref"] for u in packet["source_units"] if u["player"] in players and u["question_key"] in material_keys}
+                provided = refs(population.get("source_refs"))
+                if not needed or provided != needed or needed - designated:
+                    raise ValueError("群体主次缺完整相关群体/必要题目材料，几条支持案例不能替代")
+                checked_populations.append({**deepcopy(population), "players": players,
+                    "source_refs": sorted(needed), "population_size": len(players)})
+            normalized["comparison_populations"] = checked_populations
+        quote = row.get("quote")
+        quote_ranges = [m for m in re.finditer(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"', report)
+                        if m.start() <= position["start"] and position["end"] <= m.end()]
+        quoted = bool(quote_ranges)
+        if quote is None and quoted and any(r.get("relationship") == "attribution" for r in item.get("identity_mentions", [])):
+            raise ValueError("带本人归属的引文主次须登记完整引文范围、来源及本人身份")
+        if quote is not None:
+            if not isinstance(quote, dict):
+                raise ValueError("主次引文登记须为对象")
+            span = quote.get("span", {})
+            if not isinstance(span, dict):
+                raise ValueError("主次引文span须为码点位置对象")
+            start, end = span.get("start"), span.get("end")
+            if (type(start) is not int or type(end) is not int or span.get("offset_unit") != "unicode_codepoints"
+                    or not 0 <= start <= position["start"] < position["end"] <= end <= len(report)
+                    or not quote.get("text") or quote["text"] != report[start:end]
+                    or not any(loc["start"] <= start < end <= loc["end"] for loc in item["locations"])
+                    or any(not start <= m.start() < m.end() <= end for m in quote_ranges)):
+                raise ValueError("引文范围未准确包含主次命中或与固定原文不一致")
+            speaker = next((r for r in item.get("identity_mentions", []) if r["mention_id"] == quote.get("speaker_identity_mention_id") and r["relationship"] == "attribution"), None)
+            quote_refs = refs(quote.get("source_refs"))
+            if not speaker or not quote_refs or quote_refs - set(speaker["source_refs"]) or quote_refs - designated:
+                raise ValueError("单人引文缺真实来源或本人归属，不凭引号豁免")
+        output.append({**normalized, "position_key": position["key"], "registration_type": "ranking"})
+    if any(p["key"] not in seen for p in expected):
+        raise ValueError("主次命中漏分类，不能凭引号或玩家认为豁免")
+    return {"ranking_mentions": output}
 
 
 def validate_classifications(item, report, protocol_contract, quantities, *, fields=("numeric_mentions", "quantifier_mentions")):
@@ -1191,6 +1313,7 @@ def registration_manifest(report, *, protocol_contract=None):
     if classification_rule(protocol_contract):
         positions = [p for p in positions if p["registration_type"] != "numeric"] + classification_literals(report, protocol_contract)
         positions += identity_literals(report, protocol_contract)
+        positions += ranking_literals(report, protocol_contract)
     return {"body_hash": fingerprint(report), "blocks": deepcopy(blocks), "positions": positions}
 
 
@@ -1281,9 +1404,12 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
         automatic = {(p["start"], p["end"]) for p in anchors if p.get("automatic")}
         counts = {}
         for candidate in items:
-            for field in ("numeric_mentions", "quantifier_mentions"):
+            collision_fields = ("numeric_mentions", "quantifier_mentions") + (("ranking_mentions",) if classification_rule(options["protocol_contract"], "ranking_registration") else ())
+            for field in collision_fields:
                 for record in candidate.get(field, []) if isinstance(candidate.get(field), list) else []:
                     span = record.get("span", {}) if isinstance(record, dict) else {}
+                    if field == "ranking_mentions" and not isinstance(span, dict):
+                        span = {}
                     start, end = span.get("start"), span.get("end")
                     if type(start) is int and type(end) is int and (start, end) not in automatic:
                         key = (field, start, end)
@@ -1292,6 +1418,7 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
         changed = True
         while changed:
             changed = False
+            processed_rankings = []
             for item in list(items):
                 try:
                     if item["item_id"] in collisions:
@@ -1299,6 +1426,10 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
                     item.update(validate_classifications(item, report, options["protocol_contract"], quantities))
                     if classification_rule(options["protocol_contract"], "identity_registration"):
                         item.update(validate_identities(item, report, packet, options["protocol_contract"]))
+                    if classification_rule(options["protocol_contract"], "ranking_registration"):
+                        item.update(validate_rankings(item, report, packet, options["protocol_contract"],
+                            prior_items=[*accepted_items, *processed_rankings]))
+                        processed_rankings.append(item)
                 except (ValueError, TypeError) as exc:
                     items.remove(item)
                     quantities = {name: q for name, q in quantities.items() if q["id"] != item["id"]}
@@ -1310,6 +1441,8 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
                     for field, kind in mention_fields(options["protocol_contract"]):
                         for record in raw.get(field, []) if isinstance(raw.get(field), list) else []:
                             span = record.get("span", {}) if isinstance(record, dict) else {}
+                            if field == "ranking_mentions" and not isinstance(span, dict):
+                                span = {}
                             lo, hi = span.get("start"), span.get("end")
                             block = next((b for b in blocks if type(lo) is int and type(hi) is int and b["start"] <= lo < hi <= b["end"]), None)
                             if block and (lo, hi) not in automatic and record.get("text") == report[lo:hi]:
@@ -1360,7 +1493,7 @@ def coverage_classifications(rows, report, blocks, owner_ids, packet, delivered_
     items, errors = [], []
     known = {u["ref"] for u in registration_sources(packet)}
     quantities = quantity_registrations(accepted, batch_id=fingerprint(owner_ids)[:24])
-    literals = classification_literals(report, contract) + identity_literals(report, contract)
+    literals = classification_literals(report, contract) + identity_literals(report, contract) + ranking_literals(report, contract)
     existing = {r["position_key"] for i in accepted for field, _ in mention_fields(contract) for r in i.get(field, [])}
     for coverage in rows if isinstance(rows, list) else []:
         if not isinstance(coverage, dict) or coverage.get("fragment_id") not in owner_ids:
@@ -1407,6 +1540,9 @@ def coverage_classifications(rows, report, blocks, owner_ids, packet, delivered_
                     if classification_rule(contract, "identity_registration"):
                         item.setdefault("identity_mentions", [])
                         item.update(validate_identities(item, report, packet, contract))
+                    if classification_rule(contract, "ranking_registration"):
+                        item.setdefault("ranking_mentions", [])
+                        item.update(validate_rankings(item, report, packet, contract, prior_items=[*accepted, *items]))
                     item["id"] = fingerprint({"body": item["body_hash"], "owner_ids": owner_ids, "local_id": local})[:24]
                     items.append(item); existing.add(position["key"])
                 except (ValueError, TypeError, KeyError) as exc:

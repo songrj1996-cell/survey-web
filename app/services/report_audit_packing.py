@@ -103,6 +103,8 @@ def stage_contract(phase, *, target_protocol=TARGET_PROTOCOL, protocol_contract=
         revisions.update(registration="20261116.1-literal-classification", meaning="20261116.1-classification-review")
     if classification_rule(protocol_contract, "identity_registration"):
         revisions.update(registration="20261116.2-identity-registration", meaning="20261116.2-python-identity-facts")
+    if classification_rule(protocol_contract, "ranking_registration"):
+        revisions.update(registration="20261116.3-ranking-registration", meaning="20261116.3-ranking-review")
     options = target_protocol_options(target_protocol, protocol_contract)
     return fingerprint({"protocol": target_protocol, "phase": phase, "format": formats[phase], "revision": revisions[phase],
                         **({"protocol_contract": protocol_contract} if options else {})})
@@ -320,6 +322,10 @@ def _snapshot(item, *, stage, sources, questions, route, extra=None, target_prot
                 classification_sentence=item.get("classification_sentence", item["original"]),
                 classification_review=[deepcopy(r) for field in ("numeric_mentions", "quantifier_mentions")
                                        for r in item.get(field, []) if not r.get("automatic")])
+        if classification_rule(protocol_contract, "ranking_registration"):
+            ranking_review = deepcopy(item.get("ranking_mentions", []))
+            snapshot["ranking_mentions"] = ranking_review
+            snapshot["classification_review"].extend(ranking_review)
     if item.get("registration_contract"):
         snapshot.update(registration_contract=item["registration_contract"],
                         verification_notes=deepcopy(item.get("verification_notes", [])),
@@ -859,6 +865,12 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
         checked_identity = validate_identities(item, report, packet, protocol_contract)
         if any(item.get(field) != value for field, value in checked_identity.items()):
             raise ValueError("身份事实与已接收登记不一致，不能在交B时改写")
+    d3 = classification_rule(protocol_contract, "ranking_registration")
+    if d3:
+        from app.services.report_audit_registration import validate_rankings
+        checked_ranking = validate_rankings(item, report, packet, protocol_contract, prior_items=classification_prerequisites)
+        if checked_ranking["ranking_mentions"] != item.get("ranking_mentions"):
+            raise ValueError("主次登记与冻结群体材料不一致，不能在交B时改写")
     range_pattern = r"\d+\s*[%％]|(?<![Rr\d])\d+\s*(?:人|份|名玩家|位)"
     if item.get("registration_contract") != REGISTRATION_CONTRACT:
         # Preserve legacy admission. Current C registers the check explicitly;
@@ -886,7 +898,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
                       "risk": None, "basis": "frozen-source-row-identities-v1"})
     checks = set(item.get("required_checks") or []) | {"source"}
     if (item["kind"] != "quantity" or (d1 and any(not r.get("automatic") for field in ("numeric_mentions", "quantifier_mentions") for r in item.get(field, [])))
-            or (python_identity and item.get("identity_mentions"))):
+            or (python_identity and item.get("identity_mentions")) or (d3 and item.get("ranking_mentions"))):
         checks.add("meaning")
     else:
         checks.discard("meaning")
@@ -928,6 +940,9 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
             raise ValueError("原意任务缺必要指定原回答")
         scope_notice = ("本任务只核指定原回答与原句原意；人数、群体和主次另有独立检查，不能在本任务判通过。"
                         if item.get("quantity") else "")
+        if d3 and item.get("ranking_mentions"):
+            scope_notice = ("本任务须按完整比较集合及每侧冻结材料核主次分类和实际主次是否成立；不凭字段齐全判通过。"
+                            "独立数量任务仅保留其明确口径，不将不同群体共享分母；近并列保留真实歧义。")
         if any(source_map[ref].get("kind") == "statistics_metadata" for ref in required):
             scope_notice += "冻结统计说明是本任务指定的统计元数据，不是玩家发言，也不增加玩家人数。"
         if any(source_map[ref].get("kind") == "question_definition" for ref in required):
@@ -973,7 +988,9 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
                     scope_notice="本地数量仅核组内人数；独立排他限制尚须按其固定原意任务核验，不能据此判整句通过。")
             local.append({"kind": "quantity", "precision": "exact", "result": result})
         else:
-            if re.search(r"最|主要|更", quantity.get("scope_text") or "") and not quantity.get("comparison_targets"):
+            # Historical contracts retain this rule. D3 uses explicit records,
+            # never the unreachable keyword test on the finite quantifier field.
+            if not d3 and re.search(r"最|主要|更", quantity.get("scope_text") or "") and not quantity.get("comparison_targets"):
                 raise ValueError("主次范围任务缺比较对象")
             route = route_for("scope")
             # Stable player slices are chosen and validated BEFORE any B delivery.

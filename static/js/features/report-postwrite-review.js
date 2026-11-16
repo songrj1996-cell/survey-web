@@ -379,9 +379,9 @@
   function buildTarget(ctx, audit) {
     const report = String(ctx?.reportMd ?? ctx?.report_md ?? ''), index = blockIndex(report), grouped = new Map();
     const literalClassification = audit.protocol === 'postwrite-target-v1.3'
-      && ['target-rules-v1.3.3', 'target-rules-v1.3.4'].includes(audit.protocol_contract?.version);
+      && ['target-rules-v1.3.3', 'target-rules-v1.3.4', 'target-rules-v1.3.5'].includes(audit.protocol_contract?.version);
     const pythonIdentity = audit.protocol === 'postwrite-target-v1.3'
-      && audit.protocol_contract?.version === 'target-rules-v1.3.4';
+      && ['target-rules-v1.3.4', 'target-rules-v1.3.5'].includes(audit.protocol_contract?.version);
     const precisionNotices = [];
     const offsets = [0];
     for (const char of report) offsets.push(offsets.at(-1) + char.length);

@@ -166,6 +166,27 @@ DEFAULT_AUDIT_TARGET_VERIFIER_V134 = DEFAULT_AUDIT_TARGET_VERIFIER_V133 + (
     "source_identity_issues是按C登记的本人归属保留的独立来源结果，不等于整句原意不成立，也不自动指定高风险。"
     "原意支持、引用问题和实际风险分别说明；不得以整体内容支持覆盖局部来源错配。"
 )
+DEFAULT_AUDIT_TARGET_REGISTRATION_V135 = DEFAULT_AUDIT_TARGET_REGISTRATION_V134 + (
+    "\nD3：逐个登记固定清单的ranking命中，ranking_mentions数组不得省略。每条填写mention_id/span/text、"
+    "category=group_ranking|non_group_usage、reason和source_refs。只按冻结词表最长匹配；最近/最后/最终/最初已排除。"
+    "non_group_usage必须解释用途，即使是游戏数值、功能名或建议，也把命中、完整原句和原因交B，不新增建议优劣核验。"
+    "group_ranking必须填写comparison_targets及comparison_set（至少两个明确对象，对象须属于集合），"
+    "comparison_populations按集合逐个填写target、population_id、question_keys、population=all|answered、"
+    "mode=subjective|objective、group=null或{question_key,values}、source_refs。"
+    "每个群体必须列齐其必要题目及筛选题的完整合格原答，来源ref逐个填写，并合并列入条目required_source_refs；"
+    "不能只交支持案例。population_id固定完整题目/群体/筛选口径，不同口径不能共享同一ID或分母。"
+    "引号、玩家认为及引文外作者概括都不免登记。真实单人原话可分non_group_usage，但必须另填"
+    "quote={span,text,source_refs,speaker_identity_mention_id}，身份mention按D2登记本人的attribution和真实来源；"
+    "span覆盖完整引文，使用全局码点，source_refs列完整原答。没有来源就留下该条缺口，不猜归属。"
+    "C不判断主次真假；分类或原意错误由B保存有效问题，不为求通过回改固定登记。"
+)
+DEFAULT_AUDIT_TARGET_VERIFIER_V135 = DEFAULT_AUDIT_TARGET_VERIFIER_V134 + (
+    "\n逐个核对ranking_mentions及classification_review中的主次分类。non_group_usage的原因不是豁免，"
+    "结合classification_sentence及完整材料核对；引号和玩家认为都不自动通过。纯建议仅核分类和事实前提。"
+    "group_ranking按比较集合与每侧完整题目/群体判断主次实际是否成立，不只判断字段齐全；"
+    "保留近并列和跨群体口径限制，不把不同群体共用分母。分类错误或主次不成立可保存issue及实际风险，"
+    "不回流C、不要求补材料圆结论。单人引文同时核本人归属与原意；涉及原答的支持结论必须列指定来源。"
+)
 POSTWRITE_OPENING_REQUIREMENTS = (
     "开篇结构补充：仅补充报告的开篇组织方式，其余写作要求保持不变。\n"
     "报告总标题及必要的引语意译说明之后，前三个正文部分固定依次为（允许沿用原有章节编号样式）：\n"

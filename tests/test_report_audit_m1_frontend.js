@@ -117,3 +117,31 @@ test('B5 persisted identity facts stay visible before B admission when C materia
   assert.match(model.issues[0].reasons.join('；'), /必要原答尚未送达/);
   assert.equal(model.counts.high, 0);
 });
+
+test('B6 frozen v135 keeps source identity findings alongside supported meaning', () => {
+  const ctx = identityFixture(); ctx.reportAudit.protocol_contract.version = 'target-rules-v1.3.5';
+  const model = review.build(ctx);
+  assert.equal(model.issues.length, 1);
+  assert.equal(model.issues[0].sourceIdentityIssues.length, 1);
+  assert.equal(model.counts.high, 0);
+});
+
+test('B6 ranking classification errors stay findings with the actual B risk', () => {
+  const ctx = identityFixture();ctx.reportAudit.protocol_contract.version = 'target-rules-v1.3.5';
+  const item = ctx.reportAudit.items[0];item.local_results = [];
+  item.results = [{execution_status: 'completed', verdict: 'issue', risk: 'low', reason: '主次分类错误',
+    classification_checks: [{mention_id: 'rank', verdict: 'incorrect', reason: '实际为群体主次'}]}];
+  const before = JSON.stringify(ctx), model = review.build(ctx);
+  assert.equal(model.issues.length, 1);assert.equal(model.counts.low, 1);assert.equal(model.counts.high, 0);
+  assert.match(model.issues[0].reasons.join('；'), /主次分类错误/);
+  assert.equal(JSON.stringify(ctx), before);
+});
+
+test('B6 quantifier notices remain independent of ranking support', () => {
+  const ctx = identityFixture();ctx.reportAudit.protocol_contract.version = 'target-rules-v1.3.5';
+  const item = ctx.reportAudit.items[0];item.local_results = [];
+  item.quantifier_mentions = [{text: '很多', range_rule_state: 'rule_not_covered'}];
+  const model = review.build(ctx);
+  assert.equal(model.issues.length, 1);assert.match(model.issues[0].reasons.join('；'), /范围规则未覆盖/);
+  assert.equal(model.counts.high, 0);
+});

@@ -222,6 +222,8 @@ def _mutate(store, identifier, callback, *, token=None, expected_revision=None, 
             item_fields += ("numeric_mentions", "quantifier_mentions", "classification_only", "classification_sentence", "category_label", "population_id")
         if classification_rule(job.get("protocol_contract"), "identity_registration"):
             item_fields += ("identity_mentions", "identity_mismatches", "source_identity_issues")
+        if classification_rule(job.get("protocol_contract"), "ranking_registration"):
+            item_fields += ("ranking_mentions",)
         frozen_items = {key: {field: deepcopy(item.get(field)) for field in item_fields + (() if item.get("pending_scope") else ("quantity",))}
                         for key, item in job["items"].items() if item.get("frozen_at")}
         completed_scope = {key: deepcopy(item["scope_result"]) for key, item in job["items"].items()
@@ -1049,6 +1051,8 @@ def _frozen_registration_conflict(old, item, *, protocol_contract=None):
         protected += ("numeric_mentions", "quantifier_mentions", "category_label", "population_id")
     if classification_rule(protocol_contract, "identity_registration"):
         protected += ("identity_mentions", "identity_mismatches", "source_identity_issues")
+    if classification_rule(protocol_contract, "ranking_registration"):
+        protected += ("ranking_mentions",)
     fields = [field for field in protected
               if old.get(field) != item.get(field)]
     if old.get("verification_notes", []) != item.get("verification_notes", []):
@@ -1195,6 +1199,8 @@ def _same_registration_materials(registered, current, *, protocol_contract=None)
         fields += ("numeric_mentions", "quantifier_mentions", "classification_only", "classification_sentence", "category_label", "population_id")
     if classification_rule(protocol_contract, "identity_registration"):
         fields += ("identity_mentions", "identity_mismatches", "source_identity_issues")
+    if classification_rule(protocol_contract, "ranking_registration"):
+        fields += ("ranking_mentions",)
     return all(registered.get(key) == current.get(key) for key in fields)
 
 

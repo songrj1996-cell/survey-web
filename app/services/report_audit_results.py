@@ -434,7 +434,9 @@ def bind_results(value, tasks, *, delivery_evidence=None):
                     raise ValueError("问题判断缺指定材料依据")
                 from app.services.report_audit_registration import classification_rule
                 needs_identity_sources = classification_rule(snapshot.get("protocol_contract"), "identity_registration") and snapshot.get("identity_mentions")
-                if row["verdict"] in {"supported", "inference"} and not refs and not (classification_checks is not None and snapshot.get("classification_only") and not needs_identity_sources):
+                needs_ranking_sources = classification_rule(snapshot.get("protocol_contract"), "ranking_registration") and any(
+                    r.get("category") == "group_ranking" or r.get("quote") for r in snapshot.get("ranking_mentions", []))
+                if row["verdict"] in {"supported", "inference"} and not refs and not (classification_checks is not None and snapshot.get("classification_only") and not needs_identity_sources and not needs_ranking_sources):
                     raise ValueError("支持或推断判断缺指定材料依据")
                 citations = _citation_issues(snapshot, row, refs)
                 if row["verdict"] != "issue" and row["risk"] in {"high", "medium"} and not citations:
