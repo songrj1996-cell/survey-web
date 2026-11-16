@@ -9,6 +9,8 @@ import threading
 from app.core.config import (
     DEFAULT_AUDIT_TARGET_REGISTRATION,
     DEFAULT_AUDIT_TARGET_REGISTRATION_V132,
+    DEFAULT_AUDIT_TARGET_REGISTRATION_V133,
+    DEFAULT_AUDIT_TARGET_VERIFIER_V133,
     DEFAULT_AUDIT_TARGET_SUPPLEMENT,
     DEFAULT_AUDIT_TARGET_VERIFIER,
     DEFAULT_POSTWRITE_WRITER,
@@ -622,6 +624,8 @@ def _prompt_update_transaction():
 # Protocol defaults are separate from the unchanged legacy editable catalog.
 # Reading one never creates or overwrites its saved/custom entry.
 VERSIONED_POSTWRITE_PROMPTS = {
+    "audit_target_registration_v133_system": {"version": 1, "current": DEFAULT_AUDIT_TARGET_REGISTRATION_V133},
+    "audit_target_verifier_v133_system": {"version": 1, "current": DEFAULT_AUDIT_TARGET_VERIFIER_V133},
     "audit_target_registration_v132_system": {"version": 1, "current": DEFAULT_AUDIT_TARGET_REGISTRATION_V132},
     "postwrite_v13_writer_system": {"version": 1, "current": DEFAULT_POSTWRITE_WRITER_V13},
 }

@@ -21,7 +21,7 @@ from tests.test_report_audit_target_contracts import frozen_fixture, capabilitie
 def frozen(version=None):
     result = frozen_fixture()
     labels = {p: {"source_row": int(p[1:]), "report_label": f"R{int(p[1:]):03d}"} for p in result["postwrite_packet"]["players"]}
-    contract = target_rule_contract(version)
+    contract = target_rule_contract(version or "target-rules-v1.3.2")
     result.update(writer_target_protocol=TARGET_PROTOCOL_V13, writer_label_contract="player-report-labels-v1",
                   writer_player_labels=labels, writer_player_labels_fingerprint=fingerprint(labels),
                   target_protocol_contract=contract, target_protocol_contract_hash=fingerprint(contract))

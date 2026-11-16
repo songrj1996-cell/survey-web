@@ -2619,6 +2619,11 @@ async def _target_postwrite_save_and_start(session_id, *, login, frozen, prompts
     from app.services.report_postwrite_inputs import target_rule_descriptor
     if uses_item_acceptance(target_rule_descriptor(frozen["target_protocol_contract"]) if "target_protocol_contract" in frozen else None):
         target_prompts["registration"] = _get_prompt_text("audit_target_registration_v132_system")
+    from app.services.report_audit_registration import classification_rule
+    descriptor = target_rule_descriptor(frozen["target_protocol_contract"]) if "target_protocol_contract" in frozen else None
+    if classification_rule(descriptor):
+        target_prompts["registration"] = _get_prompt_text("audit_target_registration_v133_system")
+        target_prompts["verifier"] = _get_prompt_text("audit_target_verifier_v133_system")
     pending_audit = {"protocol": protocol, "status": "registration_pending", "body_hash": fingerprint(written["draft"]),
                      "writer_run_id": run_id, "target_prompts": target_prompts,
                      "reason": "正文已保存，正在准备核验登记"}

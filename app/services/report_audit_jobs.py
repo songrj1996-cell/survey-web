@@ -24,7 +24,7 @@ from app.services.report_audit_registration import (
     REGISTRATION_FORMAT, SUPPLEMENT_FORMAT, REGISTRATION_CONTRACT, can_split_meaning,
     preserve_disclosed_scope, registration_sources, STATISTICS_METADATA_REF, decode_registration_sources, decode_registration_context,
     decode_registration_reuse, registration_context_requests,
-    uses_item_acceptance, registration_manifest, registration_position, validate_registration_items,
+    uses_item_acceptance, registration_manifest, registration_position, validate_registration_items, classification_rule,
 )
 from app.services.report_audit_packing import (
     route_for, request_messages, measure, admit_item, pack_tasks, validate_snapshot, CapacityBlocked,
@@ -218,6 +218,8 @@ def _mutate(store, identifier, callback, *, token=None, expected_revision=None, 
         item_fields = ("original", "locations", "target", "importance", "source_records", "required_source_refs", "verification_notes", "comparison_targets", "platform_bounded_scope_material")
         if uses_item_acceptance(job.get("protocol_contract")):
             item_fields += ("registration_identity_owner_ids",)
+        if classification_rule(job.get("protocol_contract")):
+            item_fields += ("numeric_mentions", "quantifier_mentions", "classification_only", "classification_sentence", "category_label", "population_id")
         frozen_items = {key: {field: deepcopy(item.get(field)) for field in item_fields + (() if item.get("pending_scope") else ("quantity",))}
                         for key, item in job["items"].items() if item.get("frozen_at")}
         completed_scope = {key: deepcopy(item["scope_result"]) for key, item in job["items"].items()
@@ -309,7 +311,7 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
             for owner_ids in candidates:
                 request = registration_request(body, owner_ids, packet, prompts["registration"], routes["registration"],
                                                delivery_policy=C_MATERIAL_DELIVERY_POLICY,
-                                               **({"body_manifest": registration_manifest(body)} if uses_item_acceptance(descriptor) else {}), **options)
+                                               **({"body_manifest": registration_manifest(body, protocol_contract=descriptor)} if uses_item_acceptance(descriptor) else {}), **options)
                 measure(request["messages"], routes["registration"])
         except CapacityBlocked:
             pass  # Keep the original greedy capacity split for an oversized parent.
@@ -323,7 +325,7 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
             try:
                 request = registration_request(body, candidate, packet, prompts["registration"], routes["registration"],
                                                delivery_policy=C_MATERIAL_DELIVERY_POLICY,
-                                               **({"body_manifest": registration_manifest(body)} if uses_item_acceptance(descriptor) else {}), **options)
+                                               **({"body_manifest": registration_manifest(body, protocol_contract=descriptor)} if uses_item_acceptance(descriptor) else {}), **options)
                 measure(request["messages"], routes["registration"])
                 current = candidate
             except CapacityBlocked:
@@ -360,7 +362,7 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
     if options:
         job["protocol_contract"] = descriptor
     if uses_item_acceptance(descriptor):
-        manifest = registration_manifest(body)
+        manifest = registration_manifest(body, protocol_contract=descriptor)
         job.update(registration_manifest=manifest, registration_manifest_hash=fingerprint(manifest), registration_item_budgets={})
     job["stage_contracts"] = {phase: stage_contract(phase, **options) for phase in ("registration", "supplement", "meaning", "scope")}
     job["comparison_validation"] = check_comparisons(frozen, body)
@@ -475,7 +477,7 @@ def _reserve_registration_items(job, parent, logical_id):
     budgets = job["registration_item_budgets"]
     if not parent.get("item_first_dispatch"):
         for position in job["registration_manifest"]["positions"]:
-            if position["block_id"] in parent["owner_ids"]:
+            if position["block_id"] in parent["owner_ids"] and not position.get("automatic"):
                 budgets.setdefault(position["key"], {**deepcopy(position), "state": "pending", "total_attempts": 0, "attempt_ids": [], "reason": "尚未登记"})
     targets = _registration_targets(job, parent)
     eligible = [row for row in targets if row["total_attempts"] < 3]
@@ -499,9 +501,14 @@ def _finish_registration_items(job, parent, registered, call):
     known_items = list(job["items"].values())
     # A wholly absent C row still has an anchor saved before the first HTTP.
     for position in job["registration_manifest"]["positions"]:
-        if position["block_id"] not in owned or position["registration_type"] != "numeric":
+        if position["block_id"] not in owned or position["registration_type"] not in {"numeric", "quantifier"}:
             continue
-        if not any(loc["start"] <= position["start"] and loc["end"] >= position["end"] for item in known_items for loc in item["locations"]):
+        if classification_rule(job.get("protocol_contract")):
+            covered = position.get("automatic") or any(r.get("position_key") == position["key"] for item in known_items
+                for field in ("numeric_mentions", "quantifier_mentions") for r in item.get(field, []))
+        else:
+            covered = any(loc["start"] <= position["start"] and loc["end"] >= position["end"] for item in known_items for loc in item["locations"])
+        if not covered:
             errors.append({**position, "reason": "固定正文数字片段完全漏登记，未声明分类齐全"})
     for item in registered["items"]:
         saved = job["items"][item["id"]]
@@ -513,6 +520,18 @@ def _finish_registration_items(job, parent, registered, call):
                     position = registration_position(job["body"], block, max(block["start"], loc["start"]), min(block["end"], loc["end"]), "item")
                     errors.append({**position, "reason": saved.get("reason") or "登记仍缺必要材料或背景"})
     attempted = [budgets[k] for k in call.get("registration_item_keys", [])]
+    if classification_rule(job.get("protocol_contract")):
+        for item in registered["items"]:
+            for field in ("numeric_mentions", "quantifier_mentions"):
+                for record in item.get(field, []):
+                    if record.get("automatic") or record["position_key"] in budgets:
+                        continue
+                    span = record["span"]
+                    block = next(b for b in blocks.values() if b["start"] <= span["start"] < span["end"] <= b["end"])
+                    position = registration_position(job["body"], block, span["start"], span["end"], record["registration_type"])
+                    attempts = {call["logical_id"]} | {a for prior in attempted if prior["block_id"] == block["id"]
+                        and prior["start"] < span["end"] and prior["end"] > span["start"] for a in prior["attempt_ids"]}
+                    budgets[position["key"]] = {**position, "state": "resolved", "reason": "", "total_attempts": len(attempts), "attempt_ids": sorted(attempts)}
     for error in errors:
         key = error["key"]
         if key not in budgets:
@@ -529,6 +548,8 @@ def _finish_registration_items(job, parent, registered, call):
             continue
         if entry["registration_type"] == "coverage":
             resolved = entry["block_id"] in job["coverage"]
+        elif classification_rule(job.get("protocol_contract")) and entry["registration_type"] in {"numeric", "quantifier"}:
+            resolved = any(r.get("position_key") == key for item in known_items for field in ("numeric_mentions", "quantifier_mentions") for r in item.get(field, []))
         else:
             resolved = any(loc["start"] <= entry["start"] and loc["end"] >= entry["end"]
                            for item in registered["items"] for loc in item["locations"])
@@ -932,7 +953,9 @@ def _admit(job, item, *, scope_only=False):
         supports = _declared_local_supports(job, item) if not scope_only else ()
         tasks, local = admit_item(item, job["body"], packet, policy, stage_filter="quantity" if scope_only else "all",
                                   quantity_prerequisites=_quantity_prerequisites(job, item) if not scope_only else (),
-                                  registration_prerequisites=supports, **_protocol_options(job))
+                                  registration_prerequisites=supports,
+                                  classification_prerequisites=list(job["items"].values()) if classification_rule(job.get("protocol_contract")) else (),
+                                  **_protocol_options(job))
         item["local_results"] = item.get("local_results", []) + local if scope_only else local
         item["frozen_task_ids"] = item.get("frozen_task_ids", []) + [task["id"] for task in tasks] if scope_only else [task["id"] for task in tasks]
         item["pending_scope"] = False
@@ -951,7 +974,9 @@ def _admit(job, item, *, scope_only=False):
         if not scope_only and can_split_meaning(item):
             try:
                 tasks, local = admit_item(item, job["body"], packet, policy, stage_filter="meaning",
-                                         registration_prerequisites=_declared_local_supports(job, item), **_protocol_options(job))
+                                         registration_prerequisites=_declared_local_supports(job, item),
+                                         classification_prerequisites=list(job["items"].values()) if classification_rule(job.get("protocol_contract")) else (),
+                                         **_protocol_options(job))
             except (ValueError, CapacityBlocked):
                 return
             if tasks:
@@ -1014,10 +1039,13 @@ def registration_validation_feedback(value, report, owner_ids, packet, *, delive
     return result
 
 
-def _frozen_registration_conflict(old, item):
+def _frozen_registration_conflict(old, item, *, protocol_contract=None):
     if not old or not old.get("frozen_at"):
         return None
-    fields = [field for field in ("original", "target", "kind", "original_citations", "report_internal_links", "required_source_refs")
+    protected = ("original", "target", "kind", "original_citations", "report_internal_links", "required_source_refs")
+    if classification_rule(protocol_contract):
+        protected += ("numeric_mentions", "quantifier_mentions", "category_label", "population_id")
+    fields = [field for field in protected
               if old.get(field) != item.get(field)]
     if old.get("verification_notes", []) != item.get("verification_notes", []):
         fields.append("verification_notes")
@@ -1049,7 +1077,7 @@ def registration_frozen_feedback(value, report, owner_ids, packet, *, registered
             if (old.get("registration_batch_id") != registration_batch_id or old.get("item_id") != item["item_id"]
                     or old.get("body_hash") != fingerprint(report)):
                 raise ValueError("已有冻结登记与本父项、条目或正文身份不一致，不能猜测补记")
-            actual = _frozen_registration_conflict(old, item)
+            actual = _frozen_registration_conflict(old, item, protocol_contract=protocol_contract)
             if actual:
                 break
     if (not actual or actual.item_id != conflict.item_id or actual.fields != conflict.fields
@@ -1156,9 +1184,11 @@ def _pending_c_background_sources(item, packet, payload, requests, *, registrati
     return sorted(requested - delivered)
 
 
-def _same_registration_materials(registered, current):
+def _same_registration_materials(registered, current, *, protocol_contract=None):
     fields = ("id", "item_id", "original", "target", "kind", "importance", "gaps", "supports_core_ids", "required_source_refs",
               "required_context_fragment_ids", "context_complete", "quantity", "verification_notes", "comparison_targets", "registration_contract")
+    if classification_rule(protocol_contract):
+        fields += ("numeric_mentions", "quantifier_mentions", "classification_only", "classification_sentence", "category_label", "population_id")
     return all(registered.get(key) == current.get(key) for key in fields)
 
 
@@ -1180,7 +1210,7 @@ def _accepted_item_delivery(job, item):
     number = _item_registration_revision(job, item)
     revision = parent["revisions"][number - 1]
     registered = next((row for row in revision["items"] if row["id"] == item["id"]), None)
-    if not registered or not _same_registration_materials(registered, item):
+    if not registered or not _same_registration_materials(registered, item, protocol_contract=job.get("protocol_contract")):
         raise ValueError("当前条目不能对应最后已接受C登记，不能猜测交付情况")
     packet = validate_frozen(job["frozen"])
     sources = {unit["ref"]: unit for unit in registration_sources(packet)}
@@ -1244,7 +1274,7 @@ def _supplement_gate(job, key):
             for needed in _necessary_registration_items(item, revision_items, prior_targets=prior_targets):
                 current_needed = job["items"].get(needed["id"])
                 if (not current_needed or current_needed.get("registration_batch_id") != item["registration_batch_id"]
-                        or not _same_registration_materials(needed, current_needed)):
+                        or not _same_registration_materials(needed, current_needed, protocol_contract=job.get("protocol_contract"))):
                     raise ValueError("本条必要依赖已有新材料或登记变化，尚未由同批C重新接受，不能按旧交付证据派发A")
             unread = _unread_item_sources(item, validate_frozen(job["frozen"]), payload,
                                           registration_items=revision_items, prior_targets=prior_targets)
@@ -1348,10 +1378,14 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                     registered["item_id_aliases"] = aliases
                     for item in registered["items"]:
                         item["supports_core_ids"] = [aliases.get(key, key) for key in item.get("supports_core_ids", [])]
+                        for field in ("numeric_mentions", "quantifier_mentions"):
+                            for record in item.get(field, []):
+                                if record.get("quantity_item_id") in aliases:
+                                    record["quantity_item_id"] = aliases[record["quantity_item_id"]]
                     for row in registered["coverage"]:
                         row["item_ids"] = [aliases.get(key, key) for key in row.get("item_ids", [])]
                 for item in list(registered["items"]):
-                    conflict = _frozen_registration_conflict(job["items"].get(item["id"]), item)
+                    conflict = _frozen_registration_conflict(job["items"].get(item["id"]), item, protocol_contract=job.get("protocol_contract"))
                     if conflict:
                         registered["items"].remove(item)
                         raw = next(r for r in value["items"] if r.get("item_id") == item.get("submitted_item_id", item["item_id"]))
@@ -1426,7 +1460,7 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                                                for p in eligible_positions for loc in old["locations"]):
                     continue
                 if old and old.get("frozen_at"):
-                    conflict = _frozen_registration_conflict(old, item)
+                    conflict = _frozen_registration_conflict(old, item, protocol_contract=current.get("protocol_contract"))
                     if conflict:
                         raise conflict
                     if old.get("pending_scope"):

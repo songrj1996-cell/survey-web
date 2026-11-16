@@ -378,6 +378,8 @@
   }
   function buildTarget(ctx, audit) {
     const report = String(ctx?.reportMd ?? ctx?.report_md ?? ''), index = blockIndex(report), grouped = new Map();
+    const literalClassification = audit.protocol === 'postwrite-target-v1.3'
+      && ['target-rules-v1.3.3'].includes(audit.protocol_contract?.version);
     const precisionNotices = [];
     const offsets = [0];
     for (const char of report) offsets.push(offsets.at(-1) + char.length);
@@ -414,6 +416,12 @@
         if (result.kind === 'quantity' && result.result?.issues?.length) attention.push({reason: result.result.issues.join('；'), verdict: 'issue', risk: item.importance === 'core' ? 'high' : 'low'});
         if (result.kind === 'source' && result.source_defects?.length) attention.push({reason: '正文原引用未能定位：' + result.source_defects.join('、'), verdict: 'uncertain', risk: 'none'});
       }
+      if (literalClassification) {
+        for (const mention of item.quantifier_mentions || []) {
+          if (mention.range_rule_state === 'rule_not_covered') attention.push({risk: 'none', rangeRuleNotCovered: true,
+            reason: '范围规则未覆盖：' + mention.text + '；已保留原文，不能据此宣称范围核验通过'});
+        }
+      }
       if (!attention.length && ['unverifiable', 'registration_blocked', 'capacity_blocked', 'execution_blocked', 'interrupted'].includes(item.state)) {
         attention.push({reason: item.reason || '该项尚未完成，请查看登记或执行原因', risk: 'none'});
       }
@@ -439,6 +447,7 @@
         issue.unresolved ||= attention.some(result => result.verdict === 'uncertain' || result.execution_status === 'unverifiable' || !result.verdict);
         issue.registrationPending ||= !(item.results || []).length && !!item.gaps?.length && !item.platform_bounded_scope_material;
         for (const result of attention) {
+          if (result.rangeRuleNotCovered) issue.rangeRuleNotCovered = true;
           const risk = (result.verdict === 'issue' || result.citation_issues?.length) && ['high', 'medium'].includes(result.risk)
             ? result.risk : result.risk === 'low' ? 'low' : 'uncertain';
           if (issue.risk === null || rank[risk] < rank[issue.risk]) issue.risk = risk;
@@ -464,7 +473,8 @@
       issue.path = issue.locations.length === 1 ? issue.locations[0].path.join(' › ') || '对应正文' : '原句定位未确认，请按原句查看';
       issue.title = issue.risk === 'high' ? '有依据的高风险问题' : issue.risk === 'medium' ? '明确的原意错误需要修正'
         : issue.risk === 'low' ? '低风险提示，供复核参考' : '歧义或未完成原因需要查看';
-      if (issue.unresolved && !['high', 'medium', 'low'].includes(issue.risk)) {
+      if (issue.rangeRuleNotCovered && !['high', 'medium', 'low'].includes(issue.risk)) issue.title = '范围规则未覆盖';
+      if (issue.unresolved && !issue.rangeRuleNotCovered && !['high', 'medium', 'low'].includes(issue.risk)) {
         const tier = issue.importances.includes('core') ? '核心判断' : issue.importances.includes('undetermined') ? '待定必查内容' : '补充内容';
         issue.title = tier + (issue.registrationPending ? '登记尚未完成' : '尚未核实');
       }

@@ -350,6 +350,22 @@ def _delivery_defect_proof(task, delivery_evidence):
             ("task_snapshot_hash", "request_hash", "logical_id", "missing_source_refs")}
 
 
+def _classification_checks(snapshot, row):
+    from app.services.report_audit_registration import classification_rule
+    if snapshot.get("stage") != "meaning" or not classification_rule(snapshot.get("protocol_contract")):
+        return None
+    expected = {r["mention_id"] for r in snapshot["classification_review"]}
+    checks = row.get("classification_checks", [] if not expected else None)
+    if (not isinstance(checks, list) or any(not isinstance(r, dict) for r in checks)
+            or len(checks) != len(expected) or {r.get("mention_id") for r in checks} != expected
+            or any(r.get("verdict") not in {"correct", "incorrect", "uncertain"}
+                   or not isinstance(r.get("reason"), str) or not r["reason"].strip() for r in checks)):
+        raise ValueError("B须逐个核对固定分类，不能遗漏、重复或改成C纠正")
+    if any(r["verdict"] == "incorrect" for r in checks) and row.get("verdict") != "issue":
+        raise ValueError("已确认分类错误须保存为有效问题，不能静默判为支持")
+    return deepcopy(checks)
+
+
 def bind_results(value, tasks, *, delivery_evidence=None):
     from app.services.report_audit_packing import validate_snapshot
     if not isinstance(value, dict):
@@ -395,6 +411,7 @@ def bind_results(value, tasks, *, delivery_evidence=None):
                     raise ValueError("判断依据已提到但来源清单漏列：" + "、".join(sorted(missing))
                                      + "；请补齐实际用过的来源，保留必要依据，不改固定任务或扩充材料。")
             identity_checks = _validate_identity_checks(snapshot, row)
+            classification_checks = _classification_checks(snapshot, row)
             if row.get("execution_status") == "unverifiable":
                 if row.get("verdict") is not None or row.get("risk") is not None or not row.get("missing_context"):
                     raise ValueError("无法核对必须说明缺失背景，不能冒充错误结论")
@@ -412,9 +429,10 @@ def bind_results(value, tasks, *, delivery_evidence=None):
                 risks = {"high", "low", "none"} | ({"medium"} if snapshot["stage"] == "meaning" else set())
                 if row.get("risk") not in risks:
                     raise ValueError("无效问题风险")
-                if row["verdict"] == "issue" and not refs:
+                classified_issue = classification_checks and any(c["verdict"] == "incorrect" for c in classification_checks)
+                if row["verdict"] == "issue" and not refs and not classified_issue:
                     raise ValueError("问题判断缺指定材料依据")
-                if row["verdict"] in {"supported", "inference"} and not refs:
+                if row["verdict"] in {"supported", "inference"} and not refs and not (classification_checks is not None and snapshot.get("classification_only")):
                     raise ValueError("支持或推断判断缺指定材料依据")
                 citations = _citation_issues(snapshot, row, refs)
                 if row["verdict"] != "issue" and row["risk"] in {"high", "medium"} and not citations:
@@ -436,6 +454,8 @@ def bind_results(value, tasks, *, delivery_evidence=None):
                     result["comparison_intervals"] = deepcopy(comparisons)
             if snapshot.get("identity_check_contract"):
                 result["identity_checks"] = identity_checks
+            if classification_checks is not None:
+                result["classification_checks"] = classification_checks
             result.update(task_id=identifier, task_snapshot_hash=task["snapshot_hash"], historical_usage_verified=False)
             output[identifier] = result
         except (ValueError, TypeError, KeyError) as exc:

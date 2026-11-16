@@ -93,6 +93,9 @@ def stage_contract(phase, *, target_protocol=TARGET_PROTOCOL, protocol_contract=
     from app.services.report_audit_registration import uses_item_acceptance
     if uses_item_acceptance(protocol_contract):
         revisions["registration"] = "20261113.1-per-item-persistent-quota"
+    from app.services.report_audit_registration import classification_rule
+    if classification_rule(protocol_contract):
+        revisions.update(registration="20261116.1-literal-classification", meaning="20261116.1-classification-review")
     options = target_protocol_options(target_protocol, protocol_contract)
     return fingerprint({"protocol": target_protocol, "phase": phase, "format": formats[phase], "revision": revisions[phase],
                         **({"protocol_contract": protocol_contract} if options else {})})
@@ -297,6 +300,14 @@ def _snapshot(item, *, stage, sources, questions, route, extra=None, target_prot
         snapshot["protocol_contract"] = deepcopy(protocol_contract)
     if stage == "meaning":
         snapshot["identity_check_contract"] = IDENTITY_CHECK_CONTRACT
+        from app.services.report_audit_registration import classification_rule
+        if classification_rule(protocol_contract):
+            snapshot.update(numeric_mentions=deepcopy(item.get("numeric_mentions", [])),
+                quantifier_mentions=deepcopy(item.get("quantifier_mentions", [])),
+                classification_only=bool(item.get("classification_only")),
+                classification_sentence=item.get("classification_sentence", item["original"]),
+                classification_review=[deepcopy(r) for field in ("numeric_mentions", "quantifier_mentions")
+                                       for r in item.get(field, []) if not r.get("automatic")])
     if item.get("registration_contract"):
         snapshot.update(registration_contract=item["registration_contract"],
                         verification_notes=deepcopy(item.get("verification_notes", [])),
@@ -368,6 +379,8 @@ def batch_request(tasks, policy, route):
             raise ValueError("不同路由或语义阶段不能混批")
     payload = _payload(tasks)
     protocol = result_format(tasks[0]["snapshot"]["stage"])
+    if any(task["snapshot"].get("classification_review") for task in tasks):
+        protocol += '\n每个result补classification_checks:[{mention_id,verdict:"correct|incorrect|uncertain",reason}]；按classification_review逐个判断，不漏项，不回流C。classification_only可仅用固定正文判断，不需要编造source_refs。'
     request = request_messages(policy, payload, protocol)
     try:
         measured = measure(request, route)
@@ -789,7 +802,7 @@ def bounded_scope_material(item, report, packet, *, delivered_refs, delivered_fr
 
 
 def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_prerequisites=(),
-               registration_prerequisites=(), player_label_protocol=None, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
+               registration_prerequisites=(), classification_prerequisites=(), player_label_protocol=None, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     """Admission proves delivery completeness, never semantic correctness."""
     options = target_protocol_options(target_protocol, protocol_contract)
     if options:
@@ -822,6 +835,12 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
             quantity["count_method"] = count_method(quantity)
     if item["kind"] == "comparison" and not item.get("comparison_targets") and not (item.get("quantity") or {}).get("comparison_targets"):
         raise ValueError("比较判断缺比较对象")
+    from app.services.report_audit_registration import classification_rule, validate_classifications, quantity_registrations
+    d1 = classification_rule(protocol_contract)
+    if d1:
+        quantities = quantity_registrations([*classification_prerequisites, item], batch_id=item.get("registration_batch_id"))
+        fields = tuple(field for field in ("numeric_mentions", "quantifier_mentions") if item.get(field)) if item.get("classification_only") else ("numeric_mentions", "quantifier_mentions")
+        validate_classifications(item, report, protocol_contract, quantities, fields=fields)
     range_pattern = r"\d+\s*[%％]|(?<![Rr\d])\d+\s*(?:人|份|名玩家|位)"
     if item.get("registration_contract") != REGISTRATION_CONTRACT:
         # Preserve legacy admission. Current C registers the check explicitly;
@@ -830,7 +849,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
         personal = len(_player_row_set(item["original"], player_label_protocol)) == 1
         if not personal:
             range_pattern += r"|主要原因"
-    if (stage_filter != "meaning" and re.search(range_pattern, respondent_range_text(item)) and not quantity
+    if (not d1 and stage_filter != "meaning" and re.search(range_pattern, respondent_range_text(item)) and not quantity
             and not _personal_value_statement(item, source_map, player_label_protocol=player_label_protocol)
             and not _attributed_winrate_examples(item, source_map, player_label_protocol=player_label_protocol)
             and not _attributed_deduction_percentages(item, source_map, player_label_protocol=player_label_protocol)
@@ -845,7 +864,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
     questions = packet["questions"]
     tasks, local = [], []
     checks = set(item.get("required_checks") or []) | {"source"}
-    if item["kind"] != "quantity":
+    if item["kind"] != "quantity" or (d1 and any(not r.get("automatic") for field in ("numeric_mentions", "quantifier_mentions") for r in item.get(field, []))):
         checks.add("meaning")
     else:
         checks.discard("meaning")
@@ -883,7 +902,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
                 "relationship": "C在同一已接受登记中明确列为本条核心判断的必要支撑；不是支持结论的核验判断"})
             support_index.append({"id": support["id"], "item_id": support["item_id"],
                 "body_hash": support["body_hash"], "source_refs": deepcopy(support_refs)})
-        if not meaning_required:
+        if not meaning_required and not (d1 and item.get("classification_only")):
             raise ValueError("原意任务缺必要指定原回答")
         scope_notice = ("本任务只核指定原回答与原句原意；人数、群体和主次另有独立检查，不能在本任务判通过。"
                         if item.get("quantity") else "")

@@ -590,7 +590,7 @@ def statistics_metadata(packet):
             "source_hash": fingerprint(unit["original"]), "frozen_locator": deepcopy(unit["frozen_locator"])}
 
 
-def _validate_quantity(quantity, packet, *, unresolved_fields=()):
+def _validate_quantity(quantity, packet, *, unresolved_fields=(), protocol_contract=None):
     for field in ("question_keys", "comparison_targets", "reported_order", "scope_restriction_item_ids"):
         if field in quantity and (not isinstance(quantity[field], list) or any(not isinstance(key, str) for key in quantity[field])):
             raise ValueError("数量任务的范围与比较对象必须为字符串数组")
@@ -639,7 +639,9 @@ def _validate_quantity(quantity, packet, *, unresolved_fields=()):
     if scope:
         from app.services.report_audit_results import _range_match
         if _range_match(scope, 1, 1) is None:
-            raise ValueError("数量scope_text只能填已确认量词；条件标签应登记predicate/exact_values或group")
+            if not classification_rule(protocol_contract):
+                raise ValueError("数量scope_text只能填已确认量词；条件标签应登记predicate/exact_values或group")
+            quantity["range_rule_state"] = "rule_not_covered"
 
 
 def _uncovered_selection_quantity_literals(original, quantity):
@@ -902,7 +904,204 @@ def registration_position(report, block, start, end, registration_type):
             "offset_unit": "unicode_codepoints", "text": report[start:end]}
 
 
-def registration_manifest(report):
+def classification_rule(protocol_contract, feature="numeric_classification"):
+    from app.services.report_postwrite_inputs import target_rule_contract, validate_rule_descriptor
+    if protocol_contract is None:
+        return None
+    validate_rule_descriptor(protocol_contract)
+    rule = target_rule_contract(protocol_contract["version"])
+    return rule if rule.get(feature) else None
+
+
+_NUMERIC_LITERAL = r"[0-9０-９]+(?:[.．][0-9０-９]+)?[%％]?|[零〇一二两三四五六七八九十百千万亿]+"
+_R_IDENTITY = r"(?<![A-Za-z0-9])R\d+(?!\d)"
+_RESPONDENT_CATEGORIES = {"respondent_count", "respondent_percent", "denominator"}
+_NUMERIC_CATEGORIES = _RESPONDENT_CATEGORIES | {"game_value", "proposed_change", "personal_report", "identity_number", "other"}
+
+
+def _numeric_value(text):
+    normalized = text.translate(str.maketrans("０１２３４５６７８９．％", "0123456789.%")).rstrip("%")
+    if re.fullmatch(r"\d+(?:\.\d+)?", normalized):
+        return Decimal(normalized)
+    digits = dict(zip("零〇一二两三四五六七八九", (0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
+    if normalized and all(c in digits for c in normalized):
+        return Decimal("".join(str(digits[c]) for c in normalized))
+    small = {"十": 10, "百": 100, "千": 1000}
+    total, section, number = 0, 0, 0
+    for char in normalized:
+        if char in digits:
+            number = digits[char]
+        elif char in small:
+            section += (number or 1) * small[char]; number = 0
+        elif char in {"万", "亿"}:
+            section += number; number = 0
+            if char == "万":
+                total += (section or 1) * 10000
+            else:
+                total = (total + section or 1) * 100000000
+            section = 0
+        else:
+            raise ValueError("数字片段不属于已冻结字面语法")
+    return Decimal(total + section + number)
+
+
+def _longest_literals(text, words):
+    pattern = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+    return list(re.finditer(pattern, text)) if pattern else []
+
+
+def classification_literals(report, protocol_contract):
+    """Literal discovery only. Numeric position keys retain batch 3's spans."""
+    rule = classification_rule(protocol_contract)
+    if rule is None:
+        return []
+    result = []
+    for block in fragments(report):
+        text, base = block["text"], block["start"]
+        excluded = _longest_literals(text, rule["numeric_exclusions"])
+        identities = list(re.finditer(_R_IDENTITY, text))
+        for match in re.finditer(_NUMERIC_LITERAL, text):
+            if any(m.start() <= match.start() and m.end() >= match.end() for m in excluded):
+                continue
+            identity = next((m for m in identities if m.start() < match.start() and m.end() == match.end()), None)
+            tail = text[match.end():]
+            units = [(u, re.match(r"\s*" + re.escape(u), tail)) for u in rule["units"] if not u.startswith(("%", "％"))]
+            if match.group().endswith(("%", "％")):
+                units += [(u, re.match(r"\s*" + re.escape(u[1:]), tail)) for u in rule["units"] if u.startswith(("%", "％"))]
+            units = [(u, m) for u, m in units if m]
+            unit = max(units, key=lambda pair: len(pair[0])) if units else None
+            if identity and unit and unit[0] == "玩家":
+                unit = None
+            position = registration_position(report, block, base + match.start(), base + match.end(), "numeric")
+            position.update(identity_number=identity.group() if identity else None,
+                automatic=bool(identity and unit is None), unit_hit=None if unit is None else {
+                    "unit": unit[0], "start": base + match.start(), "end": base + match.end() + unit[1].end(),
+                    "text": text[match.start():match.end() + unit[1].end()]})
+            result.append(position)
+        words = [w for w in rule["quantifiers"] if w != "X成"]
+        pattern = "|".join([re.escape(w) for w in sorted(words, key=len, reverse=True)] + [r"(?:[0-9０-９]+|[零〇一二两三四五六七八九十百千万亿]+)成"])
+        for match in re.finditer(pattern, text):
+            result.append(registration_position(report, block, base + match.start(), base + match.end(), "quantifier"))
+    return result
+
+
+def _mention_position(row, report, item, expected, *, custom_quantifier=False):
+    if not isinstance(row, dict) or not isinstance(row.get("mention_id"), str) or not row["mention_id"]:
+        raise ValueError("分类片段缺唯一mention_id")
+    span = row.get("span")
+    if (not isinstance(span, dict) or type(span.get("start")) is not int or type(span.get("end")) is not int
+            or span.get("offset_unit") != "unicode_codepoints"):
+        raise ValueError("分类位置须使用全局Unicode码点")
+    start, end = span["start"], span["end"]
+    if (not any(loc["start"] <= start < end <= loc["end"] for loc in item["locations"])
+            or row.get("text") != report[start:end]):
+        raise ValueError("分类片段与本条连续原文位置不一致")
+    position = next((p for p in expected if (p["start"], p["end"]) == (start, end)), None)
+    if position is None:
+        if custom_quantifier:
+            block = next((b for b in fragments(report) if b["start"] <= start < end <= b["end"]), None)
+            if block:
+                return registration_position(report, block, start, end, "quantifier")
+        raise ValueError("分类位置不在本条字面清单中，不能用同值其他位置替代")
+    return position
+
+
+def quantity_registrations(items, *, batch_id=None):
+    """Local C names are parent-scoped; cross-parent links use platform IDs."""
+    aliases = {}
+    for item in items:
+        if not item.get("quantity"):
+            continue
+        names = [item["id"]]
+        if item.get("registration_batch_id") in (None, batch_id):
+            names.append(item["item_id"])
+        for name in names:
+            aliases.setdefault(name, {})[item["id"]] = item
+    return {name: next(iter(matches.values())) for name, matches in aliases.items() if len(matches) == 1}
+
+
+def validate_classifications(item, report, protocol_contract, quantities, *, fields=("numeric_mentions", "quantifier_mentions")):
+    """Prove literal coverage and explicit bindings, not semantic truth."""
+    literals = [p for p in classification_literals(report, protocol_contract)
+                if any(loc["start"] <= p["start"] and p["end"] <= loc["end"] for loc in item["locations"])]
+    output = {}
+    for field, kind in (("numeric_mentions", "numeric"), ("quantifier_mentions", "quantifier")):
+        if field not in fields:
+            output[field] = []
+            continue
+        rows = item.get(field)
+        if not isinstance(rows, list):
+            raise ValueError(field + "须为数组，空清单也须显式返回")
+        expected = [p for p in literals if p["registration_type"] == kind]
+        seen, identifiers, records = set(), set(), []
+        for row in rows:
+            position = _mention_position(row, report, item, expected, custom_quantifier=kind == "quantifier")
+            if position["key"] in seen or row["mention_id"] in identifiers:
+                raise ValueError("同一数字位置只能有一条分类，不能冒充两个类别")
+            seen.add(position["key"]); identifiers.add(row["mention_id"])
+            category = row.get("category") if kind == "numeric" else row.get("kind")
+            if kind == "numeric" and category not in _NUMERIC_CATEGORIES:
+                raise ValueError("未知数字分类")
+            if kind == "quantifier" and (not isinstance(category, str) or not category.strip()):
+                raise ValueError("量词缺类型")
+            quantity_id = row.get("quantity_item_id")
+            respondent = category in _RESPONDENT_CATEGORIES or kind == "quantifier"
+            if respondent:
+                quantity = quantities.get(quantity_id)
+                if not quantity or not quantity.get("quantity"):
+                    raise ValueError("受访者数字或量词须绑定实际存在的数量条目")
+                if any(not isinstance(row.get(k), str) or not row[k].strip() for k in ("category_label", "population_id")):
+                    raise ValueError("数量分类缺类别或群体身份")
+                if any(row[k] != quantity.get(k) for k in ("category_label", "population_id")):
+                    raise ValueError("数量绑定的类别或群体不一致，数值相同不能代替显式关联")
+                if kind == "numeric":
+                    roles = {"respondent_count": ("count", "reported_count"), "respondent_percent": ("percent", "reported_percent"), "denominator": ("denominator", "reported_denominator")}
+                    role, value_field = roles[category]
+                    reported = quantity["quantity"].get(value_field)
+                    if reported is None and role == "count" and quantity["quantity"].get("basis") == "statistics_metadata":
+                        counts = [r["reported_count"] for r in quantity["quantity"]["metadata_counts"] if r["field"] == row["category_label"]]
+                        reported = counts[0] if len(counts) == 1 else None
+                    if row.get("role") != role or reported is None:
+                        raise ValueError("数字角色与绑定数量声明不一致")
+                    try:
+                        value = Decimal(str(reported))
+                    except InvalidOperation as exc:
+                        raise ValueError("数量声明声称值不是合法数字") from exc
+                    if isinstance(reported, bool) or not value.is_finite() or _numeric_value(row["text"]) != value:
+                        raise ValueError("数字片段与绑定声明声称值不一致")
+            elif quantity_id is not None:
+                raise ValueError("非受访者分类须明确quantity_item_id=null")
+            if kind == "numeric":
+                if not isinstance(row.get("role"), str) or not row["role"].strip():
+                    raise ValueError("数字分类缺角色")
+                if position.get("identity_number") and category != "identity_number":
+                    raise ValueError("R编号由Python固定为identity_number，不由C改成人数")
+                if category == "other" and (not isinstance(row.get("category_reason"), str) or not row["category_reason"].strip()):
+                    raise ValueError("other分类必须说明原因并交B")
+                if position.get("unit_hit") and category not in _RESPONDENT_CATEGORIES and (not isinstance(row.get("non_respondent_reason"), str) or not row["non_respondent_reason"].strip()):
+                    raise ValueError("命中受访者单位的非受访者分类必须说明原因并交B")
+            records.append({**deepcopy(row), "position_key": position["key"], "registration_type": kind,
+                            "unit_hit": deepcopy(position.get("unit_hit")), "automatic": bool(position.get("automatic"))})
+            if kind == "quantifier":
+                rule = classification_rule(protocol_contract)
+                records[-1]["range_rule_state"] = "registered" if row["text"] in set(rule["range_thresholds"]) | set(rule["range_aliases"]) else "rule_not_covered"
+        missing = [p for p in expected if p["key"] not in seen and not p.get("automatic")]
+        if missing:
+            raise ValueError("字面片段漏分类：" + "、".join(f"{p['text']}@{p['start']}" for p in missing))
+        for p in expected:
+            if p.get("automatic") and p["key"] not in seen:
+                records.append({"mention_id": "platform-" + p["key"][:16], "position_key": p["key"], "registration_type": kind,
+                    "span": {"start": p["start"], "end": p["end"], "offset_unit": "unicode_codepoints"},
+                    "text": p["text"], "category": "identity_number", "quantity_item_id": None,
+                    "role": "identity", "automatic": True, "unit_hit": None})
+        output[field] = records
+    all_ids = [r["mention_id"] for records in output.values() for r in records]
+    if len(all_ids) != len(set(all_ids)):
+        raise ValueError("数字及量词mention_id必须跨字段唯一")
+    return output
+
+
+def registration_manifest(report, *, protocol_contract=None):
     """Persist before first dispatch. Numeric anchors locate wholly omitted work.
 
     These anchors only detect missing registrations; numeric categories and D1
@@ -914,6 +1113,8 @@ def registration_manifest(report):
         positions.append(registration_position(report, block, block["start"], block["end"], "coverage"))
         for match in re.finditer(r"[0-9０-９]+(?:[.．][0-9０-９]+)?[%％]?|[零〇一二两三四五六七八九十百千万亿]+", block["text"]):
             positions.append(registration_position(report, block, block["start"] + match.start(), block["start"] + match.end(), "numeric"))
+    if classification_rule(protocol_contract):
+        positions = [p for p in positions if p["registration_type"] != "numeric"] + classification_literals(report, protocol_contract)
     return {"body_hash": fingerprint(report), "blocks": deepcopy(blocks), "positions": positions}
 
 
@@ -947,6 +1148,7 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
     coverage is independently checked below; it is never proof of completion.
     """
     blocks = deepcopy(body_manifest["blocks"]) if body_manifest is not None else fragments(report)
+    d1 = classification_rule(options.get("protocol_contract"))
     errors, items, rejected, coverage, readonly_rejections = [], [], [], [], []
     if not isinstance(value, dict) or not isinstance(value.get("items"), list):
         value = {"items": [], "coverage": []}
@@ -974,7 +1176,7 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
                                    for p in positions for t in pending):
                 raise ValueError("纠正条目不属于请求的失败位置")
             if any(p["start"] < loc["end"] and p["end"] > loc["start"]
-                   for p in positions for old in accepted_items for loc in old["locations"]):
+                   for p in positions for old in accepted_items if not (d1 and old.get("classification_only")) for loc in old["locations"]):
                 raise ValueError("纠正回执不得覆盖已接收条目，换编号也不允许")
             single = {**{k: deepcopy(v) for k, v in value.items() if k not in {"items", "coverage", "context_requests"}},
                       "context_requests": {}, "items": [deepcopy(raw)], "coverage": [
@@ -986,7 +1188,7 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
             items.append(checked)
         except (ValueError, TypeError, KeyError) as exc:
             protected = any(p["start"] < loc["end"] and p["end"] > loc["start"]
-                            for p in positions for old in accepted_items for loc in old["locations"])
+                            for p in positions for old in accepted_items if not (d1 and old.get("classification_only")) for loc in old["locations"])
             if protected:
                 readonly_rejections.append({"candidate": deepcopy(raw), "reason": str(exc)})
                 continue
@@ -995,6 +1197,48 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
                 positions = [t for t in pending if any(p["block_id"] == t["block_id"] and p["start"] < t["end"] and p["end"] > t["start"] for p in positions)] or pending
             errors.extend({**position, "reason": str(exc), "candidate_item_id": raw.get("item_id") if isinstance(raw, dict) else None}
                           for position in positions)
+    if classification_rule(options.get("protocol_contract")):
+        # Classify against independently valid quantity declarations, never a
+        # fabricated same-number relation or an unvalidated rejected C row.
+        quantities = quantity_registrations([*accepted_items, *items], batch_id=fingerprint(owner_ids)[:24])
+        anchors = classification_literals(report, options["protocol_contract"])
+        automatic = {(p["start"], p["end"]) for p in anchors if p.get("automatic")}
+        counts = {}
+        for candidate in items:
+            for field in ("numeric_mentions", "quantifier_mentions"):
+                for record in candidate.get(field, []) if isinstance(candidate.get(field), list) else []:
+                    span = record.get("span", {}) if isinstance(record, dict) else {}
+                    start, end = span.get("start"), span.get("end")
+                    if type(start) is int and type(end) is int and (start, end) not in automatic:
+                        key = (field, start, end)
+                        counts.setdefault(key, set()).add(candidate["item_id"])
+        collisions = {local for owners in counts.values() if len(owners) > 1 for local in owners}
+        changed = True
+        while changed:
+            changed = False
+            for item in list(items):
+                try:
+                    if item["item_id"] in collisions:
+                        raise ValueError("同一数字位置被多个条目重复分类，不能冒充多个类别")
+                    item.update(validate_classifications(item, report, options["protocol_contract"], quantities))
+                except (ValueError, TypeError) as exc:
+                    items.remove(item)
+                    quantities = {name: q for name, q in quantities.items() if q["id"] != item["id"]}
+                    changed = True
+                    raw = next(r for r in rows if r.get("item_id") == item["item_id"])
+                    rejected.append(deepcopy(raw))
+                    errors.extend({**p, "reason": str(exc), "candidate_item_id": item["item_id"]}
+                                  for p in candidate_positions(raw, report, blocks, owner_ids))
+                    for field, kind in (("numeric_mentions", "numeric"), ("quantifier_mentions", "quantifier")):
+                        for record in raw.get(field, []) if isinstance(raw.get(field), list) else []:
+                            span = record.get("span", {}) if isinstance(record, dict) else {}
+                            lo, hi = span.get("start"), span.get("end")
+                            block = next((b for b in blocks if type(lo) is int and type(hi) is int and b["start"] <= lo < hi <= b["end"]), None)
+                            if block and (lo, hi) not in automatic and record.get("text") == report[lo:hi]:
+                                errors.append({**registration_position(report, block, lo, hi, kind), "reason": str(exc)})
+        extra, extra_errors = coverage_classifications(value.get("coverage", []), report, blocks, owner_ids,
+            packet, delivered_refs, [*accepted_items, *items], options["protocol_contract"], pending, exhausted_targets)
+        items.extend(extra); errors.extend(extra_errors)
     # Coverage errors belong to their fixed block, not the whole response.
     response_coverage = value.get("coverage")
     response_coverage = response_coverage if isinstance(response_coverage, list) else []
@@ -1029,6 +1273,69 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
             "item_errors": errors, "rejected_items": rejected, "readonly_rejections": readonly_rejections}
 
 
+def coverage_classifications(rows, report, blocks, owner_ids, packet, delivered_refs, accepted, contract, pending, exhausted):
+    """No-claim blocks may classify literals without inventing business claims.
+
+    Each accepted classification has its own existing item/delivery container;
+    the full containing sentence remains B context, never a fabricated claim.
+    """
+    items, errors = [], []
+    known = {u["ref"] for u in registration_sources(packet)}
+    quantities = quantity_registrations(accepted, batch_id=fingerprint(owner_ids)[:24])
+    literals = classification_literals(report, contract)
+    existing = {r["position_key"] for i in accepted for field in ("numeric_mentions", "quantifier_mentions") for r in i.get(field, [])}
+    for coverage in rows if isinstance(rows, list) else []:
+        if not isinstance(coverage, dict) or coverage.get("fragment_id") not in owner_ids:
+            continue
+        block = next(b for b in blocks if b["id"] == coverage["fragment_id"])
+        for field, kind in (("numeric_mentions", "numeric"), ("quantifier_mentions", "quantifier")):
+            entries = coverage.get(field, [])
+            if not isinstance(entries, list):
+                entries = [None]
+            for row in entries:
+                span = row.get("span", {}) if isinstance(row, dict) else {}
+                position = next((p for p in literals if p["block_id"] == block["id"] and p["registration_type"] == kind
+                                 and (p["start"], p["end"]) == (span.get("start"), span.get("end"))), None)
+                if position is None and kind == "quantifier" and type(span.get("start")) is int and type(span.get("end")) is int:
+                    lo, hi = span["start"], span["end"]
+                    if block["start"] <= lo < hi <= block["end"] and row.get("text") == report[lo:hi]:
+                        position = registration_position(report, block, lo, hi, kind)
+                try:
+                    if position is None:
+                        raise ValueError("覆盖记录中的数字分类位置不属于固定清单")
+                    if position["key"] in existing:
+                        raise ValueError("该位置已经接收，不得重复分类或覆盖")
+                    if position["key"] in {p["key"] for p in exhausted}:
+                        raise ValueError("分类位置的三次总额度已用尽")
+                    if pending and not any(p["block_id"] == position["block_id"] and p["start"] < position["end"] and p["end"] > position["start"] for p in pending):
+                        raise ValueError("分类位置不属于本轮纠正对象")
+                    refs = coverage.get("required_source_refs", [])
+                    if not isinstance(refs, list) or any(not isinstance(r, str) for r in refs) or set(refs) - known:
+                        raise ValueError("分类必要材料必须属于冻结来源")
+                    if set(refs) - set(delivered_refs):
+                        raise ValueError("分类必要材料尚未送达C")
+                    local = "classification-" + position["key"][:24]
+                    item = {"item_id": local, "original": report[position["start"]:position["end"]],
+                        "fragment_ids": [block["id"]], "locations": [{"start": position["start"], "end": position["end"],
+                            "fragment_ids": [block["id"]], "offset_unit": "unicode_codepoints"}],
+                        "target": "核对该片段在完整原句中的分类；不新增业务观点", "kind": "fact", "importance": "supplementary",
+                        "business_role": "独立字面分类", "classification_only": True, "classification_sentence": block["text"],
+                        "context_complete": True, "required_context_fragment_ids": [], "supports_core_ids": [],
+                        "required_checks": ["meaning"], "required_source_refs": sorted(set(refs)), "source_records": [], "gaps": [],
+                        "quantity": None, "body_hash": fingerprint(report), "registration_revision": 1, "a_supplements": [],
+                        "registration_contract": REGISTRATION_CONTRACT, "numeric_mentions": [], "quantifier_mentions": []}
+                    item[field] = [deepcopy(row)]
+                    item.update(validate_classifications(item, report, contract, quantities, fields=(field,)))
+                    item["id"] = fingerprint({"body": item["body_hash"], "owner_ids": owner_ids, "local_id": local})[:24]
+                    items.append(item); existing.add(position["key"])
+                except (ValueError, TypeError, KeyError) as exc:
+                    if position and position["key"] in existing:
+                        continue  # An accepted classification is immutable.
+                    p = position or registration_position(report, block, block["start"], block["end"], "coverage")
+                    errors.append({**p, "reason": str(exc)})
+    return items, errors
+
+
 def validate_registration(value, report, owner_ids, packet, *, delivered_refs, frozen_items=None,
                           previous_registration=None, reuse_template=None, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     from app.services.report_postwrite_inputs import target_protocol_options
@@ -1050,6 +1357,8 @@ def validate_registration(value, report, owner_ids, packet, *, delivered_refs, f
     for raw in value.get("items", []):
         if set(raw) & _RUNTIME_C_FIELDS:
             raise ValueError("C不得提供平台执行状态、冻结状态或已核验结果")
+        if classification_rule(protocol_contract) and set(raw) & {"classification_only", "classification_sentence"}:
+            raise ValueError("C不能伪造平台独立分类条目")
         item = deepcopy(raw)
         local_id = item.get("item_id")
         if not isinstance(local_id, str) or not local_id or local_id in ids:
@@ -1152,8 +1461,8 @@ def validate_registration(value, report, owner_ids, packet, *, delivered_refs, f
             raise ValueError("数量任务必须是对象或null")
         if quantity:
             unresolved = {field for gap in item.get("gaps", []) if gap["kind"] == "scope_unclear" for field in gap.get("fields", [])}
-            _validate_quantity(quantity, packet, unresolved_fields=unresolved)
-            if contract == REGISTRATION_CONTRACT:
+            _validate_quantity(quantity, packet, unresolved_fields=unresolved, protocol_contract=protocol_contract)
+            if contract == REGISTRATION_CONTRACT and not classification_rule(protocol_contract):
                 uncovered = _uncovered_selection_quantity_literals(original, quantity)
                 if uncovered:
                     detail = "；".join(f"{row['original_anchor']}（原句位置{row['start']}:{row['end']}）" for row in uncovered)

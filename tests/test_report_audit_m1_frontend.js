@@ -43,3 +43,32 @@ test('resolving a gap removes its pending marker without changing report text', 
   assert.equal(review.build(ctx).issues.length, 0);
   assert.equal(ctx.reportMd, body);
 });
+
+test('B4 unknown quantifier is visible without inventing a report error', () => {
+  const body = '# 报告\n\n很多认可玩法。', original = '很多认可玩法。', start = body.indexOf(original);
+  const ctx = {reportMd: body, reportAudit: {protocol: 'postwrite-target-v1.3', protocol_contract: {version: 'target-rules-v1.3.3'},
+    status: 'ended', registration_complete: true, items: [{id: 'scope', original, importance: 'core', state: 'completed',
+      locations: [{start, end: start + original.length, offset_unit: 'unicode_codepoints'}], results: [],
+      quantifier_mentions: [{text: '很多', range_rule_state: 'rule_not_covered'}]}]}};
+  const before = JSON.stringify(ctx), model = review.build(ctx);
+  assert.equal(model.issues.length, 1);
+  assert.equal(model.issues[0].title, '范围规则未覆盖');
+  assert.equal(model.counts.high, 0);
+  assert.match(model.issues[0].reasons.join('；'), /很多/);
+  assert.equal(JSON.stringify(ctx), before);
+  ctx.reportAudit.protocol_contract.version = 'target-rules-v1.3.2';
+  assert.equal(review.build(ctx).issues.length, 0);
+});
+
+test('B4 a B classification error stays a finding independently of C gaps', () => {
+  const ctx = fixture(); ctx.reportAudit.registration_gaps = []; ctx.reportAudit.registration_complete = true;
+  ctx.reportAudit.items = [{id: 'classification', original: '23人认可玩法。', importance: 'core', state: 'completed',
+    locations: [{start: [...ctx.reportMd.slice(0, ctx.reportMd.indexOf('23'))].length, end: [...ctx.reportMd].length, offset_unit: 'unicode_codepoints'}],
+    results: [{execution_status: 'completed', verdict: 'issue', risk: 'low', reason: '受访者人数被误分成游戏数值',
+      classification_checks: [{mention_id: 'n', verdict: 'incorrect', reason: '实际是人数'}]}]}];
+  const model = review.build(ctx);
+  assert.equal(model.issues.length, 1);
+  assert.equal(model.issues[0].registrationPending, false);
+  assert.match(model.issues[0].reasons.join('；'), /误分/);
+  assert.equal(ctx.reportAudit.registration_gaps.length, 0);
+});
