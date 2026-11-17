@@ -1408,7 +1408,7 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
             for field in collision_fields:
                 for record in candidate.get(field, []) if isinstance(candidate.get(field), list) else []:
                     span = record.get("span", {}) if isinstance(record, dict) else {}
-                    if field == "ranking_mentions" and not isinstance(span, dict):
+                    if not isinstance(span, dict):
                         span = {}
                     start, end = span.get("start"), span.get("end")
                     if type(start) is int and type(end) is int and (start, end) not in automatic:
@@ -1441,7 +1441,7 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
                     for field, kind in mention_fields(options["protocol_contract"]):
                         for record in raw.get(field, []) if isinstance(raw.get(field), list) else []:
                             span = record.get("span", {}) if isinstance(record, dict) else {}
-                            if field == "ranking_mentions" and not isinstance(span, dict):
+                            if not isinstance(span, dict):
                                 span = {}
                             lo, hi = span.get("start"), span.get("end")
                             block = next((b for b in blocks if type(lo) is int and type(hi) is int and b["start"] <= lo < hi <= b["end"]), None)
@@ -1505,6 +1505,8 @@ def coverage_classifications(rows, report, blocks, owner_ids, packet, delivered_
                 entries = [None]
             for row in entries:
                 span = row.get("span", {}) if isinstance(row, dict) else {}
+                if not isinstance(span, dict):
+                    span = {}
                 position = next((p for p in literals if p["block_id"] == block["id"] and p["registration_type"] == kind
                                  and (p["start"], p["end"]) == (span.get("start"), span.get("end"))), None)
                 if position is None and kind in {"quantifier", "identity"} and type(span.get("start")) is int and type(span.get("end")) is int:
