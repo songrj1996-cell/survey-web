@@ -67,6 +67,7 @@ DEFAULT_TESTS = (
 )
 RELATED_TESTS = DEFAULT_TESTS + (
     "tests.test_report_audit_m2_w1",
+    "tests.test_report_audit_m2_w6",
     "tests.test_report_audit_m2_w0",
     "tests.test_report_audit_m2_w2",
     "tests.test_report_audit_m2_w3",
@@ -94,6 +95,10 @@ PROTOCOL_V13_TESTS = DEFAULT_TESTS + ("tests.test_report_audit_v13_protocol", "t
 PLAYER_LABEL_TESTS = DEFAULT_TESTS + (
     "tests.test_report_postwrite_player_labels", "tests.test_prompt_settings", "tests.test_report_postwrite_audit")
 CHANGED_SOURCES = (
+    "scripts/check_report_audit_m2_delivery.py",
+    "tests/test_report_audit_m2_w6.py",
+    "docs/report-audit-behavior-test-matrix.md",
+    "docs/report-audit-target-v1.2-revision-draft.md",
     "scripts/measure_report_audit_m2_perf.py",
     "tests/test_report_audit_m2_w1.py",
     'tests/test_report_audit_m2_w5.py',
@@ -717,19 +722,19 @@ def m2_probe(name, guard):
 
 
 def m2_evidence(guard, archive_bytes, parent_ref):
-    mutations={'w0': [('app/services/report_audit_registration.py', 'if raw.get("item_id") in accepted_by_local:', 'if False:'), ('app/services/report_audit_registration.py', 'if any(p["start"] < loc["end"] and p["end"] > loc["start"]\n                   for p in positions for old in accepted_items if not (d1 and old.get("classification_only")) for loc in old["locations"]):', 'if False:'), ('app/services/report_audit_jobs.py', 'if key not in job["items"] or any(job["items"][key].get(field) != value for field, value in snapshot.items()):', 'if False:'), ('app/services/report_audit_registration.py', 'if not isinstance(span, dict) or (span.get("start"), span.get("end")) == (at, end):', 'if True:'), ('app/services/report_audit_registration.py', 'at = report.find(original, at + 1)', 'at = -1'), ('app/services/report_audit_jobs.py', 'if proof.get("accepted_registration_hash") != fingerprint(revision):', 'if False:'), ('app/services/report_audit_jobs.py', ' or fingerprint(manifest) != job.get("registration_manifest_hash")', ''), ('app/services/report_audit_packing.py', '"issues": deepcopy(item["source_identity_issues"])', '"issues": []'), ('scripts/run_report_audit_offline_tests.py', "    '4':'520159583516fc5c08d28b283623b975770db517',\n", "    '4':'7e132aea8b62c94be2d0bce999aa367902b5a65a',\n")], 'w2': [('app/services/report_history.py', 'if not _has_fixed_audit_body(snapshot):', 'if True:'), ('app/services/report_history.py', 'if not _has_fixed_audit_body(source):', 'if True:'), ('static/js/features/report.js', "return hasFixedAuditBody(ctx) ? ctx.reportMd || '' : replaceReportTitleInMarkdown(ctx?.reportMd || '', title);", "return replaceReportTitleInMarkdown(ctx?.reportMd || '', title);")], 'w3': [('app/services/report_audit_revisions.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_revisions.py', 'if field in original and candidate.get(field) != expected:', 'if False:'), ('app/services/report_audit_revisions.py', 'if not changes:', 'if False:'), ('app/services/report_audit_revisions.py', "if {unit['ref'] for unit in snapshot['sources']}!=expected:", 'if False:'), ('app/storage/report_audit_revisions.py', " or record.get('immutable_snapshot_sha256')!=self._digest(record)", '')], 'w4': [('app/services/report_audit_control.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_control.py', "if pause_state()['paused']:", 'if False:'), ('app/services/report_audit_control.py', 'if value is None:', 'if True:'), ('app/services/report_audit_jobs.py', '    if _audit_paused():\n        return\n    token = claim_job(identifier, store=store)', '    if False:\n        return\n    token = claim_job(identifier, store=store)'), ('app/services/report_audit_control.py', "raise ValueError('核验暂停状态损坏，停止新增派发，不能按默认恢复')", 'return deepcopy(_DEFAULT)')], 'w5': [('app/services/report_audit_results.py', 'if rough and canonical == "全部":', 'if canonical == "全部":'), ('app/services/report_audit_results.py', 'return count >= threshold.get("minimum_count", 0) and left < right', 'return left < right'), ('app/services/report_audit_results.py', 'return left >= right', 'return left >= right and count * 100 < size * 90'), ('app/services/report_audit_packing.py', 'elif new_range and not feature_fields["range_enabled"]:', 'elif False:'), ('app/services/report_audit_results.py', '"supported" if evaluated else None)', '"supported" if evaluated else "uncertain")'), ('app/services/report_audit_results.py', '"绝大多数": 80 <= percent < 90', '"绝大多数": 80 <= percent <= 100'), ('app/services/report_audit_results.py', '(enabled, sample_confirmed, enable_approved, acceptance_approved)', '(enabled, sample_confirmed, acceptance_approved)'), ('static/js/features/report-postwrite-review.js', "? '范围核验未启用，仅核原意'", "? '范围核验已通过'")], 'w1': [('scripts/measure_report_audit_m2_perf.py', 'statistics.median(r[key] for r in rows)', 'statistics.mean(r[key] for r in rows)'), ('scripts/measure_report_audit_m2_perf.py', 'if len(rows) < 5:', 'if len(rows) < 4:'), ('scripts/measure_report_audit_m2_perf.py', '17878 * scale', '17879 * scale')]}[M2_WORK_ITEM]
+    mutations={'w0': [('app/services/report_audit_registration.py', 'if raw.get("item_id") in accepted_by_local:', 'if False:'), ('app/services/report_audit_registration.py', 'if any(p["start"] < loc["end"] and p["end"] > loc["start"]\n                   for p in positions for old in accepted_items if not (d1 and old.get("classification_only")) for loc in old["locations"]):', 'if False:'), ('app/services/report_audit_jobs.py', 'if key not in job["items"] or any(job["items"][key].get(field) != value for field, value in snapshot.items()):', 'if False:'), ('app/services/report_audit_registration.py', 'if not isinstance(span, dict) or (span.get("start"), span.get("end")) == (at, end):', 'if True:'), ('app/services/report_audit_registration.py', 'at = report.find(original, at + 1)', 'at = -1'), ('app/services/report_audit_jobs.py', 'if proof.get("accepted_registration_hash") != fingerprint(revision):', 'if False:'), ('app/services/report_audit_jobs.py', ' or fingerprint(manifest) != job.get("registration_manifest_hash")', ''), ('app/services/report_audit_packing.py', '"issues": deepcopy(item["source_identity_issues"])', '"issues": []'), ('scripts/run_report_audit_offline_tests.py', "    '4':'520159583516fc5c08d28b283623b975770db517',\n", "    '4':'7e132aea8b62c94be2d0bce999aa367902b5a65a',\n")], 'w2': [('app/services/report_history.py', 'if not _has_fixed_audit_body(snapshot):', 'if True:'), ('app/services/report_history.py', 'if not _has_fixed_audit_body(source):', 'if True:'), ('static/js/features/report.js', "return hasFixedAuditBody(ctx) ? ctx.reportMd || '' : replaceReportTitleInMarkdown(ctx?.reportMd || '', title);", "return replaceReportTitleInMarkdown(ctx?.reportMd || '', title);")], 'w3': [('app/services/report_audit_revisions.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_revisions.py', 'if field in original and candidate.get(field) != expected:', 'if False:'), ('app/services/report_audit_revisions.py', 'if not changes:', 'if False:'), ('app/services/report_audit_revisions.py', "if {unit['ref'] for unit in snapshot['sources']}!=expected:", 'if False:'), ('app/storage/report_audit_revisions.py', " or record.get('immutable_snapshot_sha256')!=self._digest(record)", '')], 'w4': [('app/services/report_audit_control.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_control.py', "if pause_state()['paused']:", 'if False:'), ('app/services/report_audit_control.py', 'if value is None:', 'if True:'), ('app/services/report_audit_jobs.py', '    if _audit_paused():\n        return\n    token = claim_job(identifier, store=store)', '    if False:\n        return\n    token = claim_job(identifier, store=store)'), ('app/services/report_audit_control.py', "raise ValueError('核验暂停状态损坏，停止新增派发，不能按默认恢复')", 'return deepcopy(_DEFAULT)')], 'w5': [('app/services/report_audit_results.py', 'if rough and canonical == "全部":', 'if canonical == "全部":'), ('app/services/report_audit_results.py', 'return count >= threshold.get("minimum_count", 0) and left < right', 'return left < right'), ('app/services/report_audit_results.py', 'return left >= right', 'return left >= right and count * 100 < size * 90'), ('app/services/report_audit_packing.py', 'elif new_range and not feature_fields["range_enabled"]:', 'elif False:'), ('app/services/report_audit_results.py', '"supported" if evaluated else None)', '"supported" if evaluated else "uncertain")'), ('app/services/report_audit_results.py', '"绝大多数": 80 <= percent < 90', '"绝大多数": 80 <= percent <= 100'), ('app/services/report_audit_results.py', '(enabled, sample_confirmed, enable_approved, acceptance_approved)', '(enabled, sample_confirmed, acceptance_approved)'), ('static/js/features/report-postwrite-review.js', "? '范围核验未启用，仅核原意'", "? '范围核验已通过'")], 'w1': [('scripts/measure_report_audit_m2_perf.py', 'statistics.median(r[key] for r in rows)', 'statistics.mean(r[key] for r in rows)'), ('scripts/measure_report_audit_m2_perf.py', 'if len(rows) < 5:', 'if len(rows) < 4:'), ('scripts/measure_report_audit_m2_perf.py', '17878 * scale', '17879 * scale')], 'w6': [('scripts/check_report_audit_m2_delivery.py', 'if len(behavior)!=24:', 'if False:'), ('scripts/check_report_audit_m2_delivery.py', 'if set(ids)!=CASE_IDS or len(ids)!=len(CASE_IDS):', 'if False:'), ('tests/test_report_audit_m1_b3.py', 'def test_REG_ITEM_01_five_rows_keep_three_and_correct_only_failed_two(self):', 'def removed_REG_ITEM_01_five_rows_keep_three_and_correct_only_failed_two(self):')]}[M2_WORK_ITEM]
     parent={}
     with tarfile.open(fileobj=io.BytesIO(archive_bytes)) as archive:
         for m in archive:
             p=Path(m.name)
-            if m.isfile() and p.suffix in {'.py','.js'} and not {'.git','data','.verification'}.intersection(p.parts) and not p.is_absolute() and '..' not in p.parts:
+            if m.isfile() and p.suffix in {'.py','.js','.md'} and not {'.git','data','.verification'}.intersection(p.parts) and not p.is_absolute() and '..' not in p.parts:
                 parent[m.name]=archive.extractfile(m).read()
     tests=[f"tests/test_report_audit_m2_{M2_WORK_ITEM}.py"]
     js=f"tests/test_report_audit_m2_{M2_WORK_ITEM}_frontend.js"
     if (REPO/js).is_file():tests.append(js)
     current={p:(REPO/p).read_bytes() for p in parent if (REPO/p).is_file()}
     for p in CHANGED_SOURCES:
-        if Path(p).suffix in {'.py','.js'} and (REPO/p).is_file():current[p]=(REPO/p).read_bytes()
+        if Path(p).suffix in {'.py','.js','.md'} and (REPO/p).is_file():current[p]=(REPO/p).read_bytes()
     for p in tests:current[p]=(REPO/p).read_bytes()
     cases=[]
     for index,name in enumerate(M2_PROBES[:1+len(mutations)]):
@@ -769,7 +774,7 @@ def m2_evidence(guard, archive_bytes, parent_ref):
 def main(argv=None):
     global M1_BATCH, M1_CASES, M1_REVIEW_FIXES, M2_WORK_ITEM, M1_EVIDENCE_PARENT_REF
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("isolation", "related", "player-labels", "protocol-v13", "m1-b3", "m1-b4", "m1-b5", "m1-b6", "m1-review-fixes", "m2-w0", "m2-w1", "m2-w2", "m2-w3", "m2-w4", "m2-w5"), default="isolation")
+    parser.add_argument("--suite", choices=("isolation", "related", "player-labels", "protocol-v13", "m1-b3", "m1-b4", "m1-b5", "m1-b6", "m1-review-fixes", "m2-w0", "m2-w1", "m2-w2", "m2-w3", "m2-w4", "m2-w5", "m2-w6"), default="isolation")
     parser.add_argument("--probe", choices=PROBES)
     parser.add_argument("--checks", action="store_true", help="also run boundaries and compileall")
     parser.add_argument("--frontend", action="store_true", help="run the fixed offline Node test list and syntax checks")
@@ -780,7 +785,7 @@ def main(argv=None):
     parser.add_argument("--measure-v13-source", help="read saved .verification/report-audit-target-v12 fixtures only")
     parser.add_argument("--measure-v13-review", help="optional previously saved offline review annotations")
     parser.add_argument("--player-label-fixtures", help="read saved approved-A-live-01 requests for label input comparison")
-    parser.add_argument("--m2-evidence",choices=('w0','w1','w2','w3','w4','w5'))
+    parser.add_argument("--m2-evidence",choices=('w0','w1','w2','w3','w4','w5','w6'))
     parser.add_argument("--m2-probe",choices=M2_PROBES)
     parser.add_argument("--evidence-parent",help="actual work-item parent, extracted before imports")
     parser.add_argument("--measure-m2-perf",action="store_true",help="five-repeat PERF-01 on fixed pre-M1 and M1 repair source copies")
@@ -861,7 +866,7 @@ def main(argv=None):
     names = ((DEFAULT_TESTS + ("tests.test_report_audit_m1_review_fixes",)) if args.suite == "m1-review-fixes" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b6",)) if args.suite == "m1-b6" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b5",)) if args.suite == "m1-b5" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b4",)) if args.suite == "m1-b4" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b3",)) if args.suite == "m1-b3"
              else RELATED_TESTS if args.suite == "related" else PLAYER_LABEL_TESTS if args.suite == "player-labels"
              else PROTOCOL_V13_TESTS if args.suite == "protocol-v13" else DEFAULT_TESTS)
-    if args.suite in ('m2-w0','m2-w1','m2-w2','m2-w3','m2-w4','m2-w5'):names=DEFAULT_TESTS+(f'tests.test_report_audit_m2_{args.suite[-2:]}',)
+    if args.suite in ('m2-w0','m2-w1','m2-w2','m2-w3','m2-w4','m2-w5','m2-w6'):names=DEFAULT_TESTS+(f'tests.test_report_audit_m2_{args.suite[-2:]}',)
     started = time.perf_counter()
     summary = {"started_at": datetime.now(timezone(timedelta(hours=8))).isoformat(),
                "operator": "Codex", "suite": args.suite, "modules": list(names),
