@@ -28,6 +28,8 @@ import uuid
 
 REPO = Path(__file__).resolve().parents[1]
 SOURCE_REPO = Path(os.environ.get("SURVEY_AUDIT_M1_SOURCE_ROOT", str(REPO))).resolve()
+M2_WORK_ITEM = os.environ.get("SURVEY_AUDIT_M2_WORK_ITEM", "")
+M2_PROBES = ("parent",) + tuple(f"mutation-{i}" for i in range(12))
 M1_B3_PROBES = ("parent", "without-block-id", "reset-on-restart", "whole-batch-reject")
 M1_NUMERIC_PROBES = ("wide-identity-exemption", "no-unit-reason", "duplicate-position")
 M1_IDENTITY_PROBES = ("string-row-compare", "hide-background-mismatch", "guess-custom-row")
@@ -38,6 +40,9 @@ M1_BATCH = int(os.environ.get("SURVEY_AUDIT_M1_BATCH", "3"))
 if M1_BATCH not in (3, 4, 5, 6):
     raise RuntimeError("unknown evidence batch")
 M1_CASES = "m1-review-cases" if M1_REVIEW_FIXES else f"m1-b{M1_BATCH}-cases"
+if M2_WORK_ITEM:
+    if M2_WORK_ITEM not in {f"w{i}" for i in range(8)}:raise RuntimeError("unknown M2 work item")
+    M1_CASES = f"m2-{M2_WORK_ITEM}-cases"
 EVIDENCE = REPO / ".verification" / "postwrite-target-offline" / "validation"
 ROOT_ENV = "SURVEY_AUDIT_OFFLINE_ROOT"
 _GUARD = None
@@ -55,6 +60,7 @@ DEFAULT_TESTS = (
     "tests.test_report_audit_target_integration",
 )
 RELATED_TESTS = DEFAULT_TESTS + (
+    "tests.test_report_audit_m2_w0",
     "tests.test_report_audit_m1_review_fixes",
     "tests.test_report_audit_m1_b6",
     "tests.test_report_audit_m1_b5",
@@ -76,6 +82,7 @@ PROTOCOL_V13_TESTS = DEFAULT_TESTS + ("tests.test_report_audit_v13_protocol", "t
 PLAYER_LABEL_TESTS = DEFAULT_TESTS + (
     "tests.test_report_postwrite_player_labels", "tests.test_prompt_settings", "tests.test_report_postwrite_audit")
 CHANGED_SOURCES = (
+    "tests/test_report_audit_m2_w0.py",
     "tests/test_report_audit_m1_review_fixes.py",
     "tests/test_report_audit_m1_b6.py",
     "tests/test_report_audit_m1_b5.py",
@@ -114,10 +121,22 @@ CHANGED_SOURCES = (
     "tests/test_report_audit_v13_protocol.py",
 )
 
-PROTOCOL_BASELINE_REF = "7e132aea8b62c94be2d0bce999aa367902b5a65a"
+PROTOCOL_BASELINE_REF = "2a984db1a96f0577b738b6f094e3ce743022dce2"
+M1_EVIDENCE_PARENT_REFS = {
+    '3':'9d80c9eef8792c2e805f5bf14cb4040ef1ce56e9',
+    '4':'520159583516fc5c08d28b283623b975770db517',
+    '5':'22b8af6bb1ef356ea0c376df78570a9e94592a2d',
+    '6':'2a984db1a96f0577b738b6f094e3ce743022dce2',
+    'review':'7e132aea8b62c94be2d0bce999aa367902b5a65a',
+}
+M1_EVIDENCE_PARENT_REF = M1_EVIDENCE_PARENT_REFS['3']
 PROTOCOL_BASELINE_PATHS = tuple("app/services/" + name + ".py" for name in (
     "report_postwrite_inputs", "report_audit_registration", "report_audit_packing", "report_audit_results", "report_audit_jobs")) + (
     "static/js/features/report-postwrite-review.js",)
+
+
+def historical_evidence_parent(batch, *, review=False):
+    return M1_EVIDENCE_PARENT_REFS["review" if review else str(batch)]
 
 
 def read_protocol_baseline():
@@ -252,10 +271,14 @@ class OfflineGuard:
             allowed = [[sys.executable, "-B", str(Path(__file__).resolve()), "--probe", name]
                        for name in PROBES]
             allowed.extend([sys.executable, "-B", str(Path(__file__).resolve()), "--m1-b3-probe", name] for name in M1_B3_PROBES + M1_NUMERIC_PROBES + M1_IDENTITY_PROBES + M1_RANKING_PROBES + M1_REVIEW_PROBES)
+            if M2_WORK_ITEM:
+                allowed.extend([sys.executable,"-B",str(Path(__file__).resolve()),"--m2-probe",name] for name in M2_PROBES)
             if NODE and getattr(self, "frontend_enabled", False):
                 allowed.append([NODE, "--test", *(str(REPO / path) for path in FRONTEND_TESTS)])
                 allowed.append([NODE, "--test", "--test-reporter=tap", str(self.root / M1_CASES / "parent/source/tests/test_report_audit_m1_frontend.js")])
                 allowed.extend([NODE, "--check", str(REPO / path)] for path in CHANGED_SOURCES if path.endswith(".js"))
+            if NODE and M2_WORK_ITEM:
+                allowed.extend([NODE,"--test","--test-reporter=tap",str(self.root/M1_CASES/name/"source/tests"/f"test_report_audit_m2_{M2_WORK_ITEM}_frontend.js")] for name in M2_PROBES)
             environment_ok = args[3] is None
             for name in M1_B3_PROBES + M1_NUMERIC_PROBES + M1_IDENTITY_PROBES + M1_RANKING_PROBES + M1_REVIEW_PROBES:
                 expected = [sys.executable, "-B", str(Path(__file__).resolve()), "--m1-b3-probe", name]
@@ -263,6 +286,12 @@ class OfflineGuard:
                 if matches:
                     expected_source = self.root / M1_CASES / name / "source"
                     environment_ok = args[3] == {**os.environ, "SURVEY_AUDIT_M1_SOURCE_ROOT": str(expected_source)}
+            if M2_WORK_ITEM:
+                for name in M2_PROBES:
+                    expected = [sys.executable,"-B",str(Path(__file__).resolve()),"--m2-probe",name]
+                    matches = command == subprocess.list2cmdline(expected) if isinstance(command,str) else list(command)==expected
+                    if matches:
+                        environment_ok = args[3] == {**os.environ,"SURVEY_AUDIT_M1_SOURCE_ROOT":str(self.root/M1_CASES/name/"source")}
             valid = environment_ok and any(
                 command == subprocess.list2cmdline(candidate) if isinstance(command, str)
                 else list(command) == candidate for candidate in allowed)
@@ -592,7 +621,7 @@ def m1_evidence(guard, parent_archive):
             (source.parent / "mutation.json").write_text(json.dumps({"file": path, "line": line, "before": before, "after": after}, ensure_ascii=False, indent=2), encoding="utf-8")
         for path, content in files.items():
             target = source / path; target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(content)
-        (source.parent / "source-manifest.json").write_text(json.dumps({"parent_ref": PROTOCOL_BASELINE_REF,
+        (source.parent / "source-manifest.json").write_text(json.dumps({"parent_ref": M1_EVIDENCE_PARENT_REF,
             "kind": "parent_with_identical_new_test" if name == "parent" else "current_source_with_one_mutation",
             "source_sha256": {p: hashlib.sha256(b).hexdigest() for p, b in files.items()}}, indent=2), encoding="utf-8")
         env = {**os.environ, "SURVEY_AUDIT_M1_SOURCE_ROOT": str(source)}
@@ -620,13 +649,76 @@ def m1_evidence(guard, parent_archive):
             "passed": completed.returncode == 1 and bool(failures) and "SyntaxError" not in log}
         (path.parents[2] / "frontend-result.json").write_text(json.dumps(frontend, indent=2), encoding="utf-8")
     return {"cases": cases, "passed": all(row["valid"] for row in cases) and (frontend is None or frontend["passed"]),
-            "parent_frontend": frontend, "parent_ref": PROTOCOL_BASELINE_REF}
+            "parent_frontend": frontend, "parent_ref": M1_EVIDENCE_PARENT_REF}
+
+
+def m2_probe(name, guard):
+    folder=guard.root/M1_CASES/name
+    module=f"tests.test_report_audit_m2_{M2_WORK_ITEM}"
+    with (folder/"tests.log").open("w",encoding="utf-8") as log,redirect_stdout(log),redirect_stderr(log):
+        result=unittest.TextTestRunner(stream=log,verbosity=2).run(unittest.defaultTestLoader.loadTestsFromName(module))
+    import app.services.report_audit_jobs as jobs_module
+    frontend=SOURCE_REPO/"tests"/f"test_report_audit_m2_{M2_WORK_ITEM}_frontend.js"
+    node=None
+    if frontend.is_file():
+        if not NODE:raise RuntimeError("Node required for frontend evidence")
+        completed=subprocess.run([NODE,"--test","--test-reporter=tap",str(frontend)],cwd=REPO,capture_output=True,text=True,encoding="utf-8",timeout=120)
+        output=completed.stdout+completed.stderr
+        (folder/"frontend.log").write_text(output,encoding="utf-8")
+        node={"exit_code":completed.returncode,"failed_tests":[line for line in output.splitlines() if line.startswith("not ok ")],
+              "invalid_error":any(word in output for word in ("SyntaxError","ReferenceError","MODULE_NOT_FOUND")),
+              "sha256":hashlib.sha256(frontend.read_bytes()).hexdigest()}
+    value={"name":name,"tests_run":result.testsRun,"failures":[{"test":t.id(),"trace":trace} for t,trace in result.failures],
+        "errors":[{"test":t.id(),"trace":trace} for t,trace in result.errors],"frontend":node,
+        "jobs_module_file":jobs_module.__file__,"test_sha256":hashlib.sha256((SOURCE_REPO/(module.replace('.','/')+'.py')).read_bytes()).hexdigest()}
+    (folder/"result.json").write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding="utf-8")
+    return 0 if result.wasSuccessful() and (node is None or node["exit_code"]==0) else 1
+
+
+def m2_evidence(guard, archive_bytes, parent_ref):
+    mutations={'w0': [('app/services/report_audit_registration.py', 'if raw.get("item_id") in accepted_by_local:', 'if False:'), ('app/services/report_audit_registration.py', 'if any(p["start"] < loc["end"] and p["end"] > loc["start"]\n                   for p in positions for old in accepted_items if not (d1 and old.get("classification_only")) for loc in old["locations"]):', 'if False:'), ('app/services/report_audit_jobs.py', 'if key not in job["items"] or any(job["items"][key].get(field) != value for field, value in snapshot.items()):', 'if False:'), ('app/services/report_audit_registration.py', 'if not isinstance(span, dict) or (span.get("start"), span.get("end")) == (at, end):', 'if True:'), ('app/services/report_audit_registration.py', 'at = report.find(original, at + 1)', 'at = -1'), ('app/services/report_audit_jobs.py', 'if proof.get("accepted_registration_hash") != fingerprint(revision):', 'if False:'), ('app/services/report_audit_jobs.py', ' or fingerprint(manifest) != job.get("registration_manifest_hash")', ''), ('app/services/report_audit_packing.py', '"issues": deepcopy(item["source_identity_issues"])', '"issues": []'), ('scripts/run_report_audit_offline_tests.py', "    '4':'520159583516fc5c08d28b283623b975770db517',\n", "    '4':'7e132aea8b62c94be2d0bce999aa367902b5a65a',\n")]}[M2_WORK_ITEM]
+    parent={}
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes)) as archive:
+        for m in archive:
+            p=Path(m.name)
+            if m.isfile() and p.suffix in {'.py','.js'} and not {'.git','data','.verification'}.intersection(p.parts) and not p.is_absolute() and '..' not in p.parts:
+                parent[m.name]=archive.extractfile(m).read()
+    tests=[f"tests/test_report_audit_m2_{M2_WORK_ITEM}.py"]
+    js=f"tests/test_report_audit_m2_{M2_WORK_ITEM}_frontend.js"
+    if (REPO/js).is_file():tests.append(js)
+    current={p:(REPO/p).read_bytes() for p in parent if (REPO/p).is_file()}
+    for p in tests:current[p]=(REPO/p).read_bytes()
+    cases=[]
+    for index,name in enumerate(M2_PROBES[:1+len(mutations)]):
+        folder=guard.root/M1_CASES/name;source=folder/'source';source.mkdir(parents=True)
+        files=dict(parent if name=='parent' else current)
+        for p in tests:files[p]=current[p]
+        if name!='parent':
+            path,before,after=mutations[index-1];original=files[path].decode('utf-8').replace('\r\n','\n')
+            if original.count(before)!=1:raise ValueError('mutation not unique: '+name)
+            files[path]=original.replace(before,after,1).encode('utf-8')
+            (folder/'mutation.json').write_text(json.dumps({'file':path,'line':original[:original.index(before)].count('\n')+1,'before':before,'after':after},ensure_ascii=False,indent=2),encoding='utf-8')
+        for path,content in files.items():
+            target=source/path;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(content)
+        (folder/'source-manifest.json').write_text(json.dumps({'parent_ref':parent_ref,'kind':'parent_with_identical_new_tests' if name=='parent' else 'current_with_one_mutation',
+            'source_sha256':{p:hashlib.sha256(b).hexdigest() for p,b in files.items()}},indent=2),encoding='utf-8')
+        completed=subprocess.run([sys.executable,'-B',str(Path(__file__).resolve()),'--m2-probe',name],
+            cwd=REPO,env={**os.environ,'SURVEY_AUDIT_M1_SOURCE_ROOT':str(source)},capture_output=True,text=True,encoding='utf-8',timeout=180)
+        (folder/'process.log').write_text(completed.stdout+completed.stderr,encoding='utf-8')
+        value=json.loads((folder/'result.json').read_text('utf-8')) if (folder/'result.json').is_file() else {}
+        meaningful=[r['test'] for r in value.get('failures',[]) if not any(s in r['trace'] for s in ('ImportError','ModuleNotFoundError','SyntaxError'))]
+        node=value.get('frontend')
+        node_failure=node and node['exit_code']==1 and node['failed_tests'] and not node['invalid_error']
+        valid=completed.returncode==1 and not value.get('errors') and (meaningful or node_failure) and value.get('test_sha256')==hashlib.sha256(current[tests[0]]).hexdigest()
+        valid=valid and Path(value.get('jobs_module_file','')).resolve()==(source/'app/services/report_audit_jobs.py').resolve()
+        cases.append({'name':name,'valid':bool(valid),'meaningful_failures':meaningful,'result':str(folder/'result.json')})
+    return {'parent_ref':parent_ref,'cases':cases,'passed':all(c['valid'] for c in cases)}
 
 
 def main(argv=None):
-    global M1_BATCH, M1_CASES, M1_REVIEW_FIXES
+    global M1_BATCH, M1_CASES, M1_REVIEW_FIXES, M2_WORK_ITEM, M1_EVIDENCE_PARENT_REF
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("isolation", "related", "player-labels", "protocol-v13", "m1-b3", "m1-b4", "m1-b5", "m1-b6", "m1-review-fixes"), default="isolation")
+    parser.add_argument("--suite", choices=("isolation", "related", "player-labels", "protocol-v13", "m1-b3", "m1-b4", "m1-b5", "m1-b6", "m1-review-fixes", "m2-w0"), default="isolation")
     parser.add_argument("--probe", choices=PROBES)
     parser.add_argument("--checks", action="store_true", help="also run boundaries and compileall")
     parser.add_argument("--frontend", action="store_true", help="run the fixed offline Node test list and syntax checks")
@@ -637,7 +729,17 @@ def main(argv=None):
     parser.add_argument("--measure-v13-source", help="read saved .verification/report-audit-target-v12 fixtures only")
     parser.add_argument("--measure-v13-review", help="optional previously saved offline review annotations")
     parser.add_argument("--player-label-fixtures", help="read saved approved-A-live-01 requests for label input comparison")
+    parser.add_argument("--m2-evidence",choices=('w0',))
+    parser.add_argument("--m2-probe",choices=M2_PROBES)
+    parser.add_argument("--evidence-parent",help="actual work-item parent, extracted before imports")
     args = parser.parse_args(argv)
+    if args.m2_evidence:
+        M2_WORK_ITEM=args.m2_evidence;M1_CASES=f'm2-{M2_WORK_ITEM}-cases';os.environ['SURVEY_AUDIT_M2_WORK_ITEM']=M2_WORK_ITEM
+    m2_parent=None;m2_archive=None
+    if args.m2_evidence:
+        m2_parent=subprocess.check_output(['git','rev-parse',args.evidence_parent or 'HEAD'],cwd=REPO,text=True).strip()
+        if not __import__('re').fullmatch(r'[a-f0-9]{40}',m2_parent):raise ValueError('invalid parent commit')
+        m2_archive=subprocess.check_output(['git','archive',m2_parent],cwd=REPO)
     if args.m1_review_evidence or args.suite == "m1-review-fixes":
         if args.m1_evidence or args.m1_b3_evidence:
             parser.error("choose either a numbered batch or review fixes")
@@ -648,12 +750,15 @@ def main(argv=None):
         M1_BATCH = args.m1_evidence
         M1_CASES = f"m1-b{M1_BATCH}-cases"
         os.environ["SURVEY_AUDIT_M1_BATCH"] = str(M1_BATCH)
-    parent_archive = subprocess.check_output(["git", "archive", PROTOCOL_BASELINE_REF], cwd=REPO) if args.m1_b3_evidence or args.m1_evidence or args.m1_review_evidence else None
+    M1_EVIDENCE_PARENT_REF = historical_evidence_parent(M1_BATCH, review=M1_REVIEW_FIXES)
+    parent_archive = subprocess.check_output(["git", "archive", M1_EVIDENCE_PARENT_REF], cwd=REPO) if args.m1_b3_evidence or args.m1_evidence or args.m1_review_evidence else None
     needs_baseline = not args.probe and (args.suite in {"related", "protocol-v13", "m1-b5", "m1-b6"} or args.frontend)
     baseline = read_protocol_baseline() if needs_baseline and _GUARD is None else None
     guard = ensure_offline_environment()
     guard.frontend_enabled = args.frontend
     sys.path.insert(0, str(SOURCE_REPO))
+    if args.m2_probe:
+        return m2_probe(args.m2_probe,guard)
     if args.m1_b3_probe:
         return m1_probe(args.m1_b3_probe, guard)
     if args.probe:
@@ -695,6 +800,7 @@ def main(argv=None):
     names = ((DEFAULT_TESTS + ("tests.test_report_audit_m1_review_fixes",)) if args.suite == "m1-review-fixes" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b6",)) if args.suite == "m1-b6" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b5",)) if args.suite == "m1-b5" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b4",)) if args.suite == "m1-b4" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b3",)) if args.suite == "m1-b3"
              else RELATED_TESTS if args.suite == "related" else PLAYER_LABEL_TESTS if args.suite == "player-labels"
              else PROTOCOL_V13_TESTS if args.suite == "protocol-v13" else DEFAULT_TESTS)
+    if args.suite == 'm2-w0':names=DEFAULT_TESTS+('tests.test_report_audit_m2_w0',)
     started = time.perf_counter()
     summary = {"started_at": datetime.now(timezone(timedelta(hours=8))).isoformat(),
                "operator": "Codex", "suite": args.suite, "modules": list(names),
@@ -770,6 +876,9 @@ def main(argv=None):
         key = "m1_review_evidence" if M1_REVIEW_FIXES else f"m1_b{M1_BATCH}_evidence"
         summary[key] = m1_evidence(guard, parent_archive)
         summary["checks"]["m1_review_parent_and_mutations" if M1_REVIEW_FIXES else f"m1_b{M1_BATCH}_parent_and_mutations"] = summary[key]["passed"]
+    if args.m2_evidence:
+        summary['m2_evidence']=m2_evidence(guard,m2_archive,m2_parent)
+        summary['checks']['m2_parent_and_mutations']=summary['m2_evidence']['passed']
     summary["checks"]["source_unchanged_during_validation"] = all(
         hashlib.sha256((REPO / path).read_bytes()).hexdigest() == expected
         for path, expected in summary["source_sha256"].items())
