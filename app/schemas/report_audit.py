@@ -1,6 +1,6 @@
 """Versioned data contracts; no registration, model or persistence decisions."""
 from typing import Literal, TypedDict
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 TARGET_PROTOCOL = "postwrite-target-v1.2"
 TARGET_PROTOCOL_V13 = "postwrite-target-v1.3"
@@ -141,6 +141,12 @@ class AuditRevisionRequest(BaseModel):
     affected_item_ids: list[str] = Field(min_length=1, max_length=10000)
     registration_mode: Literal["reuse", "supplement_fields"] = "reuse"
     changes: list[dict] = Field(default_factory=list, max_length=40000)
+
+
+class AuditPauseRequest(BaseModel):
+    paused: StrictBool
+    reason: str = Field(min_length=1, max_length=2000)
+    expected_version: int = Field(ge=0, strict=True)
 
 
 class RouteCapability(TypedDict):

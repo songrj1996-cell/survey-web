@@ -41,6 +41,16 @@ _EXECUTIONS = {}
 _PERSONAL_USAGE_SYNC = {}
 ACTIVE = {"queued", "running", "waiting_retry", "registration_pending"}
 TERMINAL_TASKS = {"completed", "unverifiable"}
+_NOT_DISPATCHED = object()
+
+
+class AuditDispatchPaused(Exception):
+    """No HTTP attempt was admitted; not an execution failure or timeout."""
+
+
+def _audit_paused():
+    from app.services.report_audit_control import pause_state
+    return pause_state()["paused"]
 
 
 class StorageFailure(OSError):
@@ -501,6 +511,8 @@ async def _platform_slot(store, job_id, token, *, call_seconds=None):
 
     try:
         while True:
+            if _audit_paused():
+                raise AuditDispatchPaused()
             current = store.read(job_id)
             execution = _execution(store, job_id)
             if (current.get("stop_requested") or current.get("lease", {}).get("token") != token
@@ -641,6 +653,8 @@ def _b_response_value(answer):
 
 
 async def _invoke(identifier, token, collection, parent_ids, phase, request, route, *, store, collect, get_key, pre_dispatch=None):
+    if _audit_paused():
+        return None
     measure(request, route)
     if route_for(phase) != route:
         raise CapacityBlocked("当前路由与冻结能力不兼容，不能改任务继续")
@@ -684,7 +698,10 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
         _mutate(store, identifier, account_blocked, token=token)
         return None
     queued_at = time.monotonic()
-    ticket = await _platform_slot(store, identifier, token, call_seconds=call_seconds)
+    try:
+        ticket = await _platform_slot(store, identifier, token, call_seconds=call_seconds)
+    except AuditDispatchPaused:
+        return None
     queue_seconds = round(time.monotonic() - queued_at, 3)
     logical_id = uuid.uuid4().hex
     events, persistence_fault = [], []
@@ -779,14 +796,21 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
             job["calls"].append(call)
             _event(job, message, stage=phase)
             return True
-        if not _mutate(store, identifier, prepare, token=token)[1]:
-            return None
         started = time.monotonic()
         try:
-            with bind_llm_api_key(key), bind_llm_attempt_observer(None):
-                answer, actual_model = await asyncio.wait_for(collect(request, models=[route["model"]],
-                    max_tokens=route["output_tokens"], reasoning_effort=route.get("reasoning") or None,
-                    max_http_attempts=1, on_attempt_event=observer), timeout=call_seconds)
+            async def admitted_collect():
+                from app.services.report_audit_control import dispatch_if_allowed
+                # This is inside the actual dispatch coroutine, after its
+                # platform slot. No await separates admission and collector.
+                if not dispatch_if_allowed(lambda: _mutate(store, identifier, prepare, token=token)[1]):
+                    return _NOT_DISPATCHED
+                with bind_llm_api_key(key), bind_llm_attempt_observer(None):
+                    return await collect(request, models=[route["model"]], max_tokens=route["output_tokens"],
+                        reasoning_effort=route.get("reasoning") or None, max_http_attempts=1, on_attempt_event=observer)
+            delivered = await asyncio.wait_for(admitted_collect(), timeout=call_seconds)
+            if delivered is _NOT_DISPATCHED:
+                return None
+            answer, actual_model = delivered
             if persistence_fault:
                 raise StorageFailure("模型返回期间用量记录保存失败，停止新增调用")
             if any(event.get("finish_reason") in {"length", "max_tokens", "max_output_tokens", "incomplete"} for event in events):
@@ -2171,6 +2195,8 @@ def stop_job(identifier, login, *, store=None):
 async def run_job(identifier, *, store=None, collect=None, get_key=None, publish=None):
     store, collect = store or JobStore(), collect or collect_chat_completion
     get_key = get_key or require_background_llm_api_key
+    if _audit_paused():
+        return
     token = claim_job(identifier, store=store)
     if not token:
         return
@@ -2263,6 +2289,8 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
                 raise StorageFailure("核验租约续期失败，停止新增模型请求") from pulse.exception()
             job = store.read(identifier)
             execution["owner"] = job.get("owner_name") or "后台任务"
+            if _audit_paused():
+                break
             if job["stop_requested"] or job["state"] == "blocked" or execution["halted"]:
                 break
             if any(item.get("kind") == "quantity" and not item.get("frozen_at") and item.get("gaps")
@@ -2333,6 +2361,9 @@ async def run_job(identifier, *, store=None, collect=None, get_key=None, publish
         def finish(current):
             if execution["storage_failed"]:
                 storage_pause(current)
+            if _audit_paused() and current["state"] not in {"cancelled", "blocked"}:
+                current.update(state="queued", reason="管理员已暂停新增核验请求；在途结果已保留，等待明确恢复")
+                return
             view = job_view(current)
             unfinished = sum(tier["unfinished"] for tier in view["tiers"].values())
             if current["state"] not in {"cancelled", "blocked"}:
@@ -2431,6 +2462,8 @@ async def audit_jobs_lifespan(app_instance):
                             raise ValueError("缺少有效任务类型或调度状态")
                         _sync_personal_usage(store, identifier, job=job)
                         if job["state"] not in ACTIVE:
+                            continue
+                        if _audit_paused():
                             continue
                         if identifier in _LIVE and not _LIVE[identifier].done():
                             continue
