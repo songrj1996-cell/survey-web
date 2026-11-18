@@ -671,6 +671,17 @@ def require_target_audit_binding(job, login, *, history_loader=None, write=False
     except ValueError as exc:
         raise HTTPException(404, "核验所属报告版本已不存在") from exc
     audit = version.get("report_audit") or {}
+    if job["locator"].get("audit_revision_id"):
+        from app.services.report_audit_revisions import revision_for_job
+        record = revision_for_job(job)
+        metadata = version.get("audit_revision") or {}
+        bound = (metadata.get("revisions") or {}).get(record["id"], {})
+        if (fingerprint(version.get("report_md")) != job["body_hash"]
+                or fingerprint(version.get("input_snapshot")) != record["writer_frozen_hash"]
+                or bound.get("job_id") != job["id"] or record["owner_key"] != owner
+                or record["history_id"] != job["locator"]["history_id"] or record["version"] != job["locator"]["version"]):
+            raise HTTPException(409, "修订核验与当前固定报告版本不匹配，原记录已保留")
+        return version
     if (fingerprint(version.get("report_md")) != job["body_hash"]
             or fingerprint(version.get("input_snapshot")) != fingerprint(job["frozen"])
             or audit.get("protocol") != job["protocol"] or audit.get("job_id") not in {None, "", job["id"]}):
@@ -678,11 +689,46 @@ def require_target_audit_binding(job, login, *, history_loader=None, write=False
     return version
 
 
+def attach_target_audit_revision(job, record):
+    """Publish a revision pointer, leaving the original audit/body untouched."""
+    from app.services.report_postwrite_inputs import fingerprint
+    from app.core import config
+    if job.get("locator", {}).get("audit_revision_id") != record["id"] or record.get("job_id") not in {None, job["id"]}:
+        raise ValueError("修订版本指针与固定任务身份不一致")
+    def persist(history):
+        entry = next((row for row in history if row.get("id") == record["history_id"]), None)
+        owner = _history_owner_key(entry) or ("local:anonymous" if not config.FEISHU_LOGIN_REQUIRED else "")
+        if not entry or owner != job["owner_key"]:
+            raise ValueError("修订所属历史报告不存在或归属已改变")
+        current = resolve_report_version(entry, record["version"])
+        if (fingerprint(current["report_md"]) != record["source_body_hash"]
+                or fingerprint(current.get("input_snapshot")) != record["writer_frozen_hash"]):
+            raise ValueError("修订不能替换原正文或写作冻结素材")
+        metadata = deepcopy(current.get("audit_revision") or {"original_job_id": (current.get("report_audit") or {}).get("job_id"), "revisions": {}})
+        previous = metadata.get("active_revision_id")
+        is_new = record["id"] not in metadata["revisions"]
+        if is_new and previous and previous != record["id"]:
+            old = metadata["revisions"][previous]
+            old["superseded_by"] = list(dict.fromkeys([*old.get("superseded_by", []), record["id"]]))
+        metadata["revisions"].setdefault(record["id"], {"job_id": job["id"], "source_job_id": record["source_job_id"],
+            "reason": record["reason"], "defect_id": record["defect_id"], "created_at": record["created_at"],
+            "target_rule_version": record["target_rule_version"]})
+        if is_new or not previous:
+            metadata["active_revision_id"] = record["id"]
+        return update_report_version(entry, record["version"], audit_revision=metadata)
+    return mutate_history(persist)
+
+
 async def publish_target_audit_job(job):
     """Publish only this exact version's audit; a session need not still exist."""
     import asyncio
     from app.services.report_audit_jobs import job_view
     audit = job_view(job)
+    if job["locator"].get("audit_revision_id"):
+        # The job is the authoritative live audit record. Publishing a new
+        # revision must not overwrite report_audit or the original writer data.
+        from app.services.report_audit_revisions import revision_for_job
+        return await asyncio.to_thread(attach_target_audit_revision, job, revision_for_job(job))
     def persist(history):
         entry = next((row for row in history if row.get("id") == job["locator"]["history_id"]), None)
         from app.core import config

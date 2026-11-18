@@ -2259,7 +2259,7 @@ function handlePostwriteReviewKeydown(event) {
     event.stopPropagation();
     setPostwriteReviewOpen(false);
   } else if (event.key === 'Tab') {
-    const items = Array.from(drawer.querySelectorAll('button:not([disabled]), summary, a[href], [tabindex="0"]'))
+    const items = Array.from(drawer.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), summary, a[href], [tabindex="0"]'))
       .filter(el => !el.hidden && el.getClientRects().length > 0);
     event.preventDefault();
     event.stopPropagation();
@@ -2273,6 +2273,113 @@ function handlePostwriteReviewKeydown(event) {
 }
 
 let targetAuditObservation = {key: '', source: null};
+function selectAuditRevision(ctx, revisionId) {
+  const data = ctx.auditRevisionData;
+  const audit = revisionId === 'original' ? data?.original_audit : data?.revisions?.find(row => row.id === revisionId)?.audit;
+  if (!audit || audit.body_hash !== ctx.reportAudit?.body_hash || Number(audit.version) !== Number(data.version)) return false;
+  ctx.auditRevisionSelection = revisionId;
+  ctx.reportAudit = audit;
+  targetAuditObservation.source?.close(); targetAuditObservation = {key: '', source: null};
+  if (activeReportCtx() === ctx) renderPostwriteAudit(ctx);
+  return true;
+}
+function auditRevisionRequest(ctx, fields) {
+  const data = ctx.auditRevisionData, items = data?.source_items || {};
+  if (!data?.can_create) throw new Error('仅管理员可以发起平台缺陷修订');
+  if (data.source_job_id !== ctx.reportAudit?.job_id) throw new Error('核验修订来源已变化，请刷新后重试');
+  const defect = String(fields.defect_id || '').trim(), reason = String(fields.reason || '').trim();
+  const affected = fields.affected_item_ids || [];
+  if (!defect || !reason || !affected.length || affected.some(id => !items[id])) throw new Error('请填写缺陷编号、原因并选择原核验条目');
+  if (!['reuse','supplement_fields'].includes(fields.registration_mode)) throw new Error('请选择登记处理方式');
+  const changes = [];
+  if (fields.registration_mode === 'supplement_fields') {
+    for (const id of affected) for (const field of ['numeric_mentions','quantifier_mentions','identity_mentions','ranking_mentions']) {
+      const value = items[id][field];
+      if (value == null || (Array.isArray(value) && !value.length)) changes.push({source_item_id:id,field,
+        old_value:value == null ? null : value,new_value:{state:'awaiting_C'},reason});
+    }
+    if (!changes.length) throw new Error('所选条目没有可补登记字段，请使用沿用登记');
+  }
+  return {history_id:data.history_id,version:data.version,target_rule_version:data.target_rule_version,
+    defect_id:defect,reason,affected_item_ids:affected,registration_mode:fields.registration_mode,changes};
+}
+async function loadAuditRevisions(ctx, {force = false} = {}) {
+  const panel = $('report-postwrite-audit'), audit = ctx?.reportAudit;
+  if (!panel?.parentNode || !audit?.job_id || !['postwrite-target-v1.2','postwrite-target-v1.3'].includes(audit.protocol)) return;
+  const versionKey = `${ctx.id || state.sessionId || ''}:${activeVersionNumber(ctx)}`;
+  if (ctx.auditRevisionVersionKey !== versionKey) {
+    ctx.auditRevisionVersionKey = versionKey; ctx.auditRevisionSelection = undefined; ctx.auditRevisionData = null;
+  }
+  const key = `${versionKey}:${audit.job_id}`;
+  if (!force && ctx.auditRevisionLoadKey === key) { renderAuditRevisionControls(ctx); return; }
+  ctx.auditRevisionLoadKey = key; ctx.auditRevisionError = ''; ctx.auditRevisionLoading = true;
+  renderAuditRevisionControls(ctx);
+  try {
+    const response = await fetch(`/api/report-audit/${encodeURIComponent(audit.job_id)}/revisions`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '加载修订记录失败');
+    if (ctx.auditRevisionLoadKey !== key || activeReportCtx() !== ctx || Number(data.version) !== Number(activeVersionNumber(ctx))) return;
+    ctx.auditRevisionData = data;
+    const selected = ctx.auditRevisionSelection ?? data.active_revision_id ?? 'original';
+    if (selected !== ctx.auditRevisionSelection || (selected !== 'original' && audit.audit_revision_id !== selected)) {
+      ctx.auditRevisionLoading = false;
+      if (selectAuditRevision(ctx, selected)) return;
+    }
+  } catch (error) {
+    if (ctx.auditRevisionLoadKey === key) ctx.auditRevisionError = error.message || '加载修订记录失败';
+  } finally {
+    if (ctx.auditRevisionLoadKey === key) { ctx.auditRevisionLoading = false; renderAuditRevisionControls(ctx); }
+  }
+}
+function renderAuditRevisionControls(ctx) {
+  const panel = $('report-postwrite-audit');
+  if (!panel?.parentNode || activeReportCtx() !== ctx) return;
+  let section = $('audit-revision-controls');
+  if (!section) { section = document.createElement('section'); section.id = 'audit-revision-controls'; section.className = 'uitext-card'; panel.parentNode.insertBefore(section, panel); }
+  const data = ctx.auditRevisionData;
+  const stamp = `${ctx.auditRevisionLoadKey}:${ctx.auditRevisionSelection}:${ctx.auditRevisionLoading}:${ctx.auditRevisionError}:${data?.revisions?.map(row => row.id).join(',')}`;
+  if (section.dataset.stamp === stamp) return;
+  section.dataset.stamp = stamp; section.replaceChildren();
+  if (ctx.auditRevisionError) {
+    const text = document.createElement('p'); text.textContent = ctx.auditRevisionError; section.appendChild(text);
+    const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn btn--ghost'; retry.textContent = '重新加载修订记录';
+    retry.onclick = () => loadAuditRevisions(ctx,{force:true}); section.appendChild(retry); return;
+  }
+  if (!data) { section.textContent = '正在加载核验修订记录…'; return; }
+  const label = document.createElement('label'); label.textContent = '核验记录 '; const select = document.createElement('select');
+  const choices = [{id:'original',label:'查看原核验'}, ...data.revisions.filter(row => row.audit).map(row => ({id:row.id,label:`平台缺陷修订 · ${row.defect_id}`}))];
+  for (const choice of choices) { const option = document.createElement('option'); option.value = choice.id; option.textContent = choice.label; select.appendChild(option); }
+  select.value = ctx.auditRevisionSelection || 'original'; select.onchange = () => selectAuditRevision(ctx, select.value); label.appendChild(select); section.appendChild(label);
+  const current = data.revisions.find(row => row.id === ctx.auditRevisionSelection);
+  if (current) {
+    const reason = document.createElement('p'); reason.textContent = `${current.reason}；${current.initiated_by?.owner_name || '管理员'}；${current.created_at}${current.superseded_by?.length ? '；已有后续修订，原记录保留' : ''}`;
+    section.appendChild(reason);
+  }
+  if (!data.can_create || ctx.auditRevisionLoading) return;
+  const details = document.createElement('details'); const summary = document.createElement('summary'); summary.textContent = '发起平台缺陷修订（管理员）'; details.appendChild(summary);
+  const form = document.createElement('form');
+  form.innerHTML = '<p>保留原报告、原证据与旧核验记录，新建独立核验。请填写已确认的平台缺陷。</p><label>缺陷编号 <input name="defect_id" required maxlength="128"></label><label>修订原因 <textarea name="reason" required maxlength="2000"></textarea></label><label>登记方式 <select name="registration_mode"><option value="reuse">沿用完整登记，仅按新规则重核</option><option value="supplement_fields">只补新分类字段，原句、证据和群体不变</option></select></label><fieldset><legend>受影响的原核验条目</legend></fieldset><p role="status" data-revision-status></p><button class="btn btn--primary" type="submit">创建独立修订核验</button>';
+  const fieldset = form.querySelector('fieldset');
+  for (const [id,item] of Object.entries(data.source_items)) {
+    const row = document.createElement('label'), input = document.createElement('input'); input.type = 'checkbox'; input.name = 'affected_item_id'; input.value = id; input.checked = true;
+    row.appendChild(input); row.appendChild(document.createTextNode(item.original || '原核验条目')); fieldset.appendChild(row);
+  }
+  form.onsubmit = async event => {
+    event.preventDefault(); const button = form.querySelector('[type="submit"]'), status = form.querySelector('[data-revision-status]');
+    try {
+      const body = auditRevisionRequest(ctx,{defect_id:form.elements.defect_id.value,reason:form.elements.reason.value,
+        registration_mode:form.elements.registration_mode.value,affected_item_ids:[...form.querySelectorAll('[name="affected_item_id"]:checked')].map(input => input.value)});
+      button.disabled = true; status.textContent = '正在保存独立修订…';
+      const response = await fetch(`/api/report-audit/${encodeURIComponent(data.source_job_id)}/revisions`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      const result = await response.json(); if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : '修订未创建，请核对填写内容');
+      if (activeReportCtx() !== ctx) return;
+      ctx.reportAudit = result.audit; ctx.auditRevisionSelection = result.revision.id; ctx.auditRevisionLoadKey = '';
+      targetAuditObservation.source?.close(); targetAuditObservation = {key:'',source:null}; renderPostwriteAudit(ctx);
+    } catch (error) { status.textContent = `修订未完成：${error.message}；请刷新记录核对，原核验保留。`; }
+    finally { button.disabled = false; }
+  };
+  details.appendChild(form); section.appendChild(details);
+}
 function applyTargetAuditAttachment(ctx, event) {
   if (!['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(ctx?.reportAudit?.protocol)
       || ctx.reportAudit.body_hash !== event.body_hash || Number(activeVersionNumber(ctx)) !== Number(event.version)) return false;
@@ -2368,6 +2475,8 @@ function renderPostwriteAudit(ctx = activeReportCtx()) {
   if (!panel) return;
   panel.replaceChildren();
   const audit = ctx?.reportAudit;
+  if (typeof loadAuditRevisions === 'function') loadAuditRevisions(ctx);
+  if (!audit && $('audit-revision-controls')) $('audit-revision-controls').remove();
   observeTargetAudit(ctx);
   const banner = $('report-audit-live-status');
   if (banner) {

@@ -32,7 +32,7 @@ _TEXT_SNAPSHOT_FIELDS = tuple(
     field for field in _MIRROR_FIELDS
     if field not in {"llm_model_snapshot", "qa_messages", "comparison_validation", "report_llm_usage", "report_style", "quick_report_diagnostics", *MODE_SNAPSHOT_FIELDS}
 )
-_OPTIONAL_OBJECT_SNAPSHOT_FIELDS = ("llm_model_snapshot", "report_llm_usage", "quick_report_diagnostics", *MODE_OBJECT_FIELDS)
+_OPTIONAL_OBJECT_SNAPSHOT_FIELDS = ("llm_model_snapshot", "report_llm_usage", "quick_report_diagnostics", "audit_revision", *MODE_OBJECT_FIELDS)
 _SUMMARY_FIELDS = (
     "quick_completion_revision",
     "report_mode", "report_status",

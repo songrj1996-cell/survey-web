@@ -162,6 +162,29 @@ def _guard(job):
     # hash and deep-copy the large packet again on every checkpoint mutation.
     if options and target_rule_descriptor(job["frozen"].get("target_protocol_contract")) != job["protocol_contract"]:
         raise ValueError("目标任务与冻结协议契约不匹配")
+    audit_revision = None
+    if job.get("locator", {}).get("audit_revision_id"):
+        from app.services.report_audit_revisions import revision_for_job
+        audit_revision = revision_for_job(job)
+        if (audit_revision["owner_key"] != job["owner_key"] or audit_revision["source_job_id"] == job["id"]
+                or audit_revision["history_id"] != job["locator"]["history_id"] or audit_revision["version"] != job["locator"]["version"]):
+            raise ValueError("修订任务身份与原版本不一致")
+        if job.get("audit_revision_initialized") and audit_revision["registration_mode"] == "supplement_fields":
+            from app.services.report_audit_revisions import revision_registration_rows, validate_revision_item
+            for parent in job["registrations"].values():
+                if parent.get("revision_templates") != revision_registration_rows(audit_revision, parent["owner_ids"]):
+                    raise ValueError("修订只补字段的原条目模板已变化")
+            for item in job["items"].values():
+                candidate = deepcopy(item)
+                candidate["source_records"] = [row for row in item.get("source_records", []) if row.get("provenance") != "a_posthoc_supplement"]
+                validate_revision_item(audit_revision, candidate)
+                for change in audit_revision["changes"]:
+                    if change["source_item_id"] != item.get("revision_source_item_id"):
+                        continue
+                    matches = [row for row in job.get("audit_revision_changes", [])
+                               if row["source_item_id"] == change["source_item_id"] and row["field"] == change["field"]]
+                    if len(matches) != 1 or matches[0]["new_value"] != item.get(change["field"]):
+                        raise ValueError("已接受的补字段登记缺对应实际差异记录")
     if uses_item_acceptance(job.get("protocol_contract")):
         manifest = job.get("registration_manifest")
         if not isinstance(manifest, dict) or fingerprint(manifest) != job.get("registration_manifest_hash") or manifest["body_hash"] != job["body_hash"]:
@@ -184,6 +207,8 @@ def _guard(job):
                 raise ValueError("已接收条目的内部身份起点不一致")
     for task in job["tasks"].values():
         validate_snapshot(task)
+        if audit_revision and task["snapshot"].get("audit_revision_id") != audit_revision["id"]:
+            raise ValueError("修订子任务未绑定独立修订身份")
         if task["snapshot"].get("protocol") != job["protocol"] or task["snapshot"].get("protocol_contract") != job.get("protocol_contract"):
             raise ValueError("固定子任务不能跨协议挂载")
     for item in job["items"].values():
@@ -216,6 +241,8 @@ def _mutate(store, identifier, callback, *, token=None, expected_revision=None, 
                 lease["expires_at"] = _timestamp() + config.REPORT_AUDIT_LEASE_SECONDS
         before = {key: (task["snapshot_hash"], deepcopy(task["snapshot"])) for key, task in job["tasks"].items()}
         item_fields = ("original", "locations", "target", "importance", "source_records", "required_source_refs", "verification_notes", "comparison_targets", "platform_bounded_scope_material")
+        if job.get("locator", {}).get("audit_revision_id"):
+            item_fields += ("revision_source_item_id",)
         if uses_item_acceptance(job.get("protocol_contract")):
             item_fields += ("registration_identity_owner_ids",)
         if classification_rule(job.get("protocol_contract")):
@@ -240,15 +267,20 @@ def _mutate(store, identifier, callback, *, token=None, expected_revision=None, 
             fixed_keys += ("comparison_validation",)
         if "registration_manifest" in job:
             fixed_keys += ("registration_manifest", "registration_manifest_hash")
+        if job.get("audit_revision_initialized"):
+            fixed_keys += ("audit_revision_initialized",)
         if allow_capability_bootstrap and not job["calls"] and not job["tasks"]:
             fixed_keys = tuple(key for key in fixed_keys if key != "routes")
         immutable = {key: deepcopy(job[key]) for key in fixed_keys}
         lifetime_attempts = {key: list(row["attempt_ids"]) for key, row in job.get("registration_item_budgets", {}).items()}
+        prior_revision_changes = deepcopy(job.get("audit_revision_changes", []))
         accepted_prefixes = {key: (deepcopy(parent["revisions"]), deepcopy(parent.get("accepted_deliveries", {})))
                              for key, parent in job["registrations"].items()} if uses_item_acceptance(job.get("protocol_contract")) else {}
         delivery_policies = {key: ("material_delivery_policy" in parent, parent.get("material_delivery_policy"))
                              for key, parent in job["registrations"].items()}
         result = callback(job)
+        if job.get("audit_revision_changes", [])[:len(prior_revision_changes)] != prior_revision_changes:
+            raise ValueError("修订已保存的实际字段差异不得替换或删除")
         if any(job.get("registration_item_budgets", {}).get(key, {}).get("attempt_ids", [])[:len(attempts)] != attempts
                for key, attempts in lifetime_attempts.items()):
             raise ValueError("固定位置的终身纠正计次不得清零或删除")
@@ -297,6 +329,14 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
     if declared is not None and declared != protocol:
         raise ValueError("保存正文的协议与冻结输入不一致，不能自动升级")
     locator = {"history_id": history_id, "version": version["version"]}
+    audit_revision = None
+    if version.get("audit_revision_id"):
+        from app.storage.report_audit_revisions import AuditRevisionStore
+        audit_revision = AuditRevisionStore().read(version["audit_revision_id"])
+        if (not audit_revision or audit_revision["history_id"] != history_id or audit_revision["version"] != version["version"]
+                or audit_revision["source_body_hash"] != fingerprint(body) or audit_revision["target_frozen"] != frozen):
+            raise ValueError("修订创建申请与固定版本不一致")
+        locator["audit_revision_id"] = audit_revision["id"]
     identifier = fingerprint({"locator": locator, "body": fingerprint(body), "protocol": protocol})[:32]
     routes, capability_error = {}, ""
     for phase in ("registration", "supplement", "meaning", "scope"):
@@ -305,7 +345,7 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
         except CapacityBlocked as exc:
             capability_error = str(exc)
     batches, current = [], []
-    if not capability_error:
+    if not capability_error and audit_revision is None:
         blocks = fragments(body)
         limit = routes["registration"]["max_owner_fragments"]
         candidates = [[block["id"] for block in blocks[start:start + limit]] for start in range(0, len(blocks), limit)]
@@ -338,6 +378,8 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
                 current = [block["id"]]
         if current:
             batches.append(current)
+    elif audit_revision is not None:
+        batches = [deepcopy(parent["owner_ids"]) for parent in audit_revision["source_job_snapshot"]["registrations"].values()]
     else:
         batches = [[block["id"]] for block in fragments(body)]
     registrations = {}
@@ -355,10 +397,12 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
     owner = _owner_from_login(login)
     if not owner.get("owner_key") and not config.FEISHU_LOGIN_REQUIRED:
         owner = {"owner_key": "local:anonymous", "owner_name": "本地操作者"}
+    if audit_revision and owner.get("owner_key") != audit_revision["owner_key"]:
+        raise ValueError("修订不能更改原任务所有者或凭证身份")
     job = {"protocol": protocol, "record_type": "job", **owner, "locator": locator,
            "owner_login": {key: (login or {}).get(key, "") for key in ("open_id", "email", "name")},
            "body": body, "body_hash": fingerprint(body), "frozen": deepcopy(frozen), "prompts": deepcopy(prompts),
-           "routes": routes, "state": "blocked" if capability_error else "queued", "reason": capability_error,
+           "routes": routes, "state": "blocked" if capability_error else "revision_prepared" if audit_revision else "queued", "reason": capability_error,
            "created_at": now(), "body_readable_at": now(), "updated_at": now(), "cycle": 1,
            "registrations": registrations, "coverage": {}, "items": {}, "supplements": {}, "tasks": {},
            "ledger": ledger, "calls": [], "events": [], "lease": {}, "resume_keys": [], "stop_requested": False,
@@ -577,7 +621,7 @@ def _finish_registration_items(job, parent, registered, call):
 def _open_item_correction(job, item, reason):
     """A disclosure opens only its C item, retaining the original C attempt."""
     parent = job["registrations"][item["registration_batch_id"]]
-    proof = parent["accepted_deliveries"][str(_item_registration_revision(job, item))]
+    proof = _item_delivery_evidence(job, item)
     blocks = {b["id"]: b for b in job["registration_manifest"]["blocks"]}
     for loc in item["locations"]:
         for block_id in loc["fragment_ids"]:
@@ -852,7 +896,7 @@ def _quantity_prerequisites(job, item, *, include_quantity=False):
         except ValueError:
             continue
         parent = job["registrations"][candidate["registration_batch_id"]]
-        delivery = parent.get("accepted_deliveries", {}).get(str(_item_registration_revision(job, candidate)))
+        delivery = _item_delivery_evidence(job, candidate)
         if not delivery:
             continue
         provenance = {"body_hash": payload["body_hash"], "question_definitions_hash": fingerprint(payload["questions"]),
@@ -949,6 +993,22 @@ def _declared_local_supports(job, item):
     return selected
 
 
+def _revision_tasks(job, item, tasks):
+    if not job.get("locator", {}).get("audit_revision_id"):
+        return tasks
+    from app.services.report_audit_revisions import revision_for_job, validate_revised_task
+    record = revision_for_job(job)
+    for task in tasks:
+        validate_revised_task(record, item, task)
+        snapshot = task["snapshot"]
+        snapshot.pop("task_id", None)
+        snapshot["audit_revision_id"] = record["id"]
+        task["id"] = fingerprint(snapshot)[:32]
+        snapshot["task_id"] = task["id"]
+        task["snapshot_hash"] = fingerprint(snapshot)
+    return tasks
+
+
 def _admit(job, item, *, scope_only=False):
     if item.get("frozen_at") and not (scope_only and item.get("pending_scope")):
         return
@@ -960,6 +1020,7 @@ def _admit(job, item, *, scope_only=False):
                                   registration_prerequisites=supports,
                                   classification_prerequisites=list(job["items"].values()) if classification_rule(job.get("protocol_contract")) else (),
                                   **_protocol_options(job))
+        tasks = _revision_tasks(job, item, tasks)
         item["local_results"] = item.get("local_results", []) + local if scope_only else local
         item["frozen_task_ids"] = item.get("frozen_task_ids", []) + [task["id"] for task in tasks] if scope_only else [task["id"] for task in tasks]
         item["pending_scope"] = False
@@ -981,6 +1042,7 @@ def _admit(job, item, *, scope_only=False):
                                          registration_prerequisites=_declared_local_supports(job, item),
                                          classification_prerequisites=list(job["items"].values()) if classification_rule(job.get("protocol_contract")) else (),
                                          **_protocol_options(job))
+                tasks = _revision_tasks(job, item, tasks)
             except (ValueError, CapacityBlocked):
                 return
             if tasks:
@@ -1227,6 +1289,12 @@ def _accepted_item_delivery(job, item):
     packet = validate_frozen(job["frozen"])
     sources = {unit["ref"]: unit for unit in registration_sources(packet)}
     evidence = (parent.get("accepted_deliveries") or {}).get(str(number))
+    if evidence and evidence.get("kind") == "audit_revision_import":
+        if (evidence.get("audit_revision_id") != job.get("locator", {}).get("audit_revision_id")
+                or evidence.get("accepted_registration_hash") != fingerprint(revision)):
+            raise ValueError("机械修订交付来源与已接受登记不一致")
+        from app.services.report_audit_revisions import imported_delivery
+        return imported_delivery(job, item)
     matches = []
     for call in job["calls"]:
         if (call.get("collection") != "registrations" or call.get("parent_ids") != [parent["id"]]
@@ -1268,6 +1336,15 @@ def _accepted_item_delivery(job, item):
     if len(matches) != 1:
         raise ValueError("已接受C登记的原请求/响应交付证据缺失或不唯一，不能派发A")
     return matches[0]
+
+
+def _item_delivery_evidence(job, item):
+    parent = job["registrations"].get(item.get("registration_batch_id")) or {}
+    proof = parent.get("accepted_deliveries", {}).get(str(_item_registration_revision(job, item)))
+    if proof and proof.get("kind") == "audit_revision_import":
+        from app.services.report_audit_revisions import imported_evidence
+        return imported_evidence(job, item)
+    return proof
 
 
 def _supplement_gate(job, key):
@@ -1342,6 +1419,17 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
         **({"body_manifest": job["registration_manifest"], "correction_targets": eligible_positions} if per_item else {}),
         **_protocol_options(job))
     payload, messages = request["payload"], request["messages"]
+    revision_record = None
+    if job.get("locator", {}).get("audit_revision_id"):
+        from app.services.report_audit_revisions import revision_for_job
+        from app.services.report_audit_packing import _registration_messages
+        revision_record = revision_for_job(job)
+        if revision_record["registration_mode"] != "supplement_fields":
+            return  # Mechanical reuse never invents a new C registration.
+        payload["audit_revision"] = {"id": revision_record["id"], "source_job_id": revision_record["source_job_id"],
+            "notice": "仅为readonly_original补allowed_additions字段。照抄revision_source_item_id及原条目，其余字段逐字不变；不得新增条目、换来源或缩小群体。保留旧A说明由平台回挂，C不得伪造。",
+            "items": deepcopy(batch["revision_templates"])}
+        messages = _registration_messages(job["prompts"]["registration"], payload, route)
     if isinstance(messages[1]["content"], list):
         _mutate(store, identifier, lambda current: _event(current,
             "本批已请求5分钟固定材料缓存；是否命中及实际费用以服务回执为准，完整材料未删减",
@@ -1440,11 +1528,41 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                 _event(current, "本批登记未通过结构检查；完整未接受候选与原原因已保留，供登记员修正", stage="registration", status="warning")
             _mutate(store, identifier, rejected, token=token)
             return
+        if revision_record is not None:
+            from app.services.report_audit_revisions import validate_revision_item
+            for candidate in list(registered["items"]):
+                try:
+                    if candidate.get("revision_source_item_id") not in revision_record["source_items"]:
+                        raise ValueError("补字段回执须照抄平台给定的旧条目编号")
+                    original = validate_revision_item(revision_record, candidate)
+                except ValueError as exc:
+                    registered["items"].remove(candidate)
+                    rejected_row = next(row for row in value["items"] if row.get("item_id") == candidate["item_id"])
+                    registered["rejected_items"].append(deepcopy(rejected_row))
+                    from app.services.report_audit_registration import candidate_positions
+                    registered["item_errors"].extend({**position, "reason": str(exc), "candidate_item_id": candidate["item_id"]}
+                        for position in candidate_positions(rejected_row, job["body"], job["registration_manifest"]["blocks"], batch["owner_ids"]))
+                    continue
+                candidate["source_records"] = deepcopy(original["source_records"])
+                candidate["a_supplements"] = deepcopy(original.get("a_supplements", []))
         if not per_item:
             value = decode_registration_reuse(value, job["body"], batch["owner_ids"], packet,
                 previous=payload.get("previous_registration"), template=payload.get("registration_reuse_template"), **_protocol_options(job))
         def save(current):
             parent = current["registrations"][batch_id]
+            if revision_record is not None:
+                from app.services.report_audit_revisions import record_actual_changes
+                for candidate in registered["items"]:
+                    check = deepcopy(candidate)
+                    check["source_records"] = [row for row in candidate["source_records"] if row.get("provenance") != "a_posthoc_supplement"]
+                    changes = record_actual_changes(revision_record, check)
+                    for change in changes:
+                        existing = [row for row in current.setdefault("audit_revision_changes", [])
+                                    if row["source_item_id"] == change["source_item_id"] and row["field"] == change["field"]]
+                        if existing and existing != [change]:
+                            raise ValueError("修订已接受字段差异不得再次替换")
+                        if not existing:
+                            current["audit_revision_changes"].append(change)
             prior_targets = _prior_registration_targets(current, payload, batch_id)
             if per_item:
                 for candidate in registered["items"]:
@@ -1873,6 +1991,7 @@ def job_view(job):
     if uses_item_acceptance(job.get("protocol_contract")) and any(row["state"] == "pending" for row in job["registration_item_budgets"].values()):
         registration_complete = False
     return {"protocol": job["protocol"], "job_id": job["id"], "revision": job["revision"], "body_hash": job["body_hash"],
+            **({"audit_revision_id": job["locator"]["audit_revision_id"]} if job["locator"].get("audit_revision_id") else {}),
             "version": job["locator"]["version"], "offset_unit": "unicode_codepoints", "status": job["state"], "reason": job["reason"], "items": items,
             "tiers": tiers, "registration_complete": registration_complete, "registered_fragments": len(job["coverage"]),
             **({"registration_gaps": [deepcopy(row) for row in job["registration_item_budgets"].values() if row["state"] == "pending"]}

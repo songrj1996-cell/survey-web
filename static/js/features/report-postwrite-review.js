@@ -760,6 +760,8 @@
     const map = sourceMaps.get(container);
     for (const issue of model.issues) { issue.canLocate = false; issue.locationState = 'unlocated'; }
     if (!map || map.failed) return false;
+    const decorationKey = `${model.audit.job_id || ''}:${model.audit.audit_revision_id || ''}`;
+    if (map.decorationKey !== decorationKey) { map.decorationKey = decorationKey; map.decorationRevision = 0; }
     const revision = Number(model.audit.revision || 0);
     if (revision < (map.decorationRevision || 0)) return false;
     map.decorationRevision = revision;

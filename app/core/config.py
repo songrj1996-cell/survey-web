@@ -776,6 +776,8 @@ DEFAULT_REPORT_SOURCE_TRANSLATION_SYSTEM = """你是用户研究原始反馈的�
 
 # ── 数据目录 ──────────────────────────────────────────────────
 DATA_DIR = os.getenv("DATA_DIR") or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data")
+# Independent administrator revision records; never replace original job files.
+REPORT_AUDIT_REVISIONS_DIR = os.path.join(DATA_DIR, "report_audit_revisions")
 os.makedirs(DATA_DIR, exist_ok=True)
 GROUP_WORKFLOW_DATA_DIR = Path(DATA_DIR) / "group_workflow"
 

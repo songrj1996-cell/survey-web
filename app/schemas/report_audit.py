@@ -132,6 +132,17 @@ class AuditActionRequest(BaseModel):
     idempotency_key: str = Field(default="", max_length=128)
 
 
+class AuditRevisionRequest(BaseModel):
+    history_id: str = Field(min_length=1, max_length=256)
+    version: int = Field(ge=1)
+    target_rule_version: str = Field(min_length=1, max_length=128)
+    defect_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=2000)
+    affected_item_ids: list[str] = Field(min_length=1, max_length=10000)
+    registration_mode: Literal["reuse", "supplement_fields"] = "reuse"
+    changes: list[dict] = Field(default_factory=list, max_length=40000)
+
+
 class RouteCapability(TypedDict):
     model: str
     reasoning: str
