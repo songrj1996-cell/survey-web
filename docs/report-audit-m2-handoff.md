@@ -181,3 +181,5 @@ W2/W3/W4/W5 的 Chromium 证据分别属于其准确提交；UI后来只对新�
 2026-11-18回执确认原9个提交的证据及父子关系真实；N1/N2须合入前补修，整体仍NO-GO。补修状态与新命令见docs/report-audit-m2-review-fixes.md；原提交表和历史数字保留。
 
 当前默认相关回归用合成元数据测试证据对账，不依赖本机忽略文件。真实历史对账须显式执行check_report_audit_m2_delivery.py --evidence-root <validation目录>，缺证据失败。父对照须明确指定提交前--evidence-parent或提交后--evidence-subject；旧文中省略参数的命令是当时运行记录，不是当前提交后复现入口。
+
+N1补修使用共用目标契约提示词选择器；版本化正文、自定义值、冻结A和旧任务保护的具体测试与复现命令见docs/report-audit-m2-review-fixes.md。补修保持独立提交，整体NO-GO不变。

@@ -16,9 +16,24 @@ N2质量/生成速度：暂未发现直接报告运行时影响，本项只改�
 
 ## N1：按目标契约选择修订提示词
 
-尚未实施。拟抽出共用选择函数，保持各版本新报告的C/B选择及A首次请求不变，修订也按目标版本选择C/B，补充A沿用原冻结提示词；真实版本化文本、已保存自定义值和原job不变均须验证。
+已抽出app/services/report_audit_prompts.py共用选择函数；新报告和新修订均依据冻结目标契约选择C/B。create_job仅在明确audit_revision存在时重选，普通任务保留调用方传入提示词。补充A从原任务冻结值原样传递，不重读当前A；首次写作A继续沿用原调用参数。未修改模板正文、版本发布表、API允许版本、模型路由、调用额度或旧任务。
 
-N1质量：跨版本修订必然切换到目标提示词，判定可能随正确版本的规则变化；准确性、分类完整性、覆盖和引用判断的真实影响缺模型证据，不能承诺提升幅度。速度：更严格字段可能增加模型补正和等待，真实幅度未知；不增加平台自动请求上限，不触发真实重核。
+定向6项方法已通过。tests/test_report_audit_m2_review_fixes.py中N1Tests逐项为：
+
+- test_N1_reuse_to_v135_and_v136_matches_native_report_templates：沿用登记的修订与真实新报告入口采用同版正文。
+- test_N1_v12_supplement_to_v134_v135_uses_real_target_templates：v1.2补字段升级到v134/v135。
+- test_N1_v133_supplement_to_v134_v135_uses_real_target_templates：v133只有旧版分类时，显式补字段升级到v134/v135。
+- test_N1_saved_custom_target_C_B_are_used_without_rewriting_catalog：尊重已保存自定义C/B，提示词目录字节不变。
+- test_N1_frozen_supplement_A_old_job_body_inputs_routes_and_lifetime_budgets_stay_exact：冻结A、原任务字节、正文/材料/路由/归属、终身额度不变；新调用账本为空。
+- test_N1_new_report_legacy_and_all_six_versions_keep_their_templates_while_revision_switches：v1.2和v131–136新报告选择逐一核对，首次A参数不变。
+
+以上读取隔离目录里的实际版本化模板正文，无KEY/C/B占位符替代判断。新增测试不继承旧测试类，避免重复计数。旧测试断言无需修改。最终完整回归、实际父提交与变异结果以本轮summary.json为准。
+
+N2提交32603d2cdb81e247c877a10cb38aa07510ea3d5d；提交前证据48292950/summary.json及commit-readback.json的72份源码摘要与提交一致。后续N1提交前使用--m2-evidence n1 --evidence-parent 32603d2cdb81e247c877a10cb38aa07510ea3d5d；提交后使用--m2-evidence n1 --evidence-subject HEAD。三个独立变异：把v135登记提示词错配到v134、仅为v136修订重选提示词、把冻结A替换成当前A。
+
+Windows干净克隆注意：克隆必须完全来自指定提交，不复制.env或原M2历史.verification。过深的克隆嵌套会触发本机路径长度限制；失败记录保留。验证可将克隆中validation目录链接到本工作树validation内新建的独立短目录，运行时令r.EVIDENCE=r.EVIDENCE.resolve()，再调用r.main([...])。该安排只配置临时证据位置，不编辑克隆源码、不放宽guard、不复制历史证据，subject仍严格核对源码并取真实父提交。实际克隆和运行结果记录在本轮验证目录最终交接JSON。
+
+N1质量：跨版本修订必然切换到目标提示词，判定可能随正确版本的规则变化；准确性、分类完整性、覆盖和引用判断的真实影响缺模型证据，不能承诺提升幅度。速度：提示词选择增加修订创建时的少量本地JSON读取，未测真实生产耗时；更严格字段可能增加模型补正和等待，真实幅度未知；不增加平台自动请求上限，不触发真实重核。
 
 ## 边界与待决项
 

@@ -364,10 +364,9 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
             "range_enabled": config.REPORT_AUDIT_RANGE_ENABLED}
         if type(audit_features.get("range_enabled")) is not bool:
             raise ValueError("范围开关必须为布尔值")
-        if audit_revision:
-            from app.storage.prompts import _get_prompt_text
-            prompts = {**prompts, "registration": _get_prompt_text("audit_target_registration_v136_system"),
-                       "verifier": _get_prompt_text("audit_target_verifier_v136_system")}
+    if audit_revision:
+        from app.services.report_audit_prompts import target_audit_prompts
+        prompts = target_audit_prompts(descriptor, supplement_prompt=prompts["supplement"])
     # Reuse only within this creation. No persistent cache and no guard bypass.
     body_manifest = registration_manifest(body, protocol_contract=descriptor) if uses_item_acceptance(descriptor) else None
     identifier = fingerprint({"locator": locator, "body": fingerprint(body), "protocol": protocol})[:32]

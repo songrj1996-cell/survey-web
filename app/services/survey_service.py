@@ -2614,25 +2614,10 @@ async def _target_postwrite_save_and_start(session_id, *, login, frozen, prompts
         yield sse_event({"type": "error", "message": "正文未完整生成：" + written.get("stop_reason", "原因尚未确认"),
                          "run_id": run_id, "usage": written["usage"], "failure": written.get("failure", {})})
         return
-    target_prompts = {key: _get_prompt_text("audit_target_" + key + "_system") for key in ("registration", "supplement", "verifier")}
-    from app.services.report_audit_registration import uses_item_acceptance
     from app.services.report_postwrite_inputs import target_rule_descriptor
-    if uses_item_acceptance(target_rule_descriptor(frozen["target_protocol_contract"]) if "target_protocol_contract" in frozen else None):
-        target_prompts["registration"] = _get_prompt_text("audit_target_registration_v132_system")
-    from app.services.report_audit_registration import classification_rule
+    from app.services.report_audit_prompts import target_audit_prompts
     descriptor = target_rule_descriptor(frozen["target_protocol_contract"]) if "target_protocol_contract" in frozen else None
-    if classification_rule(descriptor):
-        target_prompts["registration"] = _get_prompt_text("audit_target_registration_v133_system")
-        target_prompts["verifier"] = _get_prompt_text("audit_target_verifier_v133_system")
-    if classification_rule(descriptor, "identity_registration"):
-        target_prompts["registration"] = _get_prompt_text("audit_target_registration_v134_system")
-        target_prompts["verifier"] = _get_prompt_text("audit_target_verifier_v134_system")
-    if classification_rule(descriptor, "ranking_registration"):
-        target_prompts["registration"] = _get_prompt_text("audit_target_registration_v135_system")
-        target_prompts["verifier"] = _get_prompt_text("audit_target_verifier_v135_system")
-    if classification_rule(descriptor, "range_evaluation"):
-        target_prompts["registration"] = _get_prompt_text("audit_target_registration_v136_system")
-        target_prompts["verifier"] = _get_prompt_text("audit_target_verifier_v136_system")
+    target_prompts = target_audit_prompts(descriptor, read_prompt=_get_prompt_text)
     pending_audit = {"protocol": protocol, "status": "registration_pending", "body_hash": fingerprint(written["draft"]),
                      "writer_run_id": run_id, "target_prompts": target_prompts,
                      "reason": "正文已保存，正在准备核验登记"}
