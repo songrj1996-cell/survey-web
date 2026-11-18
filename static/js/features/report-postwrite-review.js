@@ -2,7 +2,7 @@
 (function (host) {
   'use strict';
   const labels = {high: '高风险', medium: '中风险', low: '低风险', uncertain: '待确认'};
-  const rank = {high: 0, medium: 1, uncertain: 2, low: 3};
+  const rank = {high: 0, medium: 1, uncertain: 2, low: 3, not_evaluated: 4};
   const inlineText = value => String(value || '').replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[*_\x60~]/g, '').trim();
   const normalized = value => inlineText(value).replace(/\s+/g, ' ').trim();
@@ -174,6 +174,7 @@
       parent.appendChild(item);
       return item;
     }
+    const riskLabels = model.rangeVersion ? {...labels, uncertain: '需复核', not_evaluated: '范围未评估'} : labels;
     const status = node('div', 'postwrite-review-status');
     status.setAttribute('aria-live', 'polite');
     node('h3', '', model.target ? targetStatus(model.audit) : model.complete ? '本版核验已完成' : '报告已保留，核验尚未完成', status);
@@ -183,6 +184,10 @@
       for (const [tier, title] of [['core', '核心'], ['undetermined', '待定必查'], ['supplementary', '补充']]) {
         const counts = model.audit.tiers?.[tier];
         if (counts?.registered) node('p', '', title + '：执行已完成 ' + counts.completed + '（其中待确认 ' + (counts.uncertain || 0) + '），无法核对 ' + counts.unverifiable + '，未完成 ' + counts.unfinished, status);
+      }
+      if (model.rangeVersion) {
+        for (const notice of model.rangeNotices) node('p', 'postwrite-review-range-notice', notice.text, status);
+        if (!model.audit.audit_features?.range_enabled) node('p', '', '范围夸大尚未验证，不能据此认定全部核验通过。', status);
       }
       if (model.audit.reason) node('p', '', model.audit.reason, status);
       if (model.precisionNotices?.length) {
@@ -241,7 +246,7 @@
         detail.dataset.issueKey = issue.key;
         const summary = node('summary', '', null, detail);
         const top = node('span', 'postwrite-review-issue-head', null, summary);
-        node('span', 'postwrite-risk postwrite-risk--' + issue.risk, labels[issue.risk], top);
+        node('span', 'postwrite-risk postwrite-risk--' + issue.risk, riskLabels[issue.risk], top);
         node('strong', '', issue.title, top);
         if (issue.importances?.length) node('span', 'postwrite-review-path', issue.importances.map(tier => ({core: '核心判断', undetermined: '待定必查', supplementary: '补充内容'})[tier]).join('、'), top);
         node('span', 'postwrite-review-path', issue.path, summary);
@@ -251,7 +256,19 @@
           node('p', 'postwrite-review-location-notice', issue.locationState === 'pending'
             ? '正文位置待确认' : '正文位置未能标出，请按章节和原句查看。', body);
         }
-        if (issue.provenances?.length) node('p', '', issue.provenances.join('；') + '。限定材料支持不证明A历史实际用据。', body);
+        if (model.rangeVersion) {
+          for (const notice of issue.provenanceNotices || []) node('p', '', notice.text, body);
+        } else if (issue.provenances?.length) node('p', '', issue.provenances.join('；') + '。限定材料支持不证明A历史实际用据。', body);
+        if (model.rangeVersion) {
+          if (issue.citationNotices?.length) {
+            node('h4', '', '引用与来源问题', body);
+            for (const text of issue.citationNotices) node('p', '', text, body);
+          }
+          if (issue.meaningNotices?.length) {
+            node('h4', '', '原意核验', body);
+            for (const text of issue.meaningNotices) node('p', '', text, body);
+          }
+        }
         if (issue.sources.length) {
           node('h4', '', '相关原文', body);
           const more = issue.sources.length > 3 ? node('details', 'postwrite-review-more', null, body) : null;
@@ -276,8 +293,8 @@
         }
         cards.push({detail, risk: issue.risk});
       }
-      for (const risk of (model.target ? ['all', 'high', 'medium', 'low', 'uncertain'] : ['all', 'high', 'low', 'uncertain'])) {
-        const button = node('button', 'btn btn--ghost', (risk === 'all' ? '全部问题' : labels[risk])
+      for (const risk of (model.rangeVersion ? ['all', 'high', 'medium', 'low', 'uncertain', 'not_evaluated'] : model.target ? ['all', 'high', 'medium', 'low', 'uncertain'] : ['all', 'high', 'low', 'uncertain'])) {
+        const button = node('button', 'btn btn--ghost', (risk === 'all' ? '全部问题' : riskLabels[risk])
           + ' ' + (risk === 'all' ? model.issues.length : model.counts[risk]), filters);
         button.type = 'button'; button.dataset.riskFilter = risk; button.setAttribute('aria-pressed', String(risk === 'all'));
         button.onclick = () => {
@@ -379,9 +396,11 @@
   function buildTarget(ctx, audit) {
     const report = String(ctx?.reportMd ?? ctx?.report_md ?? ''), index = blockIndex(report), grouped = new Map();
     const literalClassification = audit.protocol === 'postwrite-target-v1.3'
-      && ['target-rules-v1.3.3', 'target-rules-v1.3.4', 'target-rules-v1.3.5'].includes(audit.protocol_contract?.version);
+      && ['target-rules-v1.3.3', 'target-rules-v1.3.4', 'target-rules-v1.3.5', 'target-rules-v1.3.6'].includes(audit.protocol_contract?.version);
     const pythonIdentity = audit.protocol === 'postwrite-target-v1.3'
-      && ['target-rules-v1.3.4', 'target-rules-v1.3.5'].includes(audit.protocol_contract?.version);
+      && ['target-rules-v1.3.4', 'target-rules-v1.3.5', 'target-rules-v1.3.6'].includes(audit.protocol_contract?.version);
+    const rangeVersion = audit.protocol === 'postwrite-target-v1.3' && audit.protocol_contract?.version === 'target-rules-v1.3.6';
+    const rangeNotices = [], categoryCounts = {feature_disabled: 0, rule_not_covered: 0, material_missing: 0, execution_incomplete: 0, uncertain: 0};
     const precisionNotices = [];
     const offsets = [0];
     for (const char of report) offsets.push(offsets.at(-1) + char.length);
@@ -395,7 +414,7 @@
     for (const item of [...(audit.items || []), ...registrationRows]) {
       if (item.scope_result?.complete === true && item.scope_result.precision === 'rough') {
         const count = item.quantity?.reported_count;
-        precisionNotices.push({itemId: item.id, original: item.original,
+        if (!rangeVersion || Number.isInteger(count)) precisionNotices.push({itemId: item.id, original: item.original,
           text: (Number.isInteger(count) && count >= 0 ? '具体' + count + '人未作精确核验' : '只核对大致范围，不代表精确人数已验证')
             + (item.scope_result.scope_material_basis?.original_count_questions_unconfirmed
               ? '；原计题未披露，仅按C指定完整材料核验，未确认作者历史用据' : '')});
@@ -429,7 +448,7 @@
         if (findings.length && item.gaps?.length) attention.push({risk: 'none',
           reason: '登记尚未完成：' + item.gaps.map(g => g.detail).filter(Boolean).join('；')});
       }
-      if (literalClassification) {
+      if (literalClassification && !rangeVersion) {
         for (const mention of item.quantifier_mentions || []) {
           if (mention.range_rule_state === 'rule_not_covered') attention.push({risk: 'none', rangeRuleNotCovered: true,
             reason: '范围规则未覆盖：' + mention.text + '；已保留原文，不能据此宣称范围核验通过'});
@@ -438,8 +457,33 @@
       if (!attention.length && ['unverifiable', 'registration_blocked', 'capacity_blocked', 'execution_blocked', 'interrupted'].includes(item.state)) {
         attention.push({reason: item.reason || '该项尚未完成，请查看登记或执行原因', risk: 'none'});
       }
-      if (!attention.length && item.gaps?.length && !item.platform_bounded_scope_material) {
+      if ((rangeVersion || !attention.length) && item.gaps?.length && !item.platform_bounded_scope_material) {
         attention.push({reason: '登记尚未完成：' + item.gaps.map(gap => gap.detail).filter(Boolean).join('；'), risk: 'none'});
+      }
+      if (rangeVersion) {
+        const categories = new Set();
+        if (item.range_check?.state === 'not_evaluated') {
+          const reason = item.range_check.reason;
+          const text = reason === 'feature_disabled' ? '范围核验未启用，仅核原意'
+            : reason === 'rule_not_covered' ? '范围规则未覆盖：' + (item.quantity?.scope_text || '') : '范围尚未评估';
+          categories.add(reason);
+          rangeNotices.push({itemId: item.id, text});
+          attention.push({reason: text, presentationRisk: 'not_evaluated', category: reason});
+        }
+        if (item.comparison_result?.state === 'not_evaluated') {
+          const text = item.comparison_result.reason === 'feature_disabled' ? '比较范围核验未启用，尚未形成比较结论' : '比较尚未评估：' + (item.comparison_result.reason || '必要信息尚未齐备');
+          attention.push({reason: text, presentationRisk: 'not_evaluated'});
+          rangeNotices.push({itemId: item.id, text});
+          if (item.comparison_result.reason === 'feature_disabled') categories.add('feature_disabled');
+        }
+        if (item.state === 'unverifiable' || (item.results || []).some(r => r.execution_status === 'unverifiable')) categories.add('material_missing');
+        if (item.state !== 'completed' && item.state !== 'unverifiable'
+            || (item.execution_details || []).some(t => t.state !== 'completed' && t.state !== 'unverifiable')) categories.add('execution_incomplete');
+        if ((item.results || []).some(r => r.verdict === 'uncertain' && r.execution_status !== 'unverifiable')
+            || item.scope_result?.verdict === 'uncertain') categories.add('uncertain');
+        if (categories.has('execution_incomplete') && !attention.length) attention.push({reason: item.reason || '执行未完成', risk: 'none'});
+        for (const category of categories) if (category in categoryCounts) categoryCounts[category]++;
+        for (const result of attention) result.categories = [...categories];
       }
       if (!attention.length) continue;
       const valid = (item.locations || []).map(location => (location.offset_unit || audit.offset_unit) === 'unicode_codepoints'
@@ -454,6 +498,26 @@
           issue = {key, original: item.original, locations: spans, target: true, itemIds: [], risk: null, reasons: [], sources: [], repairs: [], kinds: ['固定材料核验'], provenances: [], importances: [], unresolved: false, registrationPending: false};
           grouped.set(key, issue);
         }
+        if (rangeVersion) {
+          issue.categories ||= [];
+          for (const category of attention.flatMap(r => r.categories || [])) if (!issue.categories.includes(category)) issue.categories.push(category);
+          issue.citationNotices ||= [];
+          issue.meaningNotices ||= [];
+          for (const result of item.results || []) {
+            for (const finding of result.citation_issues || []) if (finding.reason && !issue.citationNotices.includes(finding.reason)) issue.citationNotices.push(finding.reason);
+            if (!scopeIds.has(result.task_id) && result.reason && !issue.meaningNotices.includes(result.reason)) issue.meaningNotices.push(result.reason);
+          }
+          for (const finding of item.source_identity_issues || []) if (finding.reason && !issue.citationNotices.includes(finding.reason)) issue.citationNotices.push(finding.reason);
+          issue.provenanceNotices ||= [];
+          const notices = {original_citation: '正文原引用', report_internal_link: 'C报告内部关联：限定材料支持，不证明作者历史实际用据',
+            a_posthoc_supplement: 'A事后补充：事后披露材料，不证明作者历史实际用据'};
+          for (const record of item.source_records || []) {
+            const text = notices[record.provenance];
+            if (text && !issue.provenanceNotices.some(r => r.kind === record.provenance)) issue.provenanceNotices.push({kind: record.provenance, text});
+          }
+          const basis = item.scope_result?.scope_material_basis || item.platform_bounded_scope_material;
+          if (basis && !issue.provenanceNotices.some(r => r.kind === 'bounded_scope')) issue.provenanceNotices.push({kind: 'bounded_scope', text: '范围材料：限定材料支持；原计题未披露，未确认作者历史用据'});
+        }
         issue.itemIds.push(item.id);
         const importance = ['core', 'undetermined', 'supplementary'].includes(item.importance) ? item.importance : 'undetermined';
         if (!issue.importances.includes(importance)) issue.importances.push(importance);
@@ -463,7 +527,7 @@
           if (result.sourceIdentity) (issue.sourceIdentityIssues ||= []).push(result.sourceIdentity);
           if (result.rangeRuleNotCovered) issue.rangeRuleNotCovered = true;
           const risk = (result.verdict === 'issue' || result.citation_issues?.length) && ['high', 'medium'].includes(result.risk)
-            ? result.risk : result.risk === 'low' ? 'low' : 'uncertain';
+            ? result.risk : result.risk === 'low' ? 'low' : rangeVersion && result.presentationRisk === 'not_evaluated' ? 'not_evaluated' : 'uncertain';
           if (issue.risk === null || rank[risk] < rank[issue.risk]) issue.risk = risk;
           for (const reason of [result.reason, result.missing_context, ...(result.citation_issues || []).map(c => c.reason)].filter(Boolean)) {
             if (!issue.reasons.includes(reason)) issue.reasons.push(reason);
@@ -494,8 +558,14 @@
         issue.title = tier + (issue.registrationPending ? '登记尚未完成' : '尚未核实');
       }
     }
-    return {target: true, audit, issues, precisionNotices, registrationComplete: audit.registration_complete === true,
-      complete: audit.status === 'ended', counts: Object.fromEntries(['high', 'medium', 'low', 'uncertain'].map(r => [r, issues.filter(i => i.risk === r).length]))};
+    if (rangeVersion) for (const issue of issues) {
+      if (['high', 'medium', 'low'].includes(issue.risk)) continue;
+      const titles = {feature_disabled: '范围核验未启用，仅核原意', rule_not_covered: '范围规则未覆盖',
+        material_missing: '材料缺失无法核对', execution_incomplete: '执行未完成', uncertain: '核验有歧义'};
+      issue.title = issue.categories.map(category => titles[category]).filter(Boolean).join('；') || issue.title;
+    }
+    return {target: true, audit, issues, precisionNotices, ...(rangeVersion ? {rangeVersion, rangeNotices, categoryCounts} : {}), registrationComplete: audit.registration_complete === true,
+      complete: audit.status === 'ended', counts: Object.fromEntries((rangeVersion ? ['high', 'medium', 'low', 'uncertain', 'not_evaluated'] : ['high', 'medium', 'low', 'uncertain']).map(r => [r, issues.filter(i => i.risk === r).length]))};
   }
   function focusIssues(panel, keys) {
     const wanted = new Set(keys), details = [...panel.querySelectorAll('[data-issue-key]')];

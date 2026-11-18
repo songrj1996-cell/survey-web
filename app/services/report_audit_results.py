@@ -7,10 +7,72 @@ import re
 import statistics
 import time
 
-from app.schemas.report_audit import TARGET_PROTOCOL
-from app.services.report_postwrite_inputs import fingerprint, target_protocol_options
+from app.schemas.report_audit import TARGET_PROTOCOL, TARGET_PROTOCOL_V13
+from app.services.report_postwrite_inputs import fingerprint, target_protocol_options, target_rule_contract, validate_rule_descriptor
 
 IDENTITY_CHECK_CONTRACT = "explicit-single-player-citation-v1"
+
+
+def range_rule(protocol_contract):
+    if protocol_contract is None:
+        return None
+    validate_rule_descriptor(protocol_contract)
+    rule = target_rule_contract(protocol_contract["version"])
+    return rule if rule.get("range_evaluation") == "five-words-v1" else None
+
+
+def range_acceptance_gate(*, enabled, sample_confirmed=False, enable_approved=False, acceptance_approved=False, executed=False):
+    """Approval facts do not change a switch or certify model quality."""
+    ready = all(value is True for value in (enabled, sample_confirmed, enable_approved, acceptance_approved))
+    return {"may_run": ready, "may_count": ready and executed is True, "G04": "not_verified",
+            "reason": "尚未形成正式质量复核结论" if ready else "启用及验收条件尚未全部满足"}
+
+
+def merge_range_comparison(range_check, comparison):
+    """Six-row merge, leaving source/meaning/objective findings independent."""
+    checks = [row for row in (range_check, comparison) if row is not None]
+    for row in checks:
+        if row.get("state") not in {"evaluated", "not_evaluated"}:
+            raise ValueError("范围或比较子结果缺明确评估状态")
+        if row["state"] == "not_evaluated" and row.get("verdict") is not None:
+            raise ValueError("未评估结果不能借用相符或歧义结论")
+        if row["state"] == "evaluated" and row.get("verdict") not in {"issue", "uncertain", "supported"}:
+            raise ValueError("已评估子结果缺合法结论")
+    evaluated = [row["verdict"] for row in checks if row["state"] == "evaluated"]
+    verdict = ("issue" if "issue" in evaluated else "uncertain" if "uncertain" in evaluated else
+               "supported" if evaluated else None)
+    reasons = []
+    for name, row in (("范围", range_check), ("比较", comparison)):
+        if row is None:
+            continue
+        text = row.get("reason") or ""
+        if row["state"] == "not_evaluated":
+            text = {"rule_not_covered": "规则未覆盖，尚未评估", "feature_disabled": "核验未启用，尚未评估"}.get(text, "尚未评估")
+        reasons.append(name + "：" + text)
+    return {"verdict": verdict, "reason": "；".join(reasons) or "未形成范围或比较结论"}
+
+
+def _new_range_check(scope, interval, size, *, enabled, rough, protocol_contract):
+    if not scope:
+        return None
+    if type(enabled) is not bool:
+        raise ValueError("范围开关缺创建时的固定布尔值")
+    if not enabled:
+        return {"state": "not_evaluated", "reason": "feature_disabled", "verdict": None}
+    if type(size) is not int or size <= 0 or not _valid_interval(interval, size):
+        raise ValueError("范围群体或区间无效，不能进入阈值计算")
+    options = {"target_protocol": TARGET_PROTOCOL_V13, "protocol_contract": protocol_contract}
+    values = [_range_match(scope, count, size, **options) for count in range(interval[0], interval[1] + 1)]
+    if any(value is None for value in values):
+        return {"state": "not_evaluated", "reason": "rule_not_covered", "verdict": None}
+    canonical = range_rule(protocol_contract)["range_aliases"].get(scope, scope)
+    if rough and canonical == "全部":
+        lower, upper = interval
+        verdict = "supported" if lower == upper == size else "issue" if upper < size - 1 else "uncertain"
+    else:
+        verdict = "supported" if all(values) else "issue" if not any(values) else "uncertain"
+    return {"state": "evaluated", "verdict": verdict,
+            "reason": {"supported": "提及范围相符", "issue": "提及范围与报告概括不相符", "uncertain": "范围边界尚不能区分"}[verdict]}
 
 
 def explicit_citation_identities(snapshot):
@@ -194,6 +256,13 @@ def quantity_scope(task, packet):
 
 def exact_quantity(task, packet, players, units, *, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     options = target_protocol_options(target_protocol, protocol_contract)
+    new_range = range_rule(protocol_contract)
+    range_check = None
+    if new_range and (not players or len(players) != len(set(players))
+            or {unit.get("player") for unit in units} != set(players)
+            or any(not any(unit.get("player") == player and unit.get("question_key") == key for unit in units)
+                   for player in players for key in task["question_keys"])):
+        raise ValueError("精确计算的固定群体或完整材料缺失，不能猜分母")
     started = time.monotonic()
     questions = {question["key"]: question for question in packet["questions"]}
     method, operation = task.get("count_method"), task.get("operation", "count")
@@ -276,13 +345,19 @@ def exact_quantity(task, packet, players, units, *, target_protocol=TARGET_PROTO
                 raise ValueError("报告比例格式无效")
             if f"{reported:.{digits}f}" != f"{percent:.{digits}f}":
                 issues.append(f"报告比例{reported}%与Python核算{percent:.{digits}f}%不一致")
-        if task.get("scope_text") and _range_match(task["scope_text"], count, denominator) is not True:
+        if new_range:
+            range_check = _new_range_check(task.get("scope_text"), [count, count], denominator,
+                enabled=task.get("range_enabled", False), rough=False, protocol_contract=protocol_contract)
+            if range_check and range_check.get("verdict") == "issue":
+                issues.append(f"范围词“{task['scope_text']}”与Python核算{count}/{denominator}不符")
+        elif task.get("scope_text") and _range_match(task["scope_text"], count, denominator) is not True:
             if _range_match(task["scope_text"], count, denominator) is None:
                 raise ValueError("范围词尚无已确认规则，不能临时编造阈值")
             issues.append(f"范围词“{task['scope_text']}”与Python核算{count}/{denominator}不符")
     snapshot = {"task": deepcopy(task), "players": players, "sources": units, "rules": target_protocol,
                 **({"protocol_contract": deepcopy(protocol_contract)} if options else {})}
     return {"id": task["id"], "complete": True, "reviewed": True, "exact": True, "precision": "exact", "count": count,
+            **({"range_check": range_check} if new_range else {}),
             "denominator": len(players), "computed": computed, "issues": issues,
             "input_snapshot": snapshot, "input_hash": fingerprint(snapshot), "elapsed_seconds": round(time.monotonic() - started, 6)}
 
@@ -313,7 +388,27 @@ def exact_metadata_quantity(task, packet, *, target_protocol=TARGET_PROTOCOL, pr
             "elapsed_seconds": round(time.monotonic() - started, 6)}
 
 
-def _range_match(scope, count, size):
+def _range_match(scope, count, size, *, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
+    target_protocol_options(target_protocol, protocol_contract)
+    rule = range_rule(protocol_contract)
+    if rule:
+        if type(count) is not int or type(size) is not int or size <= 0 or not 0 <= count <= size:
+            raise ValueError("范围计算必须使用有效固定群体与人数")
+        canonical = rule["range_aliases"].get(scope, scope)
+        threshold = rule["range_thresholds"].get(canonical)
+        if threshold is None:
+            return None
+        operator = threshold["operator"]
+        if operator == "equal_population":
+            return count == size
+        left, right = count * threshold["denominator"], size * threshold["numerator"]
+        if operator == "gt":
+            return left > right
+        if operator == "gte":
+            return left >= right
+        if operator == "lt":
+            return count >= threshold.get("minimum_count", 0) and left < right
+        raise ValueError("新范围契约包含尚未支持的运算")
     percent = count * 100 / size
     return {"个别": 1 <= count <= 2 and percent < 50, "少数": count > 2 and percent < 50,
             "过半": 50 < percent < 80, "多数": percent > 50, "大多数": percent > 50,
@@ -474,11 +569,87 @@ def _valid_interval(interval, size):
             and 0 <= interval[0] <= interval[1] <= size)
 
 
+def _aggregate_new_scope(tasks):
+    from app.services.report_audit_packing import validate_snapshot
+    first = validate_snapshot(tasks[0])
+    population = first.get("expected_population")
+    if (not isinstance(population, list) or not population or any(not isinstance(player, str) or not player for player in population)
+            or len(population) != len(set(population))):
+        raise ValueError("固定有效群体缺失、为空或重复，不能猜分母")
+    enabled = first.get("range_enabled")
+    if type(enabled) is not bool:
+        raise ValueError("范围任务缺创建时冻结的开关")
+    players, lower, upper, comparisons = [], 0, 0, {}
+    expected_targets = first["quantity"].get("comparison_targets") or []
+    if (not isinstance(expected_targets, list) or any(not isinstance(target, str) for target in expected_targets)
+            or len(expected_targets) != len(set(expected_targets))):
+        raise ValueError("比较对象重复，不能汇总")
+    for task in tasks:
+        snapshot = validate_snapshot(task)
+        if (snapshot.get("protocol") != first.get("protocol") or snapshot.get("protocol_contract") != first.get("protocol_contract")
+                or snapshot.get("range_enabled") is not enabled or snapshot.get("expected_population") != population
+                or snapshot["quantity"] != first["quantity"] or snapshot["item_id"] != first["item_id"]
+                or snapshot.get("scope_material_basis") != first.get("scope_material_basis")):
+            raise ValueError("不同协议、开关、范围或条目的分片不能合并")
+        group = snapshot.get("players")
+        if (not isinstance(group, list) or not group or any(not isinstance(player, str) for player in group)
+                or len(group) != len(set(group)) or set(group) - set(population)
+                or {unit.get("player") for unit in snapshot["sources"]} != set(group)
+                or any(not any(unit.get("player") == player and unit.get("question_key") == key for unit in snapshot["sources"])
+                       for player in group for key in snapshot["quantity"]["question_keys"])):
+            raise ValueError("范围分片的固定玩家或完整原答材料缺失")
+        result = task.get("result") or {}
+        if result.get("complete") is not True:
+            return {"complete": False, "status": "unverifiable" if result.get("execution_status") == "unverifiable" else "incomplete",
+                    "precision": "rough", "range_check": None, "comparison_result": None,
+                    "reason": "必要分片尚未完成，不能进入范围阈值计算或当作真实歧义"}
+        if not _valid_interval(result.get("interval"), len(group)):
+            raise ValueError("范围分片区间无效")
+        rows = result.get("comparison_intervals")
+        if (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)
+                or any(not isinstance(row.get("target"), str) for row in rows)
+                or len({row.get("target") for row in rows}) != len(rows)
+                or {row.get("target") for row in rows} != set(expected_targets)
+                or any(not _valid_interval(row.get("interval"), len(group)) for row in rows)):
+            raise ValueError("比较区间缺失、重复或无效")
+        players.extend(group)
+        lower += result["interval"][0]
+        upper += result["interval"][1]
+        for row in rows:
+            total = comparisons.setdefault(row["target"], [0, 0])
+            total[0] += row["interval"][0]; total[1] += row["interval"][1]
+    if len(players) != len(set(players)) or set(players) != set(population):
+        raise ValueError("范围分片覆盖缺失或重复，不能进入阈值计算")
+    quantity = first["quantity"]
+    check = _new_range_check(quantity.get("scope_text"), [lower, upper], len(population), enabled=enabled,
+                             rough=True, protocol_contract=first["protocol_contract"])
+    comparison = None
+    if comparisons:
+        verdict = ("supported" if all(lower > bound[1] for bound in comparisons.values()) else
+                   "issue" if any(upper < bound[0] for bound in comparisons.values()) else "uncertain")
+        comparison = {"state": "evaluated", "verdict": verdict, "reason": {
+            "supported": "固定比较范围内主次大体相符", "issue": "固定比较范围内存在明显反向排序",
+            "uncertain": "固定比较范围接近并列或区间交叠"}[verdict]}
+    merged = merge_range_comparison(check, comparison)
+    reported = quantity.get("reported_count")
+    note = f"；具体{reported}人未作精确核验" if reported is not None else "；模型区间不代表精确人数已验证"
+    basis = first.get("scope_material_basis")
+    if basis:
+        note += "；仅按C指定完整材料核验，原计题未披露，未确认作者历史用据"
+    return {"complete": True, "status": "completed", "precision": "rough", **merged,
+            "reason": merged["reason"] + note, "range_check": check, "range_result": deepcopy(check),
+            "comparison_result": comparison, "interval": [lower, upper], "denominator": len(population),
+            "comparison_intervals": comparisons, "interval_is_model_estimate": True,
+            **({"scope_material_basis": deepcopy(basis)} if basis else {})}
+
+
 def aggregate_scope(tasks):
     from app.services.report_audit_packing import validate_snapshot
     if not tasks:
         raise ValueError("缺少范围任务")
     first = validate_snapshot(tasks[0])
+    if range_rule(first.get("protocol_contract")):
+        return _aggregate_new_scope(tasks)
     population = first["expected_population"]
     players, lower, upper, comparisons = [], 0, 0, {}
     for task in tasks:

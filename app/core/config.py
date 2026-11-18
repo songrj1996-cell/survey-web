@@ -89,6 +89,7 @@ POSTWRITE_PLAYERS_PER_BATCH = max(1, _env_int("POSTWRITE_PLAYERS_PER_BATCH", 20)
 # Target v1.2 is enabled only after its route capabilities and semantic gates
 # have been verified. Existing postwrite writer configuration is unchanged.
 REPORT_AUDIT_TARGET_ENABLED = _env_bool("REPORT_AUDIT_TARGET_ENABLED", False)
+REPORT_AUDIT_RANGE_ENABLED = _env_bool("REPORT_AUDIT_RANGE_ENABLED", False)
 LLM_AUDIT_REGISTRATION_MODEL = os.getenv("LLM_AUDIT_REGISTRATION_MODEL", LLM_POSTWRITE_MODEL).strip()
 LLM_AUDIT_REGISTRATION_REASONING = os.getenv("LLM_AUDIT_REGISTRATION_REASONING", LLM_POSTWRITE_REASONING).strip()
 LLM_AUDIT_VERIFIER_MODEL = os.getenv("LLM_AUDIT_VERIFIER_MODEL", LLM_POSTWRITE_MODEL).strip()
@@ -186,6 +187,16 @@ DEFAULT_AUDIT_TARGET_VERIFIER_V135 = DEFAULT_AUDIT_TARGET_VERIFIER_V134 + (
     "group_ranking按比较集合与每侧完整题目/群体判断主次实际是否成立，不只判断字段齐全；"
     "保留近并列和跨群体口径限制，不把不同群体共用分母。分类错误或主次不成立可保存issue及实际风险，"
     "不回流C、不要求补材料圆结论。单人引文同时核本人归属与原意；涉及原答的支持结论必须列指定来源。"
+)
+DEFAULT_AUDIT_TARGET_REGISTRATION_V136 = DEFAULT_AUDIT_TARGET_REGISTRATION_V135 + (
+    "\nD4：量词识别与比例规则分别登记，保留超过一半、三成等完整原表达，不将词表外表达改成近义词。"
+    "群体、题目、分母和目标/对照材料仍完整交付；范围开关关闭也不得隐藏已有材料缺口。"
+    "C不判断比例、词表结论或原意真假；范围规则与未评估状态由平台单独保存。"
+)
+DEFAULT_AUDIT_TARGET_VERIFIER_V136 = DEFAULT_AUDIT_TARGET_VERIFIER_V135 + (
+    "\nD4：仅按本任务stage执行。meaning核原意及实际引用，不能把范围未评估写成相符；"
+    "scope仅返回完整固定群体的粗区间及已指定比较区间，不代替Python计算词表阈值。"
+    "范围未启用或规则未覆盖不等于真实歧义；来源、原意与客观计算的问题须分别保留。"
 )
 POSTWRITE_OPENING_REQUIREMENTS = (
     "开篇结构补充：仅补充报告的开篇组织方式，其余写作要求保持不变。\n"

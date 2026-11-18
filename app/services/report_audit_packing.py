@@ -8,7 +8,8 @@ from app.core import config
 from app.schemas.report_audit import TARGET_PROTOCOL
 from app.services.report_postwrite_inputs import fingerprint, PLAYER_LABEL_TARGET_PROTOCOL, target_protocol_options
 from app.services.report_postwrite_audit import count_method
-from app.services.report_audit_results import quantity_scope, exact_quantity, exact_metadata_quantity, IDENTITY_CHECK_CONTRACT
+from app.services.report_audit_results import (quantity_scope, exact_quantity, exact_metadata_quantity, IDENTITY_CHECK_CONTRACT,
+    range_rule, merge_range_comparison)
 
 RESULT_FORMAT = '''
 JSON={"results":[{"task_id":"固定任务ID","task_snapshot_hash":"原哈希",
@@ -820,9 +821,17 @@ def bounded_scope_material(item, report, packet, *, delivered_refs, delivered_fr
 
 
 def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_prerequisites=(),
-               registration_prerequisites=(), classification_prerequisites=(), player_label_protocol=None, target_protocol=TARGET_PROTOCOL, protocol_contract=None):
+               registration_prerequisites=(), classification_prerequisites=(), player_label_protocol=None, target_protocol=TARGET_PROTOCOL, protocol_contract=None,
+               audit_features=None):
     """Admission proves delivery completeness, never semantic correctness."""
     options = target_protocol_options(target_protocol, protocol_contract)
+    new_range = range_rule(protocol_contract)
+    feature_fields = {}
+    if new_range:
+        enabled = (audit_features or {}).get("range_enabled", False)
+        if type(enabled) is not bool:
+            raise ValueError("范围开关必须使用任务创建时冻结的布尔值")
+        feature_fields["range_enabled"] = enabled
     if options:
         if player_label_protocol not in (None, target_protocol):
             raise ValueError("玩家编号比较协议与任务协议不一致")
@@ -966,6 +975,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
                 for proof in reused]
             scope_notice += "前置数量记录是平台已完成的客观计算，只按其原题目、群体、条件及声称值复用；不是玩家发言，也不证明本条归属、解释或措辞成立。仍按全部指定原答独立核对当前原句，不能把不同群体的同值统计当作支持。"
         extra["scope_notice"] = scope_notice
+        extra.update(feature_fields)
         task = _snapshot(item, stage="meaning", sources=list(meaning_sources.values()), questions=questions,
                          route=route_for("meaning"), extra=extra, **options)
         batch_request([task], policy, task["snapshot"]["route"])
@@ -981,12 +991,22 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
         if not players:
             raise ValueError("群体为空，不能猜测范围")
         if count_method(quantity) != "semantic" or quantity.get("operation", "count") != "count":
-            result = exact_quantity(quantity, packet, players, units, **options)
+            result = exact_quantity({**quantity, **feature_fields} if new_range else quantity, packet, players, units, **options)
             if quantity.get("scope_restriction_item_ids"):
                 result.update(excluded_checks=["exclusive_scope"],
                     scope_restriction_item_ids=deepcopy(quantity["scope_restriction_item_ids"]),
                     scope_notice="本地数量仅核组内人数；独立排他限制尚须按其固定原意任务核验，不能据此判整句通过。")
             local.append({"kind": "quantity", "precision": "exact", "result": result})
+        elif new_range and not feature_fields["range_enabled"]:
+            check = ({"state": "not_evaluated", "reason": "feature_disabled", "verdict": None}
+                     if quantity.get("scope_text") else None)
+            comparison = ({"state": "not_evaluated", "reason": "feature_disabled", "verdict": None}
+                          if quantity.get("comparison_targets") else None)
+            fixed = {"body_hash": fingerprint(report), "quantity": deepcopy(quantity), "range_enabled": False,
+                     "protocol_contract": deepcopy(protocol_contract)}
+            local.append({"kind": "range", "precision": "rough", "result": {
+                "complete": True, "reviewed": False, "range_check": check, "comparison_result": comparison,
+                **merge_range_comparison(check, comparison), "input_snapshot": fixed, "input_hash": fingerprint(fixed)}})
         else:
             # Historical contracts retain this rule. D3 uses explicit records,
             # never the unreachable keyword test on the finite quantifier field.
@@ -1001,6 +1021,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
                 candidate_units = [unit for unit in units if unit["player"] in candidate]
                 sample = _snapshot(item, stage="scope", sources=candidate_units, questions=questions, route=route,
                                    extra={"players": candidate, "quantity": quantity, "report_context": contexts,
+                                          **feature_fields,
                                           "expected_population": players, "required_checks": ["quantity"], "audit_mode": "bounded_material_support"}, **options)
                 try:
                     batch_request([sample], policy, route)
@@ -1016,6 +1037,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
                 task = _snapshot(item, stage="scope", sources=[unit for unit in units if unit["player"] in group],
                                  questions=questions, route=route,
                                  extra={"players": group, "quantity": quantity, "report_context": contexts,
+                                        **feature_fields,
                                         "expected_population": players, "required_checks": ["quantity"], "audit_mode": "bounded_material_support"}, **options)
                 batch_request([task], policy, route)
                 tasks.append(task)

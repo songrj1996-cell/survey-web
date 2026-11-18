@@ -52,6 +52,7 @@ FRONTEND_TESTS = tuple("tests/" + name for name in (
     "test_report_audit_m2_w2_frontend.js",
     "test_report_audit_m2_w3_frontend.js",
     "test_report_audit_m2_w4_frontend.js",
+    "test_report_audit_m2_w5_frontend.js",
     "test_report_audit_m1_frontend.js",
     "test_report_audit_target_frontend.js", "test_report_core_layout_frontend.js",
     "test_report_postwrite_comparison_frontend.js", "test_report_postwrite_frontend.js",
@@ -67,6 +68,7 @@ RELATED_TESTS = DEFAULT_TESTS + (
     "tests.test_report_audit_m2_w2",
     "tests.test_report_audit_m2_w3",
     "tests.test_report_audit_m2_w4",
+    "tests.test_report_audit_m2_w5",
     "tests.test_report_version_history_export",
     "tests.test_report_audit_m1_review_fixes",
     "tests.test_report_audit_m1_b6",
@@ -89,6 +91,8 @@ PROTOCOL_V13_TESTS = DEFAULT_TESTS + ("tests.test_report_audit_v13_protocol", "t
 PLAYER_LABEL_TESTS = DEFAULT_TESTS + (
     "tests.test_report_postwrite_player_labels", "tests.test_prompt_settings", "tests.test_report_postwrite_audit")
 CHANGED_SOURCES = (
+    'tests/test_report_audit_m2_w5.py',
+    'tests/test_report_audit_m2_w5_frontend.js',
     'app/routers/settings_api.py',
     'static/js/features/settings.js',
     'app/services/report_audit_control.py',
@@ -688,17 +692,20 @@ def m2_probe(name, guard):
         output=completed.stdout+completed.stderr
         (folder/"frontend.log").write_text(output,encoding="utf-8")
         node={"exit_code":completed.returncode,"failed_tests":[line for line in output.splitlines() if line.startswith("not ok ")],
-              "invalid_error":any(word in output for word in ("SyntaxError","ReferenceError","MODULE_NOT_FOUND")),
+              "invalid_error":any(word in output for word in ("SyntaxError","ReferenceError","TypeError","RangeError","MODULE_NOT_FOUND")),
               "sha256":hashlib.sha256(frontend.read_bytes()).hexdigest()}
     value={"name":name,"tests_run":result.testsRun,"failures":[{"test":t.id(),"trace":trace} for t,trace in result.failures],
         "errors":[{"test":t.id(),"trace":trace} for t,trace in result.errors],"frontend":node,
         "jobs_module_file":jobs_module.__file__,"test_sha256":hashlib.sha256((SOURCE_REPO/(module.replace('.','/')+'.py')).read_bytes()).hexdigest()}
+    if M2_WORK_ITEM == 'w5':
+        loaded=__import__(module,fromlist=['legacy_payload'])
+        value['legacy_payload']=loaded.legacy_payload()
     (folder/"result.json").write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding="utf-8")
     return 0 if result.wasSuccessful() and (node is None or node["exit_code"]==0) else 1
 
 
 def m2_evidence(guard, archive_bytes, parent_ref):
-    mutations={'w0': [('app/services/report_audit_registration.py', 'if raw.get("item_id") in accepted_by_local:', 'if False:'), ('app/services/report_audit_registration.py', 'if any(p["start"] < loc["end"] and p["end"] > loc["start"]\n                   for p in positions for old in accepted_items if not (d1 and old.get("classification_only")) for loc in old["locations"]):', 'if False:'), ('app/services/report_audit_jobs.py', 'if key not in job["items"] or any(job["items"][key].get(field) != value for field, value in snapshot.items()):', 'if False:'), ('app/services/report_audit_registration.py', 'if not isinstance(span, dict) or (span.get("start"), span.get("end")) == (at, end):', 'if True:'), ('app/services/report_audit_registration.py', 'at = report.find(original, at + 1)', 'at = -1'), ('app/services/report_audit_jobs.py', 'if proof.get("accepted_registration_hash") != fingerprint(revision):', 'if False:'), ('app/services/report_audit_jobs.py', ' or fingerprint(manifest) != job.get("registration_manifest_hash")', ''), ('app/services/report_audit_packing.py', '"issues": deepcopy(item["source_identity_issues"])', '"issues": []'), ('scripts/run_report_audit_offline_tests.py', "    '4':'520159583516fc5c08d28b283623b975770db517',\n", "    '4':'7e132aea8b62c94be2d0bce999aa367902b5a65a',\n")], 'w2': [('app/services/report_history.py', 'if not _has_fixed_audit_body(snapshot):', 'if True:'), ('app/services/report_history.py', 'if not _has_fixed_audit_body(source):', 'if True:'), ('static/js/features/report.js', "return hasFixedAuditBody(ctx) ? ctx.reportMd || '' : replaceReportTitleInMarkdown(ctx?.reportMd || '', title);", "return replaceReportTitleInMarkdown(ctx?.reportMd || '', title);")], 'w3': [('app/services/report_audit_revisions.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_revisions.py', 'if field in original and candidate.get(field) != expected:', 'if False:'), ('app/services/report_audit_revisions.py', 'if not changes:', 'if False:'), ('app/services/report_audit_revisions.py', "if {unit['ref'] for unit in snapshot['sources']}!=expected:", 'if False:'), ('app/storage/report_audit_revisions.py', " or record.get('immutable_snapshot_sha256')!=self._digest(record)", '')], 'w4': [('app/services/report_audit_control.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_control.py', "if pause_state()['paused']:", 'if False:'), ('app/services/report_audit_control.py', 'if value is None:', 'if True:'), ('app/services/report_audit_jobs.py', '    if _audit_paused():\n        return\n    token = claim_job(identifier, store=store)', '    if False:\n        return\n    token = claim_job(identifier, store=store)'), ('app/services/report_audit_control.py', "raise ValueError('核验暂停状态损坏，停止新增派发，不能按默认恢复')", 'return deepcopy(_DEFAULT)')]}[M2_WORK_ITEM]
+    mutations={'w0': [('app/services/report_audit_registration.py', 'if raw.get("item_id") in accepted_by_local:', 'if False:'), ('app/services/report_audit_registration.py', 'if any(p["start"] < loc["end"] and p["end"] > loc["start"]\n                   for p in positions for old in accepted_items if not (d1 and old.get("classification_only")) for loc in old["locations"]):', 'if False:'), ('app/services/report_audit_jobs.py', 'if key not in job["items"] or any(job["items"][key].get(field) != value for field, value in snapshot.items()):', 'if False:'), ('app/services/report_audit_registration.py', 'if not isinstance(span, dict) or (span.get("start"), span.get("end")) == (at, end):', 'if True:'), ('app/services/report_audit_registration.py', 'at = report.find(original, at + 1)', 'at = -1'), ('app/services/report_audit_jobs.py', 'if proof.get("accepted_registration_hash") != fingerprint(revision):', 'if False:'), ('app/services/report_audit_jobs.py', ' or fingerprint(manifest) != job.get("registration_manifest_hash")', ''), ('app/services/report_audit_packing.py', '"issues": deepcopy(item["source_identity_issues"])', '"issues": []'), ('scripts/run_report_audit_offline_tests.py', "    '4':'520159583516fc5c08d28b283623b975770db517',\n", "    '4':'7e132aea8b62c94be2d0bce999aa367902b5a65a',\n")], 'w2': [('app/services/report_history.py', 'if not _has_fixed_audit_body(snapshot):', 'if True:'), ('app/services/report_history.py', 'if not _has_fixed_audit_body(source):', 'if True:'), ('static/js/features/report.js', "return hasFixedAuditBody(ctx) ? ctx.reportMd || '' : replaceReportTitleInMarkdown(ctx?.reportMd || '', title);", "return replaceReportTitleInMarkdown(ctx?.reportMd || '', title);")], 'w3': [('app/services/report_audit_revisions.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_revisions.py', 'if field in original and candidate.get(field) != expected:', 'if False:'), ('app/services/report_audit_revisions.py', 'if not changes:', 'if False:'), ('app/services/report_audit_revisions.py', "if {unit['ref'] for unit in snapshot['sources']}!=expected:", 'if False:'), ('app/storage/report_audit_revisions.py', " or record.get('immutable_snapshot_sha256')!=self._digest(record)", '')], 'w4': [('app/services/report_audit_control.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_control.py', "if pause_state()['paused']:", 'if False:'), ('app/services/report_audit_control.py', 'if value is None:', 'if True:'), ('app/services/report_audit_jobs.py', '    if _audit_paused():\n        return\n    token = claim_job(identifier, store=store)', '    if False:\n        return\n    token = claim_job(identifier, store=store)'), ('app/services/report_audit_control.py', "raise ValueError('核验暂停状态损坏，停止新增派发，不能按默认恢复')", 'return deepcopy(_DEFAULT)')], 'w5': [('app/services/report_audit_results.py', 'if rough and canonical == "全部":', 'if canonical == "全部":'), ('app/services/report_audit_results.py', 'return count >= threshold.get("minimum_count", 0) and left < right', 'return left < right'), ('app/services/report_audit_results.py', 'return left >= right', 'return left >= right and count * 100 < size * 90'), ('app/services/report_audit_packing.py', 'elif new_range and not feature_fields["range_enabled"]:', 'elif False:'), ('app/services/report_audit_results.py', '"supported" if evaluated else None)', '"supported" if evaluated else "uncertain")'), ('app/services/report_audit_results.py', '"绝大多数": 80 <= percent < 90', '"绝大多数": 80 <= percent <= 100'), ('app/services/report_audit_results.py', '(enabled, sample_confirmed, enable_approved, acceptance_approved)', '(enabled, sample_confirmed, acceptance_approved)'), ('static/js/features/report-postwrite-review.js', "? '范围核验未启用，仅核原意'", "? '范围核验已通过'")]}[M2_WORK_ITEM]
     parent={}
     with tarfile.open(fileobj=io.BytesIO(archive_bytes)) as archive:
         for m in archive:
@@ -736,13 +743,21 @@ def m2_evidence(guard, archive_bytes, parent_ref):
         valid=completed.returncode==1 and not value.get('errors') and (meaningful or node_failure) and value.get('test_sha256')==hashlib.sha256(current[tests[0]]).hexdigest()
         valid=valid and Path(value.get('jobs_module_file','')).resolve()==(source/'app/services/report_audit_jobs.py').resolve()
         cases.append({'name':name,'valid':bool(valid),'meaningful_failures':meaningful,'result':str(folder/'result.json')})
-    return {'parent_ref':parent_ref,'cases':cases,'passed':all(c['valid'] for c in cases)}
+    extra={}
+    if M2_WORK_ITEM == 'w5':
+        from tests.test_report_audit_m2_w5 import legacy_payload
+        current_legacy=legacy_payload()
+        parent_legacy=json.loads((guard.root/M1_CASES/'parent/result.json').read_text('utf-8')).get('legacy_payload')
+        extra={'legacy_outputs_unchanged':current_legacy==parent_legacy,
+               'legacy_output_hashes':{key:value['sha256'] for key,value in current_legacy.items()}}
+        (guard.root/M1_CASES/'legacy-current.json').write_text(json.dumps(current_legacy,ensure_ascii=False,indent=2),encoding='utf-8')
+    return {'parent_ref':parent_ref,'cases':cases,**extra,'passed':all(c['valid'] for c in cases) and extra.get('legacy_outputs_unchanged',True)}
 
 
 def main(argv=None):
     global M1_BATCH, M1_CASES, M1_REVIEW_FIXES, M2_WORK_ITEM, M1_EVIDENCE_PARENT_REF
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("isolation", "related", "player-labels", "protocol-v13", "m1-b3", "m1-b4", "m1-b5", "m1-b6", "m1-review-fixes", "m2-w0", "m2-w2", "m2-w3", "m2-w4"), default="isolation")
+    parser.add_argument("--suite", choices=("isolation", "related", "player-labels", "protocol-v13", "m1-b3", "m1-b4", "m1-b5", "m1-b6", "m1-review-fixes", "m2-w0", "m2-w2", "m2-w3", "m2-w4", "m2-w5"), default="isolation")
     parser.add_argument("--probe", choices=PROBES)
     parser.add_argument("--checks", action="store_true", help="also run boundaries and compileall")
     parser.add_argument("--frontend", action="store_true", help="run the fixed offline Node test list and syntax checks")
@@ -753,7 +768,7 @@ def main(argv=None):
     parser.add_argument("--measure-v13-source", help="read saved .verification/report-audit-target-v12 fixtures only")
     parser.add_argument("--measure-v13-review", help="optional previously saved offline review annotations")
     parser.add_argument("--player-label-fixtures", help="read saved approved-A-live-01 requests for label input comparison")
-    parser.add_argument("--m2-evidence",choices=('w0','w2','w3','w4'))
+    parser.add_argument("--m2-evidence",choices=('w0','w2','w3','w4','w5'))
     parser.add_argument("--m2-probe",choices=M2_PROBES)
     parser.add_argument("--evidence-parent",help="actual work-item parent, extracted before imports")
     args = parser.parse_args(argv)
@@ -824,7 +839,7 @@ def main(argv=None):
     names = ((DEFAULT_TESTS + ("tests.test_report_audit_m1_review_fixes",)) if args.suite == "m1-review-fixes" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b6",)) if args.suite == "m1-b6" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b5",)) if args.suite == "m1-b5" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b4",)) if args.suite == "m1-b4" else (DEFAULT_TESTS + ("tests.test_report_audit_m1_b3",)) if args.suite == "m1-b3"
              else RELATED_TESTS if args.suite == "related" else PLAYER_LABEL_TESTS if args.suite == "player-labels"
              else PROTOCOL_V13_TESTS if args.suite == "protocol-v13" else DEFAULT_TESTS)
-    if args.suite in ('m2-w0','m2-w2','m2-w3','m2-w4'):names=DEFAULT_TESTS+(f'tests.test_report_audit_m2_{args.suite[-2:]}',)
+    if args.suite in ('m2-w0','m2-w2','m2-w3','m2-w4','m2-w5'):names=DEFAULT_TESTS+(f'tests.test_report_audit_m2_{args.suite[-2:]}',)
     started = time.perf_counter()
     summary = {"started_at": datetime.now(timezone(timedelta(hours=8))).isoformat(),
                "operator": "Codex", "suite": args.suite, "modules": list(names),

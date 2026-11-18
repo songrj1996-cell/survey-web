@@ -31,7 +31,7 @@ from app.services.report_audit_packing import (
     stage_contract, respondent_range_text, bounded_scope_material, linked_quantity_registration,
     registration_request, registration_request_payload, C_MATERIAL_DELIVERY_POLICY, call_seconds_for,
 )
-from app.services.report_audit_results import bind_results, aggregate_scope
+from app.services.report_audit_results import bind_results, aggregate_scope, range_rule, range_acceptance_gate
 from app.services.report_audit_usage import now, record_event, summary, elapsed_between
 from app.storage.report_audit_jobs import JobStore
 
@@ -172,6 +172,10 @@ def _guard(job):
     # hash and deep-copy the large packet again on every checkpoint mutation.
     if options and target_rule_descriptor(job["frozen"].get("target_protocol_contract")) != job["protocol_contract"]:
         raise ValueError("目标任务与冻结协议契约不匹配")
+    if range_rule(job.get("protocol_contract")):
+        features = job.get("audit_features")
+        if not isinstance(features, dict) or set(features) != {"range_enabled"} or type(features["range_enabled"]) is not bool:
+            raise ValueError("范围功能冻结记录缺失或无效")
     audit_revision = None
     if job.get("locator", {}).get("audit_revision_id"):
         from app.services.report_audit_revisions import revision_for_job
@@ -217,6 +221,11 @@ def _guard(job):
                 raise ValueError("已接收条目的内部身份起点不一致")
     for task in job["tasks"].values():
         validate_snapshot(task)
+        if range_rule(job.get("protocol_contract")):
+            enabled = job["audit_features"]["range_enabled"]
+            if (task["snapshot"].get("range_enabled") is not enabled
+                    or (not enabled and task["snapshot"]["stage"] == "scope")):
+                raise ValueError("子任务与冻结范围开关不一致")
         if audit_revision and task["snapshot"].get("audit_revision_id") != audit_revision["id"]:
             raise ValueError("修订子任务未绑定独立修订身份")
         if task["snapshot"].get("protocol") != job["protocol"] or task["snapshot"].get("protocol_contract") != job.get("protocol_contract"):
@@ -271,6 +280,8 @@ def _mutate(store, identifier, callback, *, token=None, expected_revision=None, 
         fixed_keys = ("protocol", "body", "body_hash", "frozen", "prompts", "locator", "routes")
         if "protocol_contract" in job:
             fixed_keys += ("protocol_contract",)
+        if "audit_features" in job:
+            fixed_keys += ("audit_features",)
         if "stage_contracts" in job:
             fixed_keys += ("stage_contracts",)
         if "comparison_validation" in job:
@@ -347,6 +358,16 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
                 or audit_revision["source_body_hash"] != fingerprint(body) or audit_revision["target_frozen"] != frozen):
             raise ValueError("修订创建申请与固定版本不一致")
         locator["audit_revision_id"] = audit_revision["id"]
+    audit_features = None
+    if range_rule(descriptor):
+        audit_features = deepcopy(audit_revision["target_features"]) if audit_revision else {
+            "range_enabled": config.REPORT_AUDIT_RANGE_ENABLED}
+        if type(audit_features.get("range_enabled")) is not bool:
+            raise ValueError("范围开关必须为布尔值")
+        if audit_revision:
+            from app.storage.prompts import _get_prompt_text
+            prompts = {**prompts, "registration": _get_prompt_text("audit_target_registration_v136_system"),
+                       "verifier": _get_prompt_text("audit_target_verifier_v136_system")}
     identifier = fingerprint({"locator": locator, "body": fingerprint(body), "protocol": protocol})[:32]
     routes, capability_error = {}, ""
     for phase in ("registration", "supplement", "meaning", "scope"):
@@ -419,6 +440,8 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
            "attempt_budgets": {}}
     if options:
         job["protocol_contract"] = descriptor
+    if audit_features is not None:
+        job["audit_features"] = audit_features
     if uses_item_acceptance(descriptor):
         manifest = registration_manifest(body, protocol_contract=descriptor)
         job.update(registration_manifest=manifest, registration_manifest_hash=fingerprint(manifest), registration_item_budgets={})
@@ -1023,7 +1046,22 @@ def _revision_tasks(job, item, tasks):
     from app.services.report_audit_revisions import revision_for_job, validate_revised_task
     record = revision_for_job(job)
     for task in tasks:
-        validate_revised_task(record, item, task)
+        checked = task
+        # v1.3.6 packing supplies two platform-derived quantity fields. Verify
+        # them exactly before validating the unchanged original C quantity.
+        if range_rule(job.get("protocol_contract")) and task["snapshot"].get("quantity") is not None:
+            from app.services.report_postwrite_audit import count_method
+            original = record["source_items"][item["revision_source_item_id"]].get("quantity")
+            expected = deepcopy(original)
+            if expected is not None:
+                expected["id"] = item["id"]
+                if expected.get("basis") != "statistics_metadata":
+                    expected["count_method"] = count_method(expected)
+            if task["snapshot"]["quantity"] != expected:
+                raise ValueError("修订子任务改变原数量或平台派生字段")
+            checked = deepcopy(task)
+            checked["snapshot"]["quantity"] = deepcopy(original)
+        validate_revised_task(record, item, checked)
         snapshot = task["snapshot"]
         snapshot.pop("task_id", None)
         snapshot["audit_revision_id"] = record["id"]
@@ -1043,7 +1081,7 @@ def _admit(job, item, *, scope_only=False):
                                   quantity_prerequisites=_quantity_prerequisites(job, item) if not scope_only else (),
                                   registration_prerequisites=supports,
                                   classification_prerequisites=list(job["items"].values()) if classification_rule(job.get("protocol_contract")) else (),
-                                  **_protocol_options(job))
+                                  **_protocol_options(job), **({"audit_features": job["audit_features"]} if range_rule(job.get("protocol_contract")) else {}))
         tasks = _revision_tasks(job, item, tasks)
         item["local_results"] = item.get("local_results", []) + local if scope_only else local
         item["frozen_task_ids"] = item.get("frozen_task_ids", []) + [task["id"] for task in tasks] if scope_only else [task["id"] for task in tasks]
@@ -1065,7 +1103,7 @@ def _admit(job, item, *, scope_only=False):
                 tasks, local = admit_item(item, job["body"], packet, policy, stage_filter="meaning",
                                          registration_prerequisites=_declared_local_supports(job, item),
                                          classification_prerequisites=list(job["items"].values()) if classification_rule(job.get("protocol_contract")) else (),
-                                         **_protocol_options(job))
+                                         **_protocol_options(job), **({"audit_features": job["audit_features"]} if range_rule(job.get("protocol_contract")) else {}))
                 tasks = _revision_tasks(job, item, tasks)
             except (ValueError, CapacityBlocked):
                 return
@@ -1095,7 +1133,9 @@ def _admit_bounded_scope_material(job, item):
         return False
     for field in ("frozen_at", "frozen_task_ids", "local_results", "state", "platform_bounded_scope_material"):
         item[field] = deepcopy(working[field])
-    item["reason"] = "原计题未披露；已按C指定的完整题目材料交B作粗范围核验，未补写作者计题或历史用据"
+    item["reason"] = ("原计题未披露；已按C指定完整材料核原意，范围核验未启用；未补写作者计题或历史用据"
+                      if range_rule(job.get("protocol_contract")) and not job["audit_features"]["range_enabled"] else
+                      "原计题未披露；已按C指定的完整题目材料交B作粗范围核验，未补写作者计题或历史用据")
     _event(job, item["reason"], stage="registration")
     return True
 
@@ -1987,6 +2027,13 @@ def job_view(job):
         else:
             state = item.get("state", "registration_pending")
         row.update(state=state, results=results)
+        if range_rule(job.get("protocol_contract")):
+            local_results = [entry.get("result") or {} for entry in item.get("local_results", [])]
+            check_source = row.get("scope_result") or next((result for result in reversed(local_results) if "range_check" in result), {})
+            row["range_check"] = deepcopy(check_source.get("range_check"))
+            row["comparison_result"] = deepcopy(check_source.get("comparison_result"))
+            row["objective_results"] = deepcopy([entry for entry in item.get("local_results", []) if entry.get("kind") == "quantity"])
+            row["meaning_results"] = [deepcopy(task["result"]) for task in tasks if task["snapshot"]["stage"] == "meaning" and task.get("result")]
         row["execution_details"] = [{"task_id": task["id"], "state": task["state"], "stage": task["snapshot"]["stage"],
                                      "reason": task.get("reason", "")} for task in tasks]
         if item.get("pending_scope"):
@@ -2014,7 +2061,10 @@ def job_view(job):
                              all(parent["state"] == "completed" for parent in job["registrations"].values()))
     if uses_item_acceptance(job.get("protocol_contract")) and any(row["state"] == "pending" for row in job["registration_item_budgets"].values()):
         registration_complete = False
-    return {"protocol": job["protocol"], "job_id": job["id"], "revision": job["revision"], "body_hash": job["body_hash"],
+    return {"protocol": job["protocol"],
+            **({"protocol_contract": deepcopy(job["protocol_contract"]), "audit_features": deepcopy(job["audit_features"]),
+                "range_acceptance": range_acceptance_gate(enabled=job["audit_features"]["range_enabled"])}
+               if range_rule(job.get("protocol_contract")) else {}), "job_id": job["id"], "revision": job["revision"], "body_hash": job["body_hash"],
             **({"audit_revision_id": job["locator"]["audit_revision_id"]} if job["locator"].get("audit_revision_id") else {}),
             "version": job["locator"]["version"], "offset_unit": "unicode_codepoints", "status": job["state"], "reason": job["reason"], "items": items,
             "tiers": tiers, "registration_complete": registration_complete, "registered_fragments": len(job["coverage"]),

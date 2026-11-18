@@ -2630,6 +2630,9 @@ async def _target_postwrite_save_and_start(session_id, *, login, frozen, prompts
     if classification_rule(descriptor, "ranking_registration"):
         target_prompts["registration"] = _get_prompt_text("audit_target_registration_v135_system")
         target_prompts["verifier"] = _get_prompt_text("audit_target_verifier_v135_system")
+    if classification_rule(descriptor, "range_evaluation"):
+        target_prompts["registration"] = _get_prompt_text("audit_target_registration_v136_system")
+        target_prompts["verifier"] = _get_prompt_text("audit_target_verifier_v136_system")
     pending_audit = {"protocol": protocol, "status": "registration_pending", "body_hash": fingerprint(written["draft"]),
                      "writer_run_id": run_id, "target_prompts": target_prompts,
                      "reason": "正文已保存，正在准备核验登记"}

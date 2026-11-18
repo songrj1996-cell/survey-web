@@ -15,6 +15,8 @@ from app.core.config import (
     DEFAULT_AUDIT_TARGET_VERIFIER_V134,
     DEFAULT_AUDIT_TARGET_REGISTRATION_V135,
     DEFAULT_AUDIT_TARGET_VERIFIER_V135,
+    DEFAULT_AUDIT_TARGET_REGISTRATION_V136,
+    DEFAULT_AUDIT_TARGET_VERIFIER_V136,
     DEFAULT_AUDIT_TARGET_SUPPLEMENT,
     DEFAULT_AUDIT_TARGET_VERIFIER,
     DEFAULT_POSTWRITE_WRITER,
@@ -628,6 +630,8 @@ def _prompt_update_transaction():
 # Protocol defaults are separate from the unchanged legacy editable catalog.
 # Reading one never creates or overwrites its saved/custom entry.
 VERSIONED_POSTWRITE_PROMPTS = {
+    "audit_target_registration_v136_system": {"version": 1, "current": DEFAULT_AUDIT_TARGET_REGISTRATION_V136},
+    "audit_target_verifier_v136_system": {"version": 1, "current": DEFAULT_AUDIT_TARGET_VERIFIER_V136},
     "audit_target_registration_v134_system": {"version": 1, "current": DEFAULT_AUDIT_TARGET_REGISTRATION_V134},
     "audit_target_verifier_v134_system": {"version": 1, "current": DEFAULT_AUDIT_TARGET_VERIFIER_V134},
     "audit_target_registration_v135_system": {"version": 1, "current": DEFAULT_AUDIT_TARGET_REGISTRATION_V135},

@@ -637,8 +637,8 @@ def _validate_quantity(quantity, packet, *, unresolved_fields=(), protocol_contr
     if not isinstance(scope, str):
         raise ValueError("数量scope_text须为量词字符串，精确数量留空")
     if scope:
-        from app.services.report_audit_results import _range_match
-        if _range_match(scope, 1, 1) is None:
+        from app.services.report_audit_results import _range_match, range_rule
+        if _range_match(scope, 1, 1, **({"target_protocol": "postwrite-target-v1.3", "protocol_contract": protocol_contract} if range_rule(protocol_contract) else {})) is None:
             if not classification_rule(protocol_contract):
                 raise ValueError("数量scope_text只能填已确认量词；条件标签应登记predicate/exact_values或group")
             quantity["range_rule_state"] = "rule_not_covered"
