@@ -368,6 +368,8 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
             from app.storage.prompts import _get_prompt_text
             prompts = {**prompts, "registration": _get_prompt_text("audit_target_registration_v136_system"),
                        "verifier": _get_prompt_text("audit_target_verifier_v136_system")}
+    # Reuse only within this creation. No persistent cache and no guard bypass.
+    body_manifest = registration_manifest(body, protocol_contract=descriptor) if uses_item_acceptance(descriptor) else None
     identifier = fingerprint({"locator": locator, "body": fingerprint(body), "protocol": protocol})[:32]
     routes, capability_error = {}, ""
     for phase in ("registration", "supplement", "meaning", "scope"):
@@ -386,7 +388,7 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
             for owner_ids in candidates:
                 request = registration_request(body, owner_ids, packet, prompts["registration"], routes["registration"],
                                                delivery_policy=C_MATERIAL_DELIVERY_POLICY,
-                                               **({"body_manifest": registration_manifest(body, protocol_contract=descriptor)} if uses_item_acceptance(descriptor) else {}), **options)
+                                               **({"body_manifest": body_manifest} if uses_item_acceptance(descriptor) else {}), **options)
                 measure(request["messages"], routes["registration"])
         except CapacityBlocked:
             pass  # Keep the original greedy capacity split for an oversized parent.
@@ -400,7 +402,7 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
             try:
                 request = registration_request(body, candidate, packet, prompts["registration"], routes["registration"],
                                                delivery_policy=C_MATERIAL_DELIVERY_POLICY,
-                                               **({"body_manifest": registration_manifest(body, protocol_contract=descriptor)} if uses_item_acceptance(descriptor) else {}), **options)
+                                               **({"body_manifest": body_manifest} if uses_item_acceptance(descriptor) else {}), **options)
                 measure(request["messages"], routes["registration"])
                 current = candidate
             except CapacityBlocked:
@@ -443,7 +445,7 @@ def create_job(version, *, history_id, login, prompts, writer_state, store=None)
     if audit_features is not None:
         job["audit_features"] = audit_features
     if uses_item_acceptance(descriptor):
-        manifest = registration_manifest(body, protocol_contract=descriptor)
+        manifest = body_manifest
         job.update(registration_manifest=manifest, registration_manifest_hash=fingerprint(manifest), registration_item_budgets={})
     job["stage_contracts"] = {phase: stage_contract(phase, **options) for phase in ("registration", "supplement", "meaning", "scope")}
     job["comparison_validation"] = check_comparisons(frozen, body)
