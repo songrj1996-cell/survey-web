@@ -2386,7 +2386,7 @@ function renderPostwriteAudit(ctx = activeReportCtx()) {
   }
   if (drawer) drawer.dataset.reviewKey = reviewKey;
   const title = $('postwrite-review-title');
-  if (title) title.textContent = `核验审阅 · ${activeVersionNumber(ctx) ? `V${activeVersionNumber(ctx)}` : '当前版本'}`;
+  if (title) title.textContent = `核验审阅 · ${activeVersionNumber(ctx) ? `V${activeVersionNumber(ctx)}` : '当前版本'}${['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(audit?.protocol) || audit?.job_id ? ` · ${ctx.title || '当前报告'}` : ''}`;
   panel.hidden = !audit;
   if (!audit) return;
   const review = window.PostwriteReview;
@@ -2423,6 +2423,15 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   renderComparisonValidation(ctx.comparisonValidation);
   const title = ctx.title || reportTitleFromMarkdown(md);
   $('report-title-display').textContent = title;
+  const titleRow = $('report-title-display').closest?.('.report-title-row');
+  titleRow?.querySelector('.report-title-freeze-notice')?.remove();
+  if ((['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(ctx.reportAudit?.protocol) || ctx.reportAudit?.job_id)
+      && title !== reportTitleFromMarkdown(md)) {
+    const notice = document.createElement('p');
+    notice.className = 'report-title-freeze-notice';
+    notice.textContent = '名称已更新，固定正文及导出正文中的标题仍为原名';
+    titleRow?.append(notice);
+  }
   const renameBtn = $('btn-report-rename');
   if (renameBtn) {
     const reportId = activeReportId();
@@ -2924,35 +2933,36 @@ async function updateReportTitle(historyId, title) {
   throw new Error(lastError || '改名失败');
 }
 
+function hasFixedAuditBody(ctx) {
+  return ['postwrite-target-v1.2', 'postwrite-target-v1.3'].includes(ctx?.reportAudit?.protocol)
+    || !!ctx?.reportAudit?.job_id;
+}
+
+function renamedReportBody(ctx, title) {
+  return hasFixedAuditBody(ctx) ? ctx.reportMd || '' : replaceReportTitleInMarkdown(ctx?.reportMd || '', title);
+}
+
 function applyRenamedReport(data) {
   const title = data.title || reportTitleFromMarkdown(data.report_md || '');
   if (state.sessionId === data.id) {
-    const reportMd = replaceReportTitleInMarkdown(
-      state.sessionReport.reportMd || '',
-      title,
-    );
+    const reportMd = renamedReportBody(state.sessionReport, title);
     state.sessionReport.title = title;
     state.sessionReport.reportNo = data.report_no || state.sessionReport.reportNo || '';
     state.sessionReport.reportMd = reportMd;
   }
   if (state.historyReport.id === data.id) {
-    const reportMd = replaceReportTitleInMarkdown(
-      state.historyReport.reportMd || '',
-      title,
-    );
+    const reportMd = renamedReportBody(state.historyReport, title);
     state.historyReport.title = title;
     state.historyReport.reportNo = data.report_no || state.historyReport.reportNo || '';
     state.historyReport.reportMd = reportMd;
   }
   if ((state.viewMode === 'history' && state.historyId === data.id) || (state.viewMode === 'session' && state.sessionId === data.id)) {
     saveActiveReportUi();
-    const reportMd = replaceReportTitleInMarkdown(
-      activeReportCtx().reportMd || state.reportMd || '',
-      title,
-    );
+    const reportMd = renamedReportBody(activeReportCtx(), title);
     activeReportCtx().title = title;
     activeReportCtx().reportMd = reportMd;
     state.reportMd = reportMd;
+    for (const version of activeReportCtx().versions || []) version.title = title;
     renderReportWorkspace(reportMd, { preserveQa: true });
   }
 }
@@ -3000,7 +3010,8 @@ function startReportTitleEdit() {
       const data = await updateReportTitle(historyId, nextTitle);
       finish();
       applyRenamedReport(data);
-      showToast('报告名称已更新', 'success');
+      showToast(hasFixedAuditBody(activeReportCtx())
+        ? '名称已更新，固定正文及导出正文中的标题仍为原名' : '报告名称已更新', 'success');
     } catch (e) {
       saveBtn.disabled = false;
       showToast(`改名失败：${e.message}`, 'error');

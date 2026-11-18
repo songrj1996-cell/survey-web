@@ -223,21 +223,28 @@ def _history_version_source(
     return history_source
 
 
+def _has_fixed_audit_body(snapshot: dict) -> bool:
+    audit = snapshot.get("report_audit") or {}
+    return audit.get("protocol") in TARGET_PROTOCOLS or bool(audit.get("job_id"))
+
+
 def _rename_report_source(source: dict, title: str) -> None:
     """Rename the top-level report and every survey snapshot in place."""
     if _supports_report_versions(source):
         versions = normalize_report_versions(source)
         for snapshot in versions:
             snapshot["title"] = title
-            snapshot["report_md"] = _replace_report_h1(
-                snapshot.get("report_md", ""),
-                title,
-            )
+            if not _has_fixed_audit_body(snapshot):
+                snapshot["report_md"] = _replace_report_h1(
+                    snapshot.get("report_md", ""),
+                    title,
+                )
         source["report_versions"] = versions
         sync_active_report_version(source)
         return
     source["title"] = title
-    source["report_md"] = _replace_report_h1(source.get("report_md", ""), title)
+    if not _has_fixed_audit_body(source):
+        source["report_md"] = _replace_report_h1(source.get("report_md", ""), title)
 
 
 def _qa_user_count(entry: dict) -> int:
