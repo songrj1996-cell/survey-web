@@ -1,7 +1,13 @@
 """Read-only delivery-document checks; never loads real runtime data."""
+import argparse
+import json
 from pathlib import Path
 import re
 import unittest
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 CASE_IDS = ({'REG-ITEM-01','REG-ITEM-02','NUM-UNIT-01','NUM-OTHER-01','RANGE-THRESHOLD-01','RANGE-DISCRETE-01','MODE-OFF-01','PERF-01'}
     | {f'IDENTITY-{i:02d}' for i in range(1,4)} | {f'RANK-{i:02d}' for i in range(1,7)}
@@ -48,11 +54,63 @@ def check(root=None, *, resolve=True):
     return validate_document(matrix.read_text(encoding='utf-8'),draft.read_text(encoding='utf-8'),resolve=resolve)
 
 
-def main():
+
+def evidence_records(text):
+    pattern=r'^\| W[0-6][^|]* \| ([a-f0-9]{40}) \| (\.verification/[^ |]+/summary.json) \| (\.verification/[^ |]+/commit-readback.json) \|'
+    return [{'commit':commit,'summary':summary,'readback':readback}
+            for commit,summary,readback in re.findall(pattern,text,re.M)]
+
+
+def audit_evidence(text, evidence_root, *, summary_validator=None):
+    """Explicit, read-only local delivery audit; absent evidence fails closed."""
+    if summary_validator is None:
+        from scripts.run_report_audit_offline_tests import valid_offline_summary
+        summary_validator=valid_offline_summary
+    records=evidence_records(text);errors=[];checked=0
+    if len(records)<8:errors.append('交接缺至少8组历史证据定位')
+    root=Path(evidence_root).resolve()
+    prefix=Path('.verification/postwrite-target-offline/validation')
+    for record in records:
+        try:
+            paths={}
+            for field in ('summary','readback'):
+                relative=Path(record[field])
+                if relative.is_absolute() or '..' in relative.parts:
+                    raise ValueError('证据路径不是受限的相对路径')
+                path=(root/relative.relative_to(prefix)).resolve()
+                if not path.is_relative_to(root):raise ValueError('证据路径越出指定目录')
+                paths[field]=path
+            values={key:json.loads(path.read_text(encoding='utf-8')) for key,path in paths.items()}
+        except (OSError,ValueError,TypeError) as exc:
+            errors.append('证据缺失或不可读：'+record['summary']+'（'+type(exc).__name__+'）')
+            continue
+        summary,readback=values['summary'],values['readback']
+        if not isinstance(summary,dict) or not isinstance(readback,dict):
+            errors.append('证据须为JSON对象：'+record['summary']);continue
+        if not summary_validator(summary):
+            errors.append('离线汇总未通过：'+record['summary'])
+        matches=readback.get('source_hashes_match',readback.get('source_hashes'))
+        if (readback.get('passed') is not True or readback.get('commit')!=record['commit']
+                or not isinstance(matches,dict) or not matches or not all(value is True for value in matches.values())
+                or not isinstance(summary.get('source_sha256'),dict) or set(matches)!=set(summary['source_sha256'])):
+            errors.append('提交回读与汇总不一致：'+record['readback'])
+        checked+=1
+    return {'executed':True,'passed':not errors,'errors':errors,'records':len(records),'checked':checked}
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--evidence-root',type=Path,help='显式审计本地validation目录；缺证据报失败')
+    args=parser.parse_args(argv)
     from scripts.run_report_audit_offline_tests import ensure_offline_environment
     ensure_offline_environment()
-    import json
-    result=check();print(json.dumps(result,ensure_ascii=False,indent=2))
+    result=check()
+    if args.evidence_root is not None:
+        text=(Path(__file__).resolve().parents[1]/'docs/report-audit-m2-handoff.md').read_text(encoding='utf-8')
+        result['evidence_audit']=audit_evidence(text,args.evidence_root)
+        result['passed']=result['passed'] and result['evidence_audit']['passed']
+    else:result['evidence_audit']={'executed':False,'reason':'未请求本机历史证据审计'}
+    print(json.dumps(result,ensure_ascii=False,indent=2))
     return 0 if result['passed'] else 1
 
 

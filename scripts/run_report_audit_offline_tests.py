@@ -14,6 +14,7 @@ from datetime import datetime, timezone, timedelta
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -43,7 +44,7 @@ if M1_BATCH not in (3, 4, 5, 6):
     raise RuntimeError("unknown evidence batch")
 M1_CASES = "m1-review-cases" if M1_REVIEW_FIXES else f"m1-b{M1_BATCH}-cases"
 if M2_WORK_ITEM:
-    if M2_WORK_ITEM not in {f"w{i}" for i in range(8)}:raise RuntimeError("unknown M2 work item")
+    if M2_WORK_ITEM not in ({f"w{i}" for i in range(8)} | {"n1","n2"}):raise RuntimeError("unknown M2 work item")
     M1_CASES = f"m2-{M2_WORK_ITEM}-cases"
 EVIDENCE = REPO / ".verification" / "postwrite-target-offline" / "validation"
 ROOT_ENV = "SURVEY_AUDIT_OFFLINE_ROOT"
@@ -66,6 +67,7 @@ DEFAULT_TESTS = (
     "tests.test_report_audit_target_integration",
 )
 RELATED_TESTS = DEFAULT_TESTS + (
+    "tests.test_report_audit_m2_review_fixes",
     "tests.test_report_audit_m2_w7",
     "tests.test_report_audit_m2_w1",
     "tests.test_report_audit_m2_w6",
@@ -96,6 +98,8 @@ PROTOCOL_V13_TESTS = DEFAULT_TESTS + ("tests.test_report_audit_v13_protocol", "t
 PLAYER_LABEL_TESTS = DEFAULT_TESTS + (
     "tests.test_report_postwrite_player_labels", "tests.test_prompt_settings", "tests.test_report_postwrite_audit")
 CHANGED_SOURCES = (
+    "tests/test_report_audit_m2_review_fixes.py",
+    "docs/report-audit-m2-review-fixes.md",
     "docs/report-audit-m2-handoff.md",
     "docs/report-audit-m2-requirements-tests.md",
     "tests/test_report_audit_m2_w7.py",
@@ -707,11 +711,42 @@ def valid_offline_summary(value):
 
 
 
+def _resolve_evidence_commit(reference):
+    try:
+        value=subprocess.check_output(['git','rev-parse','--verify','--end-of-options',str(reference)+'^{commit}'],cwd=REPO,text=True,stderr=subprocess.PIPE).strip()
+    except subprocess.CalledProcessError as exc:raise ValueError('证据提交引用无效') from exc
+    if not re.fullmatch(r'[a-f0-9]{40}',value):raise ValueError('证据提交须解析为完整Git提交')
+    return value
+
+
+def _verify_evidence_subject(subject):
+    changed=subprocess.check_output(['git','diff','--name-only',subject,'--'],cwd=REPO,text=True).strip()
+    if changed:raise ValueError('工作树与被复验提交不同；请在该提交的干净检出中复现，提交前验证使用--evidence-parent')
+    for path in CHANGED_SOURCES:
+        try:blob=subprocess.check_output(['git','show',subject+':'+path],cwd=REPO,stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as exc:raise ValueError('被复验提交缺验证源码：'+path) from exc
+        if not (REPO/path).is_file() or hashlib.sha256((REPO/path).read_bytes()).digest()!=hashlib.sha256(blob).digest():
+            raise ValueError('工作树验证源码与被复验提交不一致：'+path)
+
+
+def select_m2_evidence_reference(parent=None,subject=None,*,resolver=None,verifier=None):
+    if bool(parent)==bool(subject):
+        raise ValueError('父对照必须二选一：提交前--evidence-parent BASE；提交后--evidence-subject COMMIT')
+    resolver=resolver or _resolve_evidence_commit
+    verifier=verifier or _verify_evidence_subject
+    if parent:
+        return {'mode':'parent','subject_ref':None,'parent_ref':resolver(parent)}
+    subject_commit=resolver(subject or 'HEAD')
+    verifier(subject_commit)
+    return {'mode':'subject','subject_ref':subject_commit,'parent_ref':resolver(subject_commit+'^')}
+
+
 def m2_probe(name, guard):
     folder=guard.root/M1_CASES/name
-    module=f"tests.test_report_audit_m2_{M2_WORK_ITEM}"
+    module="tests.test_report_audit_m2_review_fixes" if M2_WORK_ITEM in {'n1','n2'} else f"tests.test_report_audit_m2_{M2_WORK_ITEM}"
+    selected=module+'.'+M2_WORK_ITEM.upper()+'Tests' if M2_WORK_ITEM in {'n1','n2'} else module
     with (folder/"tests.log").open("w",encoding="utf-8") as log,redirect_stdout(log),redirect_stderr(log):
-        result=unittest.TextTestRunner(stream=log,verbosity=2).run(unittest.defaultTestLoader.loadTestsFromName(module))
+        result=unittest.TextTestRunner(stream=log,verbosity=2).run(unittest.defaultTestLoader.loadTestsFromName(selected))
     import app.services.report_audit_jobs as jobs_module
     frontend=SOURCE_REPO/"tests"/f"test_report_audit_m2_{M2_WORK_ITEM}_frontend.js"
     node=None
@@ -734,14 +769,14 @@ def m2_probe(name, guard):
 
 
 def m2_evidence(guard, archive_bytes, parent_ref):
-    mutations={'w0': [('app/services/report_audit_registration.py', 'if raw.get("item_id") in accepted_by_local:', 'if False:'), ('app/services/report_audit_registration.py', 'if any(p["start"] < loc["end"] and p["end"] > loc["start"]\n                   for p in positions for old in accepted_items if not (d1 and old.get("classification_only")) for loc in old["locations"]):', 'if False:'), ('app/services/report_audit_jobs.py', 'if key not in job["items"] or any(job["items"][key].get(field) != value for field, value in snapshot.items()):', 'if False:'), ('app/services/report_audit_registration.py', 'if not isinstance(span, dict) or (span.get("start"), span.get("end")) == (at, end):', 'if True:'), ('app/services/report_audit_registration.py', 'at = report.find(original, at + 1)', 'at = -1'), ('app/services/report_audit_jobs.py', 'if proof.get("accepted_registration_hash") != fingerprint(revision):', 'if False:'), ('app/services/report_audit_jobs.py', ' or fingerprint(manifest) != job.get("registration_manifest_hash")', ''), ('app/services/report_audit_packing.py', '"issues": deepcopy(item["source_identity_issues"])', '"issues": []'), ('scripts/run_report_audit_offline_tests.py', "    '4':'520159583516fc5c08d28b283623b975770db517',\n", "    '4':'7e132aea8b62c94be2d0bce999aa367902b5a65a',\n")], 'w2': [('app/services/report_history.py', 'if not _has_fixed_audit_body(snapshot):', 'if True:'), ('app/services/report_history.py', 'if not _has_fixed_audit_body(source):', 'if True:'), ('static/js/features/report.js', "return hasFixedAuditBody(ctx) ? ctx.reportMd || '' : replaceReportTitleInMarkdown(ctx?.reportMd || '', title);", "return replaceReportTitleInMarkdown(ctx?.reportMd || '', title);")], 'w3': [('app/services/report_audit_revisions.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_revisions.py', 'if field in original and candidate.get(field) != expected:', 'if False:'), ('app/services/report_audit_revisions.py', 'if not changes:', 'if False:'), ('app/services/report_audit_revisions.py', "if {unit['ref'] for unit in snapshot['sources']}!=expected:", 'if False:'), ('app/storage/report_audit_revisions.py', " or record.get('immutable_snapshot_sha256')!=self._digest(record)", '')], 'w4': [('app/services/report_audit_control.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_control.py', "if pause_state()['paused']:", 'if False:'), ('app/services/report_audit_control.py', 'if value is None:', 'if True:'), ('app/services/report_audit_jobs.py', '    if _audit_paused():\n        return\n    token = claim_job(identifier, store=store)', '    if False:\n        return\n    token = claim_job(identifier, store=store)'), ('app/services/report_audit_control.py', "raise ValueError('核验暂停状态损坏，停止新增派发，不能按默认恢复')", 'return deepcopy(_DEFAULT)')], 'w5': [('app/services/report_audit_results.py', 'if rough and canonical == "全部":', 'if canonical == "全部":'), ('app/services/report_audit_results.py', 'return count >= threshold.get("minimum_count", 0) and left < right', 'return left < right'), ('app/services/report_audit_results.py', 'return left >= right', 'return left >= right and count * 100 < size * 90'), ('app/services/report_audit_packing.py', 'elif new_range and not feature_fields["range_enabled"]:', 'elif False:'), ('app/services/report_audit_results.py', '"supported" if evaluated else None)', '"supported" if evaluated else "uncertain")'), ('app/services/report_audit_results.py', '"绝大多数": 80 <= percent < 90', '"绝大多数": 80 <= percent <= 100'), ('app/services/report_audit_results.py', '(enabled, sample_confirmed, enable_approved, acceptance_approved)', '(enabled, sample_confirmed, acceptance_approved)'), ('static/js/features/report-postwrite-review.js', "? '范围核验未启用，仅核原意'", "? '范围核验已通过'")], 'w1': [('app/services/report_audit_jobs.py', 'body_manifest = registration_manifest(body, protocol_contract=descriptor) if uses_item_acceptance(descriptor) else None', 'body_manifest = registration_manifest(body, protocol_contract=descriptor) if uses_item_acceptance(descriptor) else None\n    if body_manifest is not None: registration_manifest(body, protocol_contract=descriptor)'), ('app/services/report_audit_jobs.py', ' or fingerprint(job["body"]) != job["body_hash"]', ''), ('app/services/report_audit_jobs.py', '    validate_frozen(job["frozen"])\n', '    # Mutant skips complete packet validation.\n')], 'w6': [('scripts/check_report_audit_m2_delivery.py', 'if len(behavior)!=24:', 'if False:'), ('scripts/check_report_audit_m2_delivery.py', 'if set(ids)!=CASE_IDS or len(ids)!=len(CASE_IDS):', 'if False:'), ('tests/test_report_audit_m1_b3.py', 'def test_REG_ITEM_01_five_rows_keep_three_and_correct_only_failed_two(self):', 'def removed_REG_ITEM_01_five_rows_keep_three_and_correct_only_failed_two(self):')], 'w7': [('docs/report-audit-m2-requirements-tests.md', '## W5\n', '## MissingW5\n'), ('tests/test_report_audit_m2_w5.py', 'def test_RANGE_DISCRETE_01_every_integer_at_all_four_population_sizes(self):', 'def removed_RANGE_DISCRETE_01_every_integer_at_all_four_population_sizes(self):'), ('scripts/run_report_audit_offline_tests.py', "    return (value.get('passed') is True and value.get('real_http_requests')==0\n", "    return (value.get('passed') is True and value.get('real_http_requests')<=1\n")]}[M2_WORK_ITEM]
+    mutations={'w0': [('app/services/report_audit_registration.py', 'if raw.get("item_id") in accepted_by_local:', 'if False:'), ('app/services/report_audit_registration.py', 'if any(p["start"] < loc["end"] and p["end"] > loc["start"]\n                   for p in positions for old in accepted_items if not (d1 and old.get("classification_only")) for loc in old["locations"]):', 'if False:'), ('app/services/report_audit_jobs.py', 'if key not in job["items"] or any(job["items"][key].get(field) != value for field, value in snapshot.items()):', 'if False:'), ('app/services/report_audit_registration.py', 'if not isinstance(span, dict) or (span.get("start"), span.get("end")) == (at, end):', 'if True:'), ('app/services/report_audit_registration.py', 'at = report.find(original, at + 1)', 'at = -1'), ('app/services/report_audit_jobs.py', 'if proof.get("accepted_registration_hash") != fingerprint(revision):', 'if False:'), ('app/services/report_audit_jobs.py', ' or fingerprint(manifest) != job.get("registration_manifest_hash")', ''), ('app/services/report_audit_packing.py', '"issues": deepcopy(item["source_identity_issues"])', '"issues": []'), ('scripts/run_report_audit_offline_tests.py', "    '4':'520159583516fc5c08d28b283623b975770db517',\n", "    '4':'7e132aea8b62c94be2d0bce999aa367902b5a65a',\n")], 'w2': [('app/services/report_history.py', 'if not _has_fixed_audit_body(snapshot):', 'if True:'), ('app/services/report_history.py', 'if not _has_fixed_audit_body(source):', 'if True:'), ('static/js/features/report.js', "return hasFixedAuditBody(ctx) ? ctx.reportMd || '' : replaceReportTitleInMarkdown(ctx?.reportMd || '', title);", "return replaceReportTitleInMarkdown(ctx?.reportMd || '', title);")], 'w3': [('app/services/report_audit_revisions.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_revisions.py', 'if field in original and candidate.get(field) != expected:', 'if False:'), ('app/services/report_audit_revisions.py', 'if not changes:', 'if False:'), ('app/services/report_audit_revisions.py', "if {unit['ref'] for unit in snapshot['sources']}!=expected:", 'if False:'), ('app/storage/report_audit_revisions.py', " or record.get('immutable_snapshot_sha256')!=self._digest(record)", '')], 'w4': [('app/services/report_audit_control.py', 'if not _is_admin(login):', 'if False:'), ('app/services/report_audit_control.py', "if pause_state()['paused']:", 'if False:'), ('app/services/report_audit_control.py', 'if value is None:', 'if True:'), ('app/services/report_audit_jobs.py', '    if _audit_paused():\n        return\n    token = claim_job(identifier, store=store)', '    if False:\n        return\n    token = claim_job(identifier, store=store)'), ('app/services/report_audit_control.py', "raise ValueError('核验暂停状态损坏，停止新增派发，不能按默认恢复')", 'return deepcopy(_DEFAULT)')], 'w5': [('app/services/report_audit_results.py', 'if rough and canonical == "全部":', 'if canonical == "全部":'), ('app/services/report_audit_results.py', 'return count >= threshold.get("minimum_count", 0) and left < right', 'return left < right'), ('app/services/report_audit_results.py', 'return left >= right', 'return left >= right and count * 100 < size * 90'), ('app/services/report_audit_packing.py', 'elif new_range and not feature_fields["range_enabled"]:', 'elif False:'), ('app/services/report_audit_results.py', '"supported" if evaluated else None)', '"supported" if evaluated else "uncertain")'), ('app/services/report_audit_results.py', '"绝大多数": 80 <= percent < 90', '"绝大多数": 80 <= percent <= 100'), ('app/services/report_audit_results.py', '(enabled, sample_confirmed, enable_approved, acceptance_approved)', '(enabled, sample_confirmed, acceptance_approved)'), ('static/js/features/report-postwrite-review.js', "? '范围核验未启用，仅核原意'", "? '范围核验已通过'")], 'w1': [('app/services/report_audit_jobs.py', 'body_manifest = registration_manifest(body, protocol_contract=descriptor) if uses_item_acceptance(descriptor) else None', 'body_manifest = registration_manifest(body, protocol_contract=descriptor) if uses_item_acceptance(descriptor) else None\n    if body_manifest is not None: registration_manifest(body, protocol_contract=descriptor)'), ('app/services/report_audit_jobs.py', ' or fingerprint(job["body"]) != job["body_hash"]', ''), ('app/services/report_audit_jobs.py', '    validate_frozen(job["frozen"])\n', '    # Mutant skips complete packet validation.\n')], 'w6': [('scripts/check_report_audit_m2_delivery.py', 'if len(behavior)!=24:', 'if False:'), ('scripts/check_report_audit_m2_delivery.py', 'if set(ids)!=CASE_IDS or len(ids)!=len(CASE_IDS):', 'if False:'), ('tests/test_report_audit_m1_b3.py', 'def test_REG_ITEM_01_five_rows_keep_three_and_correct_only_failed_two(self):', 'def removed_REG_ITEM_01_five_rows_keep_three_and_correct_only_failed_two(self):')], 'w7': [('docs/report-audit-m2-requirements-tests.md', '## W5\n', '## MissingW5\n'), ('tests/test_report_audit_m2_w5.py', 'def test_RANGE_DISCRETE_01_every_integer_at_all_four_population_sizes(self):', 'def removed_RANGE_DISCRETE_01_every_integer_at_all_four_population_sizes(self):'), ('scripts/run_report_audit_offline_tests.py', "    return (value.get('passed') is True and value.get('real_http_requests')==0\n", "    return (value.get('passed') is True and value.get('real_http_requests')<=1\n")], 'n2': [('scripts/check_report_audit_m2_delivery.py', '        if not summary_validator(summary):\n', '        if False:\n'), ('scripts/check_report_audit_m2_delivery.py', "            errors.append('证据缺失或不可读：'+record['summary']+'（'+type(exc).__name__+'）')\n", '            pass\n'), ('scripts/run_report_audit_offline_tests.py', '    if bool(parent)==bool(subject):\n', '    if False:\n'), ('scripts/run_report_audit_offline_tests.py', '    verifier(subject_commit)\n', '    # Mutant skips subject-source verification.\n')]}[M2_WORK_ITEM]
     parent={}
     with tarfile.open(fileobj=io.BytesIO(archive_bytes)) as archive:
         for m in archive:
             p=Path(m.name)
             if m.isfile() and p.suffix in {'.py','.js','.md'} and not {'.git','data','.verification'}.intersection(p.parts) and not p.is_absolute() and '..' not in p.parts:
                 parent[m.name]=archive.extractfile(m).read()
-    tests=[f"tests/test_report_audit_m2_{M2_WORK_ITEM}.py"]
+    tests=["tests/test_report_audit_m2_review_fixes.py" if M2_WORK_ITEM in {"n1","n2"} else f"tests/test_report_audit_m2_{M2_WORK_ITEM}.py"]
     js=f"tests/test_report_audit_m2_{M2_WORK_ITEM}_frontend.js"
     if (REPO/js).is_file():tests.append(js)
     current={p:(REPO/p).read_bytes() for p in parent if (REPO/p).is_file()}
@@ -797,20 +832,24 @@ def main(argv=None):
     parser.add_argument("--measure-v13-source", help="read saved .verification/report-audit-target-v12 fixtures only")
     parser.add_argument("--measure-v13-review", help="optional previously saved offline review annotations")
     parser.add_argument("--player-label-fixtures", help="read saved approved-A-live-01 requests for label input comparison")
-    parser.add_argument("--m2-evidence",choices=('w0','w1','w2','w3','w4','w5','w6','w7'))
+    parser.add_argument("--m2-evidence",choices=('w0','w1','w2','w3','w4','w5','w6','w7','n1','n2'))
     parser.add_argument("--m2-probe",choices=M2_PROBES)
-    parser.add_argument("--evidence-parent",help="actual work-item parent, extracted before imports")
+    parser.add_argument("--evidence-parent",help="提交前明确指定实际父基线")
+    parser.add_argument("--evidence-subject",help="提交后指定被复验提交，核对源码并使用其真实父提交")
     parser.add_argument("--measure-m2-perf",action="store_true",help="five-repeat PERF-01 on fixed pre-M1 and M1 repair source copies")
     parser.add_argument("--m2-perf-probe",choices=tuple(M2_PERF_REFS))
     args = parser.parse_args(argv)
     perf_archives={name:subprocess.check_output(["git","archive",ref],cwd=REPO) for name,ref in M2_PERF_REFS.items()} if args.measure_m2_perf else {}
     if args.m2_evidence:
         M2_WORK_ITEM=args.m2_evidence;M1_CASES=f'm2-{M2_WORK_ITEM}-cases';os.environ['SURVEY_AUDIT_M2_WORK_ITEM']=M2_WORK_ITEM
-    m2_parent=None;m2_archive=None
+    m2_parent=None;m2_archive=None;m2_selection=None
     if args.m2_evidence:
-        m2_parent=subprocess.check_output(['git','rev-parse',args.evidence_parent or 'HEAD'],cwd=REPO,text=True).strip()
-        if not __import__('re').fullmatch(r'[a-f0-9]{40}',m2_parent):raise ValueError('invalid parent commit')
+        try:m2_selection=select_m2_evidence_reference(args.evidence_parent,args.evidence_subject)
+        except ValueError as exc:parser.error(str(exc))
+        m2_parent=m2_selection['parent_ref']
         m2_archive=subprocess.check_output(['git','archive',m2_parent],cwd=REPO)
+    elif args.evidence_parent or args.evidence_subject:
+        parser.error('证据基线参数须与--m2-evidence一起使用')
     if args.m1_review_evidence or args.suite == "m1-review-fixes":
         if args.m1_evidence or args.m1_b3_evidence:
             parser.error("choose either a numbered batch or review fixes")
@@ -983,6 +1022,7 @@ def main(argv=None):
         summary["checks"]["m1_review_parent_and_mutations" if M1_REVIEW_FIXES else f"m1_b{M1_BATCH}_parent_and_mutations"] = summary[key]["passed"]
     if args.m2_evidence:
         summary['m2_evidence']=m2_evidence(guard,m2_archive,m2_parent)
+        summary['m2_evidence']['selection']=m2_selection
         summary['checks']['m2_parent_and_mutations']=summary['m2_evidence']['passed']
     summary["checks"]["source_unchanged_during_validation"] = all(
         hashlib.sha256((REPO / path).read_bytes()).hexdigest() == expected

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import unittest
+import tempfile
 
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -52,19 +53,21 @@ class FinalDeliveryTests(unittest.TestCase):
 
     def test_past_evidence_is_offline_passed_and_matches_its_own_commit_readback(self):
         handoff,_=self.documents()
-        records=re.findall(r'^\| W[0-6][^|]* \| ([a-f0-9]{40}) \| (\.verification/[^ |]+/summary.json) \| (\.verification/[^ |]+/commit-readback.json) \|',handoff,re.M)
-        self.assertGreaterEqual(len(records),8,'各工作项必须列出准确提交和稳定证据')
-        from scripts.run_report_audit_offline_tests import REPO
-        for commit,summary_path,readback_path in records:
-            for path in (summary_path,readback_path):
-                self.assertTrue((REPO/path).resolve().is_relative_to((REPO/'.verification/postwrite-target-offline/validation').resolve()))
-            summary=json.loads((REPO/summary_path).read_text('utf-8'))
-            self.assertTrue(self.summary_validator()(summary),summary_path)
-            readback=json.loads((REPO/readback_path).read_text('utf-8'))
-            self.assertTrue(readback['passed']);self.assertEqual(readback['commit'],commit)
-            matches=readback.get('source_hashes_match',readback.get('source_hashes'))
-            self.assertIsInstance(matches,dict);self.assertTrue(all(value is True for value in matches.values()))
-            self.assertEqual(set(matches),set(summary['source_sha256']))
+        from scripts import check_report_audit_m2_delivery as delivery
+        self.assertTrue(hasattr(delivery,'audit_evidence'),'本机历史证据审计须独立于默认回归')
+        records=delivery.evidence_records(handoff)
+        self.assertGreaterEqual(len(records),8)
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);prefix=Path('.verification/postwrite-target-offline/validation')
+            for record in records:
+                summary={'passed':True,'real_http_requests':0,'real_data_read_attempts':0,'real_model_tokens':0,
+                    'unexpected_blocks':0,'checks':{'synthetic':True},'source_sha256':{'synthetic.py':'a'*64}}
+                readback={'passed':True,'commit':record['commit'],'source_hashes_match':{'synthetic.py':True}}
+                for field,value in (('summary',summary),('readback',readback)):
+                    path=root/Path(record[field]).relative_to(prefix);path.parent.mkdir(parents=True,exist_ok=True)
+                    path.write_text(json.dumps(value),encoding='utf-8')
+            result=delivery.audit_evidence(handoff,root,summary_validator=self.summary_validator())
+            self.assertTrue(result['passed'],result['errors']);self.assertEqual(result['checked'],len(records))
 
     def test_offline_summary_cannot_hide_http_data_model_or_source_changes(self):
         self.documents()
