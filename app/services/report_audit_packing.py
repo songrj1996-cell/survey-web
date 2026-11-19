@@ -133,9 +133,18 @@ def route_for(phase):
                       config.LLM_AUDIT_REGISTRATION_MODEL if name == "registration" else config.LLM_AUDIT_VERIFIER_MODEL)
     expected_reasoning = (config.LLM_POSTWRITE_REASONING if name == "supplement" else
                           config.LLM_AUDIT_REGISTRATION_REASONING if name == "registration" else config.LLM_AUDIT_VERIFIER_REASONING)
+    source = config.REPORT_AUDIT_CAPACITY_SOURCE
+    if source not in {"manual", "catalog"}:
+        raise CapacityBlocked("未知核验容量来源，尚未发起请求")
+    if source == "catalog":
+        from app.services.report_audit_capabilities import catalog_route, CatalogCapacityError
+        try:
+            capability = catalog_route(capability, model=expected_model, reasoning=expected_reasoning)
+        except CatalogCapacityError as exc:
+            raise CapacityBlocked(str(exc)) from exc
     if (capability.get("model") != expected_model or capability.get("reasoning", "") != expected_reasoning
             or capability.get("gateway_fingerprint") != fingerprint(config.LLM_API_BASE)
-            or not capability.get("calibration_id") or capability.get("counter") != "utf8_bytes"
+            or (source == "manual" and not capability.get("calibration_id")) or capability.get("counter") != "utf8_bytes"
             or capability.get("protocol") not in {"messages", "responses", "chat"}):
         raise CapacityBlocked("模型路由或计量能力未验证，不能宣称容量预检通过")
     for field in ("context_tokens", "output_tokens", "margin_tokens"):
@@ -155,6 +164,21 @@ def route_for(phase):
     return capability
 
 
+def validate_route_compatibility(phase, frozen, messages=None):
+    current = route_for(phase)
+    if frozen.get("capacity_source") == "catalog":
+        from app.services.report_audit_capabilities import compatible_catalog_route
+        if not compatible_catalog_route(frozen, current):
+            raise CapacityBlocked("当前配置与冻结接口容量策略不兼容，原任务保留")
+        # A larger new catalog value never upgrades the old packet. A smaller
+        # one must constrain the actual complete request before dispatch.
+        effective = {**frozen, "context_tokens": min(frozen["context_tokens"], current["context_tokens"])}
+        if messages is not None:
+            measure(messages, effective)
+    elif current != frozen:
+        raise CapacityBlocked("当前配置与冻结能力不兼容，不能变更任务后继续")
+
+
 def request_messages(policy, payload, protocol):
     from app.services.report_audit_registration import REGISTRATION_FORMAT, registration_reuse_notice, encode_registration_sources, encode_registration_context
     if protocol == REGISTRATION_FORMAT:
@@ -168,15 +192,18 @@ def request_messages(policy, payload, protocol):
 def measure(messages, route):
     request = {"model": route["model"], "messages": messages, "max_tokens": route["output_tokens"],
                "reasoning_effort": route.get("reasoning"), "protocol": route["protocol"]}
-    # Only a route-specific calibration may admit this conservative method.
+    # Manual routes retain calibration evidence; catalog routes record the
+    # interface limits separately. Neither method is actual billed token usage.
     # Raw byte count is not presented as actual billed token usage.
     size = len(json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     required = size + route["output_tokens"] + route["margin_tokens"]
     if required > route["context_tokens"]:
         raise CapacityBlocked("完整任务超过已验证安全容量；没有裁剪原文")
+    evidence = ({"capacity_source": "catalog", "capacity_evidence": deepcopy(route["capacity_evidence"])}
+                if route.get("capacity_source") == "catalog" else {"calibration_id": route["calibration_id"]})
     return {"method": route["counter"], "input_upper_estimate": size, "output_reserved": route["output_tokens"],
             "margin": route["margin_tokens"], "required": required, "context_tokens": route["context_tokens"],
-            "calibration_id": route["calibration_id"], "request_hash": fingerprint(request)}
+            **evidence, "request_hash": fingerprint(request)}
 
 
 C_MATERIAL_DELIVERY_POLICY = "complete-if-fit-v1"
@@ -822,7 +849,7 @@ def bounded_scope_material(item, report, packet, *, delivered_refs, delivered_fr
 
 def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_prerequisites=(),
                registration_prerequisites=(), classification_prerequisites=(), player_label_protocol=None, target_protocol=TARGET_PROTOCOL, protocol_contract=None,
-               audit_features=None):
+               audit_features=None, frozen_routes=None):
     """Admission proves delivery completeness, never semantic correctness."""
     options = target_protocol_options(target_protocol, protocol_contract)
     new_range = range_rule(protocol_contract)
@@ -977,7 +1004,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
         extra["scope_notice"] = scope_notice
         extra.update(feature_fields)
         task = _snapshot(item, stage="meaning", sources=list(meaning_sources.values()), questions=questions,
-                         route=route_for("meaning"), extra=extra, **options)
+                         route=deepcopy(frozen_routes["meaning"]) if frozen_routes is not None else route_for("meaning"), extra=extra, **options)
         batch_request([task], policy, task["snapshot"]["route"])
         tasks.append(task)
     if quantity:
@@ -1012,7 +1039,7 @@ def admit_item(item, report, packet, policy, *, stage_filter="all", quantity_pre
             # never the unreachable keyword test on the finite quantifier field.
             if not d3 and re.search(r"最|主要|更", quantity.get("scope_text") or "") and not quantity.get("comparison_targets"):
                 raise ValueError("主次范围任务缺比较对象")
-            route = route_for("scope")
+            route = deepcopy(frozen_routes["scope"]) if frozen_routes is not None else route_for("scope")
             # Stable player slices are chosen and validated BEFORE any B delivery.
             # A slice always contains this player's entire scoped material.
             groups, group = [], []

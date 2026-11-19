@@ -273,6 +273,100 @@ class OfflineWriterPreparation(unittest.IsolatedAsyncioTestCase):
 
 
 class SaveBeforeAudit(unittest.IsolatedAsyncioTestCase):
+    async def test_catalog_body_is_readable_before_automatic_background_dispatch_and_resume(self):
+        import time
+        import uuid
+        from app.services import survey_service as service, report_audit_jobs as jobs, report_history
+        from app.services import report_audit_capabilities as capacity
+        from app.storage import history as history_storage
+        from app.storage.report_audit_jobs import JobStore
+        from app.storage.report_postwrite_runs import RunStore
+        from app.schemas.report_audit import AuditActionRequest
+        from tests.test_report_audit_catalog_capabilities import catalog_fixture, strategy_fixture
+        from tests.test_report_audit_target_contracts import registration_fixture
+        session = {"mode": "standard", "report_mode": "insight", "owner_key": "local:anonymous"}
+        catalog = catalog_fixture()
+        events, calls = [], []
+        async def writer(*args, **kwargs):
+            return {"draft": BODY, "calls": [], "usage": {"requests": 0, "usage_complete": True}}
+        def save_session(sid, value):
+            session.clear(); session.update(deepcopy(value))
+        def save_history(sid, value):
+            history_storage._save_history([{**deepcopy(value), "id": sid}])
+        async def collect(messages, **options):
+            calls.append(deepcopy(messages))
+            self.assertEqual(options["max_http_attempts"], 1)
+            call_id = uuid.uuid4().hex
+            await options["on_attempt_event"]({"status": "started", "call_id": call_id, "protocol": "messages"})
+            payload = json.loads(messages[1]["content"])
+            result = registration_fixture() if "owner_fragments" in payload else {"results": [
+                {"task_id": task["task_id"], "task_snapshot_hash": task["task_snapshot_hash"],
+                 "execution_status": "completed", "verdict": "supported", "risk": "none", "reason": "合成原答支持",
+                 "source_refs": task["allowed_source_refs"], "precision": task["precision"], "citation_issues": []}
+                for task in payload["tasks"]]}
+            await options["on_attempt_event"]({"status": "completed", "call_id": call_id, "protocol": "messages",
+                "finish_reason": "end_turn", "usage_complete": True,
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}})
+            return json.dumps(result), options["models"][0]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); store = JobStore(root / "jobs")
+            native_run = jobs.run_job
+            done = asyncio.Event()
+            async def execute(identifier, **kwargs):
+                await native_run(identifier, **kwargs, collect=collect, get_key=lambda _: "synthetic-key")
+                done.set()
+            with patch.object(config, "FEISHU_LOGIN_REQUIRED", False), \
+                 patch.object(config, "REPORT_AUDIT_CAPACITY_SOURCE", "catalog"), \
+                 patch.object(config, "REPORT_AUDIT_CAPABILITIES", json.dumps(strategy_fixture())), \
+                 patch.object(capacity.catalog_storage, "read_document", side_effect=lambda: deepcopy(catalog)), \
+                 patch.object(history_storage, "HISTORY_FILE", str(root / "history.json")), \
+                 patch.object(history_storage, "DATA_DIR", str(root)), \
+                 patch.object(jobs, "JobStore", return_value=store), patch.object(jobs, "_LIVE", {}), \
+                 patch.object(jobs, "require_background_llm_api_key", return_value="synthetic-key"), \
+                 patch.object(service, "require_session_access", side_effect=lambda *args, **kwargs: deepcopy(session)), \
+                 patch.object(service, "save_session", side_effect=save_session), \
+                 patch.object(service, "save_to_history", side_effect=save_history), \
+                 patch.object(service, "_get_prompt_text", return_value="合成提示词"), \
+                 patch.object(service, "PostwriteRunStore", side_effect=lambda: RunStore(root / "runs")), \
+                 patch("app.services.report_postwrite_pipeline.write_target_body", side_effect=writer), \
+                 patch.object(report_history, "recover_pending_target_audits", new=AsyncMock()), \
+                 patch("app.integrations.llm_client._request_once", new=AsyncMock(side_effect=AssertionError("禁止真实模型传输"))) as transport:
+                async for raw in service._target_postwrite_save_and_start("a" * 32, login=None,
+                        frozen=frozen_fixture(), prompts={"writer": "合成写作"}, instruction="", base=None,
+                        target_id="", started=time.perf_counter()):
+                    event = json.loads(raw.removeprefix("data: ").strip()); events.append(event)
+                    if event["type"] == "report_done":
+                        self.assertEqual(calls, [])
+                        self.assertEqual(list(store.records()), [])
+                        self.assertEqual(resolve_report_version(history_storage._load_history()[0])["report_md"], BODY)
+                self.assertEqual(events[-1]["type"], "report_audit_attached", events)
+                identifier = events[-1]["report_audit"]["job_id"]
+                frozen_routes = deepcopy(store.read(identifier)["routes"])
+                # A directory refresh between C creation and B admission must not
+                # replace task capacity evidence or increase its input envelope.
+                catalog["last_success_at"] = "2026-11-19T10:00:00+00:00"
+                for entry in catalog["models"].values():
+                    entry["last_seen_at"] = catalog["last_success_at"]
+                    entry["interface"]["context"]["max_input_tokens"] = 2000000
+                stopped = jobs.stop_job(identifier, None, store=store)
+                self.assertEqual(stopped["status"], "cancelled")
+                jobs.continue_job(identifier, None, AuditActionRequest(version=1, idempotency_key="catalog-resume"), store=store)
+                # No direct run_job call by the test: the real coordinator picks up the queued job.
+                with patch.object(jobs, "run_job", side_effect=execute):
+                    async with jobs.audit_jobs_lifespan(None):
+                        await asyncio.wait_for(done.wait(), timeout=5)
+                final = store.read(identifier)
+                self.assertEqual(final["state"], "ended", final.get("reason"))
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(final["routes"], frozen_routes)
+                self.assertTrue(final["tasks"])
+                for task in final["tasks"].values():
+                    self.assertEqual(task["snapshot"]["route"], frozen_routes["meaning"])
+                archived = history_storage._load_history()[0]
+                self.assertEqual(len(archived["report_versions"]), 1)
+                self.assertEqual(resolve_report_version(archived)["report_md"], BODY)
+                transport.assert_not_awaited()
+
     async def test_observation_permission_loss_emits_terminal_reason_without_reconnect_loop(self):
         from app.services import survey_service as service
         request = type("Observation", (), {"is_disconnected": AsyncMock(return_value=False)})()

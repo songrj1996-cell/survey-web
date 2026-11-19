@@ -69,6 +69,7 @@ DEFAULT_TESTS = (
     "tests.test_report_audit_target_integration",
 )
 RELATED_TESTS = DEFAULT_TESTS + (
+    "tests.test_report_audit_catalog_capabilities",
     "tests.test_report_audit_v13_reuse_items",
     "tests.test_report_audit_m2_n3",
     "tests.test_report_audit_m2_review_fixes",
@@ -102,6 +103,8 @@ PROTOCOL_V13_TESTS = DEFAULT_TESTS + ("tests.test_report_audit_v13_protocol", "t
 PLAYER_LABEL_TESTS = DEFAULT_TESTS + (
     "tests.test_report_postwrite_player_labels", "tests.test_prompt_settings", "tests.test_report_postwrite_audit")
 CHANGED_SOURCES = (
+    "app/services/report_audit_capabilities.py",
+    "tests/test_report_audit_catalog_capabilities.py",
     "tests/test_report_audit_v13_reuse_items.py",
     "docs/report-audit-reuse-items-handoff.md",
     "tests/test_report_audit_m2_n3.py",
@@ -911,7 +914,7 @@ def reuse_items_evidence(guard,archive_bytes,parent_ref):
 def main(argv=None):
     global M1_BATCH, M1_CASES, M1_REVIEW_FIXES, M2_WORK_ITEM, M1_EVIDENCE_PARENT_REF
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("isolation", "related", "player-labels", "protocol-v13", "m1-b3", "m1-b4", "m1-b5", "m1-b6", "m1-review-fixes", "m2-w0", "m2-w1", "m2-w2", "m2-w3", "m2-w4", "m2-w5", "m2-w6", "m2-w7", "m2-n3", "reuse-items"), default="isolation")
+    parser.add_argument("--suite", choices=("isolation", "related", "catalog", "player-labels", "protocol-v13", "m1-b3", "m1-b4", "m1-b5", "m1-b6", "m1-review-fixes", "m2-w0", "m2-w1", "m2-w2", "m2-w3", "m2-w4", "m2-w5", "m2-w6", "m2-w7", "m2-n3", "reuse-items"), default="isolation")
     parser.add_argument("--probe", choices=PROBES)
     parser.add_argument("--checks", action="store_true", help="also run boundaries and compileall")
     parser.add_argument('--reuse-items-evidence',action='store_true',help='actual HEAD baseline and three isolated short-reference mutants')
@@ -1015,6 +1018,7 @@ def main(argv=None):
              else RELATED_TESTS if args.suite == "related" else PLAYER_LABEL_TESTS if args.suite == "player-labels"
              else PROTOCOL_V13_TESTS if args.suite == "protocol-v13" else DEFAULT_TESTS)
     if args.suite in ('m2-w0','m2-w1','m2-w2','m2-w3','m2-w4','m2-w5','m2-w6','m2-w7','m2-n3'):names=DEFAULT_TESTS+(f'tests.test_report_audit_m2_{args.suite[-2:]}',)
+    if args.suite == "catalog": names = DEFAULT_TESTS + ("tests.test_report_audit_catalog_capabilities",)
     if args.suite=='reuse-items':names=DEFAULT_TESTS+('tests.test_report_audit_v13_reuse_items',)
     started = time.perf_counter()
     summary = {"started_at": datetime.now(timezone(timedelta(hours=8))).isoformat(),

@@ -27,7 +27,7 @@ from app.services.report_audit_registration import (
     uses_item_acceptance, registration_manifest, registration_position, validate_registration_items, classification_rule, mention_fields,
 )
 from app.services.report_audit_packing import (
-    route_for, request_messages, measure, admit_item, pack_tasks, validate_snapshot, CapacityBlocked,
+    route_for, validate_route_compatibility, request_messages, measure, admit_item, pack_tasks, validate_snapshot, CapacityBlocked,
     stage_contract, respondent_range_text, bounded_scope_material, linked_quantity_registration,
     registration_request, registration_request_payload, C_MATERIAL_DELIVERY_POLICY, call_seconds_for,
 )
@@ -680,8 +680,7 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
     if _audit_paused():
         return None
     measure(request, route)
-    if route_for(phase) != route:
-        raise CapacityBlocked("当前路由与冻结能力不兼容，不能改任务继续")
+    validate_route_compatibility(phase, route, request)
     call_seconds = call_seconds_for(phase, route)
     current = store.read(identifier)
     if pre_dispatch and not _mutate(store, identifier, pre_dispatch, token=token)[1]:
@@ -824,6 +823,7 @@ async def _invoke(identifier, token, collection, parent_ids, phase, request, rou
         try:
             async def admitted_collect():
                 from app.services.report_audit_control import dispatch_if_allowed
+                validate_route_compatibility(phase, route, request)
                 # This is inside the actual dispatch coroutine, after its
                 # platform slot. No await separates admission and collector.
                 if not dispatch_if_allowed(lambda: _mutate(store, identifier, prepare, token=token)[1]):
@@ -1076,9 +1076,11 @@ def _admit(job, item, *, scope_only=False):
     if item.get("frozen_at") and not (scope_only and item.get("pending_scope")):
         return
     packet, policy = validate_frozen(job["frozen"]), job["prompts"]["verifier"]
+    frozen_routes = (job["routes"] if job.get("routes", {}).get("meaning", {}).get("capacity_source") == "catalog" else None)
     try:
         supports = _declared_local_supports(job, item) if not scope_only else ()
         tasks, local = admit_item(item, job["body"], packet, policy, stage_filter="quantity" if scope_only else "all",
+                                  frozen_routes=frozen_routes,
                                   quantity_prerequisites=_quantity_prerequisites(job, item) if not scope_only else (),
                                   registration_prerequisites=supports,
                                   classification_prerequisites=list(job["items"].values()) if classification_rule(job.get("protocol_contract")) else (),
@@ -1102,6 +1104,7 @@ def _admit(job, item, *, scope_only=False):
         if not scope_only and can_split_meaning(item):
             try:
                 tasks, local = admit_item(item, job["body"], packet, policy, stage_filter="meaning",
+                                         frozen_routes=frozen_routes,
                                          registration_prerequisites=_declared_local_supports(job, item),
                                          classification_prerequisites=list(job["items"].values()) if classification_rule(job.get("protocol_contract")) else (),
                                          **_protocol_options(job), **({"audit_features": job["audit_features"]} if range_rule(job.get("protocol_contract")) else {}))
@@ -2176,8 +2179,7 @@ def continue_job(identifier, login, request, *, store=None):
     if len(routes) != 4 and not current["calls"] and not current["tasks"]:
         routes = {phase: route_for(phase) for phase in ("registration", "supplement", "meaning", "scope")}
     for phase, route in _resume_routes(current, routes).items():
-        if route_for(phase) != route:
-            raise CapacityBlocked("当前配置与冻结能力不兼容，不能变更任务后继续")
+        validate_route_compatibility(phase, route)
     slots = store.read(_SLOTS_ID)
     account = fingerprint(key)
     observed_block = deepcopy((slots or {}).get("account_blocks", {}).get(account))
@@ -2191,8 +2193,7 @@ def continue_job(identifier, login, request, *, store=None):
         if len(job["routes"]) != 4 and not job["calls"] and not job["tasks"]:
             job["routes"] = {phase: route_for(phase) for phase in ("registration", "supplement", "meaning", "scope")}
         for phase, route in _resume_routes(job, job["routes"]).items():
-            if route_for(phase) != route:
-                raise CapacityBlocked("当前配置与冻结能力不兼容，不能变更任务后继续")
+            validate_route_compatibility(phase, route)
         require_background_llm_api_key(login)
         job["resume_keys"].append(request.idempotency_key)
         job.update(cycle=job["cycle"] + 1, state="queued", reason="", stop_requested=False)

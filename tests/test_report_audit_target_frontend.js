@@ -91,6 +91,31 @@ test('B12 native randomUUID remains usable for audit actions', async () => {
   assert.equal(requests[0].idempotency_key, 'native-synthetic-id');
 });
 
+test('catalog-backed audit attachment and continue keep the readable report on step five', async () => {
+  const body = '# 已保存的合成报告', navigation = [], requests = [];
+  const ctx = {selectedVersion: 1, reportMd: body, qaMessages: [{content: '保留追问'}], running: true,
+    reportAudit: {protocol: 'postwrite-target-v1.3', body_hash: 'synthetic-body', status: 'registration_pending'}};
+  const sandbox = vm.createContext({state: {viewMode: 'session'}, crypto: {randomUUID: () => 'catalog-action'},
+    activeReportCtx: () => ctx, activeVersionNumber: () => 1, targetAuditObservation: {},
+    goStep: step => navigation.push(step), runStats: () => assert.fail('继续后台核验不能重新进入生成'),
+    showReport: () => assert.fail('附着不能重画正文'), renderPostwriteAudit() {}, renderComparisonValidation() {},
+    updateReportActionAvailability() {}, applyQAAvailability() {}, showToast: message => assert.fail(message),
+    fetch: async (url, options) => { requests.push({url, body: JSON.parse(options.body)});
+      return {ok: true, json: async () => ({...ctx.reportAudit, status: 'queued', revision: 2})}; }});
+  vm.runInContext(reportFunction('applyTargetAuditAttachment'), sandbox);
+  vm.runInContext(reportFunction('targetAuditAction'), sandbox);
+  const audit = {...ctx.reportAudit, job_id: 'catalog-job', version: 1, revision: 1, status: 'queued'};
+  assert.equal(sandbox.applyTargetAuditAttachment(ctx, {type: 'report_audit_attached', body_hash: 'synthetic-body',
+    version: 1, report_audit: audit}), true);
+  await sandbox.targetAuditAction(ctx, 'continue');
+  assert.deepEqual(navigation, []);
+  assert.equal(ctx.reportMd, body);
+  assert.equal(ctx.qaMessages[0].content, '保留追问');
+  assert.equal(ctx.running, false);
+  assert.match(requests[0].url, /\/api\/report-audit\/catalog-job\/continue$/);
+  assert.equal(requests[0].body.version, 1);
+});
+
 test('B13 raw source offsets are pending until current DOM mapping succeeds', async () => {
   const model = review.build(fixture());
   assert.equal(model.issues[0].canLocate, false);

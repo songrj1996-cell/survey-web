@@ -89,6 +89,7 @@ POSTWRITE_PLAYERS_PER_BATCH = max(1, _env_int("POSTWRITE_PLAYERS_PER_BATCH", 20)
 # Target v1.2 is enabled only after its route capabilities and semantic gates
 # have been verified. Existing postwrite writer configuration is unchanged.
 REPORT_AUDIT_TARGET_ENABLED = _env_bool("REPORT_AUDIT_TARGET_ENABLED", False)
+REPORT_AUDIT_CAPACITY_SOURCE = os.getenv("REPORT_AUDIT_CAPACITY_SOURCE", "manual").strip().lower()
 REPORT_AUDIT_RANGE_ENABLED = _env_bool("REPORT_AUDIT_RANGE_ENABLED", False)
 LLM_AUDIT_REGISTRATION_MODEL = os.getenv("LLM_AUDIT_REGISTRATION_MODEL", LLM_POSTWRITE_MODEL).strip()
 LLM_AUDIT_REGISTRATION_REASONING = os.getenv("LLM_AUDIT_REGISTRATION_REASONING", LLM_POSTWRITE_REASONING).strip()
