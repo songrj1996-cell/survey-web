@@ -16,7 +16,6 @@ from app.schemas.requests import (
     PromptUpdateRequest,
     UiTextUpdateRequest,
 )
-from app.schemas.report_audit import AuditPauseRequest
 from app.services.audit import audit_log
 from app.schemas.llm_model_catalog_sync import ManualPriceRequest
 from app.services.llm_model_catalog_sync import synchronize_catalog, update_manual_price
@@ -57,23 +56,6 @@ async def _require_settings_access(request: Request):
 
 router = APIRouter()
 _MAX_GLOSSARY_UPLOAD_BYTES = 10 * 1024 * 1024
-
-
-@router.get("/api/report-audit-control")
-async def get_report_audit_control(request: Request):
-    from app.services.report_audit_control import pause_state
-    await _require_admin(request)
-    return pause_state()
-
-
-@router.patch("/api/report-audit-control")
-async def patch_report_audit_control(req: AuditPauseRequest, request: Request):
-    from app.services.report_audit_control import set_pause
-    login = await _require_admin(request)
-    try:
-        return set_pause(login, paused=req.paused, reason=req.reason, expected_version=req.expected_version)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/api/model-settings")

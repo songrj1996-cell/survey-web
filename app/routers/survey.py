@@ -3,7 +3,6 @@
 业务编排、SSE 流程、session 推进、历史落库全部在 services/survey_service。
 跑数表(crosstab)模式复用本组的 plan/stats/report/qa 流程，仅上传入口在 routers/crosstab。
 """
-from copy import deepcopy
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from app.services.survey_service import has_session_model
@@ -26,7 +25,7 @@ from app.schemas.requests import (
     SurveyAnalysisSettingsRequest,
 )
 from app.services.audit import audit_log
-from app.services.auth import _current_login, _require_admin
+from app.services.auth import _current_login
 from app.services.llm_credentials import (
     require_request_llm_api_key,
     stream_with_llm_api_key,
@@ -64,77 +63,11 @@ from app.services.survey_service import (
     validate_plan_ready,
     validate_qa_ready,
     validate_report_ready,
-    watch_target_audit,
 )
 
 from app.services.feature_access import legacy_route_access
-from app.schemas.report_audit import AuditActionRequest, AuditRevisionRequest
-from app.services.report_audit_jobs import authorize_job, job_view, continue_job, stop_job
 
 router = APIRouter(dependencies=[Depends(legacy_route_access)])
-
-
-@router.get("/api/report-audit/{job_id}")
-async def read_target_audit(job_id: str, request: Request):
-    return job_view(authorize_job(job_id, await _current_login(request)))
-
-
-@router.get("/api/report-audit/{job_id}/revisions")
-async def read_target_audit_revisions(job_id: str, request: Request):
-    from app.core.security import _is_admin
-    from app.schemas.report_audit import CURRENT_TARGET_RULES_CONTRACT
-    from app.services.report_audit_revisions import list_revisions
-    from app.services.report_history import require_target_audit_binding
-    login = await _current_login(request)
-    source = authorize_job(job_id, login)
-    version = require_target_audit_binding(source, login)
-    metadata = version.get("audit_revision") or {}
-    original_id = metadata.get("original_job_id") or (version.get("report_audit") or {}).get("job_id") or job_id
-    original = authorize_job(original_id, login)
-    revisions = list_revisions(job_id, login)
-    for revision in revisions:
-        revision["superseded_by"] = deepcopy((metadata.get("revisions") or {}).get(revision["id"], {}).get("superseded_by", revision["superseded_by"]))
-    return {"history_id": source["locator"]["history_id"], "version": source["locator"]["version"],
-        "source_job_id": job_id, "source_items": deepcopy(source["items"]), "original_audit": job_view(original),
-        "revisions": revisions, "active_revision_id": metadata.get("active_revision_id"),
-        "can_create": _is_admin(login), "target_rule_version": CURRENT_TARGET_RULES_CONTRACT}
-
-
-@router.post("/api/report-audit/{job_id}/revisions")
-async def create_target_audit_revision(job_id: str, req: AuditRevisionRequest, request: Request):
-    from app.services.report_audit_revisions import create_revision
-    login = await _require_admin(request)
-    try:
-        return create_revision(job_id, login, req)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-@router.get("/api/report-audit/{job_id}/events")
-async def observe_target_audit(job_id: str, request: Request):
-    authorize_job(job_id, await _current_login(request))
-    return StreamingResponse(watch_target_audit(job_id, request), media_type="text/event-stream")
-
-
-@router.post("/api/report-audit/{job_id}/continue")
-async def continue_target_audit(job_id: str, req: AuditActionRequest, request: Request):
-    login = await _current_login(request)
-    job = authorize_job(job_id, login, write=True)
-    if req.version != job["locator"]["version"] or (req.history_id and req.history_id != job["locator"]["history_id"]):
-        raise HTTPException(409, "核验操作与所选报告版本不一致")
-    try:
-        return continue_job(job_id, login, req)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from exc
-
-
-@router.post("/api/report-audit/{job_id}/stop")
-async def stop_target_audit(job_id: str, req: AuditActionRequest, request: Request):
-    login = await _current_login(request)
-    job = authorize_job(job_id, login, write=True)
-    if req.version != job["locator"]["version"] or (req.history_id and req.history_id != job["locator"]["history_id"]):
-        raise HTTPException(409, "核验操作与所选报告版本不一致")
-    return stop_job(job_id, login)
 
 
 @router.post("/api/analysis-settings/{session_id}")

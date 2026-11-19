@@ -1889,53 +1889,6 @@ window.addEventListener('storage', event => {
   }
 });
 
-function auditPauseRequest(state, paused, reason) {
-  const text = String(reason || '').trim();
-  if (typeof paused !== 'boolean' || !Number.isSafeInteger(state?.change_version) || state.change_version < 0 || !text) {
-    throw new Error('请刷新暂停状态，并填写本次暂停或恢复的原因');
-  }
-  return {paused,reason:text,expected_version:state.change_version};
-}
-function auditPauseMarkup(value) {
-  return `<div class="uitext-card__label">目标报告核验 · 管理员全局暂停</div>
-    <p>${value.paused ? '已暂停新增核验请求' : '当前允许按原约束调度核验'} · 状态版本 ${value.change_version}</p>
-    <p class="prompt-card__desc">暂停仅影响登记、补充来源与核验的新请求；已有在途请求继续返回并保存。正文写作不受影响，已保存报告可继续阅读。恢复不会重跑已完成项，也不会恢复用户已取消或明确阻塞的任务。</p>
-    <p>最近原因：${esc(value.reason || '尚无变更')}；操作者：${esc(value.operator?.owner_name || value.operator?.owner_key || '尚未记录')}；北京时间：${esc(value.changed_at || '尚未记录')}</p>
-    <form data-audit-pause-form><label>本次${value.paused ? '恢复' : '暂停'}原因 <textarea name="reason" required maxlength="2000"></textarea></label>
-    <button type="submit" class="btn btn--primary">${value.paused ? '明确恢复未完成核验' : '暂停新增核验请求'}</button></form>
-    <p role="status" data-audit-pause-status></p><button type="button" class="btn btn--ghost" data-audit-pause-refresh>刷新已保存状态</button>`;
-}
-async function loadAuditPauseControl(body) {
-  let card = body.querySelector('[data-audit-pause-control]');
-  if (!card) { card = document.createElement('section'); card.className = 'uitext-card'; card.dataset.auditPauseControl = 'true'; body.appendChild(card); }
-  card.textContent = '正在读取管理员核验暂停状态…';
-  try {
-    const response = await fetch('/api/report-audit-control');
-    if (response.status === 403) { card.remove(); return; }
-    const value = await response.json();
-    if (!response.ok) throw new Error(typeof value.detail === 'string' ? value.detail : '读取暂停状态失败');
-    card.innerHTML = auditPauseMarkup(value);
-    const form = card.querySelector('[data-audit-pause-form]');
-    form.onsubmit = event => { event.preventDefault(); return saveAuditPauseControl(card,value,form); };
-    card.querySelector('[data-audit-pause-refresh]').onclick = () => loadAuditPauseControl(body);
-  } catch (error) {
-    card.textContent = `管理员核验暂停状态读取失败：${error.message}。请重新打开设置核对；不会按页面默认值解除暂停。`;
-  }
-}
-async function saveAuditPauseControl(card, value, form) {
-  const button = form.querySelector('[type="submit"]'), status = card.querySelector('[data-audit-pause-status]');
-  try {
-    const body = auditPauseRequest(value,!value.paused,form.elements.reason.value);
-    button.disabled = true; status.textContent = '正在保存暂停状态…';
-    const response = await fetch('/api/report-audit-control',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    const result = await response.json();
-    if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : '暂停状态保存未完成');
-    if (card.parentNode) await loadAuditPauseControl(card.parentNode);
-  } catch (error) {
-    status.textContent = `保存未确认：${error.message}；请刷新已保存状态核对，不会自动重试本次变更。`;
-  } finally { button.disabled = false; }
-}
-
 async function loadSystemSettings(section = 'system') {
   const body = $(section === 'functions' ? 'stab-content-functions' : 'stab-content-system');
   body.innerHTML = `<div class="hist-empty"><div class="spinner" style="margin:0 auto"></div></div>`;
@@ -1992,7 +1945,6 @@ async function loadSystemSettings(section = 'system') {
         </label>
       </div>` : '<div class="hist-empty">当前账号没有可调整的平台偏好。</div>';
     if (!PlatformPermissions.canUse('platform')) body.querySelectorAll('input').forEach(el=>el.disabled=true);
-    if (section === 'functions' && typeof loadAuditPauseControl === 'function') await loadAuditPauseControl(body);
   } catch (e) {
     body.innerHTML = `<div class="hist-empty">加载${section === 'functions' ? '功能设置' : '平台设置'}失败：${esc(e.message)}</div>`;
   }

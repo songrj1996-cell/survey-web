@@ -25,9 +25,6 @@ from app.storage import ui_texts as ui_text_storage
 
 
 EXPECTED_PROMPT_KEYS = {
-    "audit_target_registration_system",
-    "audit_target_supplement_system",
-    "audit_target_verifier_system",
     "postwrite_writer_system",
     "postwrite_registry_system",
     "postwrite_auditor_system",
@@ -148,11 +145,11 @@ class PromptCatalogTests(unittest.TestCase):
                 self.assertEqual(saved["history"], prior_history)
                 self.assertEqual(saved["version"], 2)
 
-    def test_catalog_has_47_current_non_dify_entries_in_seven_groups(self):
+    def test_catalog_has_44_current_non_dify_entries_in_seven_groups(self):
         catalog = prompt_storage.DEFAULT_PROMPTS
 
         self.assertEqual(set(catalog), EXPECTED_PROMPT_KEYS)
-        self.assertEqual(len(catalog), 47)
+        self.assertEqual(len(catalog), 44)
         self.assertNotIn("upload_guide", catalog)
         self.assertNotIn("quick_writer_requirements", catalog)
         self.assertEqual(

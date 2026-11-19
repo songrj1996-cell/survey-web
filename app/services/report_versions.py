@@ -32,7 +32,7 @@ _TEXT_SNAPSHOT_FIELDS = tuple(
     field for field in _MIRROR_FIELDS
     if field not in {"llm_model_snapshot", "qa_messages", "comparison_validation", "report_llm_usage", "report_style", "quick_report_diagnostics", *MODE_SNAPSHOT_FIELDS}
 )
-_OPTIONAL_OBJECT_SNAPSHOT_FIELDS = ("llm_model_snapshot", "report_llm_usage", "quick_report_diagnostics", "audit_revision", *MODE_OBJECT_FIELDS)
+_OPTIONAL_OBJECT_SNAPSHOT_FIELDS = ("llm_model_snapshot", "report_llm_usage", "quick_report_diagnostics", *MODE_OBJECT_FIELDS)
 _SUMMARY_FIELDS = (
     "quick_completion_revision",
     "report_mode", "report_status",
@@ -539,30 +539,6 @@ def complete_postwrite_audit_version(source: dict, snapshot: dict, *, expected_b
         if field in snapshot:
             fields[field] = deepcopy(snapshot[field])
     return update_report_version(source, current["version"], **fields)
-
-
-def update_target_audit_version(source: dict, version, audit: dict, *, body_hash: str, job_id: str) -> dict:
-    """Field-level audit merge; preserve newer QA and every other body version."""
-    from app.services.report_postwrite_inputs import fingerprint
-    from app.schemas.report_audit import TARGET_PROTOCOLS
-    current = resolve_report_version(source, version)
-    old = current.get("report_audit") or {}
-    if fingerprint(current["report_md"]) != body_hash or old.get("protocol") not in TARGET_PROTOCOLS:
-        raise ValueError("核验结果与固定正文或协议不一致")
-    if audit.get("protocol") != old["protocol"]:
-        raise ValueError("核验结果与固定正文或协议不一致")
-    if old.get("job_id") not in {None, "", job_id}:
-        raise ValueError("该版本已关联其他核验任务")
-    if old.get("job_id") == job_id and old.get("revision", -1) > audit.get("revision", -1):
-        return current
-    fields = {"report_audit": deepcopy(audit), "report_status": "complete" if audit.get("status") == "ended" else "partial"}
-    comparison = audit.get("comparison_validation")
-    if comparison:
-        if (comparison.get("draft_fingerprint") != body_hash
-                or comparison.get("input_fingerprint") != fingerprint(current.get("input_snapshot"))):
-            raise ValueError("统计比较校验与固定正文或素材不一致")
-        fields["comparison_validation"] = deepcopy(comparison)
-    return update_report_version(source, version, **fields)
 
 
 def update_report_version(source: dict, version, **fields) -> dict:

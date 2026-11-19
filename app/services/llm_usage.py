@@ -4,13 +4,12 @@ from __future__ import annotations
 import hashlib
 from copy import deepcopy
 import math
-import re
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from app.core.security import _visible_to_owner, _owner_from_login
+from app.core.security import _visible_to_owner
 from app.services.report_runtime_logging import log_model_attempt, model_attempt_details
 from app.storage.llm_usage import UsageStorageError, load_llm_usage, mutate_llm_usage
 from app.storage.sessions import get_session
@@ -249,128 +248,6 @@ def start_llm_usage_task(
         reference_id=reference_id,
         history_id=history_id,
     )
-
-
-def sync_report_audit_usage(job: dict) -> bool:
-    """Project a durable background job, never increment totals from callbacks.
-
-    Writer attempts already belong to the original report request. Only C,
-    A supplements and B are projected here. A revision guard and stable record
-    ID survive retries/restarts; no current request/model context is inferred.
-    """
-    from app.schemas.report_audit import TARGET_PROTOCOLS
-    login = job.get("owner_login") or {}
-    owner_id = _owner_id(login)
-    if not owner_id:
-        return False
-    identifier, revision = job.get("id"), job.get("revision")
-    if (job.get("protocol") not in TARGET_PROTOCOLS or not isinstance(identifier, str)
-            or not re.fullmatch(r"[a-f0-9]{32}", identifier)
-            or type(revision) is not int or revision < 0
-            or job.get("owner_key") != _owner_from_login(login)["owner_key"]):
-        raise ValueError("后台用量任务身份、归属或修订无效")
-    phases = {"registration", "supplement", "meaning", "scope"}
-    attempts, observed_logical = {}, set()
-    for row in job.get("ledger", []):
-        if row.get("phase") not in phases:
-            continue
-        attempt, logical = row.get("attempt_id"), row.get("logical_id")
-        if (not isinstance(attempt, str) or not attempt or attempt in attempts
-                or not isinstance(logical, str) or not logical):
-            raise ValueError("后台用量尝试缺失或重复，原个人用量保留")
-        attempts[attempt] = row
-        observed_logical.add(logical)
-    unobserved = {call["logical_id"] for call in job.get("calls", [])
-                  if call.get("phase") in phases and call.get("logical_id") not in observed_logical}
-    if any(not isinstance(key, str) or not key for key in unobserved):
-        raise ValueError("后台用量派发缺少稳定编号")
-    if not attempts and not unobserved:
-        return False
-    state = job.get("state")
-    status = ("completed" if state == "ended" else "cancelled" if state == "cancelled"
-              else "running" if state in {"queued", "running", "waiting_retry", "registration_pending"} else "failed")
-    locator = job.get("locator") or {}
-    record = {"id": "report-audit:" + identifier, "category": "survey", "action": "报告后台核验",
-        "title": "报告后台核验 · V" + _clean_text(locator.get("version"), 16),
-        "reference_id": _clean_text(locator.get("history_id"), 100), "history_id": _clean_text(locator.get("history_id"), 100),
-        "started_at": job.get("created_at", ""), "updated_at": job.get("updated_at", ""),
-        "completed_at": (job.get("execution_ended_at") or job.get("updated_at", "")) if status != "running" else "",
-        "status": status, "models_used": [], "fallback_models_used": [], "input_tokens": 0, "output_tokens": 0,
-        "total_tokens": 0, "call_count": len(attempts) + len(unobserved), "usage_reported_call_count": 0,
-        "usage_missing_call_count": len(unobserved), "model_settings_used": [],
-        "_audit_job_id": identifier, "_audit_owner_key": job["owner_key"], "_audit_revision": revision,
-        "_audit_attempt_ids": sorted(attempts), "_audit_unobserved_logical_ids": sorted(unobserved)}
-    for row in attempts.values():
-        usage = row.get("usage")
-        if isinstance(usage, dict):
-            record["usage_reported_call_count"] += 1
-            for field in ("input_tokens", "output_tokens", "total_tokens"):
-                if type(usage.get(field)) is int and usage[field] >= 0:
-                    record[field] += usage[field]
-        complete = (isinstance(usage, dict) and row.get("usage_complete") is True
-                    and row.get("status") in {"completed", "failed"}
-                    and all(type(usage.get(field)) is int and usage[field] >= 0
-                            for field in ("input_tokens", "output_tokens", "total_tokens")))
-        record["usage_missing_call_count"] += not complete
-        route = (job.get("routes") or {}).get(row["phase"], {})
-        details = model_attempt_details({"model": row.get("model") or route.get("model"),
-            "response_model": row.get("response_model"), "protocol": row.get("protocol") or route.get("protocol"),
-            "reasoning_effort": route.get("reasoning"), "max_output_tokens": route.get("output_tokens"),
-            "model_config_version": route.get("model_config_version"), "model_task_key": route.get("model_task_key"),
-            "fallback": row.get("attempt_kind") == "model_fallback"}, infer_snapshot=False)
-        if not details:
-            continue
-        _append_unique(record["models_used"], details["model"])
-        _append_unique(record["models_used"], details.get("response_model"))
-        if details["fallback"]:
-            _append_unique(record["fallback_models_used"], details.get("response_model") or details["model"])
-        fields = {key: details.get(key) for key in ("model_config_version", "model_task_key", "model", "reasoning_effort",
-                                                  "max_output_tokens", "protocol", "fallback")}
-        fields["audit_stage"] = row["phase"]
-        entry = next((item for item in record["model_settings_used"] if all(item.get(key) == value for key, value in fields.items())), None)
-        if entry is None:
-            entry = {**fields, "response_models": [], "http_attempts": 0, "completed_attempts": 0,
-                     "failed_attempts": 0, "elapsed_seconds": 0.0}
-            record["model_settings_used"].append(entry)
-        entry["http_attempts"] += 1
-        entry["completed_attempts"] += row.get("status") == "completed"
-        entry["failed_attempts"] += row.get("status") in {"failed", "unknown"}
-        _append_unique(entry["response_models"], details.get("response_model"))
-        elapsed = row.get("elapsed_seconds")
-        if type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0:
-            entry["elapsed_seconds"] = round(entry["elapsed_seconds"] + elapsed, 6)
-
-    def current(owners):
-        for owner, rows in owners.items():
-            if owner != owner_id and any(row.get("id") == record["id"] for row in rows):
-                raise ValueError("后台用量任务归属不能迁移到其他用户")
-        matches = [row for row in owners.get(owner_id, []) if row.get("id") == record["id"]]
-        if len(matches) > 1:
-            raise ValueError("后台个人用量记录重复，未覆盖原记录")
-        previous = matches[0] if matches else None
-        if previous:
-            if (previous.get("_audit_job_id") != identifier or previous.get("_audit_owner_key") != job["owner_key"]
-                    or type(previous.get("_audit_revision")) is not int):
-                raise ValueError("个人用量记录缺少匹配的后台身份")
-            if previous["_audit_revision"] >= revision:
-                return previous, False
-            if not set(previous.get("_audit_attempt_ids", [])).issubset(attempts):
-                raise ValueError("新后台账本缺少已有尝试，未清零个人用量")
-        return previous, True
-
-    if not current(load_llm_usage())[1]:
-        return False
-    def upsert(owners):
-        previous, allowed = current(owners)
-        if not allowed:
-            return
-        rows = owners.setdefault(owner_id, [])
-        if previous is None:
-            rows.append(deepcopy(record))
-        else:
-            rows[rows.index(previous)] = deepcopy(record)
-    mutate_llm_usage(upsert)
-    return True
 
 
 def _parse_timestamp(value: Any) -> datetime | None:

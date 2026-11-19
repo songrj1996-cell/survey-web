@@ -2242,13 +2242,6 @@ def _use_postwrite_engine(selected):
             and not normalize_report_versions(selected))
 
 
-def _use_target_audit(selected, *, retry_failed=False):
-    from app.core import config as postwrite_config
-    return (postwrite_config.REPORT_AUDIT_TARGET_ENABLED and not retry_failed
-            and selected.get("analysis_mode") == "qualitative" and resolve_report_mode(selected) == "insight"
-            and selected.get("mode", "standard") == "standard")
-
-
 @log_survey_stream("report")
 async def report_stream(session_id: str, request: Request, *, instruction: str = "",
                         base_version: int | None = None, generation_kind: str | None = None,
@@ -2359,17 +2352,6 @@ async def report_stream(session_id: str, request: Request, *, instruction: str =
                         session_id=session_id, stage="报告生成")
 
 
-def _postwrite_prompt_snapshot(frozen):
-    from app.services.report_postwrite_inputs import PLAYER_LABEL_CONTRACT_V1
-    if {"writer_target_protocol", "writer_label_contract", "writer_player_labels",
-            "writer_player_labels_fingerprint"}.intersection(frozen):
-        validate_frozen(frozen)
-    writer_key = ("postwrite_v13_writer_system" if frozen.get("writer_label_contract") == PLAYER_LABEL_CONTRACT_V1
-                  else "postwrite_writer_system")
-    return {"writer": _get_prompt_text(writer_key), "registry": _get_prompt_text("postwrite_registry_system"),
-            "audit": _get_prompt_text("postwrite_auditor_system")}
-
-
 async def _postwrite_report_stream(session_id, request, *, instruction="", base_version=None, generation_kind=None, retry_failed=False):
     started = time.perf_counter()
     if not is_postwrite_report_enabled():
@@ -2412,15 +2394,11 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
             raise ValueError("当前任务已有报告，请选择重新生成")
         if base and not is_postwrite(base):
             raise ValueError("已有版本必须沿用其原始引擎")
-        if base:
-            frozen = deepcopy(base["input_snapshot"])
-        else:
-            from app.schemas.report_audit import TARGET_PROTOCOL_V13
-            freeze_options = {"target_protocol": TARGET_PROTOCOL_V13} if _use_target_audit(sess, retry_failed=retry_failed) else {}
-            frozen = await asyncio.to_thread(freeze_postwrite_inputs, sess, **freeze_options)
+        frozen = deepcopy(base["input_snapshot"]) if base else await asyncio.to_thread(freeze_postwrite_inputs, sess)
         validate_frozen(frozen)
         previous = None
-        prompts = _postwrite_prompt_snapshot(frozen)
+        prompts = {name: _get_prompt_text("postwrite_" + key + "_system") for name, key in
+                   (("writer", "writer"), ("registry", "registry"), ("audit", "auditor"))}
         if retry_failed:
             audit = (base or {}).get("report_audit") or {}
             if audit.get("status") != "partial" or not audit.get("checkpoint"):
@@ -2432,11 +2410,6 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
             instruction = previous.get("instruction", "")
         elif not prompts["writer"].endswith(postwrite_config.POSTWRITE_OPENING_REQUIREMENTS):
             prompts["writer"] += "\n\n" + postwrite_config.POSTWRITE_OPENING_REQUIREMENTS
-        if _use_target_audit(sess, retry_failed=retry_failed):
-            async for event in _target_postwrite_save_and_start(session_id, login=login, frozen=frozen,
-                    prompts=prompts, instruction=instruction, base=base, target_id=target_id, started=started):
-                yield event
-            return
         store = PostwriteRunStore()
         inputs = {"frozen": frozen, "prompts": prompts, "instruction": instruction,
                   "base_version": base["version"] if base else None, "owner_key": _history_owner_key(owner)}
@@ -2564,108 +2537,6 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
         if target_lock is not None:
             target_lock.release()
         lock.release()
-
-
-async def watch_target_audit(job_id, request):
-    """Read-only observation; disconnect never cancels the persistent job."""
-    from app.services.report_audit_jobs import authorize_job, job_view
-    revision, heartbeat = -1, time.monotonic()
-    while not await request.is_disconnected():
-        try:
-            login = await _current_login(request)
-            job = authorize_job(job_id, login)
-        except HTTPException as exc:
-            yield sse_event({"type": "audit_observation_error", "http_status": exc.status_code,
-                             "message": "当前核验记录已不可访问，请检查权限或刷新页面"})
-            return
-        if job["revision"] != revision:
-            revision = job["revision"]
-            yield sse_event({"type": "audit_state", "audit": job_view(job)})
-        if job["state"] not in {"queued", "running", "waiting_retry", "registration_pending"}:
-            yield sse_event({"type": "audit_observation_done"})
-            return
-        if time.monotonic() - heartbeat >= 15:
-            yield sse_event({"type": "heartbeat"})
-            heartbeat = time.monotonic()
-        await asyncio.sleep(1)
-
-
-async def _target_postwrite_save_and_start(session_id, *, login, frozen, prompts, instruction, base, target_id, started):
-    """Save the original A output before durable C/A/B work is made visible."""
-    from app.services.report_postwrite_inputs import fingerprint, frozen_target_protocol
-    from app.services.report_postwrite_pipeline import write_target_body
-    from app.services.report_audit_jobs import create_job, job_view
-    from app.services.report_history import publish_target_audit_job
-    from app.services.report_versions import update_target_audit_version
-    protocol = frozen_target_protocol(frozen)
-    tracker = _ReportLLMUsageTracker()
-    store = PostwriteRunStore()
-    inputs = {"frozen": frozen, "writer_prompt": prompts["writer"], "instruction": instruction,
-              "protocol": protocol, "base_version": base["version"] if base else None}
-    run_id = store.create(inputs)
-    report_log_run(run_id)
-    yield sse_event({"type": "analysis_progress", "phase": "postwrite", "stage": "writer", "status": "running",
-                     "message": "正在按原有写作要求生成报告正文"})
-    written = await write_target_body(frozen, prompts=prompts, instruction=instruction,
-                                     collect=collect_chat_completion, on_event=tracker.callback("writing"))
-    store.save(run_id, {"inputs": inputs, "state": written})
-    tracker.finalize_open_attempts()
-    if not written.get("draft"):
-        yield sse_event({"type": "error", "message": "正文未完整生成：" + written.get("stop_reason", "原因尚未确认"),
-                         "run_id": run_id, "usage": written["usage"], "failure": written.get("failure", {})})
-        return
-    from app.services.report_postwrite_inputs import target_rule_descriptor
-    from app.services.report_audit_prompts import target_audit_prompts
-    descriptor = target_rule_descriptor(frozen["target_protocol_contract"]) if "target_protocol_contract" in frozen else None
-    target_prompts = target_audit_prompts(descriptor, read_prompt=_get_prompt_text)
-    pending_audit = {"protocol": protocol, "status": "registration_pending", "body_hash": fingerprint(written["draft"]),
-                     "writer_run_id": run_id, "target_prompts": target_prompts,
-                     "reason": "正文已保存，正在准备核验登记"}
-    snapshot = {"report_mode": "insight", "report_style": "full", "report_status": "partial",
-                "report_md": written["draft"], "input_snapshot": frozen, "report_audit": pending_audit,
-                "title": written["draft"].splitlines()[0].lstrip("# ")[:150], "qa_messages": [],
-                "qa_context_md": postwrite_qa_context(written["draft"], frozen, {}),
-                "report_writer_provider": "direct_llm", "report_writer_model": postwrite_config.LLM_POSTWRITE_MODEL,
-                "report_duration_seconds": round(time.perf_counter() - started, 3),
-                "report_completed_at": datetime.now().isoformat(timespec="seconds"), "report_llm_usage": tracker.snapshot()}
-    latest = deepcopy(require_session_access(session_id, login, loader=get_session))
-    latest.update(mode_fields("insight"))
-    report_log_phase("saving")
-    if target_id:
-        def persist(history):
-            entry = _find_history_for_login(history, target_id, login)
-            if not entry or resolve_report_version(entry, base["version"]).get("input_snapshot") != base["input_snapshot"]:
-                raise ValueError("原报告来源已变化，正文保留在运行记录中")
-            version = append_report_version(entry, snapshot, kind="regenerate", base_version=base["version"], instruction=instruction)
-            return deepcopy(entry), version
-        committed, version = mutate_history(persist)
-        _copy_report_version_state(latest, committed)
-        latest["rerun_completed_at"] = datetime.now().isoformat(timespec="seconds")
-        save_session(session_id, latest)
-    else:
-        version = append_report_version(latest, snapshot, kind="regenerate" if base else "initial",
-            base_version=base["version"] if base else None, instruction=instruction)
-        save_session(session_id, latest)
-        save_to_history(session_id, latest)
-    # A later C/job failure cannot revoke the formally saved body.
-    runtime_log("报告核验", "success", "报告正文已保存，可继续阅读；登记和核验状态单独展示", session_id=session_id, run_id=run_id)
-    yield sse_event({"type": "report_done", **_session_report_version_payload(latest), **version,
-                     "audit_attachment_pending": True, **({"history_id": target_id} if target_id else {})})
-    try:
-        job = await asyncio.to_thread(create_job, version, history_id=target_id or session_id, login=login,
-                                      prompts=target_prompts, writer_state=written)
-        version = await publish_target_audit_job(job)
-        current = deepcopy(require_session_access(session_id, login, loader=get_session))
-        update_target_audit_version(current, version["version"], job_view(job), body_hash=job["body_hash"], job_id=job["id"])
-        save_session(session_id, current)
-        latest = current
-        yield sse_event({"type": "report_audit_attached", "version": version["version"], "body_hash": job["body_hash"],
-                         "report_audit": job_view(job), "comparison_validation": version.get("comparison_validation") or {}})
-    except Exception as exc:
-        runtime_log("报告核验", "error", "正文已保存；后台核验任务尚未可靠附着，请检查运行记录", run_id=run_id, error_type=type(exc).__name__)
-        yield sse_event({"type": "report_audit_attachment_failed", "version": version["version"],
-                         "body_hash": fingerprint(written["draft"]),
-                         "message": "正文已保存；核验任务尚未可靠附着，后台将恢复，请刷新查看状态"})
 
 
 async def _quick_report_stream(session_id: str, request: Request, *, instruction: str = "",

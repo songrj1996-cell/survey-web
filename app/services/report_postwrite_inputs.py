@@ -9,11 +9,8 @@ import survey_plan
 import survey_stats
 from app.core.column_roles import question_type
 from app.services.report_modes import analysis_columns, freeze_report_inputs, question_key
-from app.schemas import report_audit as audit_contracts
 
 ENGINE = "postwrite-v1"
-PLAYER_LABEL_TARGET_PROTOCOL = audit_contracts.TARGET_PROTOCOL_V13
-PLAYER_LABEL_CONTRACT_V1 = "player-report-labels-v1"
 COMPARISON_COVERAGE = "量表均值的最高/最低、两两关系、排序、名次和并列关系"
 
 
@@ -21,49 +18,11 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def target_rule_contract(version=None):
-    version = version or audit_contracts.CURRENT_TARGET_RULES_CONTRACT
-    if not isinstance(version, str) or version not in audit_contracts.TARGET_RULE_CONTRACTS:
-        raise ValueError("未知目标核验规则契约")
-    # JSON shape survives save/load (tuple constants become arrays).
-    return {"version": version, **json.loads(json.dumps(audit_contracts.TARGET_RULE_CONTRACTS[version], ensure_ascii=False))}
-
-
-def target_rule_descriptor(contract):
-    if not isinstance(contract, dict) or contract != target_rule_contract(contract.get("version")):
-        raise ValueError("目标核验规则契约不完整或已变化")
-    return {"version": contract["version"], "fingerprint": fingerprint(contract)}
-
-
-def validate_rule_descriptor(descriptor):
-    if not isinstance(descriptor, dict) or descriptor != target_rule_descriptor(target_rule_contract(descriptor.get("version"))):
-        raise ValueError("冻结规则版本或摘要不匹配")
-    return descriptor
-
-
-def target_protocol_options(protocol, descriptor=None):
-    if protocol == audit_contracts.TARGET_PROTOCOL and descriptor is None:
-        return {}
-    if protocol != PLAYER_LABEL_TARGET_PROTOCOL:
-        raise ValueError("未知或不一致的目标核验协议")
-    return {"target_protocol": protocol, "protocol_contract": deepcopy(validate_rule_descriptor(descriptor))}
-
-
-def frozen_target_protocol(frozen):
-    validate_frozen(frozen)
-    protocol = frozen.get("writer_target_protocol", audit_contracts.TARGET_PROTOCOL)
-    if protocol == PLAYER_LABEL_TARGET_PROTOCOL and "target_protocol_contract" not in frozen:
-        raise ValueError("新目标核验任务缺协议契约；不能把预置写作快照自动升级为任务")
-    return protocol
-
-
 def is_postwrite(snapshot):
     return (snapshot.get("input_snapshot") or {}).get("report_engine") == ENGINE
 
 
-def freeze_inputs(source, *, target_protocol=None):
-    if target_protocol not in {None, "postwrite-target-v1.2", PLAYER_LABEL_TARGET_PROTOCOL}:
-        raise ValueError("未支持的写作冻结协议")
+def freeze_inputs(source):
     rows = source.get("rows") or []
     if len(rows) < 2:
         raise ValueError("新报告需要原始问卷数据")
@@ -114,14 +73,6 @@ def freeze_inputs(source, *, target_protocol=None):
         comparison_source.update(status="failed", error_type=type(exc).__name__)
     comparison_source["fingerprint"] = fingerprint(comparison_source)
     frozen["comparison_source"] = comparison_source
-    if target_protocol == PLAYER_LABEL_TARGET_PROTOCOL:
-        labels = {f"P{n:05d}": {"source_row": n, "report_label": f"R{n:03d}"}
-                  for n in range(2, len(rows) + 1)}
-        frozen.update(writer_target_protocol=target_protocol,
-                      writer_label_contract=PLAYER_LABEL_CONTRACT_V1,
-                      writer_player_labels=labels, writer_player_labels_fingerprint=fingerprint(labels))
-        contract = target_rule_contract()
-        frozen.update(target_protocol_contract=contract, target_protocol_contract_hash=fingerprint(contract))
     return frozen
 
 
@@ -129,43 +80,7 @@ def validate_frozen(frozen):
     packet = frozen.get("postwrite_packet")
     if frozen.get("report_engine") != ENGINE or not isinstance(packet, dict) or fingerprint(packet) != frozen.get("packet_fingerprint"):
         raise ValueError("所选版本的冻结来源不完整或已变化，未发起模型调用")
-    if {"target_protocol_contract", "target_protocol_contract_hash"}.intersection(frozen):
-        descriptor = target_rule_descriptor(frozen.get("target_protocol_contract"))
-        if (frozen.get("writer_target_protocol") != PLAYER_LABEL_TARGET_PROTOCOL
-                or descriptor["fingerprint"] != frozen.get("target_protocol_contract_hash")):
-            raise ValueError("冻结协议与规则契约不一致，不能混用检查点")
-    label_fields = {"writer_target_protocol", "writer_label_contract", "writer_player_labels", "writer_player_labels_fingerprint"}
-    if label_fields.intersection(frozen):
-        if (frozen.get("writer_target_protocol") != PLAYER_LABEL_TARGET_PROTOCOL
-                or frozen.get("writer_label_contract") != PLAYER_LABEL_CONTRACT_V1):
-            raise ValueError("写作编号契约未支持或不完整")
-        labels, players = frozen.get("writer_player_labels"), packet.get("players")
-        if (not isinstance(labels, dict) or not isinstance(players, list) or any(not isinstance(p, str) for p in players)
-                or len(players) != len(set(players)) or set(labels) != set(players)
-                or fingerprint(labels) != frozen.get("writer_player_labels_fingerprint")):
-            raise ValueError("冻结写作编号表不完整或已变化")
-        for player, label in labels.items():
-            # Canonical platform IDs, never arbitrary display names.
-            if (not isinstance(label, dict) or set(label) != {"source_row", "report_label"}
-                    or type(label.get("source_row")) is not int or label["source_row"] < 2
-                    or player != f"P{label['source_row']:05d}"
-                    or label.get("report_label") != f"R{label['source_row']:03d}"):
-                raise ValueError("冻结写作编号与来源行不一致")
-        for unit in packet.get("source_units", []):
-            label = labels.get(unit.get("player"))
-            if not label or type(unit.get("source_row")) is not int or label["source_row"] != unit["source_row"]:
-                raise ValueError("来源与冻结写作编号不一致")
     return deepcopy(packet)
-
-
-def writer_payload(frozen, instruction=""):
-    """Project the frozen table only into an explicitly new writer request."""
-    packet = validate_frozen(frozen)
-    if frozen.get("writer_label_contract") == PLAYER_LABEL_CONTRACT_V1:
-        packet["player_report_labels"] = {
-            player: {"report_label": label["report_label"]}
-            for player, label in frozen["writer_player_labels"].items()}
-    return {**packet, "instruction": instruction}
 
 
 def check_comparisons(frozen, report):

@@ -6,9 +6,7 @@ import io
 import json
 import errno
 import os
-from pathlib import Path
 import tempfile
-import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 import httpx
@@ -207,103 +205,6 @@ class WriterCapacityFlowTests(unittest.IsolatedAsyncioTestCase):
         checking = [e for e in output if e.get("stage") == "writer_capacity"]
         self.assertEqual([e["writer_capacity"]["status"] for e in checking], ["checking", "over_limit"])
         self.assertFalse(any(e["type"] == "error" for e in output))
-
-
-class B19RunDurabilityTests(unittest.TestCase):
-    def test_B19_flush_and_file_sync_precede_replace_and_directory_sync(self):
-        from app.storage import report_postwrite_runs as storage
-        order = []
-        original_open, original_sync, original_replace = Path.open, storage.os.fsync, storage.os.replace
-        class Handle:
-            def __init__(self, handle): self.handle = handle
-            def __enter__(self): return self
-            def __exit__(self, *args): return self.handle.__exit__(*args)
-            def write(self, value): return self.handle.write(value)
-            def fileno(self): return self.handle.fileno()
-            def flush(self): order.append('flush'); return self.handle.flush()
-        def opened(path, *args, **options):
-            handle = original_open(path, *args, **options)
-            return Handle(handle) if path.suffix == '.tmp' else handle
-        def synced(fd):
-            if storage.os.fstat(fd).st_size > 1: order.append('file-sync')
-            return original_sync(fd)
-        def replaced(*args): order.append('replace'); return original_replace(*args)
-        with tempfile.TemporaryDirectory() as directory, patch.object(Path, 'open', opened), \
-                patch.object(storage.os, 'fsync', side_effect=synced), patch.object(storage.os, 'replace', side_effect=replaced), \
-                patch.object(storage, '_sync_directory', side_effect=lambda path: order.append('directory-sync'), create=True):
-            store = RunStore(directory)
-            run_id = store.create({'frozen': True}, {'draft': '合成正文'})
-            self.assertEqual(store.load(run_id)['state']['draft'], '合成正文')
-        self.assertEqual(order, ['flush', 'file-sync', 'replace', 'directory-sync'])
-
-    def test_B19_failed_file_sync_keeps_previous_checkpoint(self):
-        from app.storage import report_postwrite_runs as storage
-        with tempfile.TemporaryDirectory() as directory:
-            store = RunStore(directory); run_id = store.create({'frozen': True}, {'draft': 'old'})
-            with patch.object(storage.os, 'fsync', side_effect=OSError('synthetic sync failure')), \
-                    patch.object(storage.os, 'replace') as replace:
-                with self.assertRaises(OSError): store.save(run_id, {'inputs': {'frozen': True}, 'state': {'draft': 'new'}})
-            replace.assert_not_called()
-            self.assertEqual(store.load(run_id)['state']['draft'], 'old')
-            self.assertFalse(list(Path(directory).glob('*.tmp')))
-
-    def test_B19_directory_sync_failure_is_reported_after_replacement(self):
-        from app.storage import report_postwrite_runs as storage
-        with tempfile.TemporaryDirectory() as directory:
-            store = RunStore(directory); run_id = store.create({}, {'draft': 'old'})
-            with patch.object(storage, '_sync_directory', side_effect=OSError('synthetic directory failure'), create=True), \
-                    patch.object(storage, 'runtime_log') as logged:
-                store.save(run_id, {'inputs': {}, 'state': {'draft': 'new'}})
-            self.assertEqual(store.load(run_id)['state']['draft'], 'new')
-            self.assertEqual(logged.call_args.args[1], 'warning')
-            self.assertIn('目录同步', logged.call_args.args[2])
-            self.assertNotIn('未覆盖', logged.call_args.args[2])
-
-    def test_F5_run_directory_warning_is_once_until_a_successful_sync(self):
-        from app.storage import report_postwrite_runs as storage
-        with tempfile.TemporaryDirectory() as directory:
-            store = RunStore(directory); run_id = store.create({'frozen': True}, {'draft': 'old'})
-            with patch.object(storage, '_sync_directory', side_effect=OSError('synthetic directory failure')), \
-                    patch.object(storage, 'runtime_log') as logged:
-                for value in ('one', 'two', 'three'):
-                    store.save(run_id, {'inputs': {'frozen': True}, 'state': {'draft': value}})
-                    self.assertEqual(store.load(run_id)['state']['draft'], value)
-                self.assertEqual(logged.call_count, 1)
-                self.assertEqual(logged.call_args.args[1], 'warning')
-            store.save(run_id, {'inputs': {'frozen': True}, 'state': {'draft': 'healed'}})
-            with patch.object(storage, '_sync_directory', side_effect=OSError('new directory failure')), \
-                    patch.object(storage, 'runtime_log') as logged:
-                store.save(run_id, {'inputs': {'frozen': True}, 'state': {'draft': 'new-episode'}})
-                self.assertEqual(logged.call_count, 1)
-                self.assertEqual(logged.call_args.args[1], 'warning')
-            self.assertEqual(store.load(run_id)['state']['draft'], 'new-episode')
-
-    def test_F5_run_pre_replace_write_flush_fsync_and_replace_failures_keep_old_bytes(self):
-        from contextlib import ExitStack
-        from app.storage import report_postwrite_runs as storage
-        original_open = Path.open
-        class FlushFailure:
-            def __init__(self, handle): self.handle = handle
-            def __enter__(self): return self
-            def __exit__(self, *args): return self.handle.__exit__(*args)
-            def write(self, value): return self.handle.write(value)
-            def fileno(self): return self.handle.fileno()
-            def flush(self): raise OSError('synthetic flush failure')
-        def opened(path, *args, **kwargs):
-            handle = original_open(path, *args, **kwargs)
-            return FlushFailure(handle) if path.suffix == '.tmp' else handle
-        for stage in ('write', 'flush', 'fsync', 'replace'):
-            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
-                store = RunStore(directory); run_id = store.create({'frozen': True}, {'draft': 'old'})
-                path = Path(directory) / (run_id + '.json'); before = path.read_bytes()
-                with ExitStack() as changes:
-                    if stage == 'write': changes.enter_context(patch.object(storage.json, 'dump', side_effect=OSError('synthetic write failure')))
-                    elif stage == 'flush': changes.enter_context(patch.object(Path, 'open', opened))
-                    else: changes.enter_context(patch.object(storage.os, stage, side_effect=OSError('synthetic ' + stage + ' failure')))
-                    with self.assertRaises(OSError):
-                        store.save(run_id, {'inputs': {'frozen': True}, 'state': {'draft': 'new'}})
-                self.assertEqual(path.read_bytes(), before)
-                self.assertFalse(list(Path(directory).glob('*.tmp')))
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
@@ -1505,89 +1406,6 @@ class ComparisonReviewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StorageTests(unittest.TestCase):
-    def test_reader_and_writer_instances_wait_without_windows_replace_race(self):
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as folder:
-            reader_store, writer_store = RunStore(folder), RunStore(folder)
-            run_id = writer_store.create({'frozen': 'same'}, {'step': 1})
-            target = reader_store._path(run_id).resolve()
-            ready, release, started, done = (threading.Event() for _ in range(4))
-            original_open = Path.open
-            outcomes, errors = [], []
-
-            @contextmanager
-            def held_read(path, args, kwargs):
-                with original_open(path, *args, **kwargs) as handle:
-                    ready.set()
-                    if not release.wait(5):
-                        raise TimeoutError('synthetic read barrier expired')
-                    yield handle
-
-            def observed_open(path, *args, **kwargs):
-                if threading.current_thread().name == 'held-run-reader' and path.resolve() == target:
-                    return held_read(path, args, kwargs)
-                return original_open(path, *args, **kwargs)
-
-            def read_once():
-                try:
-                    outcomes.append(reader_store.load(run_id))
-                except BaseException as exc:
-                    errors.append(exc)
-
-            def save_once():
-                started.set()
-                try:
-                    writer_store.save(run_id, {'inputs': {'frozen': 'same'}, 'state': {'step': 2}})
-                except BaseException as exc:
-                    errors.append(exc)
-                finally:
-                    done.set()
-
-            with patch.object(Path, 'open', observed_open):
-                reader = threading.Thread(target=read_once, name='held-run-reader')
-                writer = threading.Thread(target=save_once, name='waiting-run-writer')
-                reader.start()
-                try:
-                    self.assertTrue(ready.wait(3))
-                    writer.start()
-                    self.assertTrue(started.wait(2))
-                    self.assertFalse(done.wait(.1), 'writer must wait until the open reader releases')
-                finally:
-                    release.set()
-                    reader.join(5)
-                    if writer.ident is not None:
-                        writer.join(5)
-            self.assertFalse(reader.is_alive())
-            self.assertFalse(writer.is_alive())
-            self.assertEqual(errors, [])
-            self.assertEqual(outcomes[0]['state'], {'step': 1})
-            self.assertEqual(writer_store.load(run_id)['state'], {'step': 2})
-            self.assertFalse(list(Path(folder).glob('*.tmp')))
-
-    def test_failed_replace_preserves_old_state_and_releases_reader_writer_lock(self):
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as folder:
-            store = RunStore(folder)
-            run_id = store.create({'frozen': 1}, {'step': 1})
-            with patch('app.storage.report_postwrite_runs.os.replace', side_effect=PermissionError('synthetic external holder')) as replace:
-                with self.assertRaises(PermissionError):
-                    store.save(run_id, {'inputs': {'frozen': 1}, 'state': {'step': 2}})
-            self.assertEqual(replace.call_count, 1)
-            self.assertEqual(store.load(run_id)['state'], {'step': 1})
-            store.save(run_id, {'inputs': {'frozen': 1}, 'state': {'step': 3}})
-            self.assertEqual(RunStore(folder).load(run_id)['state'], {'step': 3})
-            self.assertFalse(list(Path(folder).glob('*.tmp')))
-
-    def test_invalid_run_id_does_not_create_root_or_lock_file(self):
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder) / 'not-created'
-            store = RunStore(root)
-            for operation in (lambda: store.load('../bad'), lambda: store.save('../bad', {})):
-                with self.assertRaisesRegex(ValueError, '无效的核验运行编号'):
-                    operation()
-            self.assertFalse(root.exists())
-
     def test_explicit_acceptance_budget_reaches_caller_without_changing_defaults(self):
         with patch.multiple(config, POSTWRITE_MAX_CALLS=14, POSTWRITE_MAX_TOKENS=2800000,
                             POSTWRITE_MAX_SECONDS=3300, POSTWRITE_OUTPUT_TOKENS=64000):
@@ -1604,8 +1422,7 @@ class StorageTests(unittest.TestCase):
 
     def test_new_prompt_catalog_preserves_every_legacy_entry(self):
         from tests.test_prompt_settings import EXPECTED_PROMPT_KEYS
-        added = {"postwrite_writer_system", "postwrite_registry_system", "postwrite_auditor_system",
-                 "audit_target_registration_system", "audit_target_supplement_system", "audit_target_verifier_system"}
+        added = {"postwrite_writer_system", "postwrite_registry_system", "postwrite_auditor_system"}
         self.assertEqual(set(DEFAULT_PROMPTS), EXPECTED_PROMPT_KEYS | added)
         for key in added:
             self.assertTrue(DEFAULT_PROMPTS[key]["current"])
@@ -1645,11 +1462,11 @@ class CheckpointRetryTests(unittest.TestCase):
                     target = store._path(run_id)
                     before = target.read_bytes()
                     attempts, writes = [], []
-                    real_write = run_storage.json.dump
+                    real_write = run_storage.Path.write_text
 
-                    def write(value, handle, *args, **kwargs):
-                        writes.append(Path(handle.name))
-                        return real_write(value, handle, *args, **kwargs)
+                    def write(path, *args, **kwargs):
+                        writes.append(path)
+                        return real_write(path, *args, **kwargs)
 
                     def publish(source, destination):
                         source, destination = run_storage.Path(source), run_storage.Path(destination)
@@ -1665,7 +1482,7 @@ class CheckpointRetryTests(unittest.TestCase):
                     output = io.StringIO()
                     with patch.object(run_storage.os, "replace", side_effect=publish), patch.object(
                         run_storage, "sleep"
-                    ) as sleep, patch.object(run_storage.json, "dump", new=write), patch.object(
+                    ) as sleep, patch.object(run_storage.Path, "write_text", new=write), patch.object(
                         runtime_logging, "_timestamp", return_value="2026-10-27 16:20:00.000+08:00"
                     ), patch.object(runtime_logging, "current_runtime_operator", return_value="存储验收员"), redirect_stdout(output):
                         store.save(run_id, {"inputs": {"frozen": "synthetic"}, "state": {"saved": 2}})
@@ -1760,7 +1577,7 @@ class CheckpointRetryTests(unittest.TestCase):
             run_id = store.create({"frozen": True})
             before = store._path(run_id).read_bytes()
             output = io.StringIO()
-            with patch.object(run_storage.json, "dump", side_effect=OSError(errno.ENOSPC, "PRIVATE_DISK_FULL")), patch.object(
+            with patch.object(run_storage.Path, "write_text", side_effect=OSError(errno.ENOSPC, "PRIVATE_DISK_FULL")), patch.object(
                 run_storage.os, "replace"
             ) as replace, patch.object(run_storage, "sleep") as sleep, redirect_stdout(output):
                 with self.assertRaises(OSError):
@@ -1800,7 +1617,7 @@ class CheckpointRetryTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     RunStore(folder).create({"frozen": True})
             self.assertEqual(replace.call_count, 3)
-            self.assertEqual([path.name for path in run_storage.Path(folder).iterdir()], [".lock"])
+            self.assertEqual(list(run_storage.Path(folder).iterdir()), [])
             self.assertNotIn("已在本地重试后保存", output.getvalue())
 
 

@@ -12,7 +12,6 @@ from datetime import datetime
 from fastapi import HTTPException
 
 from app.core.config import MAX_REPORT_VERSIONS
-from app.schemas.report_audit import TARGET_PROTOCOLS
 from app.core.runtime_logging import runtime_log
 from app.core.security import (
     _assign_session_owner,
@@ -30,7 +29,6 @@ from app.services.report_versions import (
     append_report_version,
     complete_quick_report_version,
     complete_postwrite_audit_version,
-    update_target_audit_version,
     delete_report_version,
     normalize_report_versions,
     report_version_summaries,
@@ -87,20 +85,6 @@ def _supports_report_versions(source: dict) -> bool:
     return bool(source.get("report_md")) and (
         source.get("mode") or ""
     ) not in _NON_VERSIONED_REPORT_MODES
-
-
-def _history_has_newer_target_audit(persisted: dict, incoming: dict) -> bool:
-    previous = persisted.get("report_audit") or {}
-    current = incoming.get("report_audit") or {}
-    if previous.get("protocol") not in TARGET_PROTOCOLS or not previous.get("job_id"):
-        return False
-    # Revision counters belong to one job. An ordinary session save cannot
-    # replace history's authoritative binding with another (or absent) job.
-    if current.get("protocol") != previous["protocol"] or current.get("job_id") != previous["job_id"]:
-        return True
-    before, after = previous.get("revision"), current.get("revision")
-    return (type(before) is int and before >= 0 and
-            (type(after) is not int or after < 0 or before > after))
 
 
 def _history_version_source(
@@ -177,15 +161,7 @@ def _history_version_source(
         persisted = merged_by_version.get(version, {})
         if int(persisted.get("quick_completion_revision") or 0) > int(item.get("quick_completion_revision") or 0):
             continue  # An old reader/QA session must not undo a saved completion.
-        if _history_has_newer_target_audit(persisted, item):
-            for field in ("report_audit", "report_status", "comparison_validation"):
-                if field in persisted:
-                    item[field] = deepcopy(persisted[field])
-                else:
-                    item.pop(field, None)
-        elif ((persisted.get("report_audit") or {}).get("protocol") not in TARGET_PROTOCOLS
-              and (item.get("report_audit") or {}).get("protocol") not in TARGET_PROTOCOLS
-              and len((persisted.get("report_audit") or {}).get("resume_attempts") or []) > len((item.get("report_audit") or {}).get("resume_attempts") or [])):
+        if len((persisted.get("report_audit") or {}).get("resume_attempts") or []) > len((item.get("report_audit") or {}).get("resume_attempts") or []):
             # Keep newer audit metadata while allowing an independent follow-up
             # or explicit title update from this session to be saved normally.
             for field in ("report_audit", "report_status", "comparison_validation", "report_llm_usage", "qa_context_md"):
@@ -223,28 +199,21 @@ def _history_version_source(
     return history_source
 
 
-def _has_fixed_audit_body(snapshot: dict) -> bool:
-    audit = snapshot.get("report_audit") or {}
-    return audit.get("protocol") in TARGET_PROTOCOLS or bool(audit.get("job_id"))
-
-
 def _rename_report_source(source: dict, title: str) -> None:
     """Rename the top-level report and every survey snapshot in place."""
     if _supports_report_versions(source):
         versions = normalize_report_versions(source)
         for snapshot in versions:
             snapshot["title"] = title
-            if not _has_fixed_audit_body(snapshot):
-                snapshot["report_md"] = _replace_report_h1(
-                    snapshot.get("report_md", ""),
-                    title,
-                )
+            snapshot["report_md"] = _replace_report_h1(
+                snapshot.get("report_md", ""),
+                title,
+            )
         source["report_versions"] = versions
         sync_active_report_version(source)
         return
     source["title"] = title
-    if not _has_fixed_audit_body(source):
-        source["report_md"] = _replace_report_h1(source.get("report_md", ""), title)
+    source["report_md"] = _replace_report_h1(source.get("report_md", ""), title)
 
 
 def _qa_user_count(entry: dict) -> int:
@@ -629,9 +598,7 @@ def quick_session_version_source(session_id: str, sess: dict, *, history_loader=
 
 def postwrite_session_version_source(session_id: str, sess: dict, *, history_loader=None) -> dict:
     """Read an audit's authoritative archive, including session-save recovery."""
-    if not any(v.get("report_audit", {}).get("checkpoint") or v.get("report_audit", {}).get("job_id")
-               or (v.get("report_audit", {}).get("protocol") in TARGET_PROTOCOLS and v.get("report_audit", {}).get("writer_run_id"))
-               for v in normalize_report_versions(sess)):
+    if not any(v.get("report_audit", {}).get("checkpoint") for v in normalize_report_versions(sess)):
         return sess
     history_id = str(sess.get("rerun_target_history_id") or session_id)
     load = history_loader if history_loader is not None else _load_history
@@ -653,129 +620,6 @@ def complete_postwrite_audit_in_history(history_id: str, snapshot: dict, *, expe
         version = complete_postwrite_audit_version(entry, snapshot, expected_base=expected_base)
         return deepcopy(entry), deepcopy(version)
     return mutate_history(persist)
-
-
-def require_target_audit_binding(job, login, *, history_loader=None, write=False):
-    """A detached job cannot outlive access to its authoritative version."""
-    from app.core import config
-    from app.services.feature_access import require_record
-    from app.services.report_postwrite_inputs import fingerprint
-    load = history_loader or _load_history
-    entry = next((row for row in load() if row.get("id") == job["locator"]["history_id"]), None)
-    require_record(entry, login, write=write)
-    owner = _history_owner_key(entry) or ("local:anonymous" if not config.FEISHU_LOGIN_REQUIRED else "")
-    if owner != job["owner_key"]:
-        raise HTTPException(404, "核验所属报告不存在或无权访问")
-    try:
-        version = resolve_report_version(entry, job["locator"]["version"])
-    except ValueError as exc:
-        raise HTTPException(404, "核验所属报告版本已不存在") from exc
-    audit = version.get("report_audit") or {}
-    if job["locator"].get("audit_revision_id"):
-        from app.services.report_audit_revisions import revision_for_job
-        record = revision_for_job(job)
-        metadata = version.get("audit_revision") or {}
-        bound = (metadata.get("revisions") or {}).get(record["id"], {})
-        if (fingerprint(version.get("report_md")) != job["body_hash"]
-                or fingerprint(version.get("input_snapshot")) != record["writer_frozen_hash"]
-                or bound.get("job_id") != job["id"] or record["owner_key"] != owner
-                or record["history_id"] != job["locator"]["history_id"] or record["version"] != job["locator"]["version"]):
-            raise HTTPException(409, "修订核验与当前固定报告版本不匹配，原记录已保留")
-        return version
-    if (fingerprint(version.get("report_md")) != job["body_hash"]
-            or fingerprint(version.get("input_snapshot")) != fingerprint(job["frozen"])
-            or audit.get("protocol") != job["protocol"] or audit.get("job_id") not in {None, "", job["id"]}):
-        raise HTTPException(409, "核验与当前保存版本不匹配，原固定记录已保留")
-    return version
-
-
-def attach_target_audit_revision(job, record):
-    """Publish a revision pointer, leaving the original audit/body untouched."""
-    from app.services.report_postwrite_inputs import fingerprint
-    from app.core import config
-    if job.get("locator", {}).get("audit_revision_id") != record["id"] or record.get("job_id") not in {None, job["id"]}:
-        raise ValueError("修订版本指针与固定任务身份不一致")
-    def persist(history):
-        entry = next((row for row in history if row.get("id") == record["history_id"]), None)
-        owner = _history_owner_key(entry) or ("local:anonymous" if not config.FEISHU_LOGIN_REQUIRED else "")
-        if not entry or owner != job["owner_key"]:
-            raise ValueError("修订所属历史报告不存在或归属已改变")
-        current = resolve_report_version(entry, record["version"])
-        if (fingerprint(current["report_md"]) != record["source_body_hash"]
-                or fingerprint(current.get("input_snapshot")) != record["writer_frozen_hash"]):
-            raise ValueError("修订不能替换原正文或写作冻结素材")
-        metadata = deepcopy(current.get("audit_revision") or {"original_job_id": (current.get("report_audit") or {}).get("job_id"), "revisions": {}})
-        previous = metadata.get("active_revision_id")
-        is_new = record["id"] not in metadata["revisions"]
-        if is_new and previous and previous != record["id"]:
-            old = metadata["revisions"][previous]
-            old["superseded_by"] = list(dict.fromkeys([*old.get("superseded_by", []), record["id"]]))
-        metadata["revisions"].setdefault(record["id"], {"job_id": job["id"], "source_job_id": record["source_job_id"],
-            "reason": record["reason"], "defect_id": record["defect_id"], "created_at": record["created_at"],
-            "target_rule_version": record["target_rule_version"]})
-        if is_new or not previous:
-            metadata["active_revision_id"] = record["id"]
-        return update_report_version(entry, record["version"], audit_revision=metadata)
-    return mutate_history(persist)
-
-
-async def publish_target_audit_job(job):
-    """Publish only this exact version's audit; a session need not still exist."""
-    import asyncio
-    from app.services.report_audit_jobs import job_view
-    audit = job_view(job)
-    if job["locator"].get("audit_revision_id"):
-        # The job is the authoritative live audit record. Publishing a new
-        # revision must not overwrite report_audit or the original writer data.
-        from app.services.report_audit_revisions import revision_for_job
-        return await asyncio.to_thread(attach_target_audit_revision, job, revision_for_job(job))
-    def persist(history):
-        entry = next((row for row in history if row.get("id") == job["locator"]["history_id"]), None)
-        from app.core import config
-        owner_key = _history_owner_key(entry) or ("local:anonymous" if not config.FEISHU_LOGIN_REQUIRED else "")
-        if not entry or owner_key != job["owner_key"]:
-            raise ValueError("核验所属历史报告不存在或归属已改变")
-        return update_target_audit_version(entry, job["locator"]["version"], audit,
-                                          body_hash=job["body_hash"], job_id=job["id"])
-    return await asyncio.to_thread(mutate_history, persist)
-
-
-_TARGET_AUDIT_RECOVERY_WARNINGS = {}
-
-
-async def recover_pending_target_audits():
-    """Recover the save-to-job crash window without regenerating any body."""
-    from app.schemas.report_audit import TARGET_PROTOCOLS
-    from app.storage.report_postwrite_runs import RunStore
-    from app.services.report_audit_jobs import create_job
-    pending = set()
-    for entry in _load_history():
-        for version in normalize_report_versions(entry):
-            audit = version.get("report_audit") or {}
-            if audit.get("protocol") not in TARGET_PROTOCOLS or audit.get("job_id") or not audit.get("writer_run_id"):
-                continue
-            warning_key = (str(entry.get("id", "")), str(version.get("version", "")),
-                           str(audit["writer_run_id"]), str(audit.get("body_hash", "")))
-            pending.add(warning_key)
-            login = {"email": entry.get("owner_email", ""), "open_id": entry.get("owner_open_id", ""), "name": entry.get("owner_name", "")}
-            try:
-                written = RunStore().load(audit["writer_run_id"])["state"]
-                job = create_job(version, history_id=entry["id"], login=login,
-                                 prompts=audit["target_prompts"], writer_state=written)
-                await publish_target_audit_job(job)
-                _TARGET_AUDIT_RECOVERY_WARNINGS.pop(warning_key, None)
-            except (OSError, ValueError, HTTPException, KeyError) as exc:
-                # Preserve recovery attempts and results; suppress only the same
-                # version/cause warning until recovery succeeds or it is removed.
-                cause = (type(exc).__name__, str(exc))
-                warned = _TARGET_AUDIT_RECOVERY_WARNINGS.setdefault(warning_key, set())
-                if cause not in warned:
-                    warned.add(cause)
-                    runtime_log("报告核验", "warning", "固定正文已保留，核验任务附着尚未恢复，请检查权限与运行记录",
-                                error_type=type(exc).__name__, history_id=entry.get("id"), version=version.get("version"))
-    for key in list(_TARGET_AUDIT_RECOVERY_WARNINGS):
-        if key not in pending:
-            del _TARGET_AUDIT_RECOVERY_WARNINGS[key]
 
 
 def complete_quick_report_in_history(history_id: str, snapshot: dict, *, expected_base: dict, login) -> tuple[dict, dict]:
