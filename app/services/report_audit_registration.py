@@ -118,6 +118,27 @@ _REUSE_PATCH_FIELDS = {"original", "original_span", "fragment_ids", "target", "k
     "context_complete", "required_context_fragment_ids", "gaps", "quantity", "verification_notes", "comparison_targets", "scope_clarification_checks"}
 
 
+def reuse_patch_fields(protocol_contract):
+    fields = set(_REUSE_PATCH_FIELDS)
+    if uses_item_acceptance(protocol_contract) and classification_rule(protocol_contract):
+        fields.update(field for field, _ in mention_fields(protocol_contract))
+    return fields
+
+
+def registration_reuse_notice(payload):
+    """Legacy instructions stay byte-identical; item acceptance names its rules."""
+    contract = payload.get("protocol_contract")
+    if not uses_item_acceptance(contract):
+        return REGISTRATION_REUSE_NOTICE
+    return ("本次补登记可用传输短引用：已接收条目不重报，不可用短引用或changes改写。"
+            "仅为correction_targets中尚未接收的条目返回{item_id,reuse_previous_registration:true}；"
+            "同时返回registration_template_hash为本次registration_reuse_template.hash。"
+            "changes仅可逐字段完整替换下列字段，不作嵌套合并：" + ",".join(sorted(reuse_patch_fields(contract))) + "。"
+            "基线是previous_registration.items；baseline_status=unaccepted_candidate时，使用模板candidate_hash绑定的完整未接受草稿。"
+            "程序先还原字段和原文位置，再逐条严格校验；引用不代表条目已合格，必要材料与背景仍须重新确认。"
+            "缺完整可用基线、不能确定字段或不在允许列表时返回完整条目。B判断、平台状态和已接收条目不可改写。")
+
+
 def registration_reuse_base(previous, body_hash, owner_ids):
     """A rejected full draft is a wire baseline only, never accepted state."""
     if not isinstance(previous, dict):
@@ -155,6 +176,49 @@ def registration_template_hash(report, owner_ids, packet, previous, frozen_ids, 
         **(status or {}), **options})
 
 
+def _registration_reuse_context(report, owner_ids, packet, previous, template, *,
+                                target_protocol=TARGET_PROTOCOL, protocol_contract=None):
+    """Verify the shared local baseline once, before reading individual refs."""
+    baseline, status = registration_reuse_base(previous, fingerprint(report), owner_ids)
+    if (baseline is None or not isinstance(template, dict) or template.get("format") != "reuse-previous-v1"
+            or not isinstance(template.get("frozen_item_ids"), list)):
+        raise ValueError("C沿用登记缺少本次传输模板")
+    expected = registration_template_hash(report, owner_ids, packet, previous, template["frozen_item_ids"],
+        target_protocol=target_protocol, protocol_contract=protocol_contract)
+    if template.get("hash") != expected:
+        raise ValueError("C沿用登记模板哈希不一致，不能沿用过期草稿")
+    if (template.get("baseline_status") != (status or {}).get("baseline_status")
+            or status and template.get("candidate_hash") != status["candidate_hash"]):
+        raise ValueError("C沿用草稿接受状态与原模板不一致")
+    base = {}
+    for item in baseline["items"]:
+        if not isinstance(item, dict) or not isinstance(item.get("item_id"), str) or item["item_id"] in base:
+            raise ValueError("C沿用模板条目缺失或重复")
+        base[item["item_id"]] = item
+    return {"base": base, "hash": expected, "frozen_ids": set(template["frozen_item_ids"]),
+            "patch_fields": reuse_patch_fields(protocol_contract)}
+
+
+def _check_reuse_receipt(value, context):
+    if value.get("registration_template_hash") != context["hash"]:
+        raise ValueError("C沿用登记模板哈希不一致，不能沿用过期草稿")
+    if value.get("registration_contract") != REGISTRATION_CONTRACT:
+        raise ValueError("C沿用传输必须保留原登记职责协议")
+
+
+def _expand_reuse_row(row, context):
+    local = row.get("item_id")
+    base = context["base"]
+    if (set(row) - {"item_id", "reuse_previous_registration", "changes"} or row["reuse_previous_registration"] is not True
+            or not isinstance(local, str) or local not in base or local in context["frozen_ids"]
+            or "original" not in base[local] or "reuse_frozen_registration" in base[local]):
+        raise ValueError("C沿用条目不是可沿用的完整非冻结草稿，修改须完整返回")
+    changes = row.get("changes", {})
+    if not isinstance(changes, dict) or set(changes) - context["patch_fields"]:
+        raise ValueError("C增量只能明确替换允许的登记字段，不能改编号、状态或核验结果")
+    return {**deepcopy(base[local]), **deepcopy(changes)}
+
+
 def decode_registration_reuse(value, report, owner_ids, packet, *, previous=None, template=None,
                               target_protocol=TARGET_PROTOCOL, protocol_contract=None):
     """Transport references expand into exactly C's old fields, never defaults."""
@@ -165,36 +229,12 @@ def decode_registration_reuse(value, report, owner_ids, packet, *, previous=None
     reused = any(isinstance(row, dict) and "reuse_previous_registration" in row for row in rows)
     if not reused and "registration_template_hash" not in result:
         return result
-    baseline, status = registration_reuse_base(previous, fingerprint(report), owner_ids)
-    if (baseline is None or not isinstance(template, dict) or template.get("format") != "reuse-previous-v1"
-            or not isinstance(template.get("frozen_item_ids"), list)):
-        raise ValueError("C沿用登记缺少本次传输模板")
-    expected = registration_template_hash(report, owner_ids, packet, previous, template["frozen_item_ids"],
+    context = _registration_reuse_context(report, owner_ids, packet, previous, template,
         target_protocol=target_protocol, protocol_contract=protocol_contract)
-    if template.get("hash") != expected or result.get("registration_template_hash") != expected:
-        raise ValueError("C沿用登记模板哈希不一致，不能沿用过期草稿")
-    if (template.get("baseline_status") != (status or {}).get("baseline_status")
-            or status and template.get("candidate_hash") != status["candidate_hash"]):
-        raise ValueError("C沿用草稿接受状态与原模板不一致")
-    if result.get("registration_contract") != REGISTRATION_CONTRACT:
-        raise ValueError("C沿用传输必须保留原登记职责协议")
-    base = {}
-    for item in baseline["items"]:
-        if not isinstance(item, dict) or not isinstance(item.get("item_id"), str) or item["item_id"] in base:
-            raise ValueError("C沿用模板条目缺失或重复")
-        base[item["item_id"]] = item
+    _check_reuse_receipt(result, context)
     for index, row in enumerate(rows):
-        if not isinstance(row, dict) or "reuse_previous_registration" not in row:
-            continue
-        local = row.get("item_id")
-        if (set(row) - {"item_id", "reuse_previous_registration", "changes"} or row["reuse_previous_registration"] is not True
-                or not isinstance(local, str) or local not in base or local in template["frozen_item_ids"]
-                or "original" not in base[local] or "reuse_frozen_registration" in base[local]):
-            raise ValueError("C沿用条目不是可沿用的完整非冻结草稿，修改须完整返回")
-        changes = row.get("changes", {})
-        if not isinstance(changes, dict) or set(changes) - _REUSE_PATCH_FIELDS:
-            raise ValueError("C增量只能明确替换允许的登记字段，不能改编号、状态或核验结果")
-        rows[index] = {**deepcopy(base[local]), **deepcopy(changes)}
+        if isinstance(row, dict) and "reuse_previous_registration" in row:
+            rows[index] = _expand_reuse_row(row, context)
     result.pop("registration_template_hash")
     return result
 
@@ -1340,7 +1380,8 @@ def candidate_positions(raw, report, blocks, owner_ids):
 
 
 def validate_registration_items(value, report, owner_ids, packet, *, delivered_refs, accepted_items=(),
-                                correction_targets=(), accepted_coverage=(), exhausted_targets=(), body_manifest=None, **options):
+                                correction_targets=(), accepted_coverage=(), exhausted_targets=(), body_manifest=None,
+                                previous_registration=None, reuse_template=None, **options):
     """Use the existing full validator per candidate, retaining valid siblings.
 
     The synthetic single-row coverage is for validation only. Actual response
@@ -1351,13 +1392,50 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
     errors, items, rejected, coverage, readonly_rejections = [], [], [], [], []
     if not isinstance(value, dict) or not isinstance(value.get("items"), list):
         value = {"items": [], "coverage": []}
-    rows = value["items"]
-    local_ids = [r.get("item_id") for r in rows if isinstance(r, dict)]
     accepted_by_local = {r["item_id"]: r for r in accepted_items if set(r["fragment_ids"]).intersection(owner_ids)}
     pending = list(correction_targets)
-    for raw in rows:
-        positions = candidate_positions(raw, report, blocks, owner_ids)
+    wires = value["items"]
+    context, receipt_error = None, None
+    if any(isinstance(row, dict) and "reuse_previous_registration" in row for row in wires):
         try:
+            context = _registration_reuse_context(report, owner_ids, packet, previous_registration, reuse_template, **options)
+            _check_reuse_receipt(value, context)
+        except (ValueError, TypeError, KeyError) as exc:
+            receipt_error = str(exc)
+    rows, transport_errors = [], {}
+    for index, wire in enumerate(wires):
+        raw = wire
+        if isinstance(wire, dict) and "reuse_previous_registration" in wire:
+            local = wire.get("item_id")
+            # Authoritative accepted positions identify forbidden rewrites;
+            # a malformed transport row must not expand to the whole block.
+            trusted = accepted_by_local.get(local) if isinstance(local, str) else None
+            if trusted is None and context is not None and isinstance(local, str):
+                trusted = context["base"].get(local)
+            try:
+                if local in accepted_by_local:
+                    raise ValueError("已接收条目不在本轮纠正对象内，不得重写或重验")
+                if receipt_error:
+                    raise ValueError(receipt_error)
+                raw = _expand_reuse_row(wire, context)
+            except (ValueError, TypeError, KeyError) as exc:
+                raw = deepcopy(trusted) if trusted is not None else wire
+                transport_errors[index] = str(exc)
+        rows.append(raw)
+    # The receipt hash was verified for refs, not a requirement on full siblings.
+    # Accepted/rejected drafts use complete rows; the original wire stays in calls.
+    value = {k: v for k, v in value.items() if k != "registration_template_hash"}
+    value["items"] = rows
+    local_ids = [r.get("item_id") for r in rows if isinstance(r, dict)]
+    for index, raw in enumerate(rows):
+        wire = wires[index]
+        positions = candidate_positions(raw, report, blocks, owner_ids)
+        unlocated_ref = (index in transport_errors and isinstance(raw, dict) and "reuse_previous_registration" in raw)
+        if unlocated_ref:
+            positions = pending or positions
+        try:
+            if index in transport_errors:
+                raise ValueError(transport_errors[index])
             if not isinstance(raw, dict):
                 raise ValueError("C登记条目必须是对象")
             if set(raw) & {"submitted_item_id", "registration_delivery_revision", "registration_identity_owner_ids"}:
@@ -1386,10 +1464,10 @@ def validate_registration_items(value, report, owner_ids, packet, *, delivered_r
             _validate_scope_restrictions([*accepted_items, *items, checked], packet)
             items.append(checked)
         except (ValueError, TypeError, KeyError) as exc:
-            protected = any(p["start"] < loc["end"] and p["end"] > loc["start"]
+            protected = not unlocated_ref and any(p["start"] < loc["end"] and p["end"] > loc["start"]
                             for p in positions for old in accepted_items if not (d1 and old.get("classification_only")) for loc in old["locations"])
             if protected:
-                readonly_rejections.append({"candidate": deepcopy(raw), "reason": str(exc)})
+                readonly_rejections.append({"candidate": deepcopy(wire), "reason": str(exc)})
                 continue
             rejected.append(deepcopy(raw))
             if pending:

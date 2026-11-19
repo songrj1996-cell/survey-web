@@ -156,11 +156,11 @@ def route_for(phase):
 
 
 def request_messages(policy, payload, protocol):
-    from app.services.report_audit_registration import REGISTRATION_FORMAT, REGISTRATION_REUSE_NOTICE, encode_registration_sources, encode_registration_context
+    from app.services.report_audit_registration import REGISTRATION_FORMAT, registration_reuse_notice, encode_registration_sources, encode_registration_context
     if protocol == REGISTRATION_FORMAT:
         payload = encode_registration_context(encode_registration_sources(payload))
         if payload.get("registration_reuse_template"):
-            protocol += "\n" + REGISTRATION_REUSE_NOTICE
+            protocol += "\n" + registration_reuse_notice(payload)
     return [{"role": "system", "content": policy + "\n" + protocol},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]
 

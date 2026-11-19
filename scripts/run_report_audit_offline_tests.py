@@ -46,6 +46,8 @@ M1_CASES = "m1-review-cases" if M1_REVIEW_FIXES else f"m1-b{M1_BATCH}-cases"
 if M2_WORK_ITEM:
     if M2_WORK_ITEM not in ({f"w{i}" for i in range(8)} | {"n1","n2","n3"}):raise RuntimeError("unknown M2 work item")
     M1_CASES = f"m2-{M2_WORK_ITEM}-cases"
+if os.environ.get('SURVEY_AUDIT_REUSE_ITEMS')=='1':
+    M1_CASES='reuse-items-cases'
 EVIDENCE = REPO / ".verification" / "postwrite-target-offline" / "validation"
 ROOT_ENV = "SURVEY_AUDIT_OFFLINE_ROOT"
 _GUARD = None
@@ -67,6 +69,7 @@ DEFAULT_TESTS = (
     "tests.test_report_audit_target_integration",
 )
 RELATED_TESTS = DEFAULT_TESTS + (
+    "tests.test_report_audit_v13_reuse_items",
     "tests.test_report_audit_m2_n3",
     "tests.test_report_audit_m2_review_fixes",
     "tests.test_report_audit_m2_w7",
@@ -99,6 +102,8 @@ PROTOCOL_V13_TESTS = DEFAULT_TESTS + ("tests.test_report_audit_v13_protocol", "t
 PLAYER_LABEL_TESTS = DEFAULT_TESTS + (
     "tests.test_report_postwrite_player_labels", "tests.test_prompt_settings", "tests.test_report_postwrite_audit")
 CHANGED_SOURCES = (
+    "tests/test_report_audit_v13_reuse_items.py",
+    "docs/report-audit-reuse-items-handoff.md",
     "tests/test_report_audit_m2_n3.py",
     "docs/report-audit-m2-n3-handoff.md",
     "app/services/report_audit_prompts.py",
@@ -326,7 +331,14 @@ class OfflineGuard:
             if NODE and M2_WORK_ITEM:
                 allowed.extend([NODE,"--test","--test-reporter=tap",str(self.root/M1_CASES/name/"source/tests"/f"test_report_audit_m2_{M2_WORK_ITEM}_frontend.js")] for name in M2_PROBES)
             allowed.extend([sys.executable, "-B", str(Path(__file__).resolve()), "--m2-perf-probe", name] for name in M2_PERF_REFS)
+            allowed.extend([sys.executable, "-B", str(Path(__file__).resolve()), "--reuse-items-probe", name] for name in REUSE_ITEMS_PROBES)
             environment_ok = args[3] is None
+            for name in REUSE_ITEMS_PROBES:
+                expected = [sys.executable, "-B", str(Path(__file__).resolve()), "--reuse-items-probe", name]
+                matches = command == subprocess.list2cmdline(expected) if isinstance(command, str) else list(command) == expected
+                if matches:
+                    environment_ok = args[3] == {**os.environ, "SURVEY_AUDIT_REUSE_ITEMS": "1",
+                        "SURVEY_AUDIT_M1_SOURCE_ROOT": str(self.root / "reuse-items-cases" / name / "source")}
             for name in M2_PERF_REFS:
                 expected = [sys.executable, "-B", str(Path(__file__).resolve()), "--m2-perf-probe", name]
                 matches = command == subprocess.list2cmdline(expected) if isinstance(command,str) else list(command)==expected
@@ -824,12 +836,87 @@ def m2_evidence(guard, archive_bytes, parent_ref):
     return {'parent_ref':parent_ref,'cases':cases,**extra,'passed':all(c['valid'] for c in cases) and extra.get('legacy_outputs_unchanged',True)}
 
 
+REUSE_ITEMS_PROBES=('parent','current','without-expansion','without-v13-fields','without-accepted-protection')
+
+
+def reuse_items_probe(name,guard):
+    folder=guard.root/'reuse-items-cases'/name
+    test_name='tests.test_report_audit_v13_reuse_items'
+    with (folder/'tests.log').open('w',encoding='utf-8') as log,redirect_stdout(log),redirect_stderr(log):
+        result=unittest.TextTestRunner(stream=log,verbosity=2).run(unittest.defaultTestLoader.loadTestsFromName(test_name))
+        from tests.test_report_audit_v13_reuse_items import legacy_wire_hashes
+        legacy=legacy_wire_hashes()
+    from app.services import report_audit_registration,report_audit_jobs,report_audit_packing
+    value={'name':name,'tests_run':result.testsRun,'passed':result.wasSuccessful(),
+        'test_sha256':hashlib.sha256((SOURCE_REPO/'tests/test_report_audit_v13_reuse_items.py').read_bytes()).hexdigest(),
+        'failures':[{'test':test.id(),'trace':trace} for test,trace in result.failures],
+        'errors':[{'test':test.id(),'trace':trace} for test,trace in result.errors],
+        'modules':{m.__name__:m.__file__ for m in (report_audit_registration,report_audit_jobs,report_audit_packing)},
+        'legacy_wire_hashes':legacy}
+    (folder/'result.json').write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8')
+    guard.save_evidence()
+    return 0 if value['passed'] else 1
+
+
+def reuse_items_evidence(guard,archive_bytes,parent_ref):
+    """Run identical tests against the actual parent, current, and three mutants."""
+    parent={}
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes)) as archive:
+        for member in archive:
+            path=Path(member.name)
+            if (member.isfile() and not path.is_absolute() and '..' not in path.parts
+                    and (path.parts[0] in {'app','scripts','tests'} or len(path.parts)==1) and path.suffix=='.py'
+                    and not {'data','.git','.verification'}.intersection(path.parts)):
+                parent[member.name]=archive.extractfile(member).read()
+    paths=('app/services/report_audit_registration.py','app/services/report_audit_jobs.py','app/services/report_audit_packing.py')
+    test_path='tests/test_report_audit_v13_reuse_items.py';test_bytes=(REPO/test_path).read_bytes()
+    current={**parent,**{p:(REPO/p).read_bytes() for p in paths}}
+    mutations={
+        'without-expansion':(paths[0],'                raw = _expand_reuse_row(wire, context)','                raw = deepcopy(wire)'),
+        'without-v13-fields':(paths[0],'        fields.update(field for field, _ in mention_fields(protocol_contract))','        fields.update(())'),
+        'without-accepted-protection':(paths[0],'    accepted_by_local = {r["item_id"]: r for r in accepted_items if set(r["fragment_ids"]).intersection(owner_ids)}',
+            '    accepted_items = (); accepted_by_local = {}'),
+    }
+    cases=[]
+    for name in REUSE_ITEMS_PROBES:
+        folder=guard.root/'reuse-items-cases'/name;source=folder/'source';source.mkdir(parents=True)
+        files={**(parent if name=='parent' else current),test_path:test_bytes}
+        if name in mutations:
+            path,before,after=mutations[name];text=files[path].decode('utf-8').replace('\r\n','\n')
+            if text.count(before)!=1:raise ValueError('mutation must select one reviewed location: '+name)
+            files[path]=text.replace(before,after,1).encode('utf-8')
+            (folder/'mutation.json').write_text(json.dumps({'file':path,'line':text[:text.index(before)].count('\n')+1,
+                'before':before,'after':after},ensure_ascii=False,indent=2),encoding='utf-8')
+        for path,content in files.items():
+            target=source/path;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(content)
+        (folder/'source-manifest.json').write_text(json.dumps({'parent_ref':parent_ref,
+            'kind':'actual_parent_with_identical_new_tests' if name=='parent' else 'current' if name=='current' else 'current_with_one_mutation',
+            'source_sha256':{p:hashlib.sha256(b).hexdigest() for p,b in files.items()}},indent=2),encoding='utf-8')
+        completed=subprocess.run([sys.executable,'-B',str(Path(__file__).resolve()),'--reuse-items-probe',name],
+            cwd=REPO,env={**os.environ,'SURVEY_AUDIT_REUSE_ITEMS':'1','SURVEY_AUDIT_M1_SOURCE_ROOT':str(source)},
+            capture_output=True,text=True,encoding='utf-8',timeout=180)
+        (folder/'process.log').write_text(completed.stdout+completed.stderr,encoding='utf-8')
+        receipt=json.loads((folder/'result.json').read_text('utf-8')) if (folder/'result.json').is_file() else {}
+        failures=[f['test'] for f in receipt.get('failures',[]) if not any(x in f['trace'] for x in ('ImportError','ModuleNotFoundError','SyntaxError'))]
+        valid=(completed.returncode==0 and receipt.get('passed')) if name=='current' else (completed.returncode==1 and bool(failures))
+        valid=valid and not receipt.get('errors') and receipt.get('test_sha256')==hashlib.sha256(test_bytes).hexdigest()
+        valid=valid and all(Path(receipt.get('modules',{}).get('app.services.'+Path(p).stem,'')).resolve()==(source/p).resolve() for p in paths)
+        cases.append({'name':name,'valid':bool(valid),'meaningful_failures':failures,'result':str(folder/'result.json'),
+            'legacy_wire_hashes':receipt.get('legacy_wire_hashes')})
+    same_legacy=all(c['legacy_wire_hashes']==cases[0]['legacy_wire_hashes'] for c in cases)
+    return {'parent_ref':parent_ref,'cases':cases,'legacy_wire_hashes_unchanged':same_legacy,
+        'passed':all(c['valid'] for c in cases) and same_legacy}
+
+
 def main(argv=None):
     global M1_BATCH, M1_CASES, M1_REVIEW_FIXES, M2_WORK_ITEM, M1_EVIDENCE_PARENT_REF
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("isolation", "related", "player-labels", "protocol-v13", "m1-b3", "m1-b4", "m1-b5", "m1-b6", "m1-review-fixes", "m2-w0", "m2-w1", "m2-w2", "m2-w3", "m2-w4", "m2-w5", "m2-w6", "m2-w7", "m2-n3"), default="isolation")
+    parser.add_argument("--suite", choices=("isolation", "related", "player-labels", "protocol-v13", "m1-b3", "m1-b4", "m1-b5", "m1-b6", "m1-review-fixes", "m2-w0", "m2-w1", "m2-w2", "m2-w3", "m2-w4", "m2-w5", "m2-w6", "m2-w7", "m2-n3", "reuse-items"), default="isolation")
     parser.add_argument("--probe", choices=PROBES)
     parser.add_argument("--checks", action="store_true", help="also run boundaries and compileall")
+    parser.add_argument('--reuse-items-evidence',action='store_true',help='actual HEAD baseline and three isolated short-reference mutants')
+    parser.add_argument('--reuse-items-probe',choices=REUSE_ITEMS_PROBES)
+    parser.add_argument('--reuse-items-replay',help='read saved Sonnet C3 artifacts; no model calls')
     parser.add_argument("--frontend", action="store_true", help="run the fixed offline Node test list and syntax checks")
     parser.add_argument("--m1-b3-evidence", action="store_true", help="run identical new tests on parent and three isolated mutations")
     parser.add_argument("--m1-evidence", type=int, choices=(4, 5, 6))
@@ -845,6 +932,8 @@ def main(argv=None):
     parser.add_argument("--measure-m2-perf",action="store_true",help="five-repeat PERF-01 on fixed pre-M1 and M1 repair source copies")
     parser.add_argument("--m2-perf-probe",choices=tuple(M2_PERF_REFS))
     args = parser.parse_args(argv)
+    reuse_parent=subprocess.check_output(['git','rev-parse','HEAD'],cwd=REPO,text=True).strip() if args.reuse_items_evidence else None
+    reuse_archive=subprocess.check_output(['git','archive',reuse_parent],cwd=REPO) if reuse_parent else None
     perf_archives={name:subprocess.check_output(["git","archive",ref],cwd=REPO) for name,ref in M2_PERF_REFS.items()} if args.measure_m2_perf else {}
     if args.m2_evidence:
         M2_WORK_ITEM=args.m2_evidence;M1_CASES=f'm2-{M2_WORK_ITEM}-cases';os.environ['SURVEY_AUDIT_M2_WORK_ITEM']=M2_WORK_ITEM
@@ -873,6 +962,8 @@ def main(argv=None):
     guard = ensure_offline_environment()
     guard.frontend_enabled = args.frontend
     sys.path.insert(0, str(SOURCE_REPO))
+    if args.reuse_items_probe:
+        return reuse_items_probe(args.reuse_items_probe,guard)
     if args.m2_perf_probe:
         from scripts.measure_report_audit_m2_perf import measure as measure_perf
         folder=guard.root/M1_CASES/args.m2_perf_probe
@@ -924,6 +1015,7 @@ def main(argv=None):
              else RELATED_TESTS if args.suite == "related" else PLAYER_LABEL_TESTS if args.suite == "player-labels"
              else PROTOCOL_V13_TESTS if args.suite == "protocol-v13" else DEFAULT_TESTS)
     if args.suite in ('m2-w0','m2-w1','m2-w2','m2-w3','m2-w4','m2-w5','m2-w6','m2-w7','m2-n3'):names=DEFAULT_TESTS+(f'tests.test_report_audit_m2_{args.suite[-2:]}',)
+    if args.suite=='reuse-items':names=DEFAULT_TESTS+('tests.test_report_audit_v13_reuse_items',)
     started = time.perf_counter()
     summary = {"started_at": datetime.now(timezone(timedelta(hours=8))).isoformat(),
                "operator": "Codex", "suite": args.suite, "modules": list(names),
@@ -1030,6 +1122,14 @@ def main(argv=None):
         summary['m2_evidence']=m2_evidence(guard,m2_archive,m2_parent)
         summary['m2_evidence']['selection']=m2_selection
         summary['checks']['m2_parent_and_mutations']=summary['m2_evidence']['passed']
+    if args.reuse_items_evidence:
+        summary['reuse_items_evidence']=reuse_items_evidence(guard,reuse_archive,reuse_parent)
+        summary['checks']['reuse_items_parent_and_mutations']=summary['reuse_items_evidence']['passed']
+    if args.reuse_items_replay:
+        from tests.test_report_audit_v13_reuse_items import replay_saved_sonnet
+        replay=replay_saved_sonnet(args.reuse_items_replay,guard.root/'saved-sonnet-replay')
+        summary['saved_sonnet_replay']=replay
+        summary['checks']['saved_sonnet_source_and_accepted_unchanged']=replay['source_unchanged'] and replay['accepted_rows_unchanged']
     summary["checks"]["source_unchanged_during_validation"] = all(
         hashlib.sha256((REPO / path).read_bytes()).hexdigest() == expected
         for path, expected in summary["source_sha256"].items())

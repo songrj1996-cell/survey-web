@@ -1525,6 +1525,7 @@ async def _registration_step(identifier, token, batch_id, *, store, collect, get
                 registered = validate_registration_items(value, job["body"], batch["owner_ids"], packet,
                     delivered_refs=delivered_refs, accepted_items=fixed_items, correction_targets=eligible_positions,
                     body_manifest=job["registration_manifest"],
+                    previous_registration=payload.get("previous_registration"), reuse_template=payload.get("registration_reuse_template"),
                     exhausted_targets=[row for row in pending_positions if row["total_attempts"] >= 3],
                     accepted_coverage=job["coverage"], **_protocol_options(job))
                 aliases = {}
