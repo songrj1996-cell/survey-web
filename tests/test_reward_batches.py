@@ -5,7 +5,7 @@ from unittest.mock import patch, AsyncMock
 from fastapi import HTTPException
 
 from test_group_tasks import WorkflowCase, LOGIN, snapshot, entry
-from app.schemas.reward_batches import RewardSelection, BatchGenerate, OtherRewardCreate, BatchAction
+from app.schemas.reward_batches import RewardSelection, BatchGenerate, OtherRewardCreate, OtherRewardBulkCreate, BatchAction
 from app.services import group_tasks as tasks, reward_batches as rewards
 from app.storage import group_workflow as store
 
@@ -507,6 +507,212 @@ class RewardBatchTests(WorkflowCase):
         self.assertEqual(error.exception.status_code,404)
 
 
+class OtherRewardBulkTests(WorkflowCase):
+    generate = RewardBatchTests.generate
+
+    def setUp(self):
+        super().setUp()
+        store.create('sources', 'group_a', {'id': 'group_a', 'name': '测试群甲', 'revision': 1, 'enabled': True})
+
+    def roster(self):
+        first = entry(player='001234567890123456789')
+        second = entry(player='+628123456789', ori='1234567(2345)')
+        second['key'] = 'group_a_3'
+        return snapshot([first, second])
+
+    def request(self, **changes):
+        values = dict(payout_date='2026-11-13', source_id='group_a', amount=150, reason='每周活动参与奖',
+                      player_ids_text='001234567890123456789\n+628123456789', idempotency_key='bulk-test-request-0001')
+        return OtherRewardBulkCreate(**{**values, **changes})
+
+    def save(self, request=None, roster=None):
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=roster or self.roster())):
+            return asyncio.run(rewards.create_other_rewards_bulk(request or self.request(), LOGIN))
+
+    def test_bulk_saves_all_and_legacy_still_appears(self):
+        result = self.save(self.request(player_ids_text='\n 001234567890123456789 \r\n\r\n+628123456789\n'))
+        self.assertEqual((result['count'], result['total_diamonds']), (2, 300))
+        self.assertEqual([r['player_id'] for r in result['records']], ['001234567890123456789', '+628123456789'])
+        self.assertEqual(len(store.list_records('other_rewards')), 1, 'whole batch is one atomic document')
+        legacy = asyncio.run(self._legacy())
+        choices = rewards.choices(LOGIN)['other_rewards']
+        self.assertEqual({r['id'] for r in choices}, {legacy['id'], *[r['id'] for r in result['records']]})
+        self.assertTrue(all(row['selectable'] for row in choices))
+
+    def test_choices_keep_each_recording_separate_and_do_not_rewrite_saved_rewards(self):
+        first = self.save()
+        second = self.save(self.request(idempotency_key='same-name-second-recording'))
+        legacy = asyncio.run(self._legacy())
+        before = store.list_records('other_rewards')
+        choices = rewards.choices(LOGIN)['other_rewards']
+        by_id = {row['id']: row for row in choices}
+        first_group = {by_id[row['id']]['bulk_id'] for row in first['records']}
+        second_group = {by_id[row['id']]['bulk_id'] for row in second['records']}
+        self.assertEqual(len(first_group), 1)
+        self.assertEqual(len(second_group), 1)
+        self.assertNotEqual(first_group, second_group, 'same name/date/group still represents two recordings')
+        self.assertTrue(all(by_id[row['id']]['reason'] == '每周活动参与奖'
+                            for row in first['records'] + second['records']))
+        self.assertNotIn('bulk_id', by_id[legacy['id']])
+        self.assertEqual(store.list_records('other_rewards'), before, 'group metadata is read-only; no migration')
+
+    async def _legacy(self):
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=self.roster())):
+            return await rewards.create_other_reward(OtherRewardCreate(payout_date='2026-11-13', source_id='group_a',
+                player_id='001234567890123456789', amount=25, reason='原单人奖励'), LOGIN)
+
+    def test_line_errors_abort_whole_batch_and_keep_original_line_numbers(self):
+        with self.assertRaises(HTTPException) as caught:
+            self.save(self.request(player_ids_text='001234567890123456789\n\nmissing\n001234567890123456789'))
+        self.assertEqual(caught.exception.status_code, 422)
+        self.assertEqual([i['line_number'] for i in caught.exception.detail['issues']], [3, 4])
+        self.assertEqual(store.list_records('other_rewards'), [])
+
+    def test_ambiguous_invalid_and_other_group_players_abort(self):
+        for mode in ('ambiguous', 'invalid', 'other-group'):
+            with self.subTest(mode=mode):
+                fresh = self.roster()
+                if mode == 'ambiguous':
+                    duplicate = {**fresh['entries'][0], 'key': 'group_a_9'}
+                    fresh['entries'].append(duplicate)
+                elif mode == 'invalid':
+                    fresh['entries'][0]['identity_error'] = '账号格式错误'
+                else:
+                    fresh['entries'][0]['source_id'] = 'group_b'
+                with self.assertRaises(HTTPException):
+                    self.save(roster=fresh)
+                self.assertEqual(store.list_records('other_rewards'), [])
+
+    def test_hidden_formatting_matches_and_duplicates_are_blocked(self):
+        self.save(self.request(player_ids_text='\u202a001234567890123456789\u202c'))
+        with self.assertRaises(HTTPException) as caught:
+            self.save(self.request(idempotency_key='bulk-test-request-0002',
+                player_ids_text='001234567890123456789\n\u200e001234567890123456789'))
+        self.assertEqual(caught.exception.detail['issues'][0]['line_number'], 2)
+        self.assertEqual(len(store.list_records('other_rewards')), 1)
+
+    def test_empty_players_reason_and_disabled_group_do_not_save(self):
+        for changes in ({'player_ids_text': ' \n\t\n\u200e'}, {'player_ids_text': 'x' * 201},
+                        {'reason': '  '}, {'source_id': 'disabled'}):
+            with self.subTest(changes=changes), self.assertRaises(HTTPException):
+                self.save(self.request(**changes))
+        self.assertEqual(store.list_records('other_rewards'), [])
+
+    def test_failed_roster_read_and_invalid_entry_ids_do_not_save(self):
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(side_effect=HTTPException(503, 'synthetic roster unavailable'))):
+            with self.assertRaises(HTTPException):
+                asyncio.run(rewards.create_other_rewards_bulk(self.request(), LOGIN))
+        self.assertEqual(store.list_records('other_rewards'), [])
+        saved = self.save()
+        group_id = saved['records'][0]['id'].rpartition('_')[0]
+        for identifier in (group_id, group_id + '_999', group_id + '_00', group_id + '_' + '9' * 5000):
+            with self.subTest(identifier=identifier[:80]), self.assertRaises(HTTPException) as caught:
+                rewards._other_reward_record(identifier, LOGIN, {})
+            self.assertEqual(caught.exception.status_code, 404)
+
+    def test_exact_replay_needs_no_roster_and_changed_payload_is_rejected(self):
+        original = self.save()
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(side_effect=RuntimeError('no network for replay'))):
+            replay = asyncio.run(rewards.create_other_rewards_bulk(self.request(), LOGIN))
+            self.assertEqual(replay, original)
+            with self.assertRaises(HTTPException) as caught:
+                asyncio.run(rewards.create_other_rewards_bulk(self.request(amount=200), LOGIN))
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(len(store.list_records('other_rewards')), 1)
+
+    def test_new_week_operation_may_reward_same_players_again(self):
+        original = self.save()
+        second = self.save(self.request(payout_date='2026-11-20', idempotency_key='bulk-next-week-0002'))
+        self.assertNotEqual(original['records'][0]['id'], second['records'][0]['id'])
+        self.assertEqual(len(rewards.choices(LOGIN)['other_rewards']), 4)
+
+    def test_concurrent_retries_create_one_document(self):
+        async def fresh(_):
+            await asyncio.sleep(0)
+            return self.roster()
+        async def run():
+            return await asyncio.gather(*(rewards.create_other_rewards_bulk(self.request(), LOGIN) for _ in range(4)))
+        with patch.object(rewards, 'read_roster_snapshot', fresh):
+            results = asyncio.run(run())
+        self.assertTrue(all(item == results[0] for item in results))
+        self.assertEqual(len(store.list_records('other_rewards')), 1)
+
+    def test_failed_write_and_lost_response_are_safe_to_retry(self):
+        with patch.object(store, '_replace_with_retry', side_effect=OSError('synthetic disk failure')):
+            with self.assertRaises(OSError):
+                self.save()
+        self.assertEqual(store.list_records('other_rewards'), [])
+        create = store.create
+        def write_then_fail(*args):
+            create(*args)
+            raise OSError('synthetic response lost after commit')
+        with patch.object(store, 'create', side_effect=write_then_fail):
+            with self.assertRaises(OSError):
+                self.save()
+        replay = self.save()
+        self.assertEqual(replay['count'], 2)
+        self.assertEqual(len(store.list_records('other_rewards')), 1)
+
+    def test_partial_selection_claims_void_and_fresh_roster_still_work(self):
+        result = self.save()
+        selection = RewardSelection(dates=['2026-11-13'], other_reward_ids=[r['id'] for r in result['records']])
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=self.roster())):
+            preview = asyncio.run(rewards.create_preview(selection, LOGIN))
+        self.assertTrue(preview['ready'])
+        batch = self.generate(preview, roster=self.roster())
+        self.assertEqual(batch['total_diamonds'], 300)
+        self.assertIn('6389\t818043063\t301-150\r\n', batch['txt_preview'])
+        self.assertIn('2345\t1234567\t301-150\r\n', batch['txt_preview'])
+        self.assertTrue(all(not r['selectable'] for r in rewards.choices(LOGIN)['other_rewards']))
+        rewards.void_batch(batch['id'], BatchAction(expected_revision=1, confirmed=True), LOGIN)
+        self.assertTrue(all(r['selectable'] for r in rewards.choices(LOGIN)['other_rewards']))
+        fresh = self.roster()
+        fresh['entries'][1].update(eligible=False, status='已退群')
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=fresh)):
+            changed = asyncio.run(rewards.create_preview(selection, LOGIN))
+        self.assertEqual(changed['result']['total_diamonds'], 150)
+        self.assertEqual(len(changed['excluded_rows']), 1)
+        partial = RewardSelection(dates=['2026-11-13'], other_reward_ids=[result['records'][0]['id']])
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=self.roster())):
+            single = asyncio.run(rewards.create_preview(partial, LOGIN))
+        self.generate(single, key='partial-claim-request', roster=self.roster())
+        remaining = rewards.choices(LOGIN)['other_rewards']
+        self.assertEqual(sum(r['selectable'] for r in remaining), 1)
+        self.assertEqual(len({r['bulk_id'] for r in remaining}), 1)
+        self.assertEqual(sum(bool(r['consumed']) for r in remaining), 1)
+
+    def test_bulk_is_scoped_to_owner_and_requires_write_permission(self):
+        result = self.save()
+        other = {'email': 'other@example.test', 'name': '研究员乙'}
+        self.assertEqual(rewards.choices(other)['other_rewards'], [])
+        selection = RewardSelection(dates=['2026-11-13'], other_reward_ids=[result['records'][0]['id']])
+        with self.assertRaises(HTTPException) as caught:
+            asyncio.run(rewards.create_preview(selection, other))
+        self.assertEqual(caught.exception.status_code, 404)
+        with patch.object(rewards, 'require_permission', side_effect=HTTPException(403, 'read only')):
+            with self.assertRaises(HTTPException) as caught:
+                self.save()
+        self.assertEqual(caught.exception.status_code, 403)
+
+    def test_real_router_validation_and_retry(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.routers import reward_batches as router
+        app = FastAPI()
+        app.include_router(router.router)
+        payload = self.request().model_dump(mode='json')
+        with patch.object(router, '_current_login', AsyncMock(return_value=LOGIN)), \
+             patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=self.roster())), TestClient(app) as client:
+            url = '/api/reward-batches/other-rewards/bulk'
+            for amount in (0, -1, 1.5, True, 2147483648):
+                invalid = client.post(url, json={**payload, 'amount': amount})
+                self.assertEqual(invalid.status_code, 422)
+            first = client.post(url, json=payload)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(first.json()['total_diamonds'], 300)
+            self.assertEqual(client.post(url, json=payload).json(), first.json())
+
+
 def serve_browser_validation():
     """Loopback-only real routers + synthetic fixtures; never import app.main."""
     import hashlib
@@ -570,6 +776,55 @@ def serve_browser_validation():
         print('Isolated DATA_DIR: '+str(data),flush=True)
         try:
             uvicorn.Server(uvicorn.Config(app,log_level='warning',access_log=False)).run(sockets=[listener])
+        finally:
+            listener.close()
+
+
+def serve_bulk_browser_validation():
+    """Real reward router in an explicitly isolated workspace, no app startup."""
+    import socket
+    import subprocess
+    from pathlib import Path
+    from contextlib import ExitStack
+    import uvicorn
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from fastapi.staticfiles import StaticFiles
+    from app.core import config
+    from app.routers import reward_batches as router
+
+    root = Path(__file__).resolve().parents[1]
+    data = Path(config.DATA_DIR).resolve()
+    allowed = (root / '.verification' / 'group-reward').resolve()
+    if (not data.is_relative_to(allowed) or not data.parent.name.startswith('run-')
+            or config.FEISHU_LOGIN_REQUIRED or (root / '.env').exists()):
+        raise RuntimeError('Requires approved isolated run directory, fake login and no .env')
+    if store.list_records('sources') or store.list_records('other_rewards'):
+        raise RuntimeError('Use a fresh validation directory')
+    actual_connect = socket.socket.connect
+    def blocked_connect(connection, address):
+        if isinstance(address, tuple) and address[0] in ('127.0.0.1', '::1'):
+            return actual_connect(connection, address)
+        raise RuntimeError('External/model connections are disabled in browser validation')
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(socket.socket, 'connect', blocked_connect))
+        stack.enter_context(patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=OtherRewardBulkTests().roster())))
+        stack.enter_context(patch.object(router, '_current_login', AsyncMock(return_value=LOGIN)))
+        store.create('sources', 'group_a', {'id': 'group_a', 'name': '测试群甲', 'revision': 1, 'enabled': True})
+        html = subprocess.check_output(['node', str(root / 'tests' / 'other_rewards_bulk_ui.cjs'), '--browser-shell'], text=True, encoding='utf-8')
+        app = FastAPI()
+        app.include_router(router.router)
+        app.mount('/static', StaticFiles(directory=root / 'static'), name='static')
+        @app.get('/', response_class=HTMLResponse)
+        async def page():
+            return html
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(128)
+        print('Bulk rewards real-router synthetic preview: http://127.0.0.1:' + str(listener.getsockname()[1]), flush=True)
+        print('Isolated DATA_DIR: ' + str(data), flush=True)
+        try:
+            uvicorn.Server(uvicorn.Config(app, log_level='warning', access_log=False)).run(sockets=[listener])
         finally:
             listener.close()
 
