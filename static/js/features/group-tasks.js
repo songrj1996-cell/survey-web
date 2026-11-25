@@ -26,7 +26,14 @@ window.GroupTasks = (() => {
   const settlementWarning=t=>t.settlement_unavailable?'<small class="workflow-muted">结算状态暂时无法读取，请稍后刷新核对。</small>':'';
   const taskMeta = t => `${t.rules.group_name ? h(t.rules.group_name)+' · ' : ''}${h(t.owner_name)} · ${statusNames[t.status]}`;
   const changedFields = new Set();
-  let ruleSave = null, ruleSaveNotice = null;
+  let ruleSave = null, ruleSaveNotice = null, ruleValidation = null;
+  const ruleFieldErrors = {
+    name:'请填写任务名称',
+    payout_date:'请选择奖励发放日期',
+    base_reward:'请填写每份基础奖励，可填 0',
+    excellent_reward:'请填写每份优秀额外奖励，可填 0',
+    min_count:'最低实际次数需为至少 1 的整数',
+  };
   const h = value => esc(String(value ?? ''));
   const btn = (action, text, primary=false, disabled=false, extra='') => `<button type="button" class="btn ${primary?'btn--primary':'btn--ghost'}" data-gw="${action}" ${disabled?'disabled':''} ${extra}>${text}</button>`;
   const busy = () => task && ['queued','running','pausing','paused'].includes(task.status);
@@ -140,7 +147,7 @@ window.GroupTasks = (() => {
   async function list() {
     if(ruleSave)return;
     try {
-      const data = await api('/api/group-tasks'); task = null; settingsView=false; resultTab='quality'; recordNotice=''; root.classList.remove('workflow-annotation');
+      const data = await api('/api/group-tasks'); task = null; settingsView=false; resultTab='quality'; recordNotice=''; ruleValidation=null; root.classList.remove('workflow-annotation');
       root.innerHTML = `<div class="workflow-heading"><div><h1 class="panel__title">质量标注</h1><p class="panel__desc">从任务规则到反馈质量与奖励，记录和进度随时可继续。</p></div>${btn('new','新建任务',true,!PlatformPermissions.canUse('annotate'))}</div>
         <div id="gw-list-summary" class="workflow-summary"></div><div class="workflow-toolbar"><input id="gw-list-filter" aria-label="搜索任务" placeholder="搜索任务或负责人" value="${h(listFilter)}">${btn('list','刷新列表')}<span class="workflow-muted">后台标注不受页面关闭影响</span></div><div id="gw-task-list"></div>`;
       renderList(data.tasks);
@@ -234,6 +241,7 @@ window.GroupTasks = (() => {
   function render() {
     step=Math.min(step,maxStep()); if(step===3&&!task.rules.ai_detect)step=4;
     if(!settingsView&&step===2&&!task.headers?.length)step=1;
+    if(ruleValidation&&(ruleValidation.taskId!==task.id||ruleValidation.settings!==settingsView||!settingsView&&step!==1))ruleValidation=null;
     const annotationView=!settingsView&&step>=2&&step<=4;
     const stageResume=annotationView&&step>=3&&task.status==='paused'&&['ai_progress','quality_progress'].includes(task.annotation?.phase);
     root.classList.toggle('workflow-annotation',annotationView);
@@ -244,7 +252,7 @@ window.GroupTasks = (() => {
       <div id="gw-quality-edit-lock" aria-live="polite">${qualityLockBanner(task.quality_edit_lock)}</div>
       ${!task.can_edit?'<p class="workflow-notice">当前为只读查看，标注与发奖结果由任务负责人维护。</p>':''}
       ${busy()?`<p class="workflow-notice">${task.status==='paused'?(settingsView?'任务已暂停，可返回任务列表继续。':'任务已暂停，点击“继续任务”后恢复处理。'):task.status==='pausing'?'暂停中，当前已开始的反馈保存后暂停；期间仍可能调用模型。':'正在排队或标注。'}暂时不能修改本任务的文件、题目选择和标注规则；可以查看进度或处理其他任务。</p>`:''}
-      <div id="gw-progress-track" hidden></div><div id="gw-update-hint" hidden class="workflow-notice">任务信息已更新。${btn('reload','查看最新结果')}</div><p id="gw-rule-save-status" class="workflow-muted" role="status" aria-live="polite" hidden></p><div id="gw-content" class="gw-m3-body"></div>`;
+      <div id="gw-progress-track" hidden></div><div id="gw-update-hint" hidden class="workflow-notice">任务信息已更新。${btn('reload','查看最新结果')}</div><p id="gw-rule-save-status" class="workflow-muted" role="status" aria-live="polite" hidden></p><p id="gw-rule-validation" class="gw-rule-error" role="status" hidden></p><div id="gw-content" class="gw-m3-body"></div>`;
     renderPipeline();
     if(settingsView)renderSettings();
     else if(step===1)renderRules();
@@ -258,16 +266,60 @@ window.GroupTasks = (() => {
       else renderJudgments();
     }
     if(ruleSaveNotice?.taskId===task.id&&(settingsView||step===1))showRuleSaveNotice(ruleSaveNotice.message,ruleSaveNotice.failed);
+    renderRuleValidation();
   }
   function ruleField(key,label,type='text',hint='') {
-    const required=['name','payout_date','base_reward','excellent_reward','min_count'].includes(key);
+    const required=Object.hasOwn(ruleFieldErrors,key);
     const missing=task.rules[key]===null||task.rules[key]===undefined||String(task.rules[key]).trim()==='';
     const placeholder=key==='name'?'输入任务名称':['base_reward','excellent_reward'].includes(key)?'0':'';
-    return `<label class="workflow-field gw-rule-field ${missing?'gw-field--missing':'gw-field--filled'} ${key==='payout_date'?'gw-field--manual':''}"><span>${label}${required?' *':''}</span><input ${disabled()} data-rule="${key}" type="${type}" ${required?'required':''} ${type==='number'?'min="0" step="1"':''} placeholder="${placeholder}"${hint?` title="${h(hint)}"`:''} value="${h(task.rules[key])}"><small data-suggestion="${key}" class="workflow-muted"></small></label>`;
+    return `<label class="workflow-field gw-rule-field ${missing?'gw-field--missing':'gw-field--filled'} ${key==='payout_date'?'gw-field--manual':''}"><span>${label}${required?' *':''}</span><input ${disabled()} data-rule="${key}" type="${type}" ${required?`required aria-describedby="gw-rule-error-${key}"`:''} ${type==='number'?`min="${key==='min_count'?1:0}" step="1"`:''} placeholder="${placeholder}"${hint?` title="${h(hint)}"`:''} value="${h(task.rules[key])}"><small id="gw-rule-error-${key}" class="gw-rule-error" hidden></small><small data-suggestion="${key}" class="workflow-muted"></small></label>`;
   }
   function updateFieldState(field) {
     const label=field.closest('.gw-rule-field');if(!label)return;
     const missing=field.value.trim()==='';label.classList.toggle('gw-field--missing',missing);label.classList.toggle('gw-field--filled',!missing);
+  }
+  function validMinimumCount(value) {
+    const count=Number(value);
+    return Number.isInteger(count)&&count>=1;
+  }
+  function renderRuleValidation(focusFirst=false) {
+    if(!ruleValidation||ruleValidation.taskId!==task?.id||ruleValidation.settings!==settingsView)return false;
+    const invalid=[];
+    for(const field of root.querySelectorAll('[data-rule]')){
+      const key=field.dataset.rule;
+      if(!Object.hasOwn(ruleFieldErrors,key))continue;
+      const label=field.closest('.gw-rule-field');
+      if(!label)continue;
+      const missing=key==='min_count'?!validMinimumCount(field.value):!field.value.trim();
+      const marked=!label.hidden&&missing;
+      label.classList.toggle('gw-field--invalid',marked);
+      if(marked){field.setAttribute('aria-invalid','true');invalid.push(field);}
+      else field.removeAttribute('aria-invalid');
+      const note=$('gw-rule-error-'+key);
+      note.hidden=!marked;note.textContent=marked?ruleFieldErrors[key]:'';
+    }
+    const drop=settingsView?null:$('gw-setup-drop');
+    if(drop){
+      const missing=!task.uploads?.length&&uploadDraft?.taskId!==task.id;
+      drop.classList.toggle('gw-m3-upload-zone--invalid',missing);
+      const note=$('gw-setup-file-error');
+      note.hidden=!missing;note.textContent=missing?'请选择或拖入反馈表':'';
+      if(missing)invalid.push(drop);
+    }
+    const status=$('gw-rule-validation');
+    status.hidden=!invalid.length;
+    status.textContent=invalid.length?`还有 ${invalid.length} 项必填内容需要补齐，请检查下方标红位置。`:'';
+    if(focusFirst&&invalid.length){
+      invalid[0].scrollIntoView?.({block:'nearest',inline:'nearest'});
+      invalid[0].focus?.({preventScroll:true});
+    }
+    return Boolean(invalid.length);
+  }
+  function validateRuleForm() {
+    ruleValidation={taskId:task.id,settings:settingsView};
+    const incomplete=renderRuleValidation(true);
+    if(incomplete){ruleSaveNotice=null;$('gw-rule-save-status').hidden=true;}
+    return incomplete;
   }
   function groupSetting() {
     const selected=task.rules.group_source_ids??(task.rules.group_source_id?[task.rules.group_source_id]:[]);
@@ -345,10 +397,10 @@ window.GroupTasks = (() => {
       <p id="gw-count-rule" class="gw-m3-rule-hint"></p></section></div>
       <section class="gw-m3-setup-upload"><div><h2>反馈表上传</h2><p class="workflow-muted">上传问卷原始数据，支持 CSV / Excel。反馈变动请新建任务。</p>
         <input type="file" accept=".csv,.xlsx" id="gw-setup-file" data-setup-file hidden${fileDisabled?' disabled':''}>
-        <button type="button" id="gw-setup-drop" class="gw-m3-upload-zone${uploaded||draft?' gw-m3-upload-zone--selected':''}"${fileDisabled?' disabled':''}>
+        <button type="button" id="gw-setup-drop" class="gw-m3-upload-zone${uploaded||draft?' gw-m3-upload-zone--selected':''}" aria-describedby="gw-setup-file-error"${fileDisabled?' disabled':''}>
           <strong id="gw-setup-file-name">${uploaded?'✓ 已上传：'+h(uploaded.filename):draft?'已选择：'+h(draft.name):'拖放文件到这里，或点击选择'}</strong>
           <span id="gw-setup-file-summary">${uploaded?`共 ${task.feedback.length} 行有效反馈 · ${task.headers.length} 列（含 ${(task.mapping?.open_text_cols||task.detected_open_text_cols||[]).length} 列主观题）`:draft?'保存任务时上传并检查行列':'支持 .csv / .xlsx'}</span>
-        </button></div>
+        </button><p id="gw-setup-file-error" class="gw-rule-error" hidden></p></div>
         <div class="gw-m3-setup-actions">${btn('save-rules','保存并进入任务确认 →',true,!editable())}</div>
       </section></div>`;
     const updateRuleHints=()=>{
@@ -356,7 +408,8 @@ window.GroupTasks = (() => {
       root.querySelector('[data-rule="min_count"]').closest('label').hidden=!requires;
       $('gw-count-rule').textContent=repeat?'每份反馈独立判断并计奖；任务记录按玩家汇总，数据列为保留的反馈份数（含无效反馈）。':requires?'每位玩家保留一份反馈；任务记录数据列为实际体验次数。':'每位玩家保留一份反馈；本任务不要求次数，任务记录数据列留空。';
     };
-    root.querySelector('[data-rule="requires_count"]').onchange=updateRuleHints;root.querySelector('[data-rule="allow_repeat"]').onchange=updateRuleHints;updateRuleHints();
+    root.querySelector('[data-rule="requires_count"]').onchange=()=>{updateRuleHints();renderRuleValidation();};
+    root.querySelector('[data-rule="allow_repeat"]').onchange=updateRuleHints;updateRuleHints();
     const fileInput=$('gw-setup-file'), drop=$('gw-setup-drop');
     if(fileDisabled)return;
     const selectFile=file=>{
@@ -366,6 +419,7 @@ window.GroupTasks = (() => {
       drop.classList.add('gw-m3-upload-zone--selected');
       $('gw-setup-file-name').textContent='已选择：'+file.name;
       $('gw-setup-file-summary').textContent='保存任务时上传并检查行列';
+      renderRuleValidation();
     };
     fileInput.onchange=()=>selectFile(fileInput.files[0]);
     drop.onclick=()=>{if(editableBeforeBatchLock())fileInput.click();};
@@ -1347,7 +1401,7 @@ for (const filterId of [
       throw error;
     }
   }
-  async function saveRuleForm(path, body) {
+  async function saveRuleForm(path, body, incomplete=false) {
     if(ruleSave)return;
     const pending={taskId:task.id,epoch:scopeEpoch},url=`/api/group-tasks/${task.id}/${path}`;
     const controls=[...root.querySelectorAll('input,textarea,select,button')].map(el=>[el,el.disabled]);
@@ -1362,7 +1416,7 @@ for (const filterId of [
       task=value.task||value;
       if(path==='rules'){
         const file=uploadDraft?.taskId===task.id ? uploadDraft.file : null;
-        if(maxStep()>=2&&!task.uploads?.length&&file){
+        if(!incomplete&&maxStep()>=2&&!task.uploads?.length&&file){
           uploading=true;
           showRuleSaveNotice('规则已保存，正在上传反馈表…');
           const uploaded=await uploadSavedTaskDraft(file,task.id,task.version);
@@ -1371,24 +1425,28 @@ for (const filterId of [
         }
         if(task.uploads?.length)uploadDraft=null;
         requestedStage='';
-        step=task.headers?.length&&maxStep()>=2?2:1;
+        step=!incomplete&&task.headers?.length&&maxStep()>=2?2:1;
       }
       aiChoices=null;dirty=Boolean(uploadDraft);changedFields.clear();ruleSave=null;
       const message=path==='settings'?'任务设置已保存，标注结果保持不变'
+        :incomplete?'规则草稿已保存'
         :maxStep()<2?'规则已保存，请补齐任务名称、日期、奖励和次数要求'
         :step===2?'任务规则与反馈表已保存':'任务规则已保存，请选择反馈表后继续';
       ruleSaveNotice={taskId:task.id,message:message+' · '+workflowTime(new Date().toISOString()),failed:false};
-      render();showToast(ruleSaveNotice.message,'success');
+      render();
+      if(!incomplete)showToast(ruleSaveNotice.message,'success');
     } catch(e) {
       if(!e.scopeChanged&&scopeEpoch===pending.epoch&&task?.id===pending.taskId){
         const recovery=uploading?'已保存任务规则，所选文件已保留，可以重试上传'
           :e.status===409?'填写内容已保留，请先核对最新任务后再保存':'填写内容已保留，请核对后重试';
         const message=(uploading?'上传反馈表失败：':'未能确认保存成功：')+e.message+(e.status?'（HTTP '+e.status+'）':'')+'；请求：'+(uploading?url.replace(/rules$/,'upload'):url)+'；'+recovery+' · '+workflowTime(new Date().toISOString());
-        showRuleSaveNotice(message,true);showToast(message,'error',6500);
+        showRuleSaveNotice(message,true);
+        if(!incomplete)showToast(message,'error',6500);
       }
     } finally {
       if(ruleSave===pending)ruleSave=null;
       controls.forEach(([el,wasDisabled])=>{if(el.isConnected)el.disabled=wasDisabled;});
+      if(incomplete&&task?.id===pending.taskId&&scopeEpoch===pending.epoch)renderRuleValidation(true);
     }
   }
   async function mutate(path,body,method='POST') { const value=await api(`/api/group-tasks/${task.id}/${path}`,{method,body:{expected_version:task.version,...body}}); task=value.task||value; aiChoices=null; dirty=false;changedFields.clear();render();return value; }
@@ -1406,9 +1464,9 @@ for (const filterId of [
       if(!await mayLeave())return;await fetchGroups();task=await api(`/api/group-tasks/${button.dataset.id}`);settingsView=true;render();return;
     }
     if(name==='save-settings'){
+      if(validateRuleForm())return;
       const body={};root.querySelectorAll('[data-rule]').forEach(el=>{body[el.dataset.rule]=['base_reward','excellent_reward'].includes(el.dataset.rule)?el.value===''?null:Number(el.value):el.value;});
       body.group_source_ids=selectedGroupIds();
-      if(!body.name.trim()||!body.payout_date||body.base_reward===null||body.excellent_reward===null)throw new Error('请补齐任务名称、发奖日期和两项奖励金额（允许 0）');
       await saveRuleForm('settings',body);return;
     }
     if(name==='delete-task'){
@@ -1484,9 +1542,11 @@ for (const filterId of [
     if(name==='step'){if(+button.dataset.step>maxStep())throw new Error('请先完成前面的步骤');if(await mayLeave()){step=+button.dataset.step;render();root.scrollIntoView({block:'start'});}return;}
     if(name==='reload'){if(await mayLeave())await load(task.id);return;}
     if(name==='save-rules') {
+      const incomplete=validateRuleForm();
       const rules={...task.rules};root.querySelectorAll('[data-rule]').forEach(el=>{const key=el.dataset.rule;rules[key]=['requires_count','allow_repeat','ai_detect'].includes(key)?el.value==='true':['base_reward','excellent_reward','min_count'].includes(key)?el.value===''?null:Number(el.value):key==='payout_date'?el.value||null:el.value;});
+      if(!validMinimumCount(rules.min_count))rules.min_count=null;
       rules.group_source_ids=selectedGroupIds();
-      await saveRuleForm('rules',{rules});return;
+      await saveRuleForm('rules',{rules},incomplete);return;
     }
     if(name==='extract') {
       const taskId=task.id,status=$('gw-extraction-status');status.textContent='识别中…';status.dataset.state='running';
@@ -1505,6 +1565,7 @@ for (const filterId of [
       });
       root.querySelector('[data-rule="requires_count"]').onchange();
       root.querySelectorAll('[data-rule]').forEach(updateFieldState);
+      renderRuleValidation();
       const missing=[...root.querySelectorAll('input[required]')].filter(el=>!el.closest('label').hidden&&el.value.trim()==='');
       status.dataset.state='success';status.textContent=(conflicts?`识别完成，${conflicts} 项建议与现有规则不同，原值已保留；采用后请保存。`:'识别成功，请核对下方规则。')+(missing.length?'请补齐标出的必填项。':'')+' · '+workflowTime(new Date().toISOString());
       }catch(e){if(status.isConnected){status.dataset.state='error';status.textContent='识别失败：'+e.message+'；可重试或手动填写';}throw e;}return;
@@ -1543,8 +1604,12 @@ for (const filterId of [
     }
     if(el.hasAttribute?.('data-setup-file'))return;
     if(!task||!el.matches('input,textarea,select')||el.matches('[data-filter],#gw-show-all,[id^=ga-quality-]'))return;
-    dirty=true;if(el.dataset.rule){changedFields.add(el.dataset.rule);updateFieldState(el);}
+    dirty=true;if(el.dataset.rule){changedFields.add(el.dataset.rule);updateFieldState(el);renderRuleValidation();}
     if(el.matches('[data-task-group]'))updateGroupSummary(el);
+  });
+  root.addEventListener('change',e=>{
+    if(!task||!e.target.dataset?.rule)return;
+    updateFieldState(e.target);renderRuleValidation();
   });
   window.addEventListener('click',event=>{
     root.querySelectorAll('.gw-task-group-select').forEach(control=>{
@@ -1604,7 +1669,7 @@ for (const filterId of [
     }catch{}finally{pollBusy=false;}
   },3000);
   window.addEventListener('group-management-scope-changed', () => {
-    scopeEpoch++; task=null; dirty=false; settingsView=false; resultTab='quality';recordNotice=''; aiChoices=null; clipboardPreview=null;ruleSave=null;ruleSaveNotice=null;uploadDraft=null;requestedStage='';
+    scopeEpoch++; task=null; dirty=false; settingsView=false; resultTab='quality';recordNotice=''; aiChoices=null; clipboardPreview=null;ruleSave=null;ruleSaveNotice=null;ruleValidation=null;uploadDraft=null;requestedStage='';
     changedFields.clear(); latestList=[]; step=1;
     Object.assign(annState, {headers:[], headersZh:[], openTextCols:[], aiResults:[], reviewAiResults:[],
       qualityResults:[], qualityCount:0, aiReviewedIds:new Set(), confirmedAiIds:new Set(),

@@ -49,10 +49,21 @@ async function verifyRuleEditSafety() {
       suggestions:{name:{value:'识别旧名',evidence:'合成公告'},base_reward:{value:100,evidence:'100'},
         requires_count:{value:true,evidence:'要求次数'},allow_repeat:{value:true,evidence:'允许重复'}}};
     const nodes=new Map(),$=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
+    const trackValidation=element=>{
+      const classes=new Set();
+      element.classList={
+        add:name=>classes.add(name),remove:name=>classes.delete(name),contains:name=>classes.has(name),
+        toggle:(name,enabled)=>enabled?classes.add(name):classes.delete(name),
+      };
+      element.focus=()=>{state.focused=element;};
+      element.scrollIntoView=()=>{state.scrolled=element;};
+      return element;
+    };
     const panel=$('group-tasks-panel'),fields=new Map(Object.keys(state.task.rules).filter(key=>key!=='group_source_ids').map(key=>{
-      const field=new Element('input');field.dataset.rule=key;
+      const field=trackValidation(new Element('input'));field.dataset.rule=key;
       field.matches=selector=>selector==='input,textarea,select';return[key,field];
     })),hints=new Map(),buttons=new Map();
+    trackValidation($('gw-setup-drop'));
     const readonly=new Element('input');readonly.disabled=true;
     const button=name=>{if(!buttons.has(name)){const el=new Element('button');el.dataset.gw=name;buttons.set(name,el);}return buttons.get(name);};
     panel.querySelector=selector=>{
@@ -82,10 +93,64 @@ async function verifyRuleEditSafety() {
       await panel.listeners.click({target:{closest:selector=>selector==='[data-gw]'?el:null}});};
     const syncFields=()=>{for(const[key,field]of fields)field.value=String(state.task.rules[key]??'');};
     const input=(key,value)=>{const field=fields.get(key);assert.equal(field.disabled,false,'editing requires an unlocked field');field.value=String(value);panel.listeners.input({target:field});};
+    const change=(key,value)=>{
+      const field=fields.get(key);field.value=String(value);field.onchange?.();panel.listeners.change({target:field});
+    };
     const hold=()=>{state.gate={started:deferred(),response:deferred()};return state.gate;};
     syncFields();await click('view',{id:'synthetic'});
-    return{state,ui,fields,hints,buttons,readonly,$,click,input,hold,syncFields};
+    return{state,ui,fields,hints,buttons,readonly,$,click,input,change,hold,syncFields};
   }
+  const hasFieldError=(f,key)=>f.fields.get(key).classList.contains('gw-field--invalid');
+  const partial=await fixture();
+  partial.input('payout_date','');
+  partial.input('base_reward',0);
+  partial.change('requires_count',true);
+  partial.input('min_count',0);
+  const waiting=partial.hold(),draftSave=partial.click('save-rules');
+  await waiting.started.promise;
+  for(const key of ['name','payout_date','excellent_reward','min_count']){
+    assert.equal(hasFieldError(partial,key),true,key);
+    assert.equal(partial.$('gw-rule-error-'+key).hidden,false);
+  }
+  assert.equal(hasFieldError(partial,'base_reward'),false,'zero is a valid reward');
+  assert.equal(partial.$('gw-setup-drop').classList.contains('gw-m3-upload-zone--invalid'),true);
+  assert.equal(partial.$('gw-setup-file-error').hidden,false);
+  assert.equal(partial.state.focused,partial.fields.get('name'));
+  assert.equal(partial.state.scrolled,partial.state.focused);
+  waiting.response.resolve();await draftSave;
+  assert.equal(partial.state.task.rules.base_reward,0,'valid rules are saved with the incomplete draft');
+  assert.equal(partial.state.task.rules.min_count,null,'invalid count is omitted from the saved draft');
+  assert.equal(hasFieldError(partial,'payout_date'),true,'red frame remains after render');
+  assert.match(partial.$('gw-rule-save-status').textContent,/草稿已保存/);
+  assert.equal(partial.state.toasts.length,0,'missing setup fields do not fire a toast');
+  partial.input('name','可补填任务');
+  partial.change('payout_date','2026-10-31');
+  partial.input('min_count',1);
+  partial.input('excellent_reward',0);
+  partial.$('gw-setup-file').files=[{name:'合成.csv'}];partial.$('gw-setup-file').onchange();
+  for(const key of ['name','payout_date','excellent_reward','min_count'])assert.equal(hasFieldError(partial,key),false);
+  assert.equal(partial.$('gw-setup-drop').classList.contains('gw-m3-upload-zone--invalid'),false);
+  assert.equal(partial.$('gw-rule-validation').hidden,true);
+
+  const settings=await fixture();await settings.click('settings',{id:'synthetic'});
+  settings.input('payout_date','');
+  await settings.click('save-settings');
+  assert.equal(settings.state.requests.some(request=>request.method==='PUT'),false);
+  assert.equal(settings.state.toasts.length,0,'missing settings fields do not fire a toast');
+  for(const key of ['name','payout_date','base_reward','excellent_reward'])assert.equal(hasFieldError(settings,key),true,key);
+  assert.equal(hasFieldError(settings,'min_count'),false,'hidden minimum count is not required in settings');
+  assert.equal(settings.state.focused,settings.fields.get('name'));
+  settings.input('name','补填设置');
+  assert.equal(hasFieldError(settings,'name'),false);
+  assert.equal(hasFieldError(settings,'payout_date'),true,'correcting one field leaves other errors visible');
+  settings.change('payout_date','2026-10-31');
+  settings.input('base_reward',0);
+  settings.input('excellent_reward',0);
+  assert.equal(settings.$('gw-rule-validation').hidden,true);
+  await settings.click('save-settings');
+  assert.equal(settings.state.requests.some(request=>request.method==='PUT'&&request.url.endsWith('/settings')),true);
+  console.log('Required fields: inline errors, first-field focus, retained draft, blocked settings and correction without a toast.');
+
   for(const action of ['save-rules','save-settings']) {
     const f=await fixture();if(action==='save-settings')await f.click('settings',{id:'synthetic'});
     f.input('name','手改新名');f.input('base_reward',0);f.input('excellent_reward',0);
