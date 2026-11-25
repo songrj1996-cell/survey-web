@@ -698,6 +698,51 @@ def annotation_status(task):
             "quality_done": sum(quality_result_complete(task, row) for row in eligible if not row.get("confirmed_ai"))}
 
 
+def _pending_quality_review(task: dict, annotation: dict) -> dict | None:
+    if not annotation["complete"] or not annotation["options"]["quality"]:
+        return None
+    recommended = {}
+    for row in task["feedback"]:
+        if row.get("excluded") or row.get("confirmed_ai") or row.get("gate", {}).get("status") == "fail":
+            continue
+        signals = (row.get("quality") or {}).get("q_review_signals") or {}
+        columns = [
+            col for col in task["mapping"]["open_text_cols"]
+            if (signal := signals.get(f"col_{col}", {})).get("schema_version") == 1
+            and signal.get("applicable") is True and signal.get("review_recommended") is True
+        ]
+        if columns:
+            recommended[row["id"]] = columns
+    if not recommended:
+        return None
+    key = fingerprint([(task.get("run") or {}).get("id"), recommended])
+    if task.get("quality_review_completed_key") == key:
+        return None
+    return {"key": key, "columns_by_response": recommended}
+
+
+def complete_quality_review(task_id: str, version: int, review_key: str, login) -> dict:
+    load_task(task_id, login, write=True)
+
+    def complete(task):
+        require_record(task, login, write=True)
+        _ensure_version(task, version)
+        _require_task_outside_reward_batch(task_id)
+        _refresh_checks(task)
+        pending = _pending_quality_review(task, annotation_status(task))
+        if not pending and task.get("quality_review_completed_key") == review_key:
+            return task_view(task, login)
+        if not pending or pending["key"] != review_key:
+            raise HTTPException(409, "待复核样本已变化，请刷新后核对")
+        # Acknowledging the suggestions alone changes neither labels nor settlement inputs.
+        task["quality_review_completed_key"] = review_key
+        task["updated_at"] = now()
+        _event(task, login, "完成质量打标复核", {"response_ids": list(pending["columns_by_response"])})
+        return task_view(task, login)
+
+    return store.mutate("tasks", task_id, complete)
+
+
 def annotation_download(task_id, login):
     """Reuse the annotation exporter with stable response IDs (including repeated players)."""
     import annotate
@@ -952,6 +997,9 @@ def task_view(task: dict, login, *, summary=False, access=None, settlements=None
         result["settlement"] = {**paid, "changed": paid["version"] != task["version"]}
     result["workflow"] = workflow_state(task)
     result["annotation"] = annotation_status(task)
+    result.pop("quality_review_completed_key", None)
+    if not summary:
+        result["annotation"]["quality_review"] = _pending_quality_review(task, result["annotation"])
     if (result.get("run") or {}).get("stage") == "quality":
         # Recheck cached progress for display only; never rewrite a saved run on read.
         complete_ids = {row["id"] for row in task["feedback"] if stage_complete(task, row, "quality")}

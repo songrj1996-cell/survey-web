@@ -122,6 +122,11 @@ async def quality(task_id: str, response_id: str, body: QualityOverride, request
     return service.override_quality(task_id, response_id, body, await _current_login(request))
 
 
+@router.post("/{task_id}/quality-review/{review_key}/complete")
+async def complete_quality_review(task_id: str, review_key: str, body: VersionRequest, request: Request):
+    return service.complete_quality_review(task_id, body.expected_version, review_key, await _current_login(request))
+
+
 @router.post("/{task_id}/confirm-ai")
 async def confirm_ai(task_id: str, body: ConfirmAI, request: Request):
     return service.confirm_ai(task_id, body, await _current_login(request))

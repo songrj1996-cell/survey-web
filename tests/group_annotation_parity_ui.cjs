@@ -26,7 +26,7 @@ let workflowRequest=async()=>({});
 const context={window:{workflowRequest:(...args)=>workflowRequest(...args),addEventListener(){}},$: $,esc:String,document:{hidden:false},
   PlatformPermissions:{canUse:()=>true},setInterval(){},showToast(...args){toasts.push(args);},formatReportDuration(){return '';},console};
 vm.createContext(context);
-vm.runInContext(source.replace('return {open,list};','return {open,list,tests:{annTemplates,annSteps,annState,annUpdateStartBtn,syncAnnotation,annQualityQuestionLabel,annQualityBaseline,annRenderQualityPlayerList,annRenderQualityProfile,annRenderQualityPreview,bindQualityReview,setTask(value){task=value;}}};'),context);
+vm.runInContext(source.replace('return {open,list};','return {open,list,tests:{annTemplates,pipelineStages,renderPipeline,annState,annUpdateStartBtn,syncAnnotation,annQualityQuestionLabel,annQualityBaseline,annRenderQualityPlayerList,annRenderQualityProfile,annRenderQualityPreview,bindQualityReview,setTask(value){task=value;},setStep(value){step=value;}}};'),context);
 const t=context.window.GroupTasks.tests;
 assert(!t.annTemplates['6'].includes('专注审阅'),'results have a single readable split layout');
 assert(!source.includes('进入名单与奖励核对'),'roster checking belongs to reward batches');
@@ -52,8 +52,19 @@ $('gw-map-count').value='2';$('gw-min-count').value='2.5';t.annUpdateStartBtn();
 $('gw-min-count').value='3';t.annUpdateStartBtn();assert.equal($('ga-btn-start').disabled,false);
 task.can_edit=false;t.annUpdateStartBtn();assert.equal($('ga-btn-start').disabled,true);
 task.can_edit=true;task.status='running';t.annUpdateStartBtn();assert.equal($('ga-btn-start').disabled,true);
-assert.equal((t.annSteps(3).match(/disabled/g)||[]).length,6,'future stages cannot be clicked while running');
-assert(t.annSteps(3).includes('step-bar__item--active'));
+const steps=(options, annotation={})=>Array.from(t.pipelineStages(options,annotation));
+assert.deepEqual(steps({}),['setup','confirm']);
+assert.deepEqual(steps({ai_detect:true}),['setup','confirm','ai_run','results']);
+assert.deepEqual(steps({quality:true}),['setup','confirm','quality_run','results']);
+assert.deepEqual(steps({ai_detect:true,quality:true},{phase:'ai_review',review_ids:['q']}),['setup','confirm','ai_run','ai_review','quality_run','results']);
+assert.deepEqual(steps({ai_detect:true,quality:true},{phase:'ai_review',review_ids:[]}),['setup','confirm','ai_run','quality_run','results']);
+assert.deepEqual(steps({ai_detect:true,quality:true},{phase:'results',quality_review:{}}),['setup','confirm','ai_run','quality_run','quality_review','results']);
+t.setStep(2);
+t.renderPipeline({ai_detect:false,quality:true});
+const pipeline=$('gw-annotation-navigation').innerHTML;
+assert.match(pipeline,/data-stage="confirm"\s+aria-current="step"/);
+assert.match(pipeline,/data-stage="quality_run"\s+disabled/);
+assert.doesNotMatch(pipeline,/data-stage="ai_run"|step-bar/);
 task.status='confirmed';task.annotation.complete=true;
 t.annState.headers=['ID','题目一','题目二'];t.annState.headersZh=[];t.annState.openTextCols=[1,2];
 const result={id:'p1',overall:'有效反馈',overall_reason:'完整回答判断',originals:{col_1:'实际回答',col_2:''},q_labels:{},q_reasons:{}};
@@ -89,6 +100,8 @@ async function checkOverallReview() {
   assert.match(pane.innerHTML,/修改玩家整体标签/);
   assert.match(pane.innerHTML,/整体调整说明（选填）/);
   assert.match(list.innerHTML,/第 2 行[\s\S]*第 3 行/);
+  assert.match(pane.innerHTML,/ann-quality-profile-header[\s\S]*data-ann-quality-player-nav="next"[\s\S]*ann-quality-overall-card/);
+  assert.match(pane.innerHTML,/待结算奖励/);
 
   const calls=[];
   let fail=false, expectedTask=savedTask;
@@ -160,7 +173,8 @@ async function checkOverallReview() {
   await clickOverall(undefined,true);
   assert.equal(calls.at(-1).restore,true);
   assert.equal(calls.at(-1).note,'恢复整体质量原判');
-  assert.doesNotMatch(pane.innerHTML,/人工判定|恢复原判/);
+  assert.doesNotMatch(pane.innerHTML,/人工判定|人工说明：/);
+  assert.match(pane.innerHTML,/data-ann-quality-overall-restore disabled/);
   assert.match(pane.innerHTML,/模型原始整体理由/);
   assert.match(summary.innerHTML,/有效反馈<\/span><strong>2 位/);
 }

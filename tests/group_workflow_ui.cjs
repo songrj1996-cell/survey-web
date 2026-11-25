@@ -180,8 +180,8 @@ async function verifyRuleEditSafety() {
   await click('settings',{id:'task'});
   assert.match(nodes.get('gw-content').innerHTML,/data-task-group value="group_a"[^>]* checked/,'legacy single group is preselected');
   assert.match(nodes.get('gw-content').innerHTML,/任务归属群组（可多选）/);
-  assert.match(nodes.get('gw-content').innerHTML,/<details class="gw-task-group-select">/,'groups use a collapsed dropdown');
-  assert.match(nodes.get('gw-content').innerHTML,/<span data-group-summary-text>群甲<\/span>/,'selected group appears inside the dropdown field');
+  assert.match(nodes.get('gw-content').innerHTML,/class="gw-task-group-options" id="gw-group-options" hidden/,'groups use a collapsed overlay');
+  assert.match(nodes.get('gw-content').innerHTML,/data-group-summary-text><span class="gw-group-tag">群甲<button[^>]+data-group-remove="group_a"/,'selected group appears with removal inside the dropdown field');
   const settingFields=['name','payout_date','base_reward','excellent_reward'].map(key=>fields.get(key));
   settingFields.forEach(field=>field.value=String(fetchedTask.rules[field.dataset.rule]));
   let checkedGroups=[{value:'group_a'},{value:'group_b'}];
@@ -194,7 +194,7 @@ async function verifyRuleEditSafety() {
   await click('settings',{id:'task'});
   assert.match(nodes.get('gw-content').innerHTML,/data-task-group value="retired"[^>]* checked/,'inactive saved groups remain selected');
   assert.match(nodes.get('gw-content').innerHTML,/停用旧群（已停用）/);
-  assert.match(nodes.get('gw-content').innerHTML,/<span data-group-summary-text>群乙、停用旧群<\/span>/,'all selected group names appear in the closed field');
+  assert.match(nodes.get('gw-content').innerHTML,/data-group-summary-text>.*群乙.*停用旧群/,'all selected group names appear in the closed field');
   checkedGroups=[{value:'group_b'},{value:'retired'}];
   await click('view',{id:'task'});await click('save-rules');
   assert.deepEqual(Array.from(requests.at(-1).options.body.rules.group_source_ids),['group_b','retired'],'new-task rules also submit a group list');
