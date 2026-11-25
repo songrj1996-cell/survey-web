@@ -22,7 +22,7 @@ function environment(){
       this.classes=new Set();this.classList={add:name=>this.classes.add(name),remove:name=>this.classes.delete(name),contains:name=>this.classes.has(name)};}
     addEventListener(type,handler){this.listeners[type]=handler;}
     querySelectorAll(){return [];}
-    querySelector(selector){if(selector!=='.workflow-card')return null;this.card??=new Element();return this.card;}
+    querySelector(selector){if(selector!=='.rb-batch-detail')return null;this.card??=new Element();return this.card;}
     setAttribute(name,value){this[name]=value;}
     focus(options){this.focused=options;}
     scrollIntoView(options){this.scrolled=options;}
@@ -62,7 +62,13 @@ function environment(){
 }
 async function checks(){
   const env=environment(),{$,click}=env;
-  await env.context.window.RewardBatches.open();await click('batch');
+  await env.context.window.RewardBatches.open();
+  assert.match($('reward-batches-panel').innerHTML,/class="rb-feature-tabs"[\s\S]*>发起新发奖<[\s\S]*>发奖批次记录<[\s\S]*>其他奖励 \/ 导入 Excel</);
+  assert.doesNotMatch($('rb-body').innerHTML,/rb-history/);
+  await click('batch');
+  assert.match($('rb-body').innerHTML,/rb-history-layout[\s\S]*rb-batch-detail/);
+  assert.match($('rb-body').innerHTML,/zoneid \/ uid \/ 301-钻石/);
+  assert.match($('rb-body').innerHTML,/reward-checklist-grid[\s\S]*按人核对[\s\S]*按任务核对/);
   assert.match($('rb-body').innerHTML,/data-rb="void"/);
   assert.match($('rb-body').innerHTML,/data-rb="confirm-paid"/);
   env.answer(false);await click('void');
@@ -75,6 +81,8 @@ async function checks(){
   assert.match($('rb-body').innerHTML,/选择奖励发放日期/);
   assert.equal($('rb-date-selected-count').textContent,'已选 1 个日期');
   assert.match($('rb-sources').innerHTML,/data-rb-task="synthetic-task"\s+\s*>/,'released source is selectable and unchecked');
+  assert.doesNotMatch($('rb-body').innerHTML,/rb-history/);
+  await click('history');
   assert.match($('rb-body').innerHTML,/rb-status--voided/);
   await click('batch');
   assert.doesNotMatch($('rb-body').innerHTML,/href="[^\"]+\/download"|data-rb="copy-txt"|data-rb="confirm-paid"/);

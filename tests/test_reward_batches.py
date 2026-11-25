@@ -12,6 +12,38 @@ from app.storage import group_workflow as store
 
 
 class RewardBatchTests(WorkflowCase):
+    def test_conflict_scopes_differentiate_same_group_tasks_and_cross_group_accounts(self):
+        rows = [
+            {'row_id':'a','sheet':'同名群','source_kind':'task','identity':entry(),'account':'10001(2001)',
+             'date':'2026-10-15','task':'任务甲','player_id':'p1','row_number':1},
+            {'row_id':'b','sheet':'同名群','source_kind':'task','identity':entry(),'account':'10001(2001)',
+             'date':'2026-10-15','task':'任务乙','player_id':'p1','row_number':2},
+        ]
+        self.assertEqual(rewards._build_conflicts(rows), ([], set()))
+        rows[1]['identity'] = entry(source='group_b')
+        conflicts, marked = rewards._build_conflicts(rows)
+        self.assertEqual(conflicts[0]['reasons'], ['cross_sheet_account'])
+        self.assertEqual(marked, {'a', 'b'})
+        rows[1]['task'] = '任务甲'
+        self.assertEqual(rewards._build_conflicts(rows)[0][0]['reasons'], ['cross_sheet_account', 'cross_sheet_same_task'])
+        rows[1]['identity'] = entry()
+        self.assertEqual(rewards._build_conflicts(rows)[0][0]['reasons'], ['same_sheet_duplicate'])
+
+    def test_unknown_status_and_invalid_account_do_not_offer_identity_override(self):
+        task, _, selection = self.prepare()
+        unknown = entry(source='group_b')
+        unknown.update(eligible=None, status='待核实', status_error='未知状态')
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=snapshot([entry(), unknown]))):
+            preview = asyncio.run(rewards.create_preview(selection, LOGIN))
+        self.assertFalse(preview['ready'])
+        self.assertEqual(preview['identity_issues'][0]['message'], '未知状态')
+        self.assertFalse(preview['identity_issues'][0]['can_choose'])
+        malformed = entry(ori='broken')
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=snapshot([malformed]))):
+            preview = asyncio.run(rewards.create_preview(selection, LOGIN))
+        self.assertFalse(preview['ready'])
+        self.assertIn('MLBBaccountid', preview['identity_issues'][0]['message'])
+
     def test_fresh_roster_hidden_formatting_still_generates_correct_txt(self):
         task, _, selection = self.prepare()
         raw_id = '\u202a' + entry()['player_id'] + '\u202c'

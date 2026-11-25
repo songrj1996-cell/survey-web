@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=81" />
+  <link rel="stylesheet" href="/static/style.css?v=83" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=1" />
   <link rel="stylesheet" href="/static/report-quick.css?v=11" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=8" />
@@ -1526,24 +1526,29 @@
            奖励整理面板（独立模块，4 步）
            ====================================================== -->
 
+      <div id="rr-wizard-parking" hidden><div id="rr-wizard">
+      <div class="rr-wizard-header">
+        <h2>导入已有奖励 Excel（4 步向导）</h2>
+        <nav id="rr-wizard-nav" aria-label="奖励表格导入进度">
+          <button type="button" data-rr-wizard-step="1">1. 上传</button>
+          <button type="button" data-rr-wizard-step="2" disabled>2. 映射</button>
+          <button type="button" data-rr-wizard-step="3" disabled>3. 冲突</button>
+          <button type="button" data-rr-wizard-step="4" disabled>4. 导出</button>
+        </nav>
+      </div>
       <section class="panel panel--hidden" id="rr-panel-1">
-        <div class="step-bar rr-step-bar">
-          <button class="step-bar__item step-bar__item--active" type="button"><span class="step-bar__num">1</span><span class="step-bar__label">上传 Excel</span></button>
-          <button class="step-bar__item" type="button"><span class="step-bar__num">2</span><span class="step-bar__label">选择与映射</span></button>
-          <button class="step-bar__item" type="button"><span class="step-bar__num">3</span><span class="step-bar__label">处理冲突</span></button>
-          <button class="step-bar__item" type="button"><span class="step-bar__num">4</span><span class="step-bar__label">核对与导出</span></button>
+        <div class="rr-template-card">
+          <div><strong>Excel 格式要求与标准模板</strong><p>仅支持 <code>.xlsx</code>。推荐表头：奖励发放日期、任务、所属群组、playerid、MLBBaccountid、普通奖励、优秀追加奖励、其他奖励。</p></div>
+          <a class="btn btn--ghost" href="/api/reward-roster/template" id="rr-btn-template" download>⬇ 下载标准模板</a>
         </div>
-        <div class="panel__header">
-          <h1 class="panel__title">上传奖励统计 Excel</h1>
-          <p class="panel__desc">文件只用于本次本地计算，不调用模型。上传后可从整个 Excel 中选择参与统计的 sheet。</p>
-        </div>
+        <div class="rr-background" id="rr-background-1"></div>
         <div class="upload-zone rr-upload-zone" id="rr-upload-zone">
           <input type="file" id="rr-file-input" accept=".xlsx" hidden />
           <div class="upload-zone__icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 16V4m0 0L7 9m5-5 5 5"/><path d="M5 14v5h14v-5"/></svg>
           </div>
-          <div class="upload-zone__title">拖入 Excel，或点击选择文件</div>
-          <div class="upload-zone__hint">仅支持 .xlsx，系统不会修改原文件</div>
+          <div class="upload-zone__title">拖入奖励统计 Excel（.xlsx），或点击选择文件</div>
+          <div class="upload-zone__hint">文件只用于本地计算，系统不会修改原文件</div>
         </div>
         <div class="rr-file-card" id="rr-file-card" hidden></div>
         <div class="panel-actions">
@@ -1552,19 +1557,11 @@
       </section>
 
       <section class="panel panel--hidden" id="rr-panel-2">
-        <div class="step-bar rr-step-bar">
-          <button class="step-bar__item step-bar__item--done" type="button"><span class="step-bar__num">✓</span><span class="step-bar__label">上传 Excel</span></button>
-          <button class="step-bar__item step-bar__item--active" type="button"><span class="step-bar__num">2</span><span class="step-bar__label">选择与映射</span></button>
-          <button class="step-bar__item" type="button"><span class="step-bar__num">3</span><span class="step-bar__label">处理冲突</span></button>
-          <button class="step-bar__item" type="button"><span class="step-bar__num">4</span><span class="step-bar__label">核对与导出</span></button>
-        </div>
-        <div class="panel__header">
-          <h1 class="panel__title">设置奖励统计范围</h1>
-          <p class="panel__desc">依次选择奖励日期和需要统计的 sheet，再核对各 sheet 的字段映射。</p>
-        </div>
+        <div class="rr-background" id="rr-background-2"></div>
+        <div class="rr-wizard-scope">
         <section class="rr-surface rr-config-module">
           <div class="rr-config-module__head">
-            <div><h2>1. 选择奖励日期</h2><p>日期来自 Excel 中识别到的日期列，可按年、月或具体日期多选。</p></div>
+            <div><h2>1. 选择奖励日期</h2><p>从 Excel 日期与缺列时的背景日期中选择。</p></div>
             <span class="rr-selection-count" id="rr-date-selected-count">未选择</span>
           </div>
           <div class="rr-date-tree" id="rr-date-tree"></div>
@@ -1577,6 +1574,7 @@
           </div>
           <div class="rr-sheet-list" id="rr-sheet-list"></div>
         </section>
+        </div>
         <section class="rr-surface rr-config-module">
           <div class="rr-config-module__head">
             <div><h2>3. 字段映射</h2><p>确认日期、任务、玩家身份、原账号和奖励列；Excel 原状态可不提供，发放时以最新名单为准。</p></div>
@@ -1586,17 +1584,11 @@
         <div class="workflow-notice" id="rr-validation-hint" role="status" aria-live="polite" hidden></div>
         <div class="panel-actions panel-actions--spread">
           <button class="btn btn--ghost" id="rr-btn-back-upload" type="button">返回重选文件</button>
-          <button class="btn btn--primary" id="rr-btn-analyze" type="button" disabled>检查奖励与冲突</button>
+          <button class="btn btn--primary" id="rr-btn-analyze" type="button" disabled>检查奖励与冲突 →</button>
         </div>
       </section>
 
       <section class="panel panel--hidden" id="rr-panel-3">
-        <div class="step-bar rr-step-bar">
-          <button class="step-bar__item step-bar__item--done" type="button"><span class="step-bar__num">✓</span><span class="step-bar__label">上传 Excel</span></button>
-          <button class="step-bar__item step-bar__item--done" type="button"><span class="step-bar__num">✓</span><span class="step-bar__label">选择与映射</span></button>
-          <button class="step-bar__item step-bar__item--active" type="button"><span class="step-bar__num">3</span><span class="step-bar__label">处理冲突</span></button>
-          <button class="step-bar__item" type="button"><span class="step-bar__num">4</span><span class="step-bar__label">核对与导出</span></button>
-        </div>
         <div class="panel__header">
           <h1 class="panel__title">处理重复账号与异常数据</h1>
           <p class="panel__desc">同一账号在多个 sheet 中出现时必须人工核对；同一任务最终只能保留一条奖励来源。</p>
@@ -1611,17 +1603,19 @@
       </section>
 
       <section class="panel panel--hidden" id="rr-panel-4">
-        <div class="step-bar rr-step-bar">
-          <button class="step-bar__item step-bar__item--done" type="button"><span class="step-bar__num">✓</span><span class="step-bar__label">上传 Excel</span></button>
-          <button class="step-bar__item step-bar__item--done" type="button"><span class="step-bar__num">✓</span><span class="step-bar__label">选择与映射</span></button>
-          <button class="step-bar__item step-bar__item--done" type="button"><span class="step-bar__num">✓</span><span class="step-bar__label">处理冲突</span></button>
-          <button class="step-bar__item step-bar__item--active" type="button"><span class="step-bar__num">4</span><span class="step-bar__label">核对与导出</span></button>
-        </div>
         <div class="panel__header">
-          <h1 class="panel__title">核对奖励名单并导出</h1>
-          <p class="panel__desc">账号已去重并稳定排序。导出前可展开核对每条奖励的原始 sheet、任务和 playerid。</p>
+          <h1 class="panel__title">核对与导出</h1>
+          <p class="panel__desc">查看已经检查的奖励来源。正式 TXT 在发奖预览核对最新名单并生成批次后提供。</p>
         </div>
         <div class="rr-result-summary" id="rr-result-summary"></div>
+        <div id="rr-import-final" hidden>
+          <section class="rr-surface"><div class="rr-section-title">按任务统计</div><div id="rr-import-totals"></div></section>
+          <div class="panel-actions panel-actions--spread">
+            <button class="btn btn--ghost" id="rr-btn-back-review" type="button">返回导入检查</button>
+            <button class="btn btn--primary" id="rr-btn-include" type="button">纳入新发奖批次 →</button>
+          </div>
+        </div>
+        <div id="rr-legacy-result" hidden>
         <div class="rr-result-grid">
           <section class="rr-surface">
             <div class="rr-section-title">按任务统计</div>
@@ -1641,7 +1635,9 @@
           <div class="rr-section-head"><div><div class="rr-section-title">TXT 导出预览</div><div class="rr-section-hint">无表头，Tab 分隔：zoneid、uid、301-总钻石</div></div><button class="btn btn--primary" id="rr-btn-download" type="button">下载 TXT</button></div>
           <pre class="rr-txt-preview" id="rr-txt-preview"></pre>
         </section>
+        </div>
       </section>
+      </div></div>
 
       <!-- ======================================================
            评论舆情分析面板（独立模块，3 步）
@@ -2166,10 +2162,10 @@
   <script src="/static/js/features/history.js?v=39"></script>
   <script src="/static/js/features/interview.js?v=10"></script>
   <script src="/static/js/features/interview-v2.js?v=7"></script>
-  <script src="/static/js/features/reward-roster.js?v=4"></script>
+  <script src="/static/js/features/reward-roster.js?v=5"></script>
   <script src="/static/js/features/group-tasks.js?v=22"></script>
   <script src="/static/js/features/roster-sources.js?v=7"></script>
-  <script src="/static/js/features/reward-batches.js?v=9"></script>
+  <script src="/static/js/features/reward-batches.js?v=10"></script>
   <script src="/static/js/features/nav.js?v=45"></script>
   <script src="/static/js/features/comment.js?v=29"></script>
 <script src="/static/js/features/annotate.js?v=46"></script>

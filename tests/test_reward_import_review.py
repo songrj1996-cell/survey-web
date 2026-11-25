@@ -18,6 +18,111 @@ from app.storage import group_workflow as store
 
 
 class RewardImportReviewTests(WorkflowCase):
+    def upload_with_background(self, sheets, *, task='补发奖励', group='group_a'):
+        workbook = Workbook()
+        workbook.remove(workbook.active)
+        for name, amount in sheets.items():
+            sheet = workbook.create_sheet(name)
+            sheet.append(['playerid', 'ori', '普通奖励'])
+            sheet.append([entry()['player_id'], entry()['ori'], amount])
+        output = BytesIO()
+        workbook.save(output)
+        uploaded = imports.create_reward_session('补发测试.xlsx', output.getvalue(), LOGIN)
+        request = RewardAnalyzeRequest(
+            selected_sheets=list(sheets), reward_dates=['2026-10-15'],
+            mappings={name: RewardSheetMapping(player_id_col=0, account_id_col=1, normal_reward_col=2) for name in sheets},
+            background={'task_name': task, 'payout_date': '2026-10-15', 'group': group},
+        )
+        imports.analyze_reward_session(uploaded['session_id'], request, latest_roster=True)
+        return uploaded['session_id']
+
+    def test_saved_background_is_replayed_with_fresh_roster_after_session_reopen(self):
+        sid = self.upload_with_background({'Sheet1': 35})
+        imports._SESSIONS.pop(sid, None)
+        roster = snapshot([entry(), entry(source='group_b')])
+        preview = self.preview(sid, roster)
+        self.assertTrue(preview['ready'])
+        self.assertEqual(rewards.choices(LOGIN)['imports'][0]['estimated_totals'], {'2026-10-15': 35})
+        row = preview['selected_rows'][0]
+        self.assertEqual((row['task'], row['date'], row['group'], row['identity']['source_id']),
+                         ('补发奖励', '2026-10-15', 'group_a', 'group_a'))
+        self.assertEqual(self.generate(preview, roster)['total_diamonds'], 35)
+
+    def test_batch_review_keeps_two_sheet_ids_and_http_422_for_duplicate_task(self):
+        sid = self.upload_with_background({'第一表': 35, '第二表': 55})
+        preview = self.preview(sid)
+        self.assertFalse(preview['ready'])
+        conflict, = preview['conflicts']
+        self.assertEqual(conflict['reasons'], ['cross_sheet_account', 'cross_sheet_same_task'])
+        self.assertEqual({row['import_sheet'] for row in conflict['rows']}, {'第一表', '第二表'})
+        ids = [row['row_id'] for row in conflict['rows']]
+
+        async def resolve_both():
+            from app.routers import reward_batches
+            app = FastAPI()
+            app.include_router(reward_batches.router)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                with patch.object(reward_batches, '_current_login', AsyncMock(return_value=LOGIN)):
+                    return await client.put('/api/reward-batches/previews/'+preview['id'], json={
+                        'expected_revision': 1, 'selections': {conflict['conflict_id']: ids}, 'identity_choices': {},
+                    })
+        response = asyncio.run(resolve_both())
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(rewards.get_preview(preview['id'], LOGIN)['revision'], 1)
+        resolved = rewards.resolve_preview(preview['id'], BatchResolution(
+            expected_revision=1, selections={conflict['conflict_id']: [ids[0]]},
+        ), LOGIN)
+        self.assertTrue(resolved['ready'])
+        self.assertEqual(self.generate(resolved)['total_diamonds'], 35)
+
+    def test_same_sheet_title_in_different_files_still_needs_explicit_review(self):
+        ids = [self.upload_with_background({'Sheet1': 35}, task='任务甲'),
+               self.upload_with_background({'Sheet1': 55}, task='任务乙')]
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=snapshot())):
+            preview = asyncio.run(rewards.create_preview(RewardSelection(dates=['2026-10-15'], imported_session_ids=ids), LOGIN))
+        conflict, = preview['conflicts']
+        self.assertEqual(conflict['reasons'], ['cross_sheet_account'])
+        self.assertFalse(preview['ready'])
+        resolved = rewards.resolve_preview(preview['id'], BatchResolution(expected_revision=1, selections={
+            conflict['conflict_id']: [row['row_id'] for row in conflict['rows']],
+        }), LOGIN)
+        self.assertTrue(resolved['ready'])
+        self.assertEqual(resolved['result']['total_diamonds'], 90)
+        self.assertEqual(resolved['excluded_rows'], [])
+
+    def test_copy_of_import_has_distinct_choice_but_cannot_pay_same_source_twice(self):
+        first = self.upload_with_background({'Sheet1': 35}, task='任务甲')
+        original = imports.get_reward_session(first)
+        second = imports.create_reward_session('同表副本.xlsx', original['content'], LOGIN)['session_id']
+        request = deepcopy(original['analysis_request'])
+        request['background']['task_name'] = '任务乙'
+        imports.analyze_reward_session(second, RewardAnalyzeRequest(**request), latest_roster=True)
+        selection = RewardSelection(dates=['2026-10-15'], imported_session_ids=[first, second])
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=snapshot())):
+            preview = asyncio.run(rewards.create_preview(selection, LOGIN))
+        conflict, = preview['conflicts']
+        row_ids = [row['row_id'] for row in conflict['rows']]
+        self.assertEqual(len(set(row_ids)), 2)
+        with self.assertRaises(HTTPException) as caught:
+            rewards.resolve_preview(preview['id'], BatchResolution(expected_revision=1, selections={
+                conflict['conflict_id']: row_ids,
+            }), LOGIN)
+        self.assertEqual(caught.exception.status_code, 422)
+        resolved = rewards.resolve_preview(preview['id'], BatchResolution(expected_revision=1, selections={
+            conflict['conflict_id']: row_ids[:1],
+        }), LOGIN)
+        self.assertTrue(resolved['ready'])
+        self.assertEqual(resolved['result']['total_diamonds'], 35)
+        self.assertEqual(resolved['excluded_rows'][0]['exclusion_reason'], '冲突核对后未选为保留来源')
+
+    def test_explicit_unknown_group_blocks_instead_of_falling_back_to_other_groups(self):
+        sid = self.upload_with_background({'Sheet1': 35}, group='不存在的群')
+        preview = self.preview(sid)
+        self.assertFalse(preview['ready'])
+        issue, = preview['identity_issues']
+        self.assertIn('未唯一匹配', issue['message'])
+        self.assertFalse(issue['can_choose'])
+
     def test_preview_does_not_rewrite_checked_import_dates(self):
         sid, request = self.upload()
         before = deepcopy(store.read('imports', sid))

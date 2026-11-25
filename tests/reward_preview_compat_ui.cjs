@@ -14,10 +14,11 @@ async function check(nativeUUID){
   const root=$('reward-batches-panel'),requests=[],toasts=[];
   const crypto={getRandomValues:array=>webcrypto.getRandomValues(array)};
   if(nativeUUID)crypto.randomUUID=()=>webcrypto.randomUUID();
-  let nextError=null,revision=1,previewNumber=0;
+  let nextError=null,revision=1,previewNumber=0,blocked=false;
   const preview=()=>({id:`preview-${previewNumber}`,revision,selection:{dates:['2026-10-09']},roster_snapshot:{read_at:'synthetic'},
     result:{unique_accounts:1,total_diamonds:100,accounts:[],txt_preview:'1\t2\t301-100'},identity_issues:[],unresolved_conflicts:[],
-    roster_changes:[],conflicts:[],identity_choices:{},selections:{},excluded_rows:[],ready:true});
+    roster_changes:[],conflicts:blocked?[{conflict_id:'blocked',account:'123(456)',reasons:['cross_sheet_account','cross_sheet_same_task'],rows:[]}]:[],
+    identity_choices:{},selections:{},excluded_rows:[],ready:!blocked});
   const api=async(url,options={})=>{
     requests.push({url,...options});
     if(nextError){const error=nextError;nextError=null;throw error;}
@@ -28,6 +29,7 @@ async function check(nativeUUID){
     return preview();
   };
   const context={window:{crypto,workflowRequest:api},$,esc:String,PlatformPermissions:{canUse:()=>true},workflowTime:String,
+    rrReasonLabel:reason=>({cross_sheet_account:'同一账号跨群/跨表出现',cross_sheet_same_task:'同日同一任务跨群/跨表重复'})[reason],
     showToast:(message,type)=>toasts.push({message,type}),console};
   vm.createContext(context);vm.runInContext(code,context);
   const click=async action=>{const button={dataset:{rb:action},isConnected:true};await root.listeners.click({target:{closest:()=>button}});assert.equal(button.disabled,false);};
@@ -36,6 +38,17 @@ async function check(nativeUUID){
   const assertKey=()=>assert.match(key(),/^[A-Za-z0-9_-]{16,128}$/);
   const saved=()=>assert.match($('rb-body').innerHTML,/已保存发奖批次/);
   const failure=()=>{nextError=new Error('合成网络中断');};
+  await context.window.RewardBatches.open();
+  assert.match($('rb-sources').innerHTML,/质量标注任务[\s\S]*其他奖励[\s\S]*已有表格导入[\s\S]*预计总额/);
+  assert.doesNotMatch($('rb-sources').innerHTML,/role="tab"/);
+  blocked=true;
+  await click('preview');
+  assert.match($('rb-body').innerHTML,/同一账号跨群\/跨表出现[\s\S]*同日同一任务跨群\/跨表重复/);
+  assert.match($('rb-body').innerHTML,/data-rb="generate" disabled/);
+  assert.match($('rb-body').innerHTML,/异常与名单差异[\s\S]*按人核对[\s\S]*按任务核对[\s\S]*本次不发放[\s\S]*TXT 预览/);
+  await click('generate');
+  assert.equal(generated().length,0);
+  blocked=false;
   await click('preview');
   assert.match($('rb-body').innerHTML,/核对奖励预览/);
   assert.equal(toasts.length,0,'preview renders without a browser compatibility error');
