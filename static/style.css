@@ -13816,6 +13816,9 @@ body {
 .workflow-muted{color:var(--text-2);font-size:12px}.workflow-error{color:var(--danger,#d94e59);font-size:13px}
 .workflow-notice{padding:14px 18px;border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:8px;background:var(--surface);font-size:13px;line-height:1.7;margin:14px 0}
 .workflow-notice[hidden]{display:none}.workflow-empty{padding:52px 24px;border:1px dashed var(--border);border-radius:12px;text-align:center;color:var(--text-2);line-height:1.8}
+.gw-quality-lock{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px}
+.gw-quality-lock p{margin:4px 0 0;overflow-wrap:anywhere}
+.rb-batch-target{outline:2px solid var(--accent);outline-offset:2px;scroll-margin-top:12px}
 .workflow-steps{display:flex;gap:8px;margin:20px 0;border-bottom:1px solid var(--border);overflow:auto}
 .workflow-steps button{white-space:nowrap;flex:1;padding:13px 10px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--text-2);font:inherit;cursor:pointer}
 .workflow-steps button.is-active{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}

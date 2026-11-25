@@ -25,9 +25,25 @@ window.RewardBatches = (() => {
     window.crypto.getRandomValues(bytes);
     return Array.from(bytes,byte=>byte.toString(16).padStart(2,'0')).join('');
   }
-  async function open({home=false}={}){
+  async function open({home=false,batchId=null}={}){
     if(home){dates.clear();selectedTasks.clear();selectedOthers.clear();selectedImports.clear();preview=null;batch=null;generationKey=null;}
-    root.classList.remove('panel--hidden');try{data=await api('/api/reward-batches/choices');if(batch)batch=await api(`/api/reward-batches/${batch.id}`);render();}catch(e){if(!e.scopeChanged)showToast(e.message,'error');}
+    if(batchId){preview=null;batch=null;generationKey=null;root.innerHTML='';}
+    root.classList.remove('panel--hidden');
+    try{
+      data=await api('/api/reward-batches/choices');
+      if(batchId){
+        try{batch=await api(`/api/reward-batches/${encodeURIComponent(batchId)}`);}
+        catch(e){if(!e.scopeChanged)render();throw e;}
+      }else if(batch){batch=await api(`/api/reward-batches/${batch.id}`);}
+      render();
+      if(batchId){
+        const target=$('rb-body').querySelector('.workflow-card');
+        target.classList.add('rb-batch-target');
+        target.setAttribute('tabindex','-1');
+        target.focus({preventScroll:true});
+        target.scrollIntoView({block:'start'});
+      }
+    }catch(e){if(!e.scopeChanged)showToast(e.message,'error');}
   }
   function render(){
     root.innerHTML=`<div class="workflow-heading"><div><h1 class="panel__title">奖励整理</h1><p class="panel__desc">明确选择日期与来源，核对最新名单，再保存发奖 TXT 批次。</p></div>${button('refresh','刷新奖励列表',false,false,'title="更新任务、其他奖励与导入记录；核对名单请点击读取最新名单并预览"')}</div><div class="workflow-toolbar">${button('import','导入已有奖励 Excel',false,!PlatformPermissions.canUse('reward'))}${button('other','录入其他奖励',false,!PlatformPermissions.canUse('reward'))}${button('history','查看批次记录')}</div><div id="rb-other"></div><div id="rb-body"></div>`;

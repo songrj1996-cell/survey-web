@@ -5,6 +5,7 @@ from unittest.mock import patch, AsyncMock
 from fastapi import HTTPException
 
 from test_group_tasks import WorkflowCase, LOGIN, snapshot, entry
+from app.schemas.group_tasks import QualityOverride, TaskRules
 from app.schemas.reward_batches import RewardSelection, BatchGenerate, OtherRewardCreate, OtherRewardBulkCreate, BatchAction
 from app.services import group_tasks as tasks, reward_batches as rewards
 from app.storage import group_workflow as store
@@ -53,8 +54,13 @@ class RewardBatchTests(WorkflowCase):
         batch = self.generate(preview, roster=fresh)
         self.assertEqual(batch['txt_preview'], '2345\t1234567\t301-100\r\n')
         self.assertEqual(len(batch['excluded_rows']), 1)
-        tasks.correct_feedback(task['id'], task['feedback'][0]['id'], FeedbackCorrection(
-            expected_version=task['version'], reward_excluded=False), LOGIN)
+        restore = FeedbackCorrection(expected_version=task['version'], reward_excluded=False)
+        with self.assertRaises(HTTPException) as error:
+            tasks.correct_feedback(task['id'], task['feedback'][0]['id'], restore, LOGIN)
+        self.assertEqual(error.exception.detail['code'], 'quality_edit_locked')
+        rewards.void_batch(batch['id'], self.action(), LOGIN)
+        restored = tasks.correct_feedback(task['id'], task['feedback'][0]['id'], restore, LOGIN)
+        self.assertFalse(restored['feedback'][0]['reward_excluded'])
         with self.assertRaises(HTTPException):
             self.generate(preview, key='different-key-after-restore', roster=fresh)
         self.assertEqual(rewards.get_batch(batch['id'], LOGIN)['txt_preview'], batch['txt_preview'])
@@ -164,13 +170,19 @@ class RewardBatchTests(WorkflowCase):
         self.assertEqual(replay["id"],batch["id"])
         with patch.object(rewards,"read_roster_snapshot",AsyncMock(return_value=snapshot())):
             with self.assertRaises(HTTPException):asyncio.run(rewards.create_preview(selection,LOGIN))
-        updated=tasks.update_rules(task["id"],task["version"],__import__('app.schemas.group_tasks',fromlist=['TaskRules']).TaskRules(**{**task["rules"],"base_reward":200}),LOGIN)
+        rules = TaskRules(**{**task["rules"], "base_reward": 200})
+        with self.assertRaises(HTTPException) as error:
+            tasks.update_rules(task["id"], task["version"], rules, LOGIN)
+        self.assertEqual(error.exception.detail['code'], 'quality_edit_locked')
+        self.assertEqual(rewards.download_batch(batch["id"],LOGIN)[0],batch["txt_preview"].encode())
+        rewards.void_batch(batch['id'], self.action(), LOGIN)
+        updated = tasks.update_rules(task["id"], task["version"], rules, LOGIN)
         tasks.confirm_task(task["id"],updated["version"],LOGIN)
         current_batch=rewards.get_batch(batch["id"],LOGIN)
         self.assertEqual(current_batch["total_diamonds"],500)
         self.assertEqual(current_batch["current_source_differences"][0]["current_total"],800)
         self.assertNotIn("current_source_differences",rewards._ledger()["batches"][batch["id"]])
-        self.assertEqual(rewards.download_batch(batch["id"],LOGIN)[0],batch["txt_preview"].encode())
+        self.assertEqual(current_batch["txt_preview"], batch["txt_preview"])
 
     def test_latest_status_changes_require_review_no_batch_created(self):
         task,preview,_=self.prepare()
@@ -255,7 +267,10 @@ class RewardBatchTests(WorkflowCase):
         original_task = store.read('tasks', task['id'])
         original_view = tasks.task_view(original_task, LOGIN)
         batch = self.generate(preview)
-        self.assertEqual(tasks.task_view(store.read('tasks', task['id']), LOGIN), original_view)
+        pending_view = tasks.task_view(store.read('tasks', task['id']), LOGIN)
+        self.assertEqual(pending_view.pop('quality_edit_lock'),
+                         {'batch_id': batch['id'], 'status': 'pending', 'can_open': True})
+        self.assertEqual(pending_view, original_view)
         store.mutate('ledger', 'payouts', lambda ledger: ledger['claims'].update(unrelated='another-batch'))
         voided = rewards.void_batch(batch['id'], self.action(), LOGIN)
         self.assertEqual(voided['status'], 'voided')
@@ -288,7 +303,7 @@ class RewardBatchTests(WorkflowCase):
             self.assertEqual(error.exception.status_code, 409)
         self.assertEqual(rewards.get_batch(batch['id'], LOGIN)['txt_preview'], batch['txt_preview'])
 
-    def test_paid_confirmation_is_display_only_and_preserves_download_claims_and_task_functions(self):
+    def test_paid_confirmation_keeps_the_quality_lock_and_preserves_download_claims(self):
         task, preview, _ = self.prepare()
         original = store.read('tasks', task['id'])
         before_view = tasks.task_view(original, LOGIN)
@@ -301,7 +316,9 @@ class RewardBatchTests(WorkflowCase):
         self.assertEqual(store.read('tasks', task['id']), original)
         after_view = tasks.task_view(original, LOGIN)
         settlement = after_view.pop('settlement')
-        self.assertEqual(after_view, before_view, 'annotation status, controls, records and results remain unchanged')
+        self.assertEqual(after_view.pop('quality_edit_lock'),
+                         {'batch_id': batch['id'], 'status': 'paid', 'can_open': True})
+        self.assertEqual(after_view, before_view, 'annotation status, records and results remain unchanged')
         self.assertEqual(settlement['version'], task['version'])
         self.assertFalse(settlement['changed'])
         self.assertEqual(rewards._ledger()['claims'], claims)
@@ -342,6 +359,195 @@ class RewardBatchTests(WorkflowCase):
         self.assertNotIn('settlement', tasks.task_view(store.read('tasks', task['id']), LOGIN))
         self.assertEqual(rewards._ledger(), before)
         self.assertEqual(rewards.confirm_paid(batch['id'], self.action(), LOGIN)['status'], 'paid')
+
+    def test_task_write_endpoints_lock_for_pending_and_paid_but_preserve_read_access(self):
+        import httpx
+        from fastapi import FastAPI
+        from app.routers import group_tasks as routes
+        from app.services import roster_sources
+
+        task, preview, selection = self.prepare()
+        task_url = f"/api/group-tasks/{task['id']}"
+        response_id = task['feedback'][0]['id']
+        feedback_url = f"feedback/{response_id}"
+        original = store.read('tasks', task['id'])
+        quality_url = feedback_url + '/quality'
+        requests = [
+            ('PUT', quality_url, {'label': '有效反馈', 'note': '整体改标'}),
+            ('PUT', quality_url, {'restore': True, 'note': '恢复原判'}),
+            ('PUT', quality_url, {'column_index': 1, 'label': '有效反馈', 'note': '逐题改标'}),
+            ('PUT', feedback_url, {'reward_excluded': True}),
+            ('PUT', feedback_url, {'reward_excluded': False}),
+            ('PUT', feedback_url, {'candidate_key': entry()['key']}),
+            ('PUT', feedback_url + '/ai-review', {'is_ai': True}),
+            ('POST', 'confirm-ai', {'response_ids': [response_id]}),
+            ('PUT', 'rules', {'rules': {**task['rules'], 'base_reward': 200}}),
+            ('PUT', 'settings', {'name': '改设置', 'payout_date': task['rules']['payout_date'],
+                                 'base_reward': 100, 'excellent_reward': 100}),
+            ('PUT', 'mapping', {'mapping': task['mapping']}),
+            ('POST', 'duplicates', {'group_id': 'repeat-group', 'keep_response_id': response_id}),
+            ('PUT', 'player-adv', {'player_id': entry()['player_id'], 'adv': '合成帐号', 'note': '核对'}),
+            ('POST', 'roster', {}),
+            ('POST', 'confirm', {}),
+        ]
+        app = FastAPI()
+        app.include_router(routes.router)
+
+        async def exercise(batch_id, status):
+            reference = {'target_spreadsheet': 'synthetic-book', 'sheet_title': '测试群',
+                         'player_col': 0, 'ori_col': 1, 'status_col': 2}
+            with (
+                patch.object(routes, '_current_login', AsyncMock(return_value=LOGIN)),
+                patch.object(roster_sources, 'read_roster_snapshot', AsyncMock()) as read_roster,
+                patch.object(roster_sources, 'validate_formula_reference', AsyncMock(return_value=reference)),
+            ):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://synthetic.test') as client:
+                    detail = await client.get(task_url)
+                    self.assertEqual(detail.status_code, 200)
+                    self.assertEqual(detail.json()['quality_edit_lock']['batch_id'], batch_id)
+                    self.assertEqual(detail.json()['quality_edit_lock']['status'], status)
+                    for method, path, payload in requests:
+                        with self.subTest(status=status, method=method, path=path, payload=payload):
+                            response = await client.request(method, f"{task_url}/{path}",
+                                                            json={'expected_version': task['version'], **payload})
+                            self.assertEqual(response.status_code, 409, response.text)
+                            detail = response.json()['detail']
+                            self.assertEqual(detail['code'], 'quality_edit_locked')
+                            self.assertIn(batch_id, detail['message'])
+                            self.assertIn('已发放' if status == 'paid' else '奖励整理', detail['message'])
+                    self.assertEqual((await client.get(f"{task_url}/annotation-download")).status_code, 200)
+                    copied = await client.get(f"{task_url}/clipboard", params={'version': task['version']})
+                    self.assertEqual(copied.status_code, 200, copied.text)
+                    self.assertEqual(copied.json()['columns'], 12)
+                read_roster.assert_not_awaited()
+
+        pending = self.generate(preview)
+        asyncio.run(exercise(pending['id'], 'pending'))
+        self.assertEqual(store.read('tasks', task['id']), original)
+        rewards.void_batch(pending['id'], self.action(), LOGIN)
+        self.assertEqual(store.read('tasks', task['id']), original)
+        self.assertNotIn('quality_edit_lock', tasks.task_view(original, LOGIN))
+        updated = tasks.override_quality(task['id'], task['feedback'][0]['id'],
+            QualityOverride(expected_version=task['version'], label='有效反馈', note='作废后继续改标'), LOGIN)
+        self.assertEqual(updated['feedback'][0]['outcome']['label'], '有效反馈')
+        updated = tasks.update_rules(updated['id'], updated['version'],
+                                     TaskRules(**{**updated['rules'], 'base_reward': 150}), LOGIN)
+        self.assertEqual(updated['rules']['base_reward'], 150)
+        task = tasks.confirm_task(updated['id'], updated['version'], LOGIN)
+        selection = selection.model_copy(update={'task_versions': {task['id']: task['version']}})
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=snapshot())):
+            fresh = asyncio.run(rewards.create_preview(selection, LOGIN))
+        batch = self.generate(fresh, key='quality-lock-paid-batch')
+        paid = rewards.confirm_paid(batch['id'], self.action(), LOGIN)
+        asyncio.run(exercise(paid['id'], 'paid'))
+        with self.assertRaises(HTTPException) as error:
+            rewards.void_batch(paid['id'], self.action(paid['revision']), LOGIN)
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(store.read('tasks', task['id'])['version'], task['version'])
+
+    def test_roster_refresh_cannot_write_success_or_error_after_a_batch_claims_the_task(self):
+        from app.services import roster_sources
+
+        for upstream_fails in (False, True):
+            with self.subTest(upstream_fails=upstream_fails):
+                task, preview, _ = self.prepare()
+                original = store.read('tasks', task['id'])
+                batch = None
+
+                async def claim_while_refresh_is_reading(_login):
+                    nonlocal batch
+                    batch = await asyncio.to_thread(self.generate, preview, f'roster-refresh-lock-{upstream_fails}')
+                    if upstream_fails:
+                        raise OSError('合成名单读取失败')
+                    return snapshot()
+
+                with patch.object(roster_sources, 'read_roster_snapshot', side_effect=claim_while_refresh_is_reading):
+                    with self.assertRaises(HTTPException) as error:
+                        asyncio.run(tasks.refresh_roster(task['id'], task['version'], LOGIN))
+                self.assertEqual(error.exception.status_code, 409)
+                self.assertEqual(error.exception.detail['code'], 'quality_edit_locked')
+                self.assertIsNotNone(batch)
+                self.assertEqual(store.read('tasks', task['id']), original)
+                rewards.void_batch(batch['id'], self.action(), LOGIN)
+
+    def test_legacy_batch_without_claim_still_locks_and_batch_link_requires_scope(self):
+        task, preview, _ = self.prepare()
+        batch = self.generate(preview)
+
+        def legacy(ledger):
+            ledger['claims'].pop('task:' + task['id'])
+            entry = ledger['batches'][batch['id']]
+            entry.pop('status')
+            entry['owner_key'] = 'email:another@example.test'
+
+        store.mutate('ledger', 'payouts', legacy)
+        expected = {'batch_id': batch['id'], 'status': 'pending', 'can_open': False}
+        self.assertEqual(tasks.task_view(task, LOGIN)['quality_edit_lock'], expected)
+        with patch('app.services.auth._get_user_permission_levels', return_value={'annotate': 'use'}):
+            self.assertEqual(tasks.task_view(task, LOGIN)['quality_edit_lock'], expected)
+        with self.assertRaises(HTTPException) as error:
+            tasks.override_quality(task['id'], task['feedback'][0]['id'],
+                QualityOverride(expected_version=task['version'], label='有效反馈', note='旧批次仍在使用'), LOGIN)
+        self.assertEqual(error.exception.status_code, 409)
+        own_key = task['owner_key']
+        store.mutate('ledger', 'payouts', lambda ledger: ledger['batches'][batch['id']].update(owner_key=own_key))
+        self.assertTrue(tasks.task_view(task, LOGIN)['quality_edit_lock']['can_open'])
+        with patch('app.services.auth._get_user_permission_levels', return_value={'annotate': 'use'}):
+            self.assertFalse(tasks.task_view(task, LOGIN)['quality_edit_lock']['can_open'])
+
+    def test_concurrent_batch_generation_and_quality_edit_cannot_both_commit(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        def run(operation):
+            try:
+                return operation()
+            except HTTPException as error:
+                return error.status_code
+
+        for first_kind in ('ledger', 'tasks'):
+            with self.subTest(first_kind=first_kind):
+                task, preview, _ = self.prepare()
+                entered = threading.Event()
+                contender_started = threading.Event()
+                original_mutate = store.mutate
+
+                def hold_first(kind, *args, **kwargs):
+                    if kind == first_kind:
+                        with store.locked():
+                            entered.set()
+                            if not contender_started.wait(5):
+                                raise TimeoutError("concurrent request did not start")
+                            return original_mutate(kind, *args, **kwargs)
+                    return original_mutate(kind, *args, **kwargs)
+
+                def edit():
+                    return tasks.override_quality(task['id'], task['feedback'][0]['id'],
+                        QualityOverride(expected_version=task['version'], label='有效反馈', note='并发改标'), LOGIN)
+
+                def generate():
+                    return self.generate(preview, key=f'quality-edit-race-{first_kind}')
+
+                first, second = (generate, edit) if first_kind == 'ledger' else (edit, generate)
+                def contend():
+                    contender_started.set()
+                    return run(second)
+
+                with patch.object(store, 'mutate', side_effect=hold_first), ThreadPoolExecutor(max_workers=2) as pool:
+                    winner = pool.submit(run, first)
+                    self.assertTrue(entered.wait(5))
+                    loser = pool.submit(contend)
+                    self.assertEqual(loser.result(timeout=10), 409)
+                    result = winner.result(timeout=10)
+                saved_task = store.read('tasks', task['id'])
+                if first_kind == 'ledger':
+                    self.assertEqual(saved_task['version'], task['version'])
+                    self.assertEqual(result['task_versions'][task['id']]['version'], task['version'])
+                    rewards.void_batch(result['id'], self.action(), LOGIN)
+                else:
+                    self.assertEqual(saved_task['version'], task['version'] + 1)
+                    self.assertEqual(result['feedback'][0]['outcome']['label'], '有效反馈')
+                    self.assertNotIn('task:' + task['id'], rewards._ledger()['claims'])
 
     def test_batch_action_requires_confirmation_version_and_existing_record(self):
         from pydantic import ValidationError
@@ -432,7 +638,7 @@ class RewardBatchTests(WorkflowCase):
         asyncio.run(scenario())
 
 
-    def test_unreadable_settlement_metadata_does_not_block_annotation_operations(self):
+    def test_unreadable_ledger_blocks_task_writes_but_preserves_result_reads(self):
         task = self.make_task()
         original_read = store.read
         def read(kind, identifier):
@@ -443,11 +649,17 @@ class RewardBatchTests(WorkflowCase):
             view = tasks.task_view(task, LOGIN)
             self.assertTrue(view['settlement_unavailable'])
             self.assertNotIn('settlement', view)
+            self.assertEqual(view['quality_edit_lock'], {'status': 'unavailable'})
+            with self.assertRaises(HTTPException) as error:
+                tasks.override_quality(task['id'], task['feedback'][0]['id'],
+                    QualityOverride(expected_version=task['version'], label='有效反馈', note='台账不可用'), LOGIN)
+            self.assertEqual(error.exception.status_code, 503)
             self.assertTrue(view['reward_ready'])
             self.assertTrue(tasks.list_tasks(LOGIN)[0]['settlement_unavailable'])
-            from app.schemas.group_tasks import TaskRules
-            updated = tasks.update_rules(task['id'],task['version'],TaskRules(**{**task['rules'],'base_reward':200}),LOGIN)
-            self.assertEqual(updated['rules']['base_reward'],200)
+            with self.assertRaises(HTTPException) as error:
+                tasks.update_rules(task['id'], task['version'], TaskRules(**{**task['rules'], 'base_reward': 200}), LOGIN)
+            self.assertEqual(error.exception.status_code, 503)
+            self.assertTrue(tasks.annotation_download(task['id'], LOGIN)[0])
 
 
     def test_void_mixed_task_other_reward_and_import_can_all_be_reselected(self):

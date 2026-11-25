@@ -29,10 +29,38 @@ window.GroupTasks = (() => {
   const h = value => esc(String(value ?? ''));
   const btn = (action, text, primary=false, disabled=false, extra='') => `<button type="button" class="btn ${primary?'btn--primary':'btn--ghost'}" data-gw="${action}" ${disabled?'disabled':''} ${extra}>${text}</button>`;
   const busy = () => task && ['queued','running','pausing','paused'].includes(task.status);
-  const editable = () => task?.can_edit && !busy() && !ruleSave;
+  const editableBeforeBatchLock = () => task?.can_edit && !busy() && !ruleSave;
+  const editable = () => editableBeforeBatchLock() && !task.quality_edit_lock;
   const qualityEditable = () => editable() && task.annotation.complete;
   const deletable = () => task?.can_edit && !['queued','running','pausing'].includes(task.status) && !ruleSave;
   const disabled = () => editable() ? '' : 'disabled';
+  const batchEditActions = new Set([
+    'save-settings', 'save-rules', 'extract', 'mapping', 'roster', 'correct', 'duplicate',
+    'override', 'restore', 'confirm-ai', 'confirm-current-ai', 'confirm', 'adv',
+    'record-roster', 'record-confirm', 'record-identity', 'record-duplicate',
+    'record-adv', 'record-exclude', 'record-restore-reward',
+  ]);
+  const batchDraftControls = [
+    ...Array.from(batchEditActions, name => `[data-gw="${name}"]`),
+    '[data-rule]', '[data-task-group]', '[data-fix]', '[data-player-adv]', '[data-player-note]', '[data-rule-adopt]',
+    '#ga-panel-2 input:not(#gw-show-all)', '#ga-panel-2 select', '#ga-panel-2 textarea', '#ga-btn-start',
+    '#ga-ai-mark-normal', '#ga-ai-mark-ai', '#ga-btn-confirm-ai',
+    '[data-ann-quality-label]', '[data-ann-quality-overall-label]', '[data-ann-quality-overall-restore]', '#ga-quality-overall-note',
+  ].join(',');
+  const draftControlsDisabledByBatch = new WeakSet();
+  function syncBatchLockOnDraft() {
+    for (const control of root.querySelectorAll(batchDraftControls)) {
+      if (task.quality_edit_lock && !control.disabled) {
+        control.disabled = true;
+        draftControlsDisabledByBatch.add(control);
+      } else if (editable() && draftControlsDisabledByBatch.delete(control)) {
+        control.disabled = false;
+      }
+    }
+    const groupTrigger = root.querySelector('[data-group-summary]');
+    if (task.quality_edit_lock) groupTrigger?.setAttribute('aria-disabled','true');
+    else if (editable()) groupTrigger?.removeAttribute('aria-disabled');
+  }
   const error = e => { if (!e.scopeChanged) showToast(e.message, 'error', 6500); };
   async function mayLeave() { if(ruleSave){showToast('正在保存任务信息，请等待保存结束','error');return false;} if(recordBusy){showToast('正在处理任务记录，请等待当前操作结束','error');return false;} if(annState.qualityReviewSaving){showToast('正在保存质量标签，请等待保存结束','info');return false;} if (!dirty) return true; if (!await window.workflowConfirm('当前任务有未保存的填写。继续编辑会保留原文；放弃后才会切换页面。')) return false; dirty=false; aiChoices=null; changedFields.clear(); return true; }
   window.groupWorkflowMayLeave = mayLeave;
@@ -127,6 +155,22 @@ window.GroupTasks = (() => {
     }).join('')}</tbody></table></div>` : '<div class="workflow-empty">尚无匹配任务。新建任务后，依次设置规则、上传核查、标注与计奖。</div>';
   }
   async function load(id) { await fetchGroups(); task=await api(`/api/group-tasks/${id}`); render(); }
+  function canOpenQualityBatch(lock) {
+    return lock?.can_open && PlatformPermissions.allowed?.('reward');
+  }
+  function qualityLockBanner(lock) {
+    if (!lock) return '';
+    if (lock.status === 'unavailable') {
+      return '<p class="workflow-notice">暂时无法核对奖励批次占用，任务编辑已锁定。</p>';
+    }
+    const status = {pending:'待发放',paid:'已发放'}[lock.status] || '状态待确认';
+    const message = lock.status === 'pending'
+      ? '此批次作废后可以继续修改任务。'
+      : lock.status === 'paid' ? '此批次已确认发放，无法作废，任务编辑保持锁定。' : '请在奖励批次中核对当前状态。';
+    return `<div class="workflow-notice gw-quality-lock"><div><strong>任务编辑已锁定 · ${status}</strong>
+      <p>奖励批次 ${h(lock.batch_id)}。 ${message}</p></div>
+      ${canOpenQualityBatch(lock) ? btn('open-reward-batch','前往奖励批次处理 →',true) : ''}</div>`;
+  }
   function render() {
     step=Math.min(step,maxStep()); if(step===3&&!task.rules.ai_detect)step=4;
     const annotationView=!settingsView&&step>=2&&step<=4;
@@ -134,6 +178,7 @@ window.GroupTasks = (() => {
     root.classList.toggle('workflow-annotation',annotationView);
     root.innerHTML = `<div class="workflow-heading gw-task-heading"><div class="gw-task-title"><h1 class="panel__title" title="${h(task.rules.name||'新任务')}">${h(task.rules.name||'新任务')}</h1>${settlementBadge(task)}${settlementWarning(task)}${task.settlement?`<p class="workflow-muted">${h(settlementNote(task))}</p>`:''}<p id="gw-task-meta" class="panel__desc">${taskMeta(task)}</p></div><div class="gw-task-actions"><span id="gw-progress" class="workflow-badge">${h(progress(task))}</span>${stageResume||(settingsView&&task.status==='paused')?'':runControls(task)}${annotationView?'':btn('back','← 返回任务列表')}</div></div>
       <div id="gw-annotation-navigation" class="gw-annotation-navigation" hidden></div>
+      <div id="gw-quality-edit-lock" aria-live="polite">${qualityLockBanner(task.quality_edit_lock)}</div>
       ${!task.can_edit?'<p class="workflow-notice">当前为只读查看，标注与发奖结果由任务负责人维护。</p>':''}
       ${busy()?`<p class="workflow-notice">${task.status==='paused'?(settingsView?'任务已暂停，可返回任务列表继续。':'任务已暂停，点击“继续任务”后恢复处理。'):task.status==='pausing'?'暂停中，当前已开始的反馈保存后暂停；期间仍可能调用模型。':'正在排队或标注。'}暂时不能修改本任务的文件、题目选择和标注规则；可以查看进度或处理其他任务。</p>`:''}
       <div id="gw-progress-track" hidden></div><div id="gw-update-hint" hidden class="workflow-notice">任务信息已更新。${btn('reload','查看最新结果')}</div><p id="gw-rule-save-status" class="workflow-muted" role="status" aria-live="polite" hidden></p><div id="gw-content"></div>`;
@@ -223,7 +268,7 @@ window.GroupTasks = (() => {
     const players=all.filter(p=>!groupFilter||p.source_id===groupFilter), copyPlayers=players.filter(p=>!p.reward_excluded), confirmed=recordsConfirmed();
     const scope=groupFilter?groups.find(([id])=>id===groupFilter)[1]:'全部群';
     const total=key=>players.every(p=>p[key]!==null&&p[key]!==undefined)?players.reduce((sum,p)=>sum+p[key],0).toLocaleString():'待补齐';
-    const notice=recordBusy?recordNotice:confirmed?(copyPlayers.length?'当前任务记录已确认，可以复制':'当前任务记录已确认，本范围没有可复制玩家'):!task.roster_snapshot?'请先读取最新名单，核对玩家账号和群内状态':(task.confirmation_issues||[]).length?'仍有事项待核对，暂不能复制':'当前记录尚未确认或结果已有更新，请核对后确认';
+    const notice=recordBusy?recordNotice:confirmed?(copyPlayers.length?'当前任务记录已确认，可以复制':'当前任务记录已确认，本范围没有可复制玩家'):task.quality_edit_lock?'当前版本的任务记录尚未确认，锁定期间无法确认或复制':!task.roster_snapshot?'请先读取最新名单，核对玩家账号和群内状态':(task.confirmation_issues||[]).length?'仍有事项待核对，暂不能复制':'当前记录尚未确认或结果已有更新，请核对后确认';
     const status=task.roster_snapshot?`名单读取时间：${h(workflowTime(task.roster_snapshot.read_at))}`:'读取已配置的名单后，在此处理身份匹配和账号冲突。';
     const tableRows=players.map(p=>{const cells=[task.rules.payout_date,task.rules.name,p.player_id,p.ori||'待匹配',p.adv||'—',p.reward_excluded?'已排除奖励':p.identity?.status||'待匹配',p.form_valid?'是':'否',p.data_value??'待补齐',p.data_pass===null?'不适用':p.data_pass?'是':'否',p.base??'待补齐',p.excellent??'待补齐',0];return '<tr>'+cells.map(cell=>`<td>${h(cell)}</td>`).join('')+'</tr>';}).join('');
     $('gw-result-body').innerHTML=`<section class="gw-records"><div class="workflow-heading"><div><h2>任务记录</h2><p class="workflow-muted">一位玩家一行，按固定 12 列复制到现有飞书表格。</p></div>${btn('copy',recordBusy&&recordNotice.includes('复制')?'正在复制…':'复制任务记录',true,!confirmed||recordBusy||!copyPlayers.length)}</div>
@@ -877,9 +922,9 @@ function annUpdateStartBtn() {
 function renderUpload() {
   annPage(1);
   const input=annElement('ann-file-input'),zone=annElement('ann-upload-zone');
-  input.disabled=!editable();input.onchange=()=>uploadAnnotationFile(input.files[0]);
-  zone.onclick=()=>{if(editable())input.click();};
-  zone.ondragover=e=>{e.preventDefault();};zone.ondrop=e=>{e.preventDefault();if(editable())uploadAnnotationFile(e.dataTransfer.files[0]);};
+  input.disabled=!editableBeforeBatchLock();input.onchange=()=>uploadAnnotationFile(input.files[0]);
+  zone.onclick=()=>{if(editableBeforeBatchLock())input.click();};
+  zone.ondragover=e=>{e.preventDefault();};zone.ondrop=e=>{e.preventDefault();if(editableBeforeBatchLock())uploadAnnotationFile(e.dataTransfer.files[0]);};
   if(task.headers.length)$('gw-content').insertAdjacentHTML('beforeend',`<div class="workflow-toolbar">${btn('columns','返回列确认',true)}</div>`);
 }
 async function uploadAnnotationFile(file) {
@@ -910,7 +955,7 @@ function renderInputs() {
   const sync=()=>{annState.tasks={ai_detect:annElement('task-ai-detect').checked,quality:annElement('task-quality').checked};annElement('ann-background-block').style.display=annState.tasks.ai_detect?'':'none';annSyncTaskCards();annUpdateStartBtn();};
   annElement('task-ai-detect').onchange=sync;annElement('task-quality').onchange=sync;
   annElement('ann-btn-start').parentElement.insertAdjacentHTML('beforebegin','<p id="gw-ann-validation" class="workflow-error" role="status"></p>');
-  if(task.header_translation_warning)annElement('ann-col-config').insertAdjacentHTML('beforebegin',`<p class="workflow-notice">${h(task.header_translation_warning)} ${btn('translate-headers','重试列名翻译',false,!editable())}</p>`);
+  if(task.header_translation_warning)annElement('ann-col-config').insertAdjacentHTML('beforebegin',`<p class="workflow-notice">${h(task.header_translation_warning)} ${btn('translate-headers','重试列名翻译',false,!editableBeforeBatchLock())}</p>`);
   if((task.annotation_issues||[]).some(i=>!['upload','mapping'].includes(i.kind))){annElement('ann-tasks').insertAdjacentHTML('beforebegin',renderInputIssues(false));bindInputIssues();}
   root.querySelectorAll('#ga-panel-2 input,#ga-panel-2 select,#ga-panel-2 textarea').forEach(el=>el.disabled=!editable());
   sync();bindAnn('ann-btn-start',startAnnotation);
@@ -956,7 +1001,7 @@ function renderAnnotationProgress(stage) {
   if(run?.stage===stage&&run.error)errors.push(run.error);
   if(task.annotation_auto_error)errors.push(task.annotation_auto_error);
   annElement(`ann-${prefix}-warn-log`).innerHTML=errors.map(message=>`<div class="ann-warn-item">${h(message)}</div>`).join('')+(!active&&!suspended&&errors.length?`<div class="ann-warn-item ann-warn-item--error">仍有 ${total-done} 行没有得到完整结果，已停止后续${ai?'质量打标':'结果预览'}。请重试${ai?' AI 识别':'质量打标'}。</div>`:'');
-  $('gw-content').insertAdjacentHTML('beforeend',`<div class="workflow-toolbar">${!active&&!suspended?btn('annotation-run',run?.stage===stage?ai?'重试 AI 识别':'重试质量打标':ai?'开始 AI 作答识别':'开始质量打标',true,!editable()):''}</div>`);
+  $('gw-content').insertAdjacentHTML('beforeend',`<div class="workflow-toolbar">${!active&&!suspended?btn('annotation-run',run?.stage===stage?ai?'重试 AI 识别':'重试质量打标':ai?'开始 AI 作答识别':'开始质量打标',true,!editableBeforeBatchLock()):''}</div>`);
 }
 function renderAI() {
   if(task.annotation.phase==='ai_progress'){renderAnnotationProgress('ai');return;}
@@ -973,6 +1018,7 @@ async function annSetAiDecision(decision) {
   try { await mutate(`feedback/${current.id}/ai-review`,{is_ai:decision==='ai'},'PUT'); } catch(e){error(e);} finally {annState.aiReviewSaving=false;}
 }
 async function finishAIReview() {
+  if(!editable())return;
   if(annState.aiReviewedIds.size!==annState.reviewAiResults.length)throw new Error('请先完成所有待复核玩家的人工判定');
   await mutate('confirm-ai',{response_ids:[...annState.confirmedAiIds]});step=4;render();await startAnnotationStage();
 }
@@ -1156,6 +1202,7 @@ for (const filterId of [
   async function mutate(path,body,method='POST') { const value=await api(`/api/group-tasks/${task.id}/${path}`,{method,body:{expected_version:task.version,...body}}); task=value.task||value; aiChoices=null; dirty=false;changedFields.clear();render();return value; }
   async function action(button) {
     const name=button.dataset.gw;
+    if(task?.quality_edit_lock&&batchEditActions.has(name))throw new Error('任务编辑已锁定，请核对关联的奖励批次');
     if(name==='pause'||name==='resume'){
       const id=button.dataset.id,current=task?.id===id?task:latestList.find(t=>t.id===id);
       if(!current?.can_edit)throw new Error('当前仅可查看任务，不能暂停或继续');
@@ -1184,6 +1231,11 @@ for (const filterId of [
     }
     if(['copy','record-roster','record-confirm','record-identity','record-duplicate','record-adv','record-exclude','record-restore-reward'].includes(name)){await recordAction(name,button);return;}
     if(name==='annotation-results'){resultTab='quality';step=4;render();return;}
+    if(name==='open-reward-batch'){
+      const lock=task.quality_edit_lock;
+      if(canOpenQualityBatch(lock))await switchMode('reward',{rewardBatchId:lock.batch_id});
+      return;
+    }
     if(name==='upload-view'||name==='columns'){uploadView=name==='upload-view';step=2;render();return;}
 
     if(name==='quality-filter'){if(!await mayLeave())return;qualityFilter=button.dataset.value;renderJudgments();return;}
@@ -1217,13 +1269,14 @@ for (const filterId of [
       try {
       const result=await api('/api/group-tasks/announcement',{method:'POST',body:{announcement:root.querySelector('[data-rule="announcement"]').value}});
       if(task?.id!==taskId||!status.isConnected)return;
+      if(task.quality_edit_lock){status.dataset.state='error';status.textContent='任务编辑已锁定，已保留当前填写内容';return;}
       if(ruleSave){status.dataset.state='success';status.textContent='正在保存，本次识别建议未应用；保存后可重新识别';return;}
       const hasSavedRules=task.version>1||task.rules_initialized||Boolean(task.rules.name?.trim());
       let conflicts=0;
       Object.entries(result.suggestions).forEach(([key,item])=>{
         const field=root.querySelector(`[data-rule="${key}"]`),hint=root.querySelector(`[data-suggestion="${key}"]`); if(!field)return;
         const saved=task.rules[key],protectSaved=hasSavedRules&&saved!==null&&saved!==undefined&&String(saved).trim()!=='';
-        if((changedFields.has(key)||protectSaved)&&String(item.value)!==field.value){conflicts++;if(hint){hint.textContent=`原值已保留；新识别建议：${item.value}。`;const adopt=document.createElement('button');adopt.type='button';adopt.className='btn btn--ghost btn--sm';adopt.textContent='采用识别值';adopt.onclick=()=>{if(ruleSave)return;field.value=String(item.value);dirty=true;changedFields.add(key);updateFieldState(field);hint.textContent='已采用识别值，请保存规则';root.querySelector('[data-rule="requires_count"]').onchange();};hint.append(adopt);}}
+        if((changedFields.has(key)||protectSaved)&&String(item.value)!==field.value){conflicts++;if(hint){hint.textContent=`原值已保留；新识别建议：${item.value}。`;const adopt=document.createElement('button');adopt.type='button';adopt.className='btn btn--ghost btn--sm';adopt.dataset.ruleAdopt='';adopt.textContent='采用识别值';adopt.onclick=()=>{if(ruleSave||task.quality_edit_lock)return;field.value=String(item.value);dirty=true;changedFields.add(key);updateFieldState(field);hint.textContent='已采用识别值，请保存规则';root.querySelector('[data-rule="requires_count"]').onchange();};hint.append(adopt);}}
         else {field.value=String(item.value); if(hint)hint.textContent=`识别依据：${item.evidence}`;dirty=true;}
       });
       root.querySelector('[data-rule="requires_count"]').onchange();
@@ -1291,11 +1344,21 @@ for (const filterId of [
       else {const before=task,id=task.id,latest=await api(`/api/group-tasks/${id}`);if(task!==before||requestBusy||annState.qualityReviewSaving)return;
         $('gw-progress').textContent=progress(latest);$('gw-task-meta').textContent=`${latest.rules.group_name?latest.rules.group_name+' · ':''}${latest.owner_name} · ${statusNames[latest.status]}`;
         $('gw-progress-track').innerHTML=progressBar(latest);
-        if(latest.updated_at!==task.updated_at||latest.status!==task.status){
+        const previousLock = task.quality_edit_lock, nextLock = latest.quality_edit_lock;
+        const lockChanged = previousLock?.batch_id !== nextLock?.batch_id || previousLock?.status !== nextLock?.status
+          || previousLock?.can_open !== nextLock?.can_open;
+        if(latest.updated_at!==task.updated_at||latest.status!==task.status||lockChanged){
           if(!dirty){
             const wasProgress=['ai_progress','quality_progress'].includes(task.annotation?.phase)&&step>=3;
             task=latest;if(wasProgress&&!settingsView)step=['ai_progress','ai_review'].includes(task.annotation.phase)?3:4;render();
-          }else if(latest.version!==task.version)$('gw-update-hint').hidden=false;
+          }else{
+            if(lockChanged){
+              task={...task,quality_edit_lock:nextLock};
+              $('gw-quality-edit-lock').innerHTML=qualityLockBanner(nextLock);
+              syncBatchLockOnDraft();
+            }
+            if(latest.version!==task.version)$('gw-update-hint').hidden=false;
+          }
         }
       }
     }catch{}finally{pollBusy=false;}

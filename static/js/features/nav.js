@@ -119,8 +119,8 @@ const rrPanels = [1, 2, 3, 4].map(n => $(`rr-panel-${n}`));
 
 let currentMode = 'survey'; // 'survey' | 'interview' | 'annotate' | 'comment' | 'reward'
 
-async function switchMode(mode, {home=false}={}) {
-  const leavingPage=mode!==currentMode||home;
+async function switchMode(mode, {home=false,rewardBatchId=null}={}) {
+  const leavingPage=mode!==currentMode||home||Boolean(rewardBatchId);
   if (leavingPage && window.rosterHasDraft?.() && !await window.rosterMayLeave()) return;
   if (leavingPage && window.groupWorkflowHasDraft?.() && !await window.groupWorkflowMayLeave()) return;
   if (window.membersHasDraft?.() && !await window.membersMayLeave()) return;
@@ -167,11 +167,11 @@ async function switchMode(mode, {home=false}={}) {
   } else if (isComment) {
     cmGoStep(cmState.currentStep);
   } else if (mode === 'reward') {
-    await window.RewardBatches.open({home});
+    await window.RewardBatches.open({home,batchId:rewardBatchId});
   } else if (mode === 'roster') {
     await window.RosterSources.open({home});
   }
-  if(home)document.querySelector('.main').scrollTop=0;
+  if(home&&!rewardBatchId)document.querySelector('.main').scrollTop=0;
 }
 
 // 一级导航点击
