@@ -30,12 +30,13 @@ window.GroupTasks = (() => {
   const btn = (action, text, primary=false, disabled=false, extra='') => `<button type="button" class="btn ${primary?'btn--primary':'btn--ghost'}" data-gw="${action}" ${disabled?'disabled':''} ${extra}>${text}</button>`;
   const busy = () => task && ['queued','running','pausing','paused'].includes(task.status);
   const editable = () => task?.can_edit && !busy() && !ruleSave;
+  const qualityEditable = () => editable() && task.annotation.complete;
   const deletable = () => task?.can_edit && !['queued','running','pausing'].includes(task.status) && !ruleSave;
   const disabled = () => editable() ? '' : 'disabled';
   const error = e => { if (!e.scopeChanged) showToast(e.message, 'error', 6500); };
-  async function mayLeave() { if(ruleSave){showToast('正在保存任务信息，请等待保存结束','error');return false;} if(recordBusy){showToast('正在处理任务记录，请等待当前操作结束','error');return false;} if (!dirty) return true; if (!await window.workflowConfirm('当前任务有未保存的填写。继续编辑会保留原文；放弃后才会切换页面。')) return false; dirty=false; aiChoices=null; changedFields.clear(); return true; }
+  async function mayLeave() { if(ruleSave){showToast('正在保存任务信息，请等待保存结束','error');return false;} if(recordBusy){showToast('正在处理任务记录，请等待当前操作结束','error');return false;} if(annState.qualityReviewSaving){showToast('正在保存质量标签，请等待保存结束','info');return false;} if (!dirty) return true; if (!await window.workflowConfirm('当前任务有未保存的填写。继续编辑会保留原文；放弃后才会切换页面。')) return false; dirty=false; aiChoices=null; changedFields.clear(); return true; }
   window.groupWorkflowMayLeave = mayLeave;
-  window.groupWorkflowHasDraft = () => dirty || Boolean(ruleSave);
+  window.groupWorkflowHasDraft = () => dirty || Boolean(ruleSave) || annState.qualityReviewSaving;
   window.addEventListener('beforeunload', event => { if (dirty || ruleSave) { event.preventDefault(); event.returnValue = ''; } });
   function progress(t) {
     const run = t.run;
@@ -549,7 +550,7 @@ function annBuildDoneSummary() {
   if (annState.tasks.quality) {
     const counts = { '优秀反馈': 0, '有效反馈': 0, '无效反馈': 0 };
     annState.qualityResults.forEach(result => {
-      const overall = annCanonicalQualityLabel(result.overall, true);
+      const overall = annQualityOverallLabel(result);
       if (Object.hasOwn(counts, overall)) counts[overall] += 1;
     });
     lines.push(
@@ -576,6 +577,9 @@ function annQualityQuestionLabel(result, key) {
   const label = annCanonicalQualityLabel((result?.q_labels || {})[key]);
   return ANN_EDITABLE_QUALITY_LABELS.includes(label) ? label : '待补齐';
 }
+function annQualityOverallLabel(result) {
+  return annCanonicalQualityLabel(result.manual_quality?.label || result.overall, true) || '待补齐';
+}
 function annQualityLabelClass(label) {
   return {
     '无效反馈': 'ann-quality-badge--invalid',
@@ -599,13 +603,13 @@ function annQualityBaseline(result, key, emptyAnswer = false) {
 function annQualityMatchesQuestionFilters(result, questionFilter, adjustmentFilter) {
   const reviews = annQualityHumanReviews(result);
   const keys = annState.openTextCols.map(col => `col_${col}`);
-  if (questionFilter !== 'all' && adjustmentFilter === 'adjusted') {
+  if (questionFilter !== 'all' && adjustmentFilter === 'adjusted' && !result.manual_quality) {
     return keys.some(key => annQualityQuestionLabel(result, key) === questionFilter && reviews[key]);
   }
   if (questionFilter !== 'all' && !keys.some(key => annQualityQuestionLabel(result, key) === questionFilter)) {
     return false;
   }
-  const hasAdjustment = Object.keys(reviews).length > 0;
+  const hasAdjustment = Boolean(result.manual_quality) || Object.keys(reviews).length > 0;
   if (adjustmentFilter === 'adjusted') return hasAdjustment;
   if (adjustmentFilter === 'untouched') return !hasAdjustment;
   return true;
@@ -615,7 +619,7 @@ function annFilteredQualityResults() {
   const questionFilter = annElement('ann-quality-question-filter').value;
   const adjustmentFilter = annElement('ann-quality-adjustment-filter').value;
   return annState.qualityResults.filter(result => (
-    (overallFilter === 'all' || annCanonicalQualityLabel(result.overall, true) === overallFilter)
+    (overallFilter === 'all' || annQualityOverallLabel(result) === overallFilter)
     && annQualityMatchesQuestionFilters(result, questionFilter, adjustmentFilter)
   ));
 }
@@ -643,7 +647,7 @@ function annPreferredQualityQuestionIndex(result) {
 function annRenderQualitySummary() {
   const counts = { '无效反馈': 0, '有效反馈': 0, '优秀反馈': 0 };
   annState.qualityResults.forEach(result => {
-    const overall = annCanonicalQualityLabel(result.overall, true);
+    const overall = annQualityOverallLabel(result);
     if (Object.hasOwn(counts, overall)) counts[overall] += 1;
   });
   annElement('ann-quality-summary-grid').innerHTML = [
@@ -675,14 +679,16 @@ function annRenderQualityPlayerList(results) {
   list.innerHTML = results.map(result => {
     const adjustedCount = Object.keys(annQualityHumanReviews(result)).length;
     const active = String(result.id) === String(annState.qualityReviewPlayerId);
-    const overall = annCanonicalQualityLabel(result.overall, true) || '无效反馈';
+    const overall = annQualityOverallLabel(result);
     return `<button class="ann-ai-candidate-card ann-quality-player-card${active ? ' ann-ai-candidate-card--active' : ''}"
       type="button" data-ann-quality-player-id="${esc(result.id)}">
       <span class="ann-ai-candidate-id">${esc(result.player_id || result.id)}</span>
+      ${result.source_row ? `<span>第 ${esc(result.source_row)} 行</span>` : ''}
       <span class="ann-quality-badge ${annQualityLabelClass(overall)}">${esc(overall)}</span>
       <span class="ann-ai-candidate-reason">${esc(
-        adjustedCount ? `已人工调整 ${adjustedCount} 道题` : (result.overall_reason || '暂无整体判断依据')
+        result.manual_quality?.note || (adjustedCount ? `已人工调整 ${adjustedCount} 道题` : (result.overall_reason || '暂无整体判断依据'))
       )}</span>
+      ${result.manual_quality ? '<em class="ann-quality-review-status ann-quality-review-status--adjusted">人工判定整体标签</em>' : ''}
       ${adjustedCount ? `<em class="ann-quality-review-status ann-quality-review-status--adjusted">已人工调整 ${adjustedCount} 道题</em>` : ''}
     </button>`;
   }).join('');
@@ -709,7 +715,15 @@ function annRenderQualityProfile(results) {
   const review = annQualityHumanReviews(result)[key];
   const adjustedCount = Object.keys(annQualityHumanReviews(result)).length;
   const incomplete = label === '待补齐' || !task.annotation.complete;
-  const disabled = emptyAnswer || incomplete || annState.qualityReviewSaving || !editable();
+  const canReview = qualityEditable() && !annState.qualityReviewSaving;
+  const disabled = emptyAnswer || incomplete || !canReview;
+  const overall = annQualityOverallLabel(result);
+  const manual = result.manual_quality;
+  const previousNote = pane.querySelector('[data-ann-quality-overall-note]');
+  const noteDraft = previousNote?.dataset.annQualityOverallNote === String(result.id) ? previousNote.value : '';
+  const overallButtons = ANN_EDITABLE_QUALITY_LABELS.map(option => `
+    <button type="button" class="ann-quality-label-btn ${annQualityLabelClass(option)}"
+      data-ann-quality-overall-label="${option}" aria-pressed="${overall === option}"${canReview ? '' : ' disabled'}>${option}</button>`).join('');
   const questionDots = annState.openTextCols.map((questionCol, index) => {
     const questionKey = `col_${questionCol}`;
     const questionLabel = annQualityQuestionLabel(result, questionKey);
@@ -727,12 +741,23 @@ function annRenderQualityProfile(results) {
       <div class="ann-ai-player-identity">
         <span>玩家档案</span>
         <h2>${esc(result.player_id || result.id)}</h2>
+        ${result.source_row ? `<span>第 ${esc(result.source_row)} 行</span>` : ''}
         ${adjustedCount ? `<em class="ann-quality-review-status ann-quality-review-status--adjusted">已人工调整 ${adjustedCount} 道题</em>` : ''}
       </div>
       <div class="ann-quality-overall-card">
         <span>当前整体质量</span>
-        <strong class="ann-quality-badge ${annQualityLabelClass(annCanonicalQualityLabel(result.overall, true))}">${esc(annCanonicalQualityLabel(result.overall, true) || '无效反馈')}</strong>
-        <p>${esc(result.overall_reason || '')}</p>
+        <strong class="ann-quality-badge ${annQualityLabelClass(overall)}">${esc(overall)}</strong>
+        ${manual ? '<em class="ann-quality-review-status ann-quality-review-status--adjusted">人工判定</em>' : ''}
+        <p>${esc(manual?.note || result.overall_reason || '')}</p>
+        ${manual ? `<p>原判 ${esc(annCanonicalQualityLabel(result.overall, true))} · ${esc(result.overall_reason || '未提供判断依据')}</p>` : ''}
+        <label class="workflow-field">整体调整说明（选填）
+          <input id="ga-quality-overall-note" type="text" maxlength="2000" data-ann-quality-overall-note="${esc(result.id)}" value="${esc(noteDraft)}"${canReview ? '' : ' disabled'}>
+        </label>
+        <div class="ann-quality-label-actions" role="group" aria-label="修改玩家整体标签">
+          ${overallButtons}
+          ${manual ? `<button type="button" class="btn btn--ghost" data-ann-quality-overall-restore${canReview ? '' : ' disabled'}>恢复原判</button>` : ''}
+        </div>
+        ${annState.qualityReviewSaving ? '<p role="status">正在保存质量标签…</p>' : ''}
       </div>
     </div>
     <div class="ann-ai-player-nav">
@@ -816,7 +841,9 @@ function syncAnnotation() {
   annState.reviewAiResults=annState.aiResults.filter(r=>a.review_ids.includes(r.id)).sort((x,y)=>y.ai_prob-x.ai_prob);
   annState.aiReviewedIds=new Set(a.reviewed_ids);
   annState.confirmedAiIds=new Set(task.feedback.filter(r=>a.review_ids.includes(r.id)&&(r.ai_reviewed?r.ai_decision:task.ai_confirmation_complete?r.confirmed_ai:Number(r.ai?.ai_prob)>=a.high_threshold)).map(r=>r.id));
-  annState.qualityResults=task.feedback.filter(r=>!r.excluded&&!r.confirmed_ai&&r.quality_complete).map(r=>adapt(r,{...r.quality,...(r.manual_quality?{overall:r.manual_quality.label,overall_reason:r.manual_quality.note}:{})}));
+  annState.qualityResults=task.feedback.filter(r=>!r.excluded&&!r.confirmed_ai&&r.quality_complete).map(r=>adapt(r,{
+    ...r.quality, manual_quality:r.manual_quality, source_row:r.source_row,
+  }));
   annState.qualityCount=annState.qualityResults.length;
   annState.qualityDurationSeconds=[...(task.runs||[]),task.run].filter(r=>r?.stage==='quality').reduce((sum,r)=>sum+(r.execution_seconds||0),0);
 }
@@ -962,17 +989,51 @@ function renderJudgments() {
   annElement('ann-done-text').innerHTML=annBuildDoneSummary();
   annRenderQualityPreview();bindQualityReview();
   bindAnn('ann-btn-download',()=>{window.location.href=`/api/group-tasks/${task.id}/annotation-download`;});
-  annElement('ann-btn-download').disabled=!task.annotation.complete;
+  annElement('ann-btn-download').disabled=!task.annotation.complete||annState.qualityReviewSaving;
 }
 async function annApplyQualityLabel(label) {
   const result=annCurrentQualityResult(),column=annState.openTextCols[annState.qualityQuestionIndex];
-  if(!result||!editable()||annState.qualityReviewSaving||!task.annotation.complete||annQualityQuestionLabel(result,`col_${column}`)==='待补齐')return;
-  annState.qualityReviewSaving=true;annRenderQualityProfile(annFilteredQualityResults());
+  if(!result||!ANN_EDITABLE_QUALITY_LABELS.includes(annQualityQuestionLabel(result,`col_${column}`)))return;
+  await annSaveQualityReview(result, {column_index:column,label,note:'逐题人工复核'}, '人工标签已保存');
+}
+async function annApplyOverallQuality(result, label, restore) {
+  if (restore ? !result.manual_quality : !ANN_EDITABLE_QUALITY_LABELS.includes(label)) return;
+  const input = annElement('ann-quality-profile-pane').querySelector('[data-ann-quality-overall-note]');
+  const note = input?.value.trim() || (restore ? '恢复整体质量原判' : '人工调整整体质量');
+  await annSaveQualityReview(result, restore ? {restore:true,note} : {label,note},
+    restore ? '已恢复整体质量原判' : '人工整体标签已保存');
+}
+async function annSaveQualityReview(result, review, message) {
+  if (!qualityEditable() || annState.qualityReviewSaving) return;
+  const taskId = task.id, epoch = scopeEpoch;
+  const isCurrent = () => task?.id === taskId && scopeEpoch === epoch;
+  annState.qualityReviewSaving = true;
+  annElement('ann-btn-download').disabled = true;
+  annRenderQualityProfile(annFilteredQualityResults());
+  let saved;
   try {
-    task=await api(`/api/group-tasks/${task.id}/feedback/${result.id}/quality`,{method:'PUT',body:{expected_version:task.version,column_index:column,label,note:'逐题人工复核'}});
-    annState.qualityReviewSaving=false;dirty=false;syncAnnotation();annElement('ann-done-text').innerHTML=annBuildDoneSummary();annRenderQualityPreview();
-    showToast('人工标签已保存','success');
-  }catch(e){annState.qualityReviewSaving=false;if(!e.scopeChanged){annRenderQualityPreview();error(e);}}
+    saved = await api(`/api/group-tasks/${encodeURIComponent(taskId)}/feedback/${encodeURIComponent(result.id)}/quality`, {
+      method:'PUT', body:{expected_version:task.version,...review},
+    });
+  } catch (e) {
+    if (isCurrent()) error(e);
+  } finally {
+    if (isCurrent()) annState.qualityReviewSaving = false;
+  }
+  if (!isCurrent()) return;
+  if (saved) {
+    task = saved;
+    if (review.column_index === undefined) {
+      const input = annElement('ann-quality-profile-pane').querySelector('[data-ann-quality-overall-note]');
+      if (input?.dataset.annQualityOverallNote === String(result.id)) input.value = '';
+    }
+    dirty = false;
+    syncAnnotation();
+    annElement('ann-done-text').innerHTML = annBuildDoneSummary();
+    showToast(message, 'success');
+  }
+  annElement('ann-btn-download').disabled = !task.annotation.complete;
+  annRenderQualityPreview();
 }
 function bindAIReview(){
 annElement('ann-ai-candidate-list').addEventListener('click', event => {
@@ -1032,6 +1093,11 @@ annElement('ann-quality-profile-pane').addEventListener('click', event => {
     annState.qualityQuestionIndex = Number(dot.dataset.annQualityQuestionIndex);
     annRenderQualityProfile(results);
     return;
+  }
+  const overallButton = event.target.closest('[data-ann-quality-overall-label], [data-ann-quality-overall-restore]');
+  if (overallButton) {
+    return annApplyOverallQuality(current, overallButton.dataset.annQualityOverallLabel,
+      overallButton.hasAttribute('data-ann-quality-overall-restore'));
   }
   const labelButton = event.target.closest('[data-ann-quality-label]');
   if (labelButton) annApplyQualityLabel(labelButton.dataset.annQualityLabel);
@@ -1218,11 +1284,11 @@ for (const filterId of [
     const button=e.target.closest('[data-gw]');if(!button||button.disabled||ruleSave)return;button.disabled=true;requestBusy++;try{await action(button);}catch(err){error(err);}finally{requestBusy--;if(button.isConnected)button.disabled=false;}
   });
   setInterval(async()=>{
-    if(pollBusy||requestBusy||root.classList.contains('panel--hidden')||document.hidden)return;
+    if(pollBusy||requestBusy||annState.qualityReviewSaving||root.classList.contains('panel--hidden')||document.hidden)return;
     pollBusy=true;
     try {
       if(!task){const data=await api('/api/group-tasks');if(!task&&$('gw-task-list'))renderList(data.tasks);}
-      else {const before=task,id=task.id,latest=await api(`/api/group-tasks/${id}`);if(task!==before||requestBusy)return;
+      else {const before=task,id=task.id,latest=await api(`/api/group-tasks/${id}`);if(task!==before||requestBusy||annState.qualityReviewSaving)return;
         $('gw-progress').textContent=progress(latest);$('gw-task-meta').textContent=`${latest.rules.group_name?latest.rules.group_name+' · ':''}${latest.owner_name} · ${statusNames[latest.status]}`;
         $('gw-progress-track').innerHTML=progressBar(latest);
         if(latest.updated_at!==task.updated_at||latest.status!==task.status){

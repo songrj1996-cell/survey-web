@@ -5,13 +5,28 @@ const root=path.resolve(__dirname,'..');
 const file=path.join(root,'static/js/features/group-tasks.js');
 const source=fs.readFileSync(file,'utf8');
 const old=execFileSync('git',['show','6b4740a:static/index.html'],{cwd:root,encoding:'utf8'});
-const nodes=new Map();
-function element(){return {value:'',checked:false,disabled:false,textContent:'',innerHTML:'',dataset:{},classList:{add(){},remove(){},toggle(){},contains(){return false;}},addEventListener(){},querySelectorAll(){return []}};}
+const nodes=new Map(), toasts=[];
+function element(){
+  let html='', overallNote=null;
+  return {
+    value:'',checked:false,disabled:false,textContent:'',dataset:{},listeners:{},
+    classList:{add(){},remove(){},toggle(){},contains(){return false;}},
+    addEventListener(type,listener){this.listeners[type]=listener;},querySelectorAll(){return [];},
+    querySelector(selector){return selector==='[data-ann-quality-overall-note]'?overallNote:null;},
+    get innerHTML(){return html;},
+    set innerHTML(value){
+      html=value;
+      const field=html.match(/data-ann-quality-overall-note="([^"]+)" value="([^"]*)"/);
+      overallNote=field?{dataset:{annQualityOverallNote:field[1]},value:field[2]}:null;
+    },
+  };
+}
 const $=id=>{if(!nodes.has(id))nodes.set(id,element());return nodes.get(id)};
-const context={window:{workflowRequest:async()=>({}),addEventListener(){}},$: $,esc:String,document:{hidden:false},
-  PlatformPermissions:{canUse:()=>true},setInterval(){},showToast(){},console};
+let workflowRequest=async()=>({});
+const context={window:{workflowRequest:(...args)=>workflowRequest(...args),addEventListener(){}},$: $,esc:String,document:{hidden:false},
+  PlatformPermissions:{canUse:()=>true},setInterval(){},showToast(...args){toasts.push(args);},formatReportDuration(){return '';},console};
 vm.createContext(context);
-vm.runInContext(source.replace('return {open,list};','return {open,list,tests:{annTemplates,annSteps,annState,annUpdateStartBtn,syncAnnotation,annQualityQuestionLabel,annQualityBaseline,annRenderQualityPlayerList,annRenderQualityProfile,setTask(value){task=value;}}};'),context);
+vm.runInContext(source.replace('return {open,list};','return {open,list,tests:{annTemplates,annSteps,annState,annUpdateStartBtn,syncAnnotation,annQualityQuestionLabel,annQualityBaseline,annRenderQualityPlayerList,annRenderQualityProfile,annRenderQualityPreview,bindQualityReview,setTask(value){task=value;}}};'),context);
 const t=context.window.GroupTasks.tests;
 assert(!t.annTemplates['6'].includes('专注审阅'),'results have a single readable split layout');
 assert(!source.includes('进入名单与奖励核对'),'roster checking belongs to reward batches');
@@ -55,4 +70,104 @@ result.q_labels.col_1='有效反馈';t.annRenderQualityProfile([result]);
 assert.match($('ga-quality-profile-pane').innerHTML,/当前采用 AI 标签；如有异议，可按需调整/);
 result.human_reviews={col_1:{from_label:'优秀反馈',to_label:'有效反馈'}};
 t.annRenderQualityPlayerList([result]);assert.match($('ga-quality-player-list').innerHTML,/已人工调整 1 道题/);
-console.log('Annotation reference-copy and task-selection UI contracts passed.');
+
+async function checkOverallReview() {
+  const modelQuality={overall:'有效反馈',overall_reason:'模型原始整体理由',q_labels:{col_1:'有效反馈'}};
+  const feedback={id:'response-1',player_id:'same-player',source_row:2,quality_complete:true,quality:modelQuality,
+    answers:[{column:1,answer:'原回答'}]};
+  const other={...feedback,id:'response-2',source_row:3};
+  const savedTask={...task,id:'task-1',version:10,mapping:{id_col:0,open_text_cols:[1]},headers:['ID','题目一'],
+    feedback:[feedback,other],annotation:{...task.annotation,options:{ai_detect:false,quality:true}}};
+  t.setTask(savedTask);t.syncAnnotation();
+  t.annState.qualityReviewPlayerId=feedback.id;
+  const overallFilter=$('ga-quality-overall-filter'), questionFilter=$('ga-quality-question-filter');
+  const adjustmentFilter=$('ga-quality-adjustment-filter');
+  for(const filter of [overallFilter,questionFilter,adjustmentFilter])filter.value='all';
+  const pane=$('ga-quality-profile-pane'), list=$('ga-quality-player-list'), summary=$('ga-quality-summary-grid');
+  const input=()=>pane.querySelector('[data-ann-quality-overall-note]');
+  t.annRenderQualityPreview();t.bindQualityReview();
+  assert.match(pane.innerHTML,/修改玩家整体标签/);
+  assert.match(pane.innerHTML,/整体调整说明（选填）/);
+  assert.match(list.innerHTML,/第 2 行[\s\S]*第 3 行/);
+
+  const calls=[];
+  let fail=false, expectedTask=savedTask;
+  workflowRequest=async (url,{method,body})=>{
+    calls.push({...body});
+    assert.equal(url,'/api/group-tasks/task-1/feedback/response-1/quality');
+    assert.equal(method,'PUT');
+    assert.equal(body.expected_version,expectedTask.version);
+    assert.equal('column_index' in body,false);
+    if(fail)throw new Error('合成接口保存失败');
+    const next={...expectedTask.feedback[0]};
+    if(body.restore)delete next.manual_quality;
+    else next.manual_quality={label:body.label,note:body.note};
+    expectedTask={...expectedTask,version:expectedTask.version+1,feedback:[next,other]};
+    return expectedTask;
+  };
+  function clickOverall(label, restore=false) {
+    const button={dataset:{annQualityOverallLabel:label},hasAttribute:()=>restore};
+    return pane.listeners.click({target:{closest:selector=>selector.startsWith('[data-ann-quality-overall-label]')?button:null}});
+  }
+  input().value='  完整作答经人工核对  ';
+  await clickOverall('优秀反馈');
+  assert.equal(calls[0].note,'完整作答经人工核对');
+  assert.equal(input().value,'');
+  assert.match(pane.innerHTML,/人工判定/);
+  assert.match(pane.innerHTML,/原判 有效反馈 · 模型原始整体理由/);
+  assert.match(list.innerHTML,/人工判定整体标签/);
+  assert.match(summary.innerHTML,/优秀反馈<\/span><strong>1 位/);
+  assert.match($('ga-done-text').innerHTML,/优秀反馈 1 条，有效反馈 1 条，无效反馈 0 条/);
+  assert.equal(t.annState.qualityResults[0].overall,'有效反馈');
+  assert.equal(t.annState.qualityResults[1].manual_quality,undefined);
+
+  overallFilter.value='优秀反馈';
+  adjustmentFilter.value='adjusted';
+  questionFilter.value='有效反馈';
+  t.annRenderQualityPreview();
+  assert.match(list.innerHTML,/data-ann-quality-player-id="response-1"/);
+  assert.doesNotMatch(list.innerHTML,/data-ann-quality-player-id="response-2"/);
+  overallFilter.value='all';
+  adjustmentFilter.value='untouched';
+  t.annRenderQualityPreview();
+  assert.doesNotMatch(list.innerHTML,/data-ann-quality-player-id="response-1"/);
+  assert.match(list.innerHTML,/data-ann-quality-player-id="response-2"/);
+  adjustmentFilter.value='all';
+  t.annState.qualityReviewPlayerId=feedback.id;
+  t.annRenderQualityPreview();
+
+  await clickOverall('无效反馈');
+  assert.equal(calls[1].note,'人工调整整体质量');
+  assert.match(summary.innerHTML,/无效反馈<\/span><strong>1 位/);
+  await clickOverall('有效反馈');
+  assert.match(summary.innerHTML,/有效反馈<\/span><strong>2 位/);
+
+  fail=true;
+  input().value='保留这条说明以便重试';
+  const failedSave=clickOverall('优秀反馈');
+  assert.match(pane.innerHTML,/data-ann-quality-overall-label="优秀反馈" aria-pressed="false" disabled/);
+  assert.equal($('ga-btn-download').disabled,true);
+  await failedSave;
+  assert.equal(t.annState.qualityReviewSaving,false);
+  assert.equal($('ga-btn-download').disabled,false);
+  assert.equal(t.annState.qualityResults[0].manual_quality.label,'有效反馈');
+  assert.equal(input().value,'保留这条说明以便重试');
+  assert.match(summary.innerHTML,/有效反馈<\/span><strong>2 位/);
+  assert.equal(toasts.at(-1)[0],'合成接口保存失败');
+  assert.equal(toasts.at(-1)[1],'error');
+  fail=false;
+  input().value='';
+  await clickOverall(undefined,true);
+  assert.equal(calls.at(-1).restore,true);
+  assert.equal(calls.at(-1).note,'恢复整体质量原判');
+  assert.doesNotMatch(pane.innerHTML,/人工判定|恢复原判/);
+  assert.match(pane.innerHTML,/模型原始整体理由/);
+  assert.match(summary.innerHTML,/有效反馈<\/span><strong>2 位/);
+}
+
+checkOverallReview().then(() => {
+  console.log('Annotation selection and overall-review UI contracts passed.');
+}).catch(error => {
+  console.error(error);
+  process.exitCode=1;
+});

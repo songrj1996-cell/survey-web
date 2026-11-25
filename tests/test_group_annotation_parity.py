@@ -272,6 +272,97 @@ class AnnotationParityTests(WorkflowCase):
         self.assertEqual(result['overall'],'优秀反馈')
         self.assertIn('未重新评估',result['overall_review_note'])
 
+    def test_overall_review_updates_excel_task_record_and_reward_amounts(self):
+        import annotate
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.routers import group_tasks as routes
+        from app.schemas.reward_batches import BatchAction, BatchGenerate, RewardSelection
+        from app.services import reward_batches as rewards
+
+        task = self.make_task(labels=('有效反馈', '优秀反馈'))
+        task_url = f"/api/group-tasks/{task['id']}"
+        row_id = task['feedback'][0]['id']
+        other_id = task['feedback'][1]['id']
+        review_url = f"{task_url}/feedback/{row_id}/quality"
+        store.mutate('tasks', task['id'], lambda current: current['feedback'][0]['quality'].update(
+            quality_policy_version=annotate.QUALITY_POLICY_VERSION, overall_source='model_holistic',
+        ))
+        store.create('sources', 'group_a', {'id': 'group_a', 'revision': 1, 'enabled': True})
+        app = FastAPI()
+        app.include_router(routes.router)
+        note = '复核玩家的完整反馈'
+        cases = (
+            ({'label': '无效反馈'}, '无效反馈', 100, 100),
+            ({'label': '有效反馈'}, '有效反馈', 200, 100),
+            ({'label': '优秀反馈'}, '优秀反馈', 200, 200),
+            ({'restore': True}, '有效反馈', 200, 100),
+        )
+        with (
+            patch.object(routes, '_current_login', AsyncMock(return_value=LOGIN)),
+            patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=snapshot())),
+            TestClient(app) as client,
+        ):
+            for index, (change, expected, base, excellent) in enumerate(cases):
+                with self.subTest(change=change):
+                    payload = {'expected_version': task['version'], 'note': note, **change}
+                    response = client.put(review_url, json=payload)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(client.put(review_url, json=payload).status_code, 409)
+                    self.assertEqual(response.json()['feedback'][0]['outcome']['label'], expected)
+
+                    if expected == '优秀反馈':
+                        question = client.put(review_url, json={'expected_version': response.json()['version'],
+                            'column_index': 1, 'label': '无效反馈', 'note': '逐题复核'})
+                        self.assertEqual(question.status_code, 200, question.text)
+                    task = client.get(task_url).json()
+                    first, other = task['feedback']
+                    self.assertEqual(first['quality']['overall'], '有效反馈')
+                    self.assertEqual(first['outcome']['label'], expected)
+                    self.assertEqual(first['outcome']['source'], 'ai' if change.get('restore') else 'human')
+                    if change.get('restore'):
+                        self.assertNotIn('manual_quality', first)
+                    else:
+                        self.assertEqual(first['manual_quality']['label'], expected)
+                        self.assertEqual(first['manual_quality']['note'], note)
+                    if expected == '优秀反馈' or change.get('restore'):
+                        self.assertEqual(first['quality']['q_labels']['col_1'], '无效反馈')
+                    self.assertEqual(other['id'], other_id)
+                    self.assertEqual(other['player_id'], first['player_id'])
+                    self.assertNotIn('manual_quality', other)
+                    self.assertEqual(other['outcome']['label'], '优秀反馈')
+                    self.assertEqual((task['players'][0]['base'], task['players'][0]['excellent']), (base, excellent))
+                    self.assertEqual((task['summary']['base'], task['summary']['excellent']), (base, excellent))
+
+                    download = client.get(f"{task_url}/annotation-download")
+                    self.assertEqual(download.status_code, 200, download.text[:100])
+                    book = load_workbook(BytesIO(download.content))
+                    try:
+                        headers, exported, _ = list(book.active.values)
+                        self.assertEqual(exported[headers.index('整体反馈质量')], expected)
+                        reason = exported[headers.index('整体质量原因')]
+                        if change.get('restore'):
+                            self.assertIn('完整主观回答的综合判断', reason)
+                            self.assertNotIn('人工判定', reason)
+                        else:
+                            self.assertEqual(reason, f'整体依据：人工判定。{note}')
+                    finally:
+                        book.close()
+
+                    selection = RewardSelection(dates=[task['rules']['payout_date']],
+                                                task_versions={task['id']: task['version']})
+                    preview = asyncio.run(rewards.create_preview(selection, LOGIN))
+                    reward = preview['selected_rows'][0]
+                    self.assertEqual((reward['normal_reward'], reward['excellent_reward']), (base, excellent))
+                    self.assertEqual(preview['result']['total_diamonds'], base + excellent)
+                    batch = asyncio.run(rewards.generate_batch(preview['id'], BatchGenerate(
+                        expected_revision=preview['revision'], idempotency_key=f'overall-review-test-{index}',
+                    ), LOGIN))
+                    batch_reward = batch['source_rows'][0]
+                    self.assertEqual((batch_reward['normal_reward'], batch_reward['excellent_reward']), (base, excellent))
+                    self.assertEqual(batch['total_diamonds'], base + excellent)
+                    rewards.void_batch(batch['id'], BatchAction(expected_revision=batch['revision'], confirmed=True), LOGIN)
+
     def test_count_gate_export_preserves_original_without_pending_or_invented_ai_scores(self):
         task=seed_results(create_sample(count=True),quality=True,candidate=False)
         task=tasks.confirm_ai(task['id'],ConfirmAI(expected_version=task['version'],response_ids=[]),LOGIN)

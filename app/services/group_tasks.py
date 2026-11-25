@@ -714,10 +714,13 @@ def annotation_download(task_id, login):
         if row.get("ai"):
             ai.append({**deepcopy(row["ai"]), "id": row["id"]})
         result = deepcopy(row.get("quality") or {})
-        if row.get("manual_quality"):
-            result.update(overall=row["manual_quality"]["label"], overall_reason=row["manual_quality"]["note"])
         if row.get("gate", {}).get("status") == "fail":
             result.update(overall="无效反馈", overall_reason=row["gate"]["reason"], q_labels={f"col_{c}": "无效反馈" if _cell(row,c) else "N/A" for c in task["mapping"]["open_text_cols"]})
+        elif manual_quality := row.get("manual_quality"):
+            result.update(
+                overall=manual_quality["label"], overall_reason=manual_quality["note"],
+                overall_source="human", overall_pending=False,
+            )
         quality.append({**result, "id": row["id"]})
         if row.get("confirmed_ai"):
             confirmed.add(row["id"])
