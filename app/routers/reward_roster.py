@@ -11,12 +11,22 @@ from app.services.reward_roster import (
     create_reward_session,
     get_reward_session,
     resolve_reward_conflicts,
-    reward_download,
+    reward_workbook_template,
 )
 from app.services.group_access import require_record
 
 
 router = APIRouter()
+
+
+@router.get("/api/reward-roster/template")
+async def download_reward_template(request: Request):
+    await _require_feature(request, "reward")
+    return _make_download_response(
+        reward_workbook_template(),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "奖励导入标准模板.xlsx",
+    )
 
 
 async def _require_reward_session(request: Request, session_id: str) -> dict | None:

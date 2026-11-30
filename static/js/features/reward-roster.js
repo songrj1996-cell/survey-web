@@ -6,18 +6,26 @@ const rrState = {
   sessionId: null,
   sheets: [],
   availableDates: [],
+  workbookDates: [],
+  fallbackDate: '',
+  background: {task_name:'',payout_date:'',group:''},
+  groups: [],
+  epoch: 0,
   selectedDates: new Set(),
   selectedSheets: new Set(),
   mappings: {},
   analysis: null,
+  reviewComplete: false,
   result: null,
   noteMode: 'simple',
   busy: false,
+  formControls: null,
 };
 
 const RR_FIELDS = [
-  {key: 'date_col', label: '奖励发放日期', purpose: '筛选本次批次', aliases: ['奖励发放日期', '奖励日期', '日期', 'date']},
-  {key: 'task_col', label: '任务', purpose: '按任务统计', aliases: ['任务', '任务名称', 'task']},
+  {key: 'date_col', label: '奖励发放日期', purpose: '筛选本次批次', aliases: ['奖励发放日期', '发奖日期', '奖励日期', '日期', 'date'], fallback: 'payout_date'},
+  {key: 'task_col', label: '任务', purpose: '按任务统计', aliases: ['任务', '任务名称', '奖励内容', 'task'], fallback: 'task_name'},
+  {key: 'group_col', label: '所属群组', purpose: '核对最新名单身份', aliases: ['所属群组', '所属群', '群组', '群名', 'group'], optional: true, fallback: 'group'},
   {key: 'player_id_col', label: 'playerid', purpose: '保留原始群身份', aliases: ['playerid', 'player id', 'discordid', 'whatsappid', 'discord', 'whatsapp']},
   {key: 'account_id_col', label: 'MLBBaccountid', purpose: '账号去重与 TXT 拆分', aliases: ['mlbbaccountid', 'mlbb account id', 'ori', '游戏账号']},
   {key: 'status_col', label: 'Excel 原状态（选填）', purpose: '仅作前后对照；是否在群以最新名单为准', aliases: ['当前状态', '状态', 'status'], optional: true, emptyLabel: '不提供（以最新名单为准）'},
@@ -27,29 +35,58 @@ const RR_FIELDS = [
 ];
 
 function rrGoStep(step) {
-  rrState.currentStep = step;
+  if(step) rrState.currentStep = step;
   [1, 2, 3, 4].forEach(number => {
     const panel = $(`rr-panel-${number}`);
     if (panel) panel.classList.toggle('panel--hidden', number !== step);
   });
-  window.scrollTo({top: 0, behavior: 'smooth'});
+  rrSyncWizardNavigation();
+  if(step) window.scrollTo({top: 0, behavior: 'smooth'});
 }
 
-function rrReset() {
+function rrSyncWizardNavigation() {
+  const analysis = rrState.analysis;
+  document.querySelectorAll('[data-rr-wizard-step]').forEach(button => {
+    const step = Number(button.dataset.rrWizardStep);
+    button.setAttribute('aria-current',step===rrState.currentStep?'step':'false');
+    button.disabled = rrState.busy || (step === 2 && !rrState.sessionId)
+      || (step === 3 && !analysis) || (step === 4 && !rrState.reviewComplete);
+  });
+}
+
+function rrInvalidateAnalysis() {
+  rrState.analysis = null;
+  rrState.result = null;
+  rrState.reviewComplete = false;
+  rrSyncWizardNavigation();
+}
+
+function rrReset(show = true) {
+  rrState.formControls?.forEach(input=>input.disabled=false);
   Object.assign(rrState, {
+    epoch: rrState.epoch + 1,
     currentStep: 1,
     file: null,
     sessionId: null,
     sheets: [],
     availableDates: [],
+    workbookDates: [],
+    fallbackDate: '',
+    background: {task_name:'',payout_date:'',group:''},
     selectedDates: new Set(),
     selectedSheets: new Set(),
     mappings: {},
     analysis: null,
+    reviewComplete: false,
     result: null,
     noteMode: 'simple',
     busy: false,
+    formControls: null,
   });
+  for(const id of ['rr-btn-upload','rr-btn-analyze','rr-btn-resolve']){
+    const button=$(id);
+    if(button.dataset.idleText)button.textContent=button.dataset.idleText;
+  }
   $('rr-file-input').value = '';
   $('rr-file-card').hidden = true;
   $('rr-file-card').innerHTML = '';
@@ -60,7 +97,48 @@ function rrReset() {
   $('rr-analysis-summary').innerHTML = '';
   $('rr-invalid-list').innerHTML = '';
   $('rr-conflict-list').innerHTML = '';
-  rrGoStep(1);
+  rrRenderBackgrounds();
+  rrGoStep(show ? 1 : null);
+}
+
+function rrRenderBackgrounds(groups = rrState.groups) {
+  rrState.groups = groups;
+  for (const step of [1,2]) {
+    const container = $('rr-background-'+step);
+    container.innerHTML = `<div class="rr-background-heading"><strong>补充任务背景（选填 / 缺列兜底）</strong><span>表格缺少日期、任务或群组列时使用以下背景值</span></div>
+      <div class="rr-background-fields"><label>奖励内容 / 任务名称<input data-rr-background="task_name" maxlength="500" value="${esc(rrState.background.task_name)}" placeholder="例如：4月社区活动奖励"></label>
+      <label>奖励发放日期<input data-rr-background="payout_date" type="date" value="${esc(rrState.background.payout_date)}"></label>
+      <label>所属群组<select data-rr-background="group"><option value="">随表格 / 跨群自动匹配</option>${groups.map(group=>`<option value="${esc(group.id)}" ${group.id===rrState.background.group?'selected':''}>${esc(group.name)}</option>`).join('')}</select></label></div>`;
+    container.querySelectorAll('[data-rr-background]').forEach(input=>{
+      input.oninput=()=>{
+        const key=input.dataset.rrBackground;
+        if(rrState.background[key]===input.value)return;
+        rrState.background[key]=input.value;
+        rrInvalidateAnalysis();
+        const other=$('rr-background-'+(step===1?2:1)).querySelector(`[data-rr-background="${key}"]`);
+        if(other)other.value=input.value;
+        if(key==='payout_date')rrSyncAvailableDates();
+        else rrUpdateAnalyzeButton();
+      };
+    });
+  }
+}
+
+function rrSyncAvailableDates() {
+  const byDate = new Map(rrState.workbookDates.map(item=>[item.date,{...item}]));
+  const fallbackSheets = rrState.sheets.filter(sheet=>rrState.selectedSheets.has(sheet.name)&&rrState.mappings[sheet.name]?.date_col===null);
+  const next = fallbackSheets.length ? rrState.background.payout_date : '';
+  if (rrState.fallbackDate && rrState.fallbackDate !== next && !byDate.has(rrState.fallbackDate)) {
+    rrState.selectedDates.delete(rrState.fallbackDate);
+  }
+  if (next) {
+    const previous = byDate.get(next);
+    byDate.set(next,{date:next,row_count:(previous?.row_count||0)+fallbackSheets.reduce((total,sheet)=>total+sheet.row_count,0)});
+    if (rrState.fallbackDate !== next) rrState.selectedDates.add(next);
+  }
+  rrState.fallbackDate = next;
+  rrState.availableDates = [...byDate.values()].sort((a,b)=>a.date.localeCompare(b.date));
+  rrRenderDateTree();
 }
 
 async function rrApi(url, options = {}) {
@@ -75,6 +153,14 @@ async function rrApi(url, options = {}) {
 
 function rrSetBusy(button, busy, busyText) {
   rrState.busy = busy;
+  if(busy){
+    rrState.formControls=[...document.querySelectorAll('#rr-wizard :is(input,select):not(:disabled)')];
+    rrState.formControls.forEach(input=>input.disabled=true);
+  }else{
+    rrState.formControls?.forEach(input=>input.disabled=false);
+    rrState.formControls=null;
+  }
+  rrSyncWizardNavigation();
   if (!button) return;
   if (!button.dataset.idleText) button.dataset.idleText = button.textContent;
   button.disabled = busy;
@@ -82,7 +168,7 @@ function rrSetBusy(button, busy, busyText) {
 }
 
 function rrChooseFile(file) {
-  if (!file) return;
+  if (!file || rrState.busy) return;
   if (!file.name.toLowerCase().endsWith('.xlsx')) {
     showToast('奖励整理目前仅支持 .xlsx 文件', 'error');
     return;
@@ -106,7 +192,7 @@ function rrAutoColumn(headers, field) {
   let index = normalized.findIndex(header => aliases.includes(header));
   if (index >= 0) return index;
   index = normalized.findIndex(header => aliases.some(alias => alias.length >= 3 && header.includes(alias)));
-  return index >= 0 ? index : (field.optional ? null : -1);
+  return index >= 0 ? index : (field.optional || field.fallback ? null : -1);
 }
 
 const RR_MONTHS = ['一月', '二月', '三月', '四月', '五月', '六月', '七月', '八月', '九月', '十月', '十一月', '十二月'];
@@ -130,7 +216,7 @@ function rrDateCount(items) {
 function rrRenderDateTree() {
   const groups = rrDateGroups();
   if (!rrState.availableDates.length) {
-    $('rr-date-tree').innerHTML = '<div class="rr-empty">Excel 中没有读取到可识别的奖励日期</div>';
+    $('rr-date-tree').innerHTML = '<div class="rr-empty">未读取到奖励日期。缺少日期列时，请选择 Sheet 并填写背景日期。</div>';
     $('rr-date-selected-count').textContent = '未选择';
     rrUpdateAnalyzeButton();
     return;
@@ -170,6 +256,7 @@ function rrRenderDateTree() {
   });
   $('rr-date-tree').querySelectorAll('[data-rr-date]').forEach(input => {
     input.addEventListener('change', () => {
+      rrInvalidateAnalysis();
       if (input.checked) rrState.selectedDates.add(input.dataset.rrDate);
       else rrState.selectedDates.delete(input.dataset.rrDate);
       rrSyncDateSelection();
@@ -177,6 +264,7 @@ function rrRenderDateTree() {
   });
   $('rr-date-tree').querySelectorAll('[data-rr-date-group]').forEach(input => {
     input.addEventListener('change', () => {
+      rrInvalidateAnalysis();
       const dates = rrState.availableDates.filter(item => {
         if (input.dataset.rrDateGroup === 'all') return true;
         if (!item.date.startsWith(`${input.dataset.rrYear}-`)) return false;
@@ -225,6 +313,7 @@ function rrRenderSheets() {
     </label>`).join('');
   $('rr-sheet-list').querySelectorAll('[data-rr-sheet]').forEach(input => {
     input.addEventListener('change', () => {
+      rrInvalidateAnalysis();
       if (input.checked) rrState.selectedSheets.add(input.dataset.rrSheet);
       else rrState.selectedSheets.delete(input.dataset.rrSheet);
       rrSyncSheetSelection();
@@ -253,7 +342,7 @@ function rrMappingSelect(sheet, field, selected) {
     <select class="plan-input rr-mapping-select" aria-label="${esc(field.label)}映射到${esc(sheet.name)}"
       data-rr-map-sheet="${esc(sheet.name)}" data-rr-map-field="${field.key}">
       <option value="" ${selected === -1 ? 'selected' : ''}>请选择</option>
-      ${field.optional ? `<option value="none" ${selected === null ? 'selected' : ''}>${esc(field.emptyLabel || '此项为 0（无对应列）')}</option>` : ''}${options}
+      ${field.optional || field.fallback ? `<option value="none" ${selected === null ? 'selected' : ''}>${esc(field.fallback ? field.optional ? '使用背景填写值（未填时用最新名单）' : '使用背景填写值' : field.emptyLabel || '此项为 0（无对应列）')}</option>` : ''}${options}
     </select>`;
 }
 
@@ -261,7 +350,7 @@ function rrRenderMappings() {
   const selected = rrState.sheets.filter(sheet => rrState.selectedSheets.has(sheet.name));
   if (!selected.length) {
     $('rr-mapping-list').innerHTML = '<div class="rr-empty">选择 sheet 后显示字段映射</div>';
-    rrUpdateAnalyzeButton();
+    rrSyncAvailableDates();
     return;
   }
   selected.forEach(sheet => {
@@ -270,7 +359,7 @@ function rrRenderMappings() {
       if (mapping[field.key] === undefined) {
         const guessed = rrAutoColumn(sheet.headers, field);
         mapping[field.key] = Number.isInteger(guessed) && guessed >= 0 && Object.values(mapping).includes(guessed)
-          ? (field.optional ? null : -1) : guessed;
+          ? (field.optional || field.fallback ? null : -1) : guessed;
       }
     });
     rrState.mappings[sheet.name] = mapping;
@@ -304,19 +393,21 @@ function rrRenderMappings() {
     </div>`;
   $('rr-mapping-list').querySelectorAll('[data-rr-map-field]').forEach(select => {
     select.addEventListener('change', () => {
+      rrInvalidateAnalysis();
       const value = select.value === '' ? -1 : (select.value === 'none' ? null : Number(select.value));
       rrState.mappings[select.dataset.rrMapSheet][select.dataset.rrMapField] = value;
       rrRenderMappings();
     });
   });
-  rrUpdateAnalyzeButton();
+  rrSyncAvailableDates();
 }
 
 function rrMappingComplete(sheetName) {
   const mapping = rrState.mappings[sheetName] || {};
   const valid = RR_FIELDS.every(field => {
     const value = mapping[field.key];
-    return field.optional && value === null ? true : Number.isInteger(value) && value >= 0;
+    if (value == null) return Boolean(field.optional || field.fallback && rrState.background[field.fallback].trim());
+    return Number.isInteger(value) && value >= 0;
   });
   const selectedColumns = RR_FIELDS.map(field => mapping[field.key]).filter(Number.isInteger);
   return valid && new Set(selectedColumns).size === selectedColumns.length;
@@ -331,7 +422,11 @@ function rrUpdateAnalyzeButton() {
     const mapping = rrState.mappings[name] || {}, used = new Map();
     RR_FIELDS.forEach(field => {
       const value = mapping[field.key];
-      if (field.optional && value === null) return;
+      if (value == null && field.optional) return;
+      if (value === null && field.fallback) {
+        if (!rrState.background[field.fallback].trim()) issues.push(`${name}：请填写背景中的${field.label}或选择对应列`);
+        return;
+      }
       if (!Number.isInteger(value) || value < 0) issues.push(`${name}：请选择${field.label}${field.optional ? '的对应列，或选择不提供' : '（必填）'}`);
       else if (used.has(value)) issues.push(`${name}：${used.get(value)}与${field.label}不能使用同一列`);
       else used.set(value, field.label);
@@ -348,26 +443,28 @@ function rrUpdateAnalyzeButton() {
 async function rrUpload() {
   if (!rrState.file || rrState.busy) return;
   const button = $('rr-btn-upload');
+  const epoch=rrState.epoch;
   rrSetBusy(button, true, '正在读取…');
   const form = new FormData();
   form.append('file', rrState.file);
   try {
     const data = await rrApi('/api/reward-roster/upload', {method: 'POST', body: form});
+    if(epoch!==rrState.epoch)return;
     rrState.sessionId = data.session_id;
     rrState.sheets = data.sheets || [];
-    rrState.availableDates = data.available_dates || [];
+    rrState.workbookDates = data.available_dates || [];
+    rrState.fallbackDate = '';
     rrState.selectedDates = new Set();
     rrState.selectedSheets = new Set();
     rrState.mappings = {};
+    rrInvalidateAnalysis();
     $('rr-eligible-status').textContent = data.eligible_status || '群内人员';
-    rrRenderDateTree();
     rrRenderSheets();
     rrGoStep(2);
   } catch (error) {
-    showToast(error.message, 'error', 6000);
+    if(epoch===rrState.epoch)showToast(error.message, 'error', 6000);
   } finally {
-    rrSetBusy(button, false, '');
-    rrUpdateAnalyzeButton();
+    if(epoch===rrState.epoch){rrSetBusy(button, false, '');rrUpdateAnalyzeButton();}
   }
 }
 
@@ -380,33 +477,32 @@ async function rrAnalyze() {
   }
   const mappings = Object.fromEntries(selected.map(name => [name, rrState.mappings[name]]));
   const button = $('rr-btn-analyze');
+  const epoch=rrState.epoch;
   rrSetBusy(button, true, '正在检查…');
   try {
     const data = await rrApi(`/api/reward-roster/${encodeURIComponent(rrState.sessionId)}/analyze`, {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({selected_sheets: selected, reward_dates: [...rrState.selectedDates].sort(), mappings}),
+      body: JSON.stringify({selected_sheets: selected, reward_dates: [...rrState.selectedDates].sort(), mappings, background: rrState.background}),
     });
+    if(epoch!==rrState.epoch)return;
     rrState.analysis = data;
-    if (data.invalid_rows.length) {
-      rrRenderAnalysis(data); rrGoStep(3);
-    } else if (!data.eligible_row_count) {
+    rrState.reviewComplete = false;
+    if (!data.invalid_rows.length && !data.eligible_row_count) {
       throw new Error('所选日期和 Sheet 中没有可用的奖励记录，请核对日期、Sheet 和字段映射。此次上传尚未列入奖励来源。');
-    } else {
-      await window.RewardBatches.acceptImport(rrState.sessionId, [...rrState.selectedDates]);
     }
+    rrRenderAnalysis(data); rrGoStep(3);
   } catch (error) {
-    showToast(error.message, 'error', 7000);
+    if(epoch===rrState.epoch)showToast(error.message, 'error', 7000);
   } finally {
-    rrSetBusy(button, false, '');
-    rrUpdateAnalyzeButton();
+    if(epoch===rrState.epoch){rrSetBusy(button, false, '');rrUpdateAnalyzeButton();}
   }
 }
 
 function rrReasonLabel(reason) {
   return ({
-    cross_sheet_account: '账号在多个 sheet 中出现',
-    cross_sheet_same_task: '同一任务跨 sheet 重复',
-    same_sheet_duplicate: '同一 sheet 内存在重复记录',
+    cross_sheet_account: '同一账号跨群/跨表出现',
+    cross_sheet_same_task: '同日同一任务跨群/跨表重复',
+    same_sheet_duplicate: '同日同一任务在同群/同表重复',
   })[reason] || reason;
 }
 
@@ -423,10 +519,13 @@ function rrRenderAnalysis(data) {
       <p>为避免错发，异常数据不能在页面内猜测修复。请修改 Excel 后重新上传。</p>
       <div class="rr-invalid-rows">${data.invalid_rows.map(row => `<div><strong>${esc(row.sheet)} · 第 ${row.row_number} 行</strong><span>${esc(row.issue)}</span></div>`).join('')}</div>
     </section>` : '';
-  $('rr-conflict-list').innerHTML = data.conflicts.map(rrConflictHtml).join('');
-  $('rr-btn-resolve').disabled = Boolean(data.invalid_rows.length) || !data.conflicts.length;
+  $('rr-conflict-list').innerHTML = data.requires_live_roster
+    ? (data.conflicts.length ? `<p class="workflow-notice">按 Excel 原账号发现以下情况。请在发奖预览读取最新名单后确认保留范围。</p>
+      ${data.conflicts.map(item=>`<p>${esc(item.account)} · ${item.reasons.map(reason=>esc(rrReasonLabel(reason))).join(' / ')}</p>`).join('')}` : '')
+    : data.conflicts.map(rrConflictHtml).join('');
+  $('rr-btn-resolve').disabled = Boolean(data.invalid_rows.length) || (!data.requires_live_roster && !data.conflicts.length);
   if (data.invalid_rows.length) $('rr-btn-resolve').textContent = '请先修正 Excel 并重新上传';
-  else $('rr-btn-resolve').textContent = '确认全部处理结果';
+  else $('rr-btn-resolve').textContent = data.requires_live_roster ? '确认导入检查结果 →' : '确认全部处理结果';
 }
 
 function rrConflictHtml(conflict) {
@@ -465,6 +564,18 @@ function rrConflictHtml(conflict) {
 
 async function rrResolve() {
   if (rrState.busy || !rrState.analysis) return;
+  if(rrState.analysis.invalid_rows.length)return;
+  if(rrState.analysis.requires_live_roster){
+    const data=rrState.analysis;
+    rrState.reviewComplete=true;
+    $('rr-result-summary').innerHTML=`<div class="rr-summary-card"><span>已检查来源</span><strong>${data.eligible_row_count} 条</strong></div>
+      <div class="rr-summary-card"><span>未核对金额</span><strong>${data.potential_total_diamonds} 钻</strong></div>`;
+    $('rr-import-totals').innerHTML=(data.task_totals||[]).map(item=>`<div class="rr-stat-row"><strong>${esc(item.task)}</strong><b>${item.row_count} 条 · ${item.diamonds} 钻</b></div>`).join('');
+    $('rr-import-final').hidden=false;
+    $('rr-legacy-result').hidden=true;
+    rrGoStep(4);
+    return;
+  }
   const cards = [...$('rr-conflict-list').querySelectorAll('[data-rr-conflict]')];
   const unreviewed = cards.filter(card => !card.querySelector('[data-rr-reviewed]').checked);
   if (unreviewed.length) {
@@ -495,7 +606,10 @@ async function rrResolve() {
 
 function rrRenderResult(result) {
   rrState.result = result;
+  rrState.reviewComplete = true;
   rrState.noteMode = 'simple';
+  $('rr-import-final').hidden=true;
+  $('rr-legacy-result').hidden=false;
   $('rr-result-summary').innerHTML = `
     <div class="rr-summary-card"><span>唯一账号</span><strong>${result.unique_accounts}</strong></div>
     <div class="rr-summary-card"><span>奖励总额</span><strong>${result.total_diamonds} 钻</strong></div>
@@ -527,6 +641,9 @@ async function rrCopyNote() {
 }
 
 const rrUploadZone = $('rr-upload-zone');
+document.querySelectorAll('[data-rr-wizard-step]').forEach(button=>{
+  button.addEventListener('click',()=>{if(!button.disabled)rrGoStep(Number(button.dataset.rrWizardStep));});
+});
 rrUploadZone.addEventListener('click', () => $('rr-file-input').click());
 rrUploadZone.addEventListener('dragover', event => { event.preventDefault(); rrUploadZone.classList.add('upload-zone--drag'); });
 rrUploadZone.addEventListener('dragleave', () => rrUploadZone.classList.remove('upload-zone--drag'));
@@ -537,8 +654,13 @@ $('rr-file-input').addEventListener('change', event => rrChooseFile(event.target
 $('rr-btn-upload').addEventListener('click', rrUpload);
 $('rr-btn-analyze').addEventListener('click', rrAnalyze);
 $('rr-btn-resolve').addEventListener('click', rrResolve);
-$('rr-btn-back-upload').addEventListener('click', rrReset);
+$('rr-btn-back-upload').addEventListener('click', () => rrGoStep(1));
 $('rr-btn-back-mapping').addEventListener('click', () => rrGoStep(2));
+$('rr-btn-back-review').addEventListener('click', () => rrGoStep(3));
+$('rr-btn-include').addEventListener('click', () => {
+  if (!rrState.sessionId || !rrState.analysis?.eligible_row_count || rrState.analysis.invalid_rows.length) return;
+  window.RewardBatches.acceptImport(rrState.sessionId, rrState.analysis.reward_dates);
+});
 $('rr-btn-copy-note').addEventListener('click', rrCopyNote);
 $('rr-btn-download').addEventListener('click', () => {
   if (!rrState.result || !rrState.sessionId) return;

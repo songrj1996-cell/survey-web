@@ -4,8 +4,9 @@ from pydantic import BaseModel, Field
 
 
 class RewardSheetMapping(BaseModel):
-    date_col: int = Field(ge=0)
-    task_col: int = Field(ge=0)
+    date_col: int | None = Field(default=None, ge=0)
+    task_col: int | None = Field(default=None, ge=0)
+    group_col: int | None = Field(default=None, ge=0)
     player_id_col: int = Field(ge=0)
     account_id_col: int = Field(ge=0)
     status_col: int | None = Field(default=None, ge=0)
@@ -14,10 +15,17 @@ class RewardSheetMapping(BaseModel):
     other_reward_col: int | None = Field(default=None, ge=0)
 
 
+class RewardImportBackground(BaseModel):
+    task_name: str = Field(default="", max_length=500)
+    payout_date: str = Field(default="", max_length=32)
+    group: str = Field(default="", max_length=256)
+
+
 class RewardAnalyzeRequest(BaseModel):
     selected_sheets: list[str] = Field(min_length=1, max_length=64)
     reward_dates: list[str] = Field(min_length=1, max_length=1000)
     mappings: dict[str, RewardSheetMapping]
+    background: RewardImportBackground = Field(default_factory=RewardImportBackground)
 
 
 class RewardConflictResolution(BaseModel):

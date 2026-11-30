@@ -1,10 +1,11 @@
 import unittest
 from datetime import date
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from app.routers import reward_roster as reward_router
 from app.schemas.reward_roster import (
@@ -75,6 +76,49 @@ class RewardRosterServiceTests(unittest.TestCase):
                 mappings={name: mapping() for name in selected},
             ),
         )
+
+    def test_background_fills_only_unmapped_fields_and_mixed_sheets(self):
+        book = Workbook()
+        missing = book.active
+        missing.title = "补发"
+        missing.append(["playerid", "ori", "普通奖励"])
+        missing.append(["p1", "10001(2001)", 30])
+        complete = book.create_sheet("表格日期")
+        complete.append(["奖励日期", "任务", "playerid", "ori", "普通奖励", "所属群组"])
+        complete.append(["2026-09-25", "表内任务", "p2", "10002(2001)", 10, "表内群"])
+        output = BytesIO()
+        book.save(output)
+        sid = reward_roster.create_reward_session("合成.xlsx", output.getvalue(), None)["session_id"]
+        request = RewardAnalyzeRequest(
+            selected_sheets=["补发", "表格日期"], reward_dates=["2026-09-24", "2026-09-25"],
+            mappings={
+                "补发": RewardSheetMapping(player_id_col=0, account_id_col=1, normal_reward_col=2),
+                "表格日期": RewardSheetMapping(date_col=0, task_col=1, player_id_col=2, account_id_col=3, normal_reward_col=4, group_col=5),
+            },
+            background={"task_name": "临时奖励", "payout_date": "2026-09-24", "group": "背景群"},
+        )
+        result = reward_roster.analyze_reward_session(sid, request, latest_roster=True)
+        self.assertEqual(result["potential_total_diamonds"], 40)
+        rows = reward_roster.get_reward_session(sid)["analysis"]["eligible_rows"]
+        self.assertEqual([(r["task"], r["date"], r["group"]) for r in rows], [
+            ("临时奖励", "2026-09-24", "背景群"), ("表内任务", "2026-09-25", "表内群"),
+        ])
+        bad_mapping = request.model_copy(update={"background": type(request.background)()})
+        with self.assertRaises(HTTPException) as caught:
+            reward_roster.analyze_reward_session(sid, bad_mapping, latest_roster=True)
+        self.assertEqual(caught.exception.status_code, 422)
+
+    def test_mapped_blank_fields_are_reported_even_with_background(self):
+        created = self.create({"任务": [
+            [self.target, "", "p1", "10001(2001)", "群内人员", 50, 0, 0],
+            ["坏日期", "任务", "p2", "10002(2001)", "群内人员", 50, 0, 0],
+        ]})
+        result = reward_roster.analyze_reward_session(created["session_id"], RewardAnalyzeRequest(
+            selected_sheets=["任务"], reward_dates=["2026-09-24"], mappings={"任务": mapping()},
+            background={"task_name": "背景任务", "payout_date": "2026-09-24"},
+        ), latest_roster=True)
+        self.assertEqual([item["issue"] for item in result["invalid_rows"]], ["任务名称不能为空", "奖励日期无法识别"])
+        self.assertFalse(result["export_ready"])
 
     def test_upload_lists_every_sheet_but_analysis_uses_only_selected_sheets(self):
         created = self.create({
@@ -190,7 +234,7 @@ class RewardRosterServiceTests(unittest.TestCase):
                     selected_row_ids=[row["row_id"] for row in conflict["rows"]],
                 )]),
             )
-        self.assertEqual(caught.exception.status_code, 400)
+        self.assertEqual(caught.exception.status_code, 422)
         self.assertIn("同一任务只能保留一条", caught.exception.detail)
 
     def test_invalid_reward_blocks_export_instead_of_guessing(self):
@@ -237,17 +281,38 @@ class RewardRosterServiceTests(unittest.TestCase):
 
 class RewardRosterRoutePermissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_session_routes_require_reward_permission_before_loading_session(self):
-        request = object()
+        request = SimpleNamespace(method="POST")
         login = {"email": "researcher@example.com"}
         with (
             patch.object(reward_router, "_require_feature", new=AsyncMock(return_value=login)) as require,
-            patch.object(reward_router, "require_session_request_access", new=AsyncMock()) as session_access,
+            patch.object(reward_router, "get_reward_session", return_value={"id": "session-1"}) as session,
+            patch.object(reward_router, "require_record") as session_access,
         ):
             result = await reward_router._require_reward_session(request, "session-1")
 
         self.assertEqual(result, login)
         require.assert_awaited_once_with(request, "reward")
-        session_access.assert_awaited_once()
+        session.assert_called_once_with("session-1")
+        session_access.assert_called_once_with({"id": "session-1"}, login, write=True)
+
+    async def test_template_download_permission_mime_and_headers(self):
+        request = object()
+        with patch.object(reward_router, "_require_feature", new=AsyncMock()) as require:
+            response = await reward_router.download_reward_template(request)
+        require.assert_awaited_once_with(request, "reward")
+        self.assertEqual(response.media_type, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        self.assertTrue(response.headers["content-disposition"].endswith(".xlsx"))
+        content = b"".join([chunk async for chunk in response.body_iterator])
+        book = load_workbook(BytesIO(content), read_only=True)
+        self.addCleanup(book.close)
+        self.assertEqual(next(book.active.values), (
+            "奖励发放日期", "任务", "所属群组", "playerid", "MLBBaccountid", "当前状态",
+            "普通奖励", "优秀追加奖励", "其他奖励",
+        ))
+        with patch.object(reward_router, "_require_feature", new=AsyncMock(side_effect=HTTPException(403))):
+            with self.assertRaises(HTTPException) as denied:
+                await reward_router.download_reward_template(request)
+        self.assertEqual(denied.exception.status_code, 403)
 
 
 if __name__ == "__main__":

@@ -82,11 +82,13 @@ def create_task(rules: TaskRules, login: dict | None) -> dict:
     return task_view(task, login)
 
 
-def _change(task_id: str, login: dict | None, version: int, action: str, mutate) -> dict:
+def _change(task_id: str, login: dict | None, version: int, action: str, mutate, *, check_reward_batch=True) -> dict:
     load_task(task_id, login, write=True)
     def apply(task):
         require_record(task, login, write=True)
         _ensure_version(task, version)
+        if check_reward_batch:
+            _require_task_outside_reward_batch(task_id)
         details = mutate(task)
         task["version"] += 1
         task["confirmed_version"] = None
@@ -237,7 +239,8 @@ def upload_feedback(task_id, version, filename: str, content: bytes, login):
         task["player_adv"] = {}
         task["ai_confirmation_complete"] = False
         return {"upload_id": upload_id, "rows": len(task["feedback"])}
-    return _change(task_id, login, version, "上传反馈", mutate)
+    # The upload path already rejects replacing a task's original file.
+    return _change(task_id, login, version, "上传反馈", mutate, check_reward_batch=False)
 
 
 async def translate_upload_headers(task_id, version, login):
@@ -407,6 +410,7 @@ async def refresh_roster(task_id, version, login):
     from app.services.roster_sources import read_roster_snapshot
     task = load_task(task_id, login, write=True)
     _ensure_version(task, version)
+    _require_task_outside_reward_batch(task_id)
     _refresh_checks(task)
     if readiness_issues(task) or not annotation_complete(task):
         raise HTTPException(409, "请先完成质量标注和 AI 作答确认，再核对玩家名单")
@@ -416,6 +420,7 @@ async def refresh_roster(task_id, version, login):
         def fail(current):
             require_record(current, login, write=True)
             _ensure_version(current, version)
+            _require_task_outside_reward_batch(task_id)
             current["roster_error"] = str(getattr(exc, "detail", exc))
             _refresh_checks(current)
             return task_view(current, login)
@@ -693,6 +698,51 @@ def annotation_status(task):
             "quality_done": sum(quality_result_complete(task, row) for row in eligible if not row.get("confirmed_ai"))}
 
 
+def _pending_quality_review(task: dict, annotation: dict) -> dict | None:
+    if not annotation["complete"] or not annotation["options"]["quality"]:
+        return None
+    recommended = {}
+    for row in task["feedback"]:
+        if row.get("excluded") or row.get("confirmed_ai") or row.get("gate", {}).get("status") == "fail":
+            continue
+        signals = (row.get("quality") or {}).get("q_review_signals") or {}
+        columns = [
+            col for col in task["mapping"]["open_text_cols"]
+            if (signal := signals.get(f"col_{col}", {})).get("schema_version") == 1
+            and signal.get("applicable") is True and signal.get("review_recommended") is True
+        ]
+        if columns:
+            recommended[row["id"]] = columns
+    if not recommended:
+        return None
+    key = fingerprint([(task.get("run") or {}).get("id"), recommended])
+    if task.get("quality_review_completed_key") == key:
+        return None
+    return {"key": key, "columns_by_response": recommended}
+
+
+def complete_quality_review(task_id: str, version: int, review_key: str, login) -> dict:
+    load_task(task_id, login, write=True)
+
+    def complete(task):
+        require_record(task, login, write=True)
+        _ensure_version(task, version)
+        _require_task_outside_reward_batch(task_id)
+        _refresh_checks(task)
+        pending = _pending_quality_review(task, annotation_status(task))
+        if not pending and task.get("quality_review_completed_key") == review_key:
+            return task_view(task, login)
+        if not pending or pending["key"] != review_key:
+            raise HTTPException(409, "待复核样本已变化，请刷新后核对")
+        # Acknowledging the suggestions alone changes neither labels nor settlement inputs.
+        task["quality_review_completed_key"] = review_key
+        task["updated_at"] = now()
+        _event(task, login, "完成质量打标复核", {"response_ids": list(pending["columns_by_response"])})
+        return task_view(task, login)
+
+    return store.mutate("tasks", task_id, complete)
+
+
 def annotation_download(task_id, login):
     """Reuse the annotation exporter with stable response IDs (including repeated players)."""
     import annotate
@@ -714,10 +764,13 @@ def annotation_download(task_id, login):
         if row.get("ai"):
             ai.append({**deepcopy(row["ai"]), "id": row["id"]})
         result = deepcopy(row.get("quality") or {})
-        if row.get("manual_quality"):
-            result.update(overall=row["manual_quality"]["label"], overall_reason=row["manual_quality"]["note"])
         if row.get("gate", {}).get("status") == "fail":
             result.update(overall="无效反馈", overall_reason=row["gate"]["reason"], q_labels={f"col_{c}": "无效反馈" if _cell(row,c) else "N/A" for c in task["mapping"]["open_text_cols"]})
+        elif manual_quality := row.get("manual_quality"):
+            result.update(
+                overall=manual_quality["label"], overall_reason=manual_quality["note"],
+                overall_source="human", overall_pending=False,
+            )
         quality.append({**result, "id": row["id"]})
         if row.get("confirmed_ai"):
             confirmed.add(row["id"])
@@ -802,6 +855,7 @@ def confirm_task(task_id, version, login):
     def apply(task):
         require_record(task, login, write=True)
         _ensure_version(task, version)
+        _require_task_outside_reward_batch(task_id)
         _refresh_checks(task)
         issues = readiness_issues(task, settlement=True)
         if issues:
@@ -813,11 +867,49 @@ def confirm_task(task_id, version, login):
     return store.mutate("tasks", task_id, apply)
 
 
+def _read_payout_ledger() -> dict:
+    ledger = store.read("ledger", "payouts") or {}
+    if any(not isinstance(ledger.get(key, {}), dict) for key in ("claims", "batches")):
+        raise ValueError("奖励台账结构异常")
+    return ledger
+
+
+def _active_quality_batch(task_id: str, ledger: dict) -> tuple[str, dict] | None:
+    batches = ledger.get("batches", {})
+    claim_id = ledger.get("claims", {}).get(f"task:{task_id}")
+    if claim_id is not None:
+        if not isinstance(claim_id, str) or not isinstance(batches.get(claim_id), dict):
+            raise ValueError("奖励台账缺少占用对应的批次")
+        batch = batches[claim_id]
+        if batch.get("status") != "voided":
+            return claim_id, batch
+    # Older batch data may record the task version without a source-claim index.
+    for batch_id, batch in batches.items():
+        if batch.get("status") != "voided" and task_id in batch.get("task_versions", {}):
+            return batch_id, batch
+    return None
+
+
+def _require_task_outside_reward_batch(task_id: str) -> None:
+    # Mutations check inside the same workflow lock used to commit the reward batch.
+    try:
+        active = _active_quality_batch(task_id, _read_payout_ledger())
+    except (OSError, ValueError):
+        raise HTTPException(503, "暂时无法核对奖励批次占用，请稍后重试") from None
+    if active:
+        batch_id, batch = active
+        if batch.get("status") == "paid":
+            message = f"任务已进入奖励批次 {batch_id}（已发放），无法作废该批次或修改任务结果"
+        else:
+            message = f"任务已进入未作废的奖励批次 {batch_id}，请先在奖励整理处理该批次后再修改"
+        raise HTTPException(409, {"code": "quality_edit_locked", "message": message})
+
+
 def _paid_task_settlements(ledger=None):
     """Display metadata only; annotation readiness and task documents never change."""
     if ledger is None:
         try:
-            ledger = store.read("ledger", "payouts") or {}
+            ledger = _read_payout_ledger()
         except (OSError, ValueError):
             return {"__unavailable__": True}
     result = {}
@@ -840,9 +932,10 @@ def task_view(task: dict, login, *, summary=False, access=None, settlements=None
         from app.services.annotate_workflow import group_column_metadata
         metadata = group_column_metadata([task["headers"], *[row["cells"] for row in task["feedback"]]])
         result.update({key: value for key, value in metadata.items() if key not in result})
-    result["can_edit"] = (access or record_scope(login)).can_read(task)
+    access = access or record_scope(login)
     from app.services.auth import _get_user_permission_levels
-    result["can_edit"] = result["can_edit"] and _get_user_permission_levels(login).get("annotate") == "use"
+    permissions = _get_user_permission_levels(login)
+    result["can_edit"] = access.can_read(task) and permissions.get("annotate") == "use"
     result["rules_locked"] = rules_locked(task)
     result["annotation_inputs_locked"] = annotation_inputs_locked(task)
     result["reward_ready"] = reward_ready(task)
@@ -879,7 +972,24 @@ def task_view(task: dict, login, *, summary=False, access=None, settlements=None
     else:
         status = "awaiting_confirmation"
     result["status"] = status
-    settlement_map = _paid_task_settlements() if settlements is None else settlements
+    if summary:
+        settlement_map = _paid_task_settlements() if settlements is None else settlements
+    else:
+        try:
+            ledger = _read_payout_ledger()
+            active_batch = _active_quality_batch(task["id"], ledger)
+        except (OSError, ValueError):
+            settlement_map = {"__unavailable__": True}
+            result["quality_edit_lock"] = {"status": "unavailable"}
+        else:
+            settlement_map = _paid_task_settlements(ledger) if settlements is None else settlements
+            if active_batch:
+                batch_id, batch = active_batch
+                result["quality_edit_lock"] = {
+                    "batch_id": batch_id,
+                    "status": batch.get("status", "pending"),
+                    "can_open": bool(permissions.get("reward")) and access.can_read(batch),
+                }
     if settlement_map.get("__unavailable__"):
         result["settlement_unavailable"] = True
     paid = settlement_map.get(task["id"])
@@ -887,6 +997,9 @@ def task_view(task: dict, login, *, summary=False, access=None, settlements=None
         result["settlement"] = {**paid, "changed": paid["version"] != task["version"]}
     result["workflow"] = workflow_state(task)
     result["annotation"] = annotation_status(task)
+    result.pop("quality_review_completed_key", None)
+    if not summary:
+        result["annotation"]["quality_review"] = _pending_quality_review(task, result["annotation"])
     if (result.get("run") or {}).get("stage") == "quality":
         # Recheck cached progress for display only; never rewrite a saved run on read.
         complete_ids = {row["id"] for row in task["feedback"] if stage_complete(task, row, "quality")}

@@ -18,13 +18,18 @@ function taskFixture(){
 }
 function environment(){
   class Element{
-    constructor(){this.innerHTML='';this.textContent='';this.listeners={};this.isConnected=true;this.classList={add(){},remove(){},contains(){return false;}};}
+    constructor(){this.innerHTML='';this.textContent='';this.listeners={};this.isConnected=true;
+      this.classes=new Set();this.classList={add:name=>this.classes.add(name),remove:name=>this.classes.delete(name),contains:name=>this.classes.has(name)};}
     addEventListener(type,handler){this.listeners[type]=handler;}
     querySelectorAll(){return [];}
+    querySelector(selector){if(selector!=='.rb-batch-detail')return null;this.card??=new Element();return this.card;}
+    setAttribute(name,value){this[name]=value;}
+    focus(options){this.focused=options;}
+    scrollIntoView(options){this.scrolled=options;}
     insertAdjacentHTML(where,html){this.innerHTML+=html;}
   }
   const nodes=new Map(),$=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
-  let saved=fixture(),allowed=true,answer=true,fail=false,waitForAction=null;
+  let saved=fixture(),allowed=true,answer=true,fail=false,waitForAction=null,allowBatchRead=true;
   const requests=[],confirmations=[],toasts=[],copies=[];
   const choices=()=>({tasks:[{...taskFixture(),selectable:saved.status==='voided',consumed:saved.status==='voided'?null:saved.id}],other_rewards:[],imports:[],groups:[],batches:[saved]});
   const api=async(url,options={})=>{
@@ -38,6 +43,7 @@ function environment(){
       return structuredClone(saved);
     }
     if(url.endsWith('/choices'))return structuredClone(choices());
+    if(!allowBatchRead)throw Error('当前账号无权查看该批次');
     return structuredClone(saved);
   };
   const context={window:{workflowRequest:api,addEventListener(){}},$,esc:escapeHtml,workflowTime:String,
@@ -52,11 +58,17 @@ function environment(){
   }
   return {$,context,requests,toasts,copies,confirmations,click,get saved(){return saved;},
     answer:value=>{answer=value;},allow:value=>{allowed=value;},fail:()=>{fail=true;},hold:value=>{waitForAction=value;},
-    setSaved:value=>{saved=value;}};
+    setSaved:value=>{saved=value;},allowBatchRead:value=>{allowBatchRead=value;}};
 }
 async function checks(){
   const env=environment(),{$,click}=env;
-  await env.context.window.RewardBatches.open();await click('batch');
+  await env.context.window.RewardBatches.open();
+  assert.match($('reward-batches-panel').innerHTML,/class="rb-feature-tabs"[\s\S]*>发起新发奖<[\s\S]*>发奖批次记录<[\s\S]*>其他奖励 \/ 导入 Excel</);
+  assert.doesNotMatch($('rb-body').innerHTML,/rb-history/);
+  await click('batch');
+  assert.match($('rb-body').innerHTML,/rb-history-layout[\s\S]*rb-batch-detail/);
+  assert.match($('rb-body').innerHTML,/zoneid \/ uid \/ 301-钻石/);
+  assert.match($('rb-body').innerHTML,/reward-checklist-grid[\s\S]*按人核对[\s\S]*按任务核对/);
   assert.match($('rb-body').innerHTML,/data-rb="void"/);
   assert.match($('rb-body').innerHTML,/data-rb="confirm-paid"/);
   env.answer(false);await click('void');
@@ -69,6 +81,8 @@ async function checks(){
   assert.match($('rb-body').innerHTML,/选择奖励发放日期/);
   assert.equal($('rb-date-selected-count').textContent,'已选 1 个日期');
   assert.match($('rb-sources').innerHTML,/data-rb-task="synthetic-task"\s+\s*>/,'released source is selectable and unchecked');
+  assert.doesNotMatch($('rb-body').innerHTML,/rb-history/);
+  await click('history');
   assert.match($('rb-body').innerHTML,/rb-status--voided/);
   await click('batch');
   assert.doesNotMatch($('rb-body').innerHTML,/href="[^\"]+\/download"|data-rb="copy-txt"|data-rb="confirm-paid"/);
@@ -91,6 +105,19 @@ async function checks(){
   const before=env.requests.length;await click('void');assert.equal(env.requests.length,before);
   env.allow(true);env.setSaved({...fixture(),owner_name:'<img src=x>',paid_by:'<script>bad</script>',status:'paid'});await click('batch');
   assert.doesNotMatch($('rb-body').innerHTML,/<img|<script>/);
+  const route=environment();
+  await route.context.window.RewardBatches.open({batchId:route.saved.id});
+  assert.equal(route.requests.at(-1).url,'/api/reward-batches/synthetic-batch');
+  assert.match(route.$('rb-body').innerHTML,/已保存发奖批次/);
+  const target=route.$('rb-body').card;
+  assert.equal(target.classList.contains('rb-batch-target'),true);
+  assert.equal(target.tabindex,'-1');
+  assert.equal(target.focused.preventScroll,true);
+  assert.equal(target.scrolled.block,'start');
+  route.allowBatchRead(false);
+  await route.context.window.RewardBatches.open({batchId:route.saved.id});
+  assert.doesNotMatch(route.$('rb-body').innerHTML,/已保存发奖批次/);
+  assert.match(route.toasts.at(-1)[0],/无权查看/);
   console.log('Reward batch lifecycle UI passed: confirmation/cancel, no reason, failure/retry, dates retained, claims released, void TXT disabled, paid history, duplicate clicks, read-only, legacy and escaping.');
 }
 function serve(){

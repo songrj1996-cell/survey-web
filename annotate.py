@@ -917,8 +917,10 @@ def quality_overall_display_reason(result: dict) -> str:
     if not result:
         return ""
     reason = str(result.get("overall_reason") or "").strip()
+    source = result.get("overall_source")
+    if source == "human":
+        return f"整体依据：人工判定。{reason}"
     if result.get("quality_policy_version") == QUALITY_POLICY_VERSION:
-        source = result.get("overall_source")
         if source == "model_holistic":
             prefix = "整体依据：完整主观回答的综合判断"
         elif source == "empty_no_answers":

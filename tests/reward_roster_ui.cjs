@@ -13,7 +13,8 @@ assert.match(page, /这里列出 Excel 内全部 sheet/, 'sheet selection descri
 assert.match(page, /1\. 选择奖励日期/, 'date selection has a prominent first-use heading');
 assert.match(page, /2\. 选择需要进入统计的 sheet/, 'sheet selection has a prominent first-use heading');
 assert.match(page, /3\. 字段映射/, 'field mapping has a prominent first-use heading');
-assert.doesNotMatch(page, /type="date"/, 'native calendar input is not used');
+assert.match(page, /id="rr-background-1"[\s\S]*id="rr-background-2"/, 'both upload and mapping have editable background');
+assert.match(page, /href="\/api\/reward-roster\/template"[^>]*>⬇ 下载标准模板/);
 assert.match(page, />按任务统计</, 'result statistics are task-based');
 assert.match(page, /id="rr-btn-download"/, 'result view contains the TXT download action');
 assert.match(style, /\.rr-surface\s*\{[^}]*background:\s*var\(--surface\)/s,
@@ -89,7 +90,7 @@ assert.equal(vm.runInContext(`rrMappingComplete('A')`, context), true,
 vm.runInContext(`rrState.mappings.A.excellent_reward_col = 7; rrState.mappings.A.other_reward_col = 7`, context);
 assert.equal(vm.runInContext(`rrMappingComplete('A')`, context), false,
   'duplicate mapped columns keep analysis disabled');
-assert.equal(vm.runInContext(`rrReasonLabel('cross_sheet_account')`, context), '账号在多个 sheet 中出现');
+assert.equal(vm.runInContext(`rrReasonLabel('cross_sheet_account')`, context), '同一账号跨群/跨表出现');
 
 vm.runInContext(`
   rrState.sheets = [
@@ -120,6 +121,28 @@ assert.match(nodes.get('rr-validation-hint').innerHTML, /不能使用同一列/)
 vm.runInContext(`rrState.mappings.A.normal_reward_col=4; rrUpdateAnalyzeButton()`, context);
 assert.equal(nodes.get('rr-btn-analyze').disabled, false);
 assert.equal(nodes.get('rr-validation-hint').hidden, true);
+vm.runInContext(`
+  rrState.sheets=[{name:'补发',usable:true,row_count:3,header_row:1,headers:['playerid','ori','普通奖励']}];
+  rrState.selectedSheets=new Set(['补发']);
+  rrState.workbookDates=[];
+  rrState.selectedDates=new Set();
+  rrState.background={task_name:'活动补发',payout_date:'2026-10-16',group:'synthetic'};
+  rrRenderBackgrounds([{id:'synthetic',name:'示例群'}]);
+  rrRenderMappings();
+`, context);
+for (const step of [1, 2]) {
+  const background = nodes.get('rr-background-'+step).innerHTML;
+  assert.match(background, /活动补发/);
+  assert.match(background, /2026-10-16/);
+  assert.match(background, /synthetic" selected/);
+}
+assert.match(nodes.get('rr-mapping-list').innerHTML, /使用背景填写值/);
+assert.equal(vm.runInContext(`rrState.selectedDates.has('2026-10-16') && rrMappingComplete('补发')`,context),true);
+assert.equal(nodes.get('rr-btn-analyze').disabled,false);
+vm.runInContext(`rrState.background.payout_date='2026-10-17';rrSyncAvailableDates()`,context);
+assert.equal(vm.runInContext(`[...rrState.selectedDates].join(',')`,context),'2026-10-17');
+vm.runInContext(`rrState.background.task_name='';rrUpdateAnalyzeButton()`,context);
+assert.equal(nodes.get('rr-btn-analyze').disabled,true);
 const batchesSource=fs.readFileSync(path.join(root,'static/js/features/reward-batches.js'),'utf8');
 assert.match(batchesSource,/data.imports.filter\(i=>\(i.analysis_request\?\.reward_dates\|\|\[\]\).some\(date=>dates.has\(date\)\)\)/);
-console.log('reward roster UI checks passed, including optional legacy status');
+console.log('Reward roster UI passed: template, background in both steps, fallback dates, mapped columns and original dates.');

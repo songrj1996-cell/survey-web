@@ -272,6 +272,97 @@ class AnnotationParityTests(WorkflowCase):
         self.assertEqual(result['overall'],'优秀反馈')
         self.assertIn('未重新评估',result['overall_review_note'])
 
+    def test_overall_review_updates_excel_task_record_and_reward_amounts(self):
+        import annotate
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.routers import group_tasks as routes
+        from app.schemas.reward_batches import BatchAction, BatchGenerate, RewardSelection
+        from app.services import reward_batches as rewards
+
+        task = self.make_task(labels=('有效反馈', '优秀反馈'))
+        task_url = f"/api/group-tasks/{task['id']}"
+        row_id = task['feedback'][0]['id']
+        other_id = task['feedback'][1]['id']
+        review_url = f"{task_url}/feedback/{row_id}/quality"
+        store.mutate('tasks', task['id'], lambda current: current['feedback'][0]['quality'].update(
+            quality_policy_version=annotate.QUALITY_POLICY_VERSION, overall_source='model_holistic',
+        ))
+        store.create('sources', 'group_a', {'id': 'group_a', 'revision': 1, 'enabled': True})
+        app = FastAPI()
+        app.include_router(routes.router)
+        note = '复核玩家的完整反馈'
+        cases = (
+            ({'label': '无效反馈'}, '无效反馈', 100, 100),
+            ({'label': '有效反馈'}, '有效反馈', 200, 100),
+            ({'label': '优秀反馈'}, '优秀反馈', 200, 200),
+            ({'restore': True}, '有效反馈', 200, 100),
+        )
+        with (
+            patch.object(routes, '_current_login', AsyncMock(return_value=LOGIN)),
+            patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=snapshot())),
+            TestClient(app) as client,
+        ):
+            for index, (change, expected, base, excellent) in enumerate(cases):
+                with self.subTest(change=change):
+                    payload = {'expected_version': task['version'], 'note': note, **change}
+                    response = client.put(review_url, json=payload)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(client.put(review_url, json=payload).status_code, 409)
+                    self.assertEqual(response.json()['feedback'][0]['outcome']['label'], expected)
+
+                    if expected == '优秀反馈':
+                        question = client.put(review_url, json={'expected_version': response.json()['version'],
+                            'column_index': 1, 'label': '无效反馈', 'note': '逐题复核'})
+                        self.assertEqual(question.status_code, 200, question.text)
+                    task = client.get(task_url).json()
+                    first, other = task['feedback']
+                    self.assertEqual(first['quality']['overall'], '有效反馈')
+                    self.assertEqual(first['outcome']['label'], expected)
+                    self.assertEqual(first['outcome']['source'], 'ai' if change.get('restore') else 'human')
+                    if change.get('restore'):
+                        self.assertNotIn('manual_quality', first)
+                    else:
+                        self.assertEqual(first['manual_quality']['label'], expected)
+                        self.assertEqual(first['manual_quality']['note'], note)
+                    if expected == '优秀反馈' or change.get('restore'):
+                        self.assertEqual(first['quality']['q_labels']['col_1'], '无效反馈')
+                    self.assertEqual(other['id'], other_id)
+                    self.assertEqual(other['player_id'], first['player_id'])
+                    self.assertNotIn('manual_quality', other)
+                    self.assertEqual(other['outcome']['label'], '优秀反馈')
+                    self.assertEqual((task['players'][0]['base'], task['players'][0]['excellent']), (base, excellent))
+                    self.assertEqual((task['summary']['base'], task['summary']['excellent']), (base, excellent))
+
+                    download = client.get(f"{task_url}/annotation-download")
+                    self.assertEqual(download.status_code, 200, download.text[:100])
+                    book = load_workbook(BytesIO(download.content))
+                    try:
+                        headers, exported, _ = list(book.active.values)
+                        self.assertEqual(exported[headers.index('整体反馈质量')], expected)
+                        reason = exported[headers.index('整体质量原因')]
+                        if change.get('restore'):
+                            self.assertIn('完整主观回答的综合判断', reason)
+                            self.assertNotIn('人工判定', reason)
+                        else:
+                            self.assertEqual(reason, f'整体依据：人工判定。{note}')
+                    finally:
+                        book.close()
+
+                    selection = RewardSelection(dates=[task['rules']['payout_date']],
+                                                task_versions={task['id']: task['version']})
+                    preview = asyncio.run(rewards.create_preview(selection, LOGIN))
+                    reward = preview['selected_rows'][0]
+                    self.assertEqual((reward['normal_reward'], reward['excellent_reward']), (base, excellent))
+                    self.assertEqual(preview['result']['total_diamonds'], base + excellent)
+                    batch = asyncio.run(rewards.generate_batch(preview['id'], BatchGenerate(
+                        expected_revision=preview['revision'], idempotency_key=f'overall-review-test-{index}',
+                    ), LOGIN))
+                    batch_reward = batch['source_rows'][0]
+                    self.assertEqual((batch_reward['normal_reward'], batch_reward['excellent_reward']), (base, excellent))
+                    self.assertEqual(batch['total_diamonds'], base + excellent)
+                    rewards.void_batch(batch['id'], BatchAction(expected_revision=batch['revision'], confirmed=True), LOGIN)
+
     def test_count_gate_export_preserves_original_without_pending_or_invented_ai_scores(self):
         task=seed_results(create_sample(count=True),quality=True,candidate=False)
         task=tasks.confirm_ai(task['id'],ConfirmAI(expected_version=task['version'],response_ids=[]),LOGIN)
@@ -283,6 +374,65 @@ class AnnotationParityTests(WorkflowCase):
         self.assertIn('数据校验未通过',row[headers.index('AI作答标签')])
         self.assertIsNone(row[headers.index('AI内容生成概率')])
         self.assertNotIn('待补齐',str(row));book.close()
+
+    def test_quality_review_acknowledges_only_current_recommendations_and_survives_reopen(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.routers import group_tasks as routes
+
+        task = seed_results(create_sample(ai=False), ai=False, quality=True)
+        task_id, version = task['id'], task['version']
+        first, second = task['feedback'][:2]
+        signal = {'schema_version': 1, 'applicable': True, 'review_recommended': True}
+
+        def seed(current):
+            current['confirmed_version'] = version
+            current['feedback'][0]['quality']['q_review_signals'] = {'col_1': signal}
+            current['feedback'][1]['quality']['q_review_signals'] = {
+                'col_1': {**signal, 'review_recommended': False},
+                'col_2': {**signal, 'applicable': False},
+            }
+
+        store.mutate('tasks', task_id, seed)
+        app = FastAPI()
+        app.include_router(routes.router)
+        url = f'/api/group-tasks/{task_id}'
+        with patch.object(routes, '_current_login', AsyncMock(return_value=LOGIN)), TestClient(app) as client:
+            request = {'expected_version': version}
+            pending = client.get(url).json()['annotation']['quality_review']
+            self.assertEqual(pending['columns_by_response'], {first['id']: [1]})
+            endpoint = f"{url}/quality-review/{pending['key']}/complete"
+            self.assertEqual(client.post(f"{url}/quality-review/stale/complete", json=request).status_code, 409)
+            batch = {'id': 'synthetic_review_batch', 'status': 'pending', 'task_versions': {task_id: {'version': version}}}
+            store.create('ledger', 'payouts', {
+                'batches': {batch['id']: batch}, 'claims': {'task:' + task_id: batch['id']},
+            })
+            blocked = client.post(endpoint, json=request)
+            self.assertEqual(blocked.status_code, 409)
+            self.assertEqual(blocked.json()['detail']['code'], 'quality_edit_locked')
+            def void(ledger):
+                ledger['batches'][batch['id']]['status'] = 'voided'
+                ledger['claims'].clear()
+            store.mutate('ledger', 'payouts', void)
+
+            before = store.read('tasks', task_id)
+            done = client.post(endpoint, json=request)
+            self.assertEqual(done.status_code, 200, done.text)
+            self.assertEqual(done.json()['version'], version)
+            self.assertIsNone(client.get(url).json()['annotation']['quality_review'])
+            self.assertEqual(client.post(endpoint, json=request).status_code, 200)
+            after = store.read('tasks', task_id)
+            self.assertEqual(after['feedback'], before['feedback'])
+            self.assertEqual(after['confirmed_version'], before['confirmed_version'])
+            self.assertEqual(len(after['events']), len(before['events']) + 1)
+
+            def another_recommendation(current):
+                current['feedback'][1]['quality']['q_review_signals']['col_1'] = signal
+            store.mutate('tasks', task_id, another_recommendation)
+            reopened = client.get(url).json()['annotation']['quality_review']
+            self.assertIsNotNone(reopened)
+            self.assertNotEqual(reopened['key'], pending['key'])
+            self.assertIn(second['id'], reopened['columns_by_response'])
 
     def test_unselected_quality_stage_is_rejected(self):
         task=seed_results(create_sample(quality=False),candidate=False)
@@ -342,7 +492,9 @@ def serve_review():
     async def login(request):return LOGIN
     auth._current_login=login
     empty_start = '--empty' in sys.argv
-    seed_sources = [] if empty_start else [('actual_group','实际名单群'),('note_group','任务备注群')]
+    seed_sources = [] if empty_start else [
+        ('actual_group','实际名单群'),('note_group','任务备注群'),('group_search','海外英语群'),('group_mobile','东南亚群'),
+    ]
     for identifier,name in seed_sources:
         if not store.read('sources',identifier):
             source={**RosterSourceInput(name=name,spreadsheet_url='syntheticbook123456',sheet_id=identifier,player_col=0,ori_col=1,status_col=2).model_dump(),
@@ -350,14 +502,14 @@ def serve_review():
                 'last_read_at':None,'last_read_status':'尚未读取','row_count':4 if identifier=='actual_group' else 0}
             store.create('sources',identifier,source)
     async def read_sheet(url,sheet_id,token,**kwargs):
-        if url!='syntheticbook123456' or sheet_id not in ('actual_group','note_group'):raise feishu_sheets.SheetsError('隔离验收仅支持合成名单')
+        if url!='syntheticbook123456' or sheet_id not in dict(seed_sources):raise feishu_sheets.SheetsError('隔离验收仅支持合成名单')
         rows=[[f'p{i}',f'{800000000+i}(6001)','群内人员'] for i in range(1,5)] if sheet_id=='actual_group' else []
         return {'spreadsheet':url,'sheet':{'sheet_id':sheet_id,'title':'实际名单群'},'values':[['playerid','ori','当前状态'],*rows]}
     feishu_sheets.read_sheet=read_sheet
     async def list_sheets(spreadsheet,token):
         if spreadsheet!='syntheticbook123456':raise feishu_sheets.SheetsError('隔离验收仅支持合成名单')
         return [{'sheet_id':sid,'title':name,'grid_properties':{'column_count':3,'row_count':5}}
-                for sid,name in [('actual_group','实际名单群'),('note_group','任务备注群')]]
+                for sid,name in seed_sources]
     async def deny_external(*args,**kwargs):raise feishu_sheets.SheetsError('隔离验收禁止外部飞书请求')
     feishu_sheets.list_sheets=list_sheets
     feishu_sheets._get=deny_external
@@ -379,12 +531,18 @@ def serve_review():
     async def formula(source,login):return {'target_spreadsheet':'syntheticbook123456','sheet_title':'实际名单群','player_col':0,'ori_col':1,'status_col':2}
     roster_sources.validate_formula_reference=formula
     if not empty_start and not store.list_records('tasks'):
-        for name,mode in [('列确认与任务选择','columns'),('AI 人工确认','review'),('质量结果预览','results')]:
-            task=create_sample('合成验收：'+name,ai=mode!='results')
+        for name,mode in [('列确认与任务选择','columns'),('AI 人工确认','review'),('质量结果预览','results'),('待质量复核','quality-review')]:
+            task=create_sample('合成验收：'+name,ai=mode in ('columns','review'))
             def metadata(current):current.update(headers_zh=['Discord 用户 ID','你对这个功能有什么看法？','为什么？','实际体验次数'],header_translation_warning='')
             store.mutate('tasks',task['id'],metadata)
             if mode=='review':seed_results(task)
-            if mode=='results':seed_results(task,ai=False,quality=True)
+            if mode in ('results','quality-review'):seed_results(task,ai=False,quality=True)
+            if mode=='quality-review':
+                def recommend(current):
+                    current['feedback'][0]['quality']['q_review_signals'] = {
+                        'col_1': {'schema_version': 1, 'applicable': True, 'review_recommended': True},
+                    }
+                store.mutate('tasks',task['id'],recommend)
     book=Workbook();sheet=book.active
     sheet.append(['Discord User ID','What do you think of the feature?','Why?','Matches'])
     for row in [('p1','The button freezes after two taps.','Please increase the button size.',3),('p2','I like the feature.','',3),('p3','Synthetic AI answer.','Synthetic explanation.',3),('p4','I tried twice.','It was okay.',2)]:sheet.append(row)

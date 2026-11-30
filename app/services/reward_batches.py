@@ -69,9 +69,17 @@ def choices(login):
                 item["consumed"] = ledger["claims"].get("other:" + item["id"])
                 item["selectable"] = may_write and not item["consumed"]
                 others.append(item)
-    imports = [{**{key: record.get(key) for key in ("id", "filename", "owner_name", "analysis_request", "created_at")},
-                "can_delete": may_write, "selectable": may_write}
-               for record in store.list_records("imports") if not record.get("deleted_at") and access.can_read(record) and import_is_ready(record)]
+    imports = []
+    for record in store.list_records("imports"):
+        if record.get("deleted_at") or not access.can_read(record) or not import_is_ready(record):
+            continue
+        totals = defaultdict(int)
+        for row in (record.get("analysis") or {}).get("eligible_rows", []):
+            totals[row["date"]] += row["total_reward"]
+        imports.append({
+            **{key: record.get(key) for key in ("id", "filename", "owner_name", "analysis_request", "created_at")},
+            "estimated_totals": dict(totals), "can_delete": may_write, "selectable": may_write,
+        })
     groups = [{"id": source["id"], "name": source["name"]} for source in store.list_records("sources") if source["enabled"]]
     return {"tasks": available, "other_rewards": others, "imports": imports, "groups": groups,
             "batches": [{**{key: batch.get(key) for key in ("id", "created_at", "owner_name", "dates", "total_diamonds", "unique_accounts")},
@@ -233,7 +241,8 @@ def _collect_sources(selection, login):
         for imported in analysis["eligible_rows"]:
             key = "import:" + tasks.fingerprint([content_hash, imported["sheet"], imported["row_number"]])
             claims.append(key)
-            rows.append({**deepcopy(imported), "row_id": key, "source_kind": "import", "source_key": key,
+            row_id = "import:" + tasks.fingerprint([identifier, imported["sheet"], imported["row_number"]])
+            rows.append({**deepcopy(imported), "row_id": row_id, "source_kind": "import", "source_key": key,
                          "source_id": "", "import_id": identifier, "previous_account": imported["account"],
                          "source_filename": session["filename"], "import_sheet": imported["sheet"]})
     if not rows:
@@ -249,6 +258,13 @@ def _reconcile(rows, snapshot, identity_choices):
     by_player = defaultdict(list)
     for entry in snapshot["entries"]:
         by_player[player_identity_key(entry["player_id"])].append(entry)
+    source_ids_by_name = defaultdict(set)
+    for source in snapshot["sources"]:
+        source_ids_by_name[source["id"].casefold()].add(source["id"])
+        if source.get("name"):
+            source_ids_by_name[source["name"].strip().casefold()].add(source["id"])
+    for entry in snapshot["entries"]:
+        source_ids_by_name[entry["group_name"].strip().casefold()].add(entry["source_id"])
     eligible, excluded, issues, changes = [], [], [], []
     for original in rows:
         row = deepcopy(original)
@@ -257,8 +273,17 @@ def _reconcile(rows, snapshot, identity_choices):
             excluded.append(row)
             continue
         player_key = player_identity_key(row["player_id"])
+        source_id = row.get("source_id")
+        import_group = row.get("group", "") if row.get("source_kind") == "import" else ""
+        group_issue = ""
+        if import_group:
+            group_ids = source_ids_by_name[import_group.strip().casefold()]
+            if len(group_ids) == 1:
+                source_id = next(iter(group_ids))
+            else:
+                group_issue = f"导入所属群组“{import_group}”未唯一匹配当前名单来源"
         candidates = [entry for entry in by_player[player_key] if player_key
-                      and (not row.get("source_id") or entry["source_id"] == row["source_id"])]
+                      and not group_issue and (not source_id or entry["source_id"] == source_id)]
         # Retired memberships cannot compete with an active identity. Unknown states
         # remain candidates so that missing configuration never silently pays a player.
         current_candidates = [entry for entry in candidates if entry.get("eligible") is not False]
@@ -268,14 +293,29 @@ def _reconcile(rows, snapshot, identity_choices):
             continue
         candidates = current_candidates
         selected = identity_choices.get(row["row_id"])
-        chosen = [entry for entry in candidates if entry["key"] == selected] if selected and len(candidates) > 1 else candidates
-        if len(chosen) != 1 or chosen[0].get("identity_error") or chosen[0].get("eligible") is None:
+        invalid = next((entry for entry in candidates if entry.get("identity_error") or entry.get("eligible") is None), None)
+        candidate_sources = {entry["source_id"] for entry in candidates}
+        can_choose = not invalid and len(candidate_sources) == len(candidates) and len(candidates) > 1
+        chosen = [entry for entry in candidates if entry["key"] == selected] if selected and can_choose else candidates
+        message = group_issue
+        if invalid:
+            message = invalid.get("identity_error") or invalid.get("status_error") or "群内状态未知"
+        elif not candidates:
+            message = group_issue or "最新名单中无此身份"
+        elif len(chosen) != 1:
+            message = "同一玩家在多个群组同时在群，请选择保留身份" if can_choose else "同一群内存在重复身份，请修正名单"
+        else:
+            identity = chosen[0]
+            try:
+                uid, zoneid, ori = _parse_account(identity["ori"])
+            except ValueError as exc:
+                message = str(exc)
+                can_choose = False
+        if message:
             issues.append({"row_id": row["row_id"], "player_id": row["player_id"], "task": row["task"],
-                           "message": "最新名单中无此身份" if not candidates else "身份有多个匹配，请选择" if len(chosen) != 1 else chosen[0].get("identity_error") or chosen[0].get("status_error"),
+                           "message": message, "can_choose": can_choose,
                            "candidates": candidates, "selected_key": selected or ""})
             continue
-        identity = chosen[0]
-        uid, zoneid, ori = _parse_account(identity["ori"])
         row.update(identity=identity, account=ori, uid=uid, zoneid=zoneid, sheet=identity["group_name"])
         before = row.get("previous_identity") or {"ori": row.get("previous_account", ""), "status": row.get("previous_status", "")}
         def comparable_status(value):
@@ -315,13 +355,19 @@ def _resolved(preview):
             continue
         valid_rows = {row["row_id"]: row for row in conflict["rows"]}
         chosen = selections[identifier]
-        if len(chosen) != len(set(chosen)) or any(key not in valid_rows for key in chosen):
+        chosen_set = set(chosen)
+        if len(chosen) != len(chosen_set) or not chosen_set <= valid_rows.keys():
             raise HTTPException(422, "冲突处理包含无效来源，请重新核对")
         retained = [valid_rows[key] for key in chosen]
         keys = [(row["date"], row.get("reward_event_key") or row["task"]) for row in retained]
         if len(keys) != len(set(keys)):
             raise HTTPException(422, "同一账号的同日同一任务只能保留一笔；合法重复反馈已在任务内汇总")
+        excluded.extend({**row, "exclusion_reason": "冲突核对后未选为保留来源"}
+                        for row_id, row in valid_rows.items() if row_id not in chosen_set)
         selected_rows.extend(retained)
+    source_keys = [row["source_key"] for row in selected_rows if row["source_kind"] == "import"]
+    if len(source_keys) != len(set(source_keys)):
+        raise HTTPException(422, "相同 Excel 原始记录被重复保留，请只保留一笔来源")
     result = _build_result({"reward_dates": preview["selection"]["dates"], "selected_sheets": sorted({row["sheet"] for row in rows})}, selected_rows)
     return {"eligible_rows": rows, "excluded_rows": excluded, "identity_issues": issues, "roster_changes": changes,
             "conflicts": conflicts, "unresolved_conflicts": unresolved, "selected_rows": selected_rows,
@@ -343,8 +389,9 @@ async def create_preview(selection, login):
     preview = {"id": uuid.uuid4().hex, "revision": 1, "created_at": tasks.now(), **owner_identity(login),
                "selection": payload, "source_rows": rows, "task_versions": versions, "source_claims": claims,
                "roster_snapshot": snapshot, "identity_choices": {}, "selections": {}}
+    view = preview_view(preview)
     store.create("previews", preview["id"], preview)
-    return preview_view(preview)
+    return view
 
 
 def resolve_preview(identifier, request, login):

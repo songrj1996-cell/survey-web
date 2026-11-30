@@ -4,6 +4,8 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const root=path.resolve(__dirname,'..');
 const source=fs.readFileSync(path.join(root,'static/js/features/group-tasks.js'),'utf8');
+const style=fs.readFileSync(path.join(root,'static/style.css'),'utf8');
+assert.match(style, /#group-tasks-panel\s*>\s*\.workflow-heading:has\(\+\s*#gw-list-summary\)\s*\{[\s\S]*?#group-tasks-panel\s*>\s*#gw-list-summary\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\);[\s\S]*?@media\s*\(max-width:\s*767px\)\s*\{\s*#group-tasks-panel\s*>\s*#gw-list-summary\s*\{\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/);
 const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 function fixture(patch={}){
   return {id:'synthetic',version:1,owner_name:'合成负责人',can_edit:true,status:'ready',

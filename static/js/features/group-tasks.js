@@ -16,7 +16,8 @@ window.GroupTasks = (() => {
   };
   const statusNames = {paused:'已暂停',pausing:'暂停中',awaiting_ai_confirmation:'待确认 AI 作答',draft:'待配置',input_issues:'输入待处理',ready:'待标注',queued:'排队中',running:'标注中',incomplete:'待补齐',annotation_done:'标注完成',awaiting_confirmation:'待确认',confirmed:'可结算'};
   let task = null, step = 1, dirty = false, listFilter = '', groupFilter = '', qualityFilter = '', showAllInputs = false, pollBusy = false;
-  let uploadView=false, settingsView=false, requestBusy=0, resultTab='quality', recordBusy=false, recordNotice='';
+  let settingsView=false, requestBusy=0, resultTab='quality', recordBusy=false, recordNotice='';
+  let uploadDraft=null, requestedStage='';
   let selectedResponse = '', latestList = [], clipboardPreview = null, configuredGroups = [], aiChoices = null;
   const maxStep = () => Math.min(4, task?.workflow?.max_step || 1);
   async function fetchGroups() { configuredGroups=(await api('/api/group-tasks/groups')).groups||[]; }
@@ -25,17 +26,54 @@ window.GroupTasks = (() => {
   const settlementWarning=t=>t.settlement_unavailable?'<small class="workflow-muted">结算状态暂时无法读取，请稍后刷新核对。</small>':'';
   const taskMeta = t => `${t.rules.group_name ? h(t.rules.group_name)+' · ' : ''}${h(t.owner_name)} · ${statusNames[t.status]}`;
   const changedFields = new Set();
-  let ruleSave = null, ruleSaveNotice = null;
+  let ruleSave = null, ruleSaveNotice = null, ruleValidation = null;
+  const ruleFieldErrors = {
+    name:'请填写任务名称',
+    payout_date:'请选择奖励发放日期',
+    base_reward:'请填写每份基础奖励，可填 0',
+    excellent_reward:'请填写每份优秀额外奖励，可填 0',
+    min_count:'最低实际次数需为至少 1 的整数',
+  };
   const h = value => esc(String(value ?? ''));
   const btn = (action, text, primary=false, disabled=false, extra='') => `<button type="button" class="btn ${primary?'btn--primary':'btn--ghost'}" data-gw="${action}" ${disabled?'disabled':''} ${extra}>${text}</button>`;
   const busy = () => task && ['queued','running','pausing','paused'].includes(task.status);
-  const editable = () => task?.can_edit && !busy() && !ruleSave;
+  const editableBeforeBatchLock = () => task?.can_edit && !busy() && !ruleSave;
+  const editable = () => editableBeforeBatchLock() && !task.quality_edit_lock;
+  const qualityEditable = () => editable() && task.annotation.complete;
   const deletable = () => task?.can_edit && !['queued','running','pausing'].includes(task.status) && !ruleSave;
   const disabled = () => editable() ? '' : 'disabled';
+  const batchEditActions = new Set([
+    'save-settings', 'save-rules', 'extract', 'mapping', 'roster', 'correct', 'duplicate',
+    'override', 'restore', 'confirm-ai', 'confirm-current-ai', 'confirm', 'adv',
+    'record-roster', 'record-confirm', 'record-identity', 'record-duplicate',
+    'record-adv', 'record-exclude', 'record-restore-reward', 'complete-quality-review', 'quick-quality-review',
+  ]);
+  const batchDraftControls = [
+    ...Array.from(batchEditActions, name => `[data-gw="${name}"]`),
+    '[data-rule]', '[data-task-group]', '[data-fix]', '[data-player-adv]', '[data-player-note]', '[data-rule-adopt]',
+    '[data-group-summary]', '[data-group-remove]', '[data-group-search]', '[data-group-all]', '[data-group-clear]',
+    '#ga-panel-2 input:not(#gw-show-all)', '#ga-panel-2 select', '#ga-panel-2 textarea', '#ga-btn-start',
+    '#ga-ai-mark-normal', '#ga-ai-mark-ai', '#ga-btn-confirm-ai',
+    '[data-ann-quality-label]', '[data-ann-quality-overall-label]', '[data-ann-quality-overall-restore]', '#ga-quality-overall-note',
+  ].join(',');
+  const draftControlsDisabledByBatch = new WeakSet();
+  function syncBatchLockOnDraft() {
+    for (const control of root.querySelectorAll(batchDraftControls)) {
+      if (task.quality_edit_lock && !control.disabled) {
+        control.disabled = true;
+        draftControlsDisabledByBatch.add(control);
+      } else if (editable() && draftControlsDisabledByBatch.delete(control)) {
+        control.disabled = false;
+      }
+    }
+    const groupTrigger = root.querySelector('[data-group-summary]');
+    if (task.quality_edit_lock) groupTrigger?.setAttribute('aria-disabled','true');
+    else if (editable()) groupTrigger?.removeAttribute('aria-disabled');
+  }
   const error = e => { if (!e.scopeChanged) showToast(e.message, 'error', 6500); };
-  async function mayLeave() { if(ruleSave){showToast('正在保存任务信息，请等待保存结束','error');return false;} if(recordBusy){showToast('正在处理任务记录，请等待当前操作结束','error');return false;} if (!dirty) return true; if (!await window.workflowConfirm('当前任务有未保存的填写。继续编辑会保留原文；放弃后才会切换页面。')) return false; dirty=false; aiChoices=null; changedFields.clear(); return true; }
+  async function mayLeave() { if(ruleSave){showToast('正在保存任务信息，请等待保存结束','error');return false;} if(recordBusy){showToast('正在处理任务记录，请等待当前操作结束','error');return false;} if(annState.qualityReviewSaving){showToast('正在保存质量标签，请等待保存结束','info');return false;} if (!dirty) return true; if (!await window.workflowConfirm('当前任务有未保存的填写。继续编辑会保留原文；放弃后才会切换页面。')) return false; dirty=false; uploadDraft=null; aiChoices=null; changedFields.clear(); return true; }
   window.groupWorkflowMayLeave = mayLeave;
-  window.groupWorkflowHasDraft = () => dirty || Boolean(ruleSave);
+  window.groupWorkflowHasDraft = () => dirty || Boolean(ruleSave) || annState.qualityReviewSaving;
   window.addEventListener('beforeunload', event => { if (dirty || ruleSave) { event.preventDefault(); event.returnValue = ''; } });
   function progress(t) {
     const run = t.run;
@@ -102,14 +140,14 @@ window.GroupTasks = (() => {
     if(ruleSave)return;
     if(home){
       if(!await mayLeave())return;
-      task=null;step=1;settingsView=false;uploadView=false;resultTab='quality';recordNotice='';selectedResponse='';listFilter='';groupFilter='';qualityFilter='';showAllInputs=false;aiChoices=null;clipboardPreview=null;changedFields.clear();
+      task=null;step=1;settingsView=false;requestedStage='';uploadDraft=null;resultTab='quality';recordNotice='';selectedResponse='';listFilter='';groupFilter='';qualityFilter='';showAllInputs=false;aiChoices=null;clipboardPreview=null;changedFields.clear();
     }
     root.classList.remove('panel--hidden');if(dirty)return;if(task)await load(task.id);else await list();
   }
   async function list() {
     if(ruleSave)return;
     try {
-      const data = await api('/api/group-tasks'); task = null; settingsView=false; resultTab='quality'; recordNotice=''; root.classList.remove('workflow-annotation');
+      const data = await api('/api/group-tasks'); task = null; settingsView=false; resultTab='quality'; recordNotice=''; ruleValidation=null; root.classList.remove('workflow-annotation');
       root.innerHTML = `<div class="workflow-heading"><div><h1 class="panel__title">质量标注</h1><p class="panel__desc">从任务规则到反馈质量与奖励，记录和进度随时可继续。</p></div>${btn('new','新建任务',true,!PlatformPermissions.canUse('annotate'))}</div>
         <div id="gw-list-summary" class="workflow-summary"></div><div class="workflow-toolbar"><input id="gw-list-filter" aria-label="搜索任务" placeholder="搜索任务或负责人" value="${h(listFilter)}">${btn('list','刷新列表')}<span class="workflow-muted">后台标注不受页面关闭影响</span></div><div id="gw-task-list"></div>`;
       renderList(data.tasks);
@@ -126,58 +164,267 @@ window.GroupTasks = (() => {
     }).join('')}</tbody></table></div>` : '<div class="workflow-empty">尚无匹配任务。新建任务后，依次设置规则、上传核查、标注与计奖。</div>';
   }
   async function load(id) { await fetchGroups(); task=await api(`/api/group-tasks/${id}`); render(); }
+  const pipelineLabels = {
+    setup:'新建任务', confirm:'任务确认', ai_run:'AI作答识别', ai_review:'AI人工复核',
+    quality_run:'质量打标', quality_review:'质量打标复核', results:'标注结果',
+  };
+  function pipelineStages(options, annotation) {
+    const stages = ['setup', 'confirm'];
+    if (options.ai_detect) {
+      stages.push('ai_run');
+      if (annotation.phase === 'ai_review' && annotation.review_ids?.length) stages.push('ai_review');
+    }
+    if (options.quality) {
+      stages.push('quality_run');
+      if (annotation.quality_review) stages.push('quality_review');
+    }
+    if (options.ai_detect || options.quality) stages.push('results');
+    return stages;
+  }
+  function activePipelineStage(annotation = task.annotation || {}) {
+    if (step === 1) return 'setup';
+    if (step === 2) return 'confirm';
+    const byPhase = {columns:'confirm',ai_progress:'ai_run',ai_review:annotation.review_ids?.length?'ai_review':'ai_run',quality_progress:'quality_run'};
+    const active = byPhase[annotation.phase] || (annotation.quality_review&&!task.quality_edit_lock ? 'quality_review' : 'results');
+    if (requestedStage === 'results' && annotation.complete) return 'results';
+    if (requestedStage === 'quality_review' && annotation.quality_review) return 'quality_review';
+    if (requestedStage === 'ai_run' && annotation.ai_complete) return 'ai_run';
+    if (requestedStage === 'quality_run' && annotation.quality_complete) return 'quality_run';
+    return active;
+  }
+  function renderPipeline(draft) {
+    const navigation = $('gw-annotation-navigation');
+    if (!navigation || settingsView) return;
+    const annotation = task.annotation || {};
+    const options = draft || (task.mapping || task.annotation_options ? annotation.options : null) || {};
+    const stages = pipelineStages(options, annotation);
+    const currentStage = activePipelineStage(annotation);
+    const active = stages.includes(currentStage) ? currentStage : 'confirm';
+    const activeIndex = stages.indexOf(active);
+    const reached = stage => {
+      switch (stage) {
+        case 'setup': return true;
+        case 'confirm': return Boolean(task.headers?.length);
+        case 'ai_run': return ['ai_progress','ai_review'].includes(annotation.phase) || annotation.ai_complete;
+        case 'ai_review': return annotation.phase === 'ai_review';
+        case 'quality_run': return annotation.phase === 'quality_progress' || annotation.quality_complete && annotation.complete;
+        default: return Boolean(annotation.complete);
+      }
+    };
+    navigation.innerHTML = stages.map((stage, index) => {
+      const current = stage === active, done = index < activeIndex;
+      const conditional = stage.endsWith('_review');
+      return `${index ? '<span class="gw-pipeline-chevron" aria-hidden="true">›</span>' : ''}
+        <button type="button" class="gw-pipeline-stage${done ? ' gw-pipeline-stage--done' : ''}" data-gw="pipeline-stage" data-stage="${stage}"
+          ${current ? 'aria-current="step"' : ''}${!current && !reached(stage) ? ' disabled' : ''}>
+          <span class="gw-pipeline-number" aria-hidden="true">${done ? '✓' : index + 1}</span>
+          <span>${pipelineLabels[stage]}</span>${conditional ? '<small>·按需</small>' : ''}
+        </button>`;
+    }).join('');
+  }
+  function canOpenQualityBatch(lock) {
+    return lock?.can_open && PlatformPermissions.allowed?.('reward');
+  }
+  function qualityLockBanner(lock) {
+    if (!lock) return '';
+    if (lock.status === 'unavailable') {
+      return '<p class="workflow-notice">暂时无法核对奖励批次占用，任务编辑已锁定。</p>';
+    }
+    const status = {pending:'待发放',paid:'已发放'}[lock.status] || '状态待确认';
+    const message = lock.status === 'pending'
+      ? '此批次作废后可以继续修改任务。'
+      : lock.status === 'paid' ? '此批次已确认发放，无法作废，任务编辑保持锁定。' : '请在奖励批次中核对当前状态。';
+    return `<div class="workflow-notice gw-quality-lock"><div><strong>任务编辑已锁定 · ${status}</strong>
+      <p>奖励批次 ${h(lock.batch_id)}。 ${message}</p></div>
+      ${canOpenQualityBatch(lock) ? btn('open-reward-batch','前往奖励批次处理 →',true) : ''}</div>`;
+  }
   function render() {
     step=Math.min(step,maxStep()); if(step===3&&!task.rules.ai_detect)step=4;
+    if(!settingsView&&step===2&&!task.headers?.length)step=1;
+    if(ruleValidation&&(ruleValidation.taskId!==task.id||ruleValidation.settings!==settingsView||!settingsView&&step!==1))ruleValidation=null;
     const annotationView=!settingsView&&step>=2&&step<=4;
     const stageResume=annotationView&&step>=3&&task.status==='paused'&&['ai_progress','quality_progress'].includes(task.annotation?.phase);
     root.classList.toggle('workflow-annotation',annotationView);
-    root.innerHTML = `<div class="workflow-heading gw-task-heading"><div class="gw-task-title"><h1 class="panel__title" title="${h(task.rules.name||'新任务')}">${h(task.rules.name||'新任务')}</h1>${settlementBadge(task)}${settlementWarning(task)}${task.settlement?`<p class="workflow-muted">${h(settlementNote(task))}</p>`:''}<p id="gw-task-meta" class="panel__desc">${taskMeta(task)}</p></div><div class="gw-task-actions"><span id="gw-progress" class="workflow-badge">${h(progress(task))}</span>${stageResume||(settingsView&&task.status==='paused')?'':runControls(task)}${annotationView?'':btn('back','← 返回任务列表')}</div></div>
-      <div id="gw-annotation-navigation" class="gw-annotation-navigation" hidden></div>
+    const settingsButton=!settingsView&&task.rules.name&&task.can_edit
+      ?btn('settings','任务设置',false,false,`data-id="${h(task.id)}"`):'';
+    root.innerHTML = `<div class="gw-m3-heading"><div class="workflow-heading gw-task-heading"><div class="gw-task-title"><h1 class="panel__title" title="${h(task.rules.name||'新任务')}">${h(task.rules.name||'新任务')}</h1>${settlementBadge(task)}${settlementWarning(task)}${task.settlement?`<p class="workflow-muted">${h(settlementNote(task))}</p>`:''}<p id="gw-task-meta" class="panel__desc">${taskMeta(task)}</p></div><div class="gw-task-actions"><span id="gw-progress" class="workflow-badge">${h(progress(task))}</span>${stageResume||(settingsView&&task.status==='paused')?'':runControls(task)}${settingsButton}${btn('back','← 返回任务列表')}</div></div>
+      <nav id="gw-annotation-navigation" class="gw-m3-pipeline" aria-label="标注进度"${settingsView?' hidden':''}></nav></div>
+      <div id="gw-quality-edit-lock" aria-live="polite">${qualityLockBanner(task.quality_edit_lock)}</div>
       ${!task.can_edit?'<p class="workflow-notice">当前为只读查看，标注与发奖结果由任务负责人维护。</p>':''}
       ${busy()?`<p class="workflow-notice">${task.status==='paused'?(settingsView?'任务已暂停，可返回任务列表继续。':'任务已暂停，点击“继续任务”后恢复处理。'):task.status==='pausing'?'暂停中，当前已开始的反馈保存后暂停；期间仍可能调用模型。':'正在排队或标注。'}暂时不能修改本任务的文件、题目选择和标注规则；可以查看进度或处理其他任务。</p>`:''}
-      <div id="gw-progress-track" hidden></div><div id="gw-update-hint" hidden class="workflow-notice">任务信息已更新。${btn('reload','查看最新结果')}</div><p id="gw-rule-save-status" class="workflow-muted" role="status" aria-live="polite" hidden></p><div id="gw-content"></div>`;
-    if(settingsView)renderSettings();else [null,renderRules,renderInputs,renderAI,renderJudgments][step]();
-    if(ruleSaveNotice?.taskId===task.id)showRuleSaveNotice(ruleSaveNotice.message,ruleSaveNotice.failed);
+      <div id="gw-progress-track" hidden></div><div id="gw-update-hint" hidden class="workflow-notice">任务信息已更新。${btn('reload','查看最新结果')}</div><p id="gw-rule-save-status" class="workflow-muted" role="status" aria-live="polite" hidden></p><p id="gw-rule-validation" class="gw-rule-error" role="status" hidden></p><div id="gw-content" class="gw-m3-body"></div>`;
+    renderPipeline();
+    if(settingsView)renderSettings();
+    else if(step===1)renderRules();
+    else if(step===2)renderInputs();
+    else {
+      const active=activePipelineStage();
+      if(active==='ai_run')renderAnnotationProgress('ai',task.annotation.phase!=='ai_progress');
+      else if(active==='ai_review')renderAI();
+      else if(active==='quality_run')renderAnnotationProgress('quality',task.annotation.phase!=='quality_progress');
+      else if(active==='quality_review')renderQualityReviewStage();
+      else renderJudgments();
+    }
+    if(ruleSaveNotice?.taskId===task.id&&(settingsView||step===1))showRuleSaveNotice(ruleSaveNotice.message,ruleSaveNotice.failed);
+    renderRuleValidation();
   }
   function ruleField(key,label,type='text',hint='') {
-    const required=['name','payout_date','base_reward','excellent_reward','min_count'].includes(key);
+    const required=Object.hasOwn(ruleFieldErrors,key);
     const missing=task.rules[key]===null||task.rules[key]===undefined||String(task.rules[key]).trim()==='';
-    return `<label class="workflow-field gw-rule-field ${missing?'gw-field--missing':'gw-field--filled'} ${key==='payout_date'?'gw-field--manual':''}">${label}${required?'<span class="gw-required">必填</span>':''}<input ${disabled()} data-rule="${key}" type="${type}" ${required?'required':''} ${type==='number'?'min="0" step="1"':''} value="${h(task.rules[key])}"><small data-suggestion="${key}" class="workflow-muted">${hint}</small></label>`;
+    const placeholder=key==='name'?'输入任务名称':['base_reward','excellent_reward'].includes(key)?'0':'';
+    return `<label class="workflow-field gw-rule-field ${missing?'gw-field--missing':'gw-field--filled'} ${key==='payout_date'?'gw-field--manual':''}"><span>${label}${required?' *':''}</span><input ${disabled()} data-rule="${key}" type="${type}" ${required?`required aria-describedby="gw-rule-error-${key}"`:''} ${type==='number'?`min="${key==='min_count'?1:0}" step="1"`:''} placeholder="${placeholder}"${hint?` title="${h(hint)}"`:''} value="${h(task.rules[key])}"><small id="gw-rule-error-${key}" class="gw-rule-error" hidden></small><small data-suggestion="${key}" class="workflow-muted"></small></label>`;
   }
   function updateFieldState(field) {
     const label=field.closest('.gw-rule-field');if(!label)return;
     const missing=field.value.trim()==='';label.classList.toggle('gw-field--missing',missing);label.classList.toggle('gw-field--filled',!missing);
   }
+  function validMinimumCount(value) {
+    const count=Number(value);
+    return Number.isInteger(count)&&count>=1;
+  }
+  function renderRuleValidation(focusFirst=false) {
+    if(!ruleValidation||ruleValidation.taskId!==task?.id||ruleValidation.settings!==settingsView)return false;
+    const invalid=[];
+    for(const field of root.querySelectorAll('[data-rule]')){
+      const key=field.dataset.rule;
+      if(!Object.hasOwn(ruleFieldErrors,key))continue;
+      const label=field.closest('.gw-rule-field');
+      if(!label)continue;
+      const missing=key==='min_count'?!validMinimumCount(field.value):!field.value.trim();
+      const marked=!label.hidden&&missing;
+      label.classList.toggle('gw-field--invalid',marked);
+      if(marked){field.setAttribute('aria-invalid','true');invalid.push(field);}
+      else field.removeAttribute('aria-invalid');
+      const note=$('gw-rule-error-'+key);
+      note.hidden=!marked;note.textContent=marked?ruleFieldErrors[key]:'';
+    }
+    const drop=settingsView?null:$('gw-setup-drop');
+    if(drop){
+      const missing=!task.uploads?.length&&uploadDraft?.taskId!==task.id;
+      drop.classList.toggle('gw-m3-upload-zone--invalid',missing);
+      const note=$('gw-setup-file-error');
+      note.hidden=!missing;note.textContent=missing?'请选择或拖入反馈表':'';
+      if(missing)invalid.push(drop);
+    }
+    const status=$('gw-rule-validation');
+    status.hidden=!invalid.length;
+    status.textContent=invalid.length?`还有 ${invalid.length} 项必填内容需要补齐，请检查下方标红位置。`:'';
+    if(focusFirst&&invalid.length){
+      invalid[0].scrollIntoView?.({block:'nearest',inline:'nearest'});
+      invalid[0].focus?.({preventScroll:true});
+    }
+    return Boolean(invalid.length);
+  }
+  function validateRuleForm() {
+    ruleValidation={taskId:task.id,settings:settingsView};
+    const incomplete=renderRuleValidation(true);
+    if(incomplete){ruleSaveNotice=null;$('gw-rule-save-status').hidden=true;}
+    return incomplete;
+  }
   function groupSetting() {
     const selected=task.rules.group_source_ids??(task.rules.group_source_id?[task.rules.group_source_id]:[]);
     const names=task.rules.group_names?.length?task.rules.group_names:[task.rules.group_name];
     const options=[...configuredGroups,...selected.filter(id=>!configuredGroups.some(g=>g.id===id)).map(id=>({id,name:names[selected.indexOf(id)]||id,inactive:true}))];
-    const selectedNames=selected.map(id=>options.find(g=>g.id===id)?.name||id).join('、');
-    return `<fieldset class="workflow-field gw-task-groups"><legend>任务归属群组（可多选）</legend><details class="gw-task-group-select"><summary data-group-summary aria-label="任务归属群组（可多选）" ${editable()?'':'aria-disabled="true" tabindex="-1"'}><span data-group-summary-text>${h(selectedNames||'请选择群组')}</span><span class="gw-task-group-caret" aria-hidden="true"></span></summary><div class="gw-task-group-options">${options.map(g=>`<label><input type="checkbox" data-task-group value="${h(g.id)}" data-group-name="${h(g.name)}" ${selected.includes(g.id)?'checked':''} ${disabled()}><span>${h(g.name)}${g.inactive?'（已停用）':''}</span></label>`).join('')||'<span class="workflow-muted">暂无已配置的群组</span>'}</div></details><small class="workflow-muted">仅用于记录任务归属，可不选</small></fieldset>`;
+    return `<fieldset class="workflow-field gw-task-groups"><legend>任务归属群组（可多选）</legend>
+      <div class="gw-task-group-select">
+        <div class="gw-task-group-trigger">
+          <button type="button" data-group-summary aria-label="展开任务归属群组" aria-controls="gw-group-options" aria-expanded="false" ${disabled()}></button>
+          <div data-group-summary-text>${groupTags(options.filter(group=>selected.includes(group.id)))}</div>
+          <span class="gw-task-group-caret" aria-hidden="true">▾</span>
+        </div>
+        <div class="gw-task-group-options" id="gw-group-options" hidden>
+          <div class="gw-group-search-row"><input type="search" data-group-search placeholder="搜索群组名称…" aria-label="搜索群组名称" ${disabled()}>
+            <button type="button" data-group-all ${disabled()}>全选</button><button type="button" data-group-clear ${disabled()}>清空</button></div>
+          <div class="gw-group-options-list">${options.map(g=>`<label data-group-option><input type="checkbox" data-task-group value="${h(g.id)}" data-group-name="${h(g.name)}" ${g.inactive?'data-inactive':''} ${selected.includes(g.id)?'checked':''} ${disabled()}><span>${h(g.name)}${g.inactive?'（已停用）':''}</span><small>已选</small></label>`).join('')}
+            <p data-group-empty${options.length?' hidden':''}>${options.length?'无匹配群组':'暂无已配置的群组'}</p></div>
+        </div>
+      </div></fieldset>`;
+  }
+  function groupTags(selected) {
+    if(!selected.length)return '<span class="gw-group-placeholder">请选择群组（可多选，可不选）</span>';
+    return selected.map(group=>`<span class="gw-group-tag">${h(group.name)}<button type="button" data-group-remove="${h(group.id)}" aria-label="移除 ${h(group.name)}" ${disabled()}>×</button></span>`).join('');
   }
   function selectedGroupIds() { return [...root.querySelectorAll('[data-task-group]:checked')].map(input=>input.value); }
   function updateGroupSummary(input) {
     const control=input.closest('.gw-task-group-select');
-    control.querySelector('[data-group-summary-text]').textContent=[...control.querySelectorAll('[data-task-group]:checked')].map(item=>item.dataset.groupName).join('、')||'请选择群组';
+    const selected=Array.from(control.querySelectorAll('[data-task-group]:checked'), item=>({id:item.value,name:item.dataset.groupName}));
+    control.querySelector('[data-group-summary-text]').innerHTML=groupTags(selected);
+  }
+  function setGroupMenu(control, open) {
+    const trigger=control.querySelector('[data-group-summary]');
+    const options=control.querySelector('.gw-task-group-options');
+    trigger.setAttribute('aria-expanded',String(open));
+    control.querySelector('.gw-task-group-caret').textContent=open?'▴':'▾';
+    options.hidden=!open;
+    if(open)options.querySelector('[data-group-search]').focus({preventScroll:true});
+  }
+  function handleGroupControl(event) {
+    const button=event.target.closest('[data-group-summary],[data-group-remove],[data-group-all],[data-group-clear]');
+    if(!button)return false;
+    if(!editable())return true;
+    const control=button.closest('.gw-task-group-select');
+    if(button.hasAttribute('data-group-summary')){
+      setGroupMenu(control,button.getAttribute('aria-expanded')!=='true');
+      return true;
+    }
+    control.querySelectorAll('[data-task-group]').forEach(input=>{
+      if(button.hasAttribute('data-group-all')){
+        if(!input.hasAttribute('data-inactive'))input.checked=true;
+      }else if(button.hasAttribute('data-group-clear')||input.value===button.dataset.groupRemove){
+        input.checked=false;
+      }
+    });
+    const selected=Array.from(control.querySelectorAll('[data-task-group]:checked'), item=>({id:item.value,name:item.dataset.groupName}));
+    control.querySelector('[data-group-summary-text]').innerHTML=groupTags(selected);
+    if(button.hasAttribute('data-group-remove'))control.querySelector('[data-group-summary]').focus({preventScroll:true});
+    dirty=true;
+    return true;
   }
   function renderSettings() {
-    $('gw-content').innerHTML=`<section class="workflow-card"><h2>任务设置</h2><div class="workflow-form-grid">${ruleField('name','任务名称')}${ruleField('payout_date','奖励发放日期','date','请手动确认发奖日期')}${ruleField('base_reward','每份基础奖励（钻石）','number')}${ruleField('excellent_reward','每份优秀额外奖励（钻石）','number','额外追加，不包含基础奖励')}${groupSetting()}</div><p class="workflow-muted">标注依据和原始反馈已固定。反馈有变化时，请新建任务。</p><div class="workflow-toolbar">${btn('save-settings','保存设置',true,!editable())}</div></section><section class="workflow-card gw-delete-card"><h2>删除任务</h2><p>删除整条任务及标注记录，已生成的历史发奖批次保留。</p>${['queued','running','pausing'].includes(task.status)?'<p class="workflow-muted">正在排队、标注或暂停中，请等待任务已暂停或处理结束后再删除。</p>':task.status==='paused'?'<p class="workflow-muted">任务已暂停，可以删除；删除后将无法继续本任务。</p>':''}${btn('delete-task','删除任务',false,!deletable())}</section>`;
+    $('gw-content').innerHTML=`<div class="gw-m3-settings"><section><h2>任务设置</h2><div class="workflow-form-grid">${ruleField('name','任务名称')}${ruleField('payout_date','奖励发放日期','date','请手动确认发奖日期')}${ruleField('base_reward','每份基础奖励（钻石）','number')}${ruleField('excellent_reward','每份优秀额外奖励（钻石）','number','额外追加，不包含基础奖励')}${groupSetting()}</div><p class="workflow-muted">标注依据和原始反馈已固定。反馈有变化时，请新建任务。</p><div class="workflow-toolbar">${btn('save-settings','保存设置',true,!editable())}</div></section><section class="gw-delete-card"><h2>删除任务</h2><p class="workflow-muted">删除整条任务及标注记录，已生成的历史发奖批次保留。</p>${['queued','running','pausing'].includes(task.status)?'<p class="workflow-muted">正在排队、标注或暂停中，请等待任务已暂停或处理结束后再删除。</p>':task.status==='paused'?'<p class="workflow-muted">任务已暂停，可以删除；删除后将无法继续本任务。</p>':''}${btn('delete-task','删除任务',false,!deletable())}</section></div>`;
   }
   function renderRules() {
-    $('gw-content').innerHTML = `<section class="workflow-card"><h2>任务公告</h2><p class="workflow-muted">可选，识别后仍可手动修改。</p>
-      <label class="workflow-field gw-announcement-field">任务公告（可选）<textarea ${disabled()} data-rule="announcement" rows="5" placeholder="粘贴公告，或直接填写下方规则">${h(task.rules.announcement)}</textarea></label>
-      <div class="workflow-toolbar gw-extraction-actions"><p id="gw-extraction-status" class="gw-extraction-status" role="status" aria-live="polite">尚未识别</p>${btn('extract','识别并预填',false,!editable())}<span class="workflow-muted">识别结果可编辑，已手工修改的字段会保留。</span></div>
-      </section><section class="workflow-card"><h2>确认任务规则</h2><p class="workflow-muted">奖励按每份保留的完整反馈计算；发奖日期请明确确认。</p><div class="workflow-form-grid">${ruleField('name','任务名称')}${ruleField('payout_date','奖励发放日期','date','需手动填写，公告截止时间不会代入')}${ruleField('base_reward','每份基础奖励（钻石）','number')}${ruleField('excellent_reward','每份优秀额外奖励（钻石）','number','额外追加，不包含基础奖励')}</div>
-      <div class="workflow-form-grid"><label class="workflow-field">数据校验<select ${disabled()} data-rule="requires_count"><option value="false" ${!task.rules.requires_count?'selected':''}>不要求实际次数</option><option value="true" ${task.rules.requires_count?'selected':''}>要求实际完成次数</option></select><small data-suggestion="requires_count"></small></label>${ruleField('min_count','最低实际次数','number','不要求数据校验时不适用')}
+    const uploaded=task.uploads?.at(-1);
+    const draft=uploadDraft?.taskId===task.id ? uploadDraft.file : null;
+    const fileDisabled=Boolean(uploaded)||!editableBeforeBatchLock();
+    $('gw-content').innerHTML = `<div class="gw-m3-setup"><div class="gw-m3-setup-rules"><section><h2>任务公告</h2><p class="workflow-muted">可选，识别后仍可手动修改。</p>
+      <label class="workflow-field gw-announcement-field"><textarea aria-label="任务公告（可选）" ${disabled()} data-rule="announcement" rows="3" placeholder="粘贴公告，或直接填写下方规则">${h(task.rules.announcement)}</textarea></label>
+      <div class="workflow-toolbar gw-extraction-actions">${btn('extract','识别并预填',false,!editable())}<span class="workflow-muted">识别结果可编辑，已手工修改的字段会保留。</span><p id="gw-extraction-status" class="gw-extraction-status" role="status" aria-live="polite"></p></div>
+      </section><section class="gw-m3-rule-section"><h2>确认任务规则</h2><div class="workflow-form-grid">${ruleField('name','任务名称')}${ruleField('payout_date','奖励发放日期','date','需手动填写，公告截止时间不会代入')}${ruleField('base_reward','每份基础奖励（钻石）','number')}${ruleField('excellent_reward','每份优秀额外奖励（钻石）','number','额外追加，不包含基础奖励')}
+      <label class="workflow-field">数据校验<select ${disabled()} data-rule="requires_count"><option value="false" ${!task.rules.requires_count?'selected':''}>不要求实际次数</option><option value="true" ${task.rules.requires_count?'selected':''}>要求实际完成次数</option></select><small data-suggestion="requires_count"></small></label><div class="gw-count-slot">${ruleField('min_count','最低实际次数','number','不要求数据校验时不适用')}</div>
       <label class="workflow-field">重复提交<select ${disabled()} data-rule="allow_repeat"><option value="false" ${!task.rules.allow_repeat?'selected':''}>不允许，重复组保留一份</option><option value="true" ${task.rules.allow_repeat?'selected':''}>允许，每份独立判断并计奖</option></select><small data-suggestion="allow_repeat"></small></label>
       ${groupSetting()}</div>
-      <p id="gw-count-rule" class="workflow-notice"></p><div class="workflow-toolbar">${btn('save-rules','保存并进入上传核查 →',true,!editable())}</div></section>`;
+      <p id="gw-count-rule" class="gw-m3-rule-hint"></p></section></div>
+      <section class="gw-m3-setup-upload"><div><h2>反馈表上传</h2><p class="workflow-muted">上传问卷原始数据，支持 CSV / Excel。反馈变动请新建任务。</p>
+        <input type="file" accept=".csv,.xlsx" id="gw-setup-file" data-setup-file hidden${fileDisabled?' disabled':''}>
+        <button type="button" id="gw-setup-drop" class="gw-m3-upload-zone${uploaded||draft?' gw-m3-upload-zone--selected':''}" aria-describedby="gw-setup-file-error"${fileDisabled?' disabled':''}>
+          <strong id="gw-setup-file-name">${uploaded?'✓ 已上传：'+h(uploaded.filename):draft?'已选择：'+h(draft.name):'拖放文件到这里，或点击选择'}</strong>
+          <span id="gw-setup-file-summary">${uploaded?`共 ${task.feedback.length} 行有效反馈 · ${task.headers.length} 列（含 ${(task.mapping?.open_text_cols||task.detected_open_text_cols||[]).length} 列主观题）`:draft?'保存任务时上传并检查行列':'支持 .csv / .xlsx'}</span>
+        </button><p id="gw-setup-file-error" class="gw-rule-error" hidden></p></div>
+        <div class="gw-m3-setup-actions">${btn('save-rules','保存并进入任务确认 →',true,!editable())}</div>
+      </section></div>`;
     const updateRuleHints=()=>{
       const requires=root.querySelector('[data-rule="requires_count"]').value==='true', repeat=root.querySelector('[data-rule="allow_repeat"]').value==='true';
       root.querySelector('[data-rule="min_count"]').closest('label').hidden=!requires;
       $('gw-count-rule').textContent=repeat?'每份反馈独立判断并计奖；任务记录按玩家汇总，数据列为保留的反馈份数（含无效反馈）。':requires?'每位玩家保留一份反馈；任务记录数据列为实际体验次数。':'每位玩家保留一份反馈；本任务不要求次数，任务记录数据列留空。';
     };
-    root.querySelector('[data-rule="requires_count"]').onchange=updateRuleHints;root.querySelector('[data-rule="allow_repeat"]').onchange=updateRuleHints;updateRuleHints();
+    root.querySelector('[data-rule="requires_count"]').onchange=()=>{updateRuleHints();renderRuleValidation();};
+    root.querySelector('[data-rule="allow_repeat"]').onchange=updateRuleHints;updateRuleHints();
+    const fileInput=$('gw-setup-file'), drop=$('gw-setup-drop');
+    if(fileDisabled)return;
+    const selectFile=file=>{
+      if(!file||!editableBeforeBatchLock())return;
+      if(!/\.(csv|xlsx)$/i.test(file.name)){showToast('请选择 CSV 或 XLSX 反馈表','error');return;}
+      uploadDraft={taskId:task.id,file};dirty=true;
+      drop.classList.add('gw-m3-upload-zone--selected');
+      $('gw-setup-file-name').textContent='已选择：'+file.name;
+      $('gw-setup-file-summary').textContent='保存任务时上传并检查行列';
+      renderRuleValidation();
+    };
+    fileInput.onchange=()=>selectFile(fileInput.files[0]);
+    drop.onclick=()=>{if(editableBeforeBatchLock())fileInput.click();};
+    drop.ondragover=event=>event.preventDefault();
+    drop.ondrop=event=>{event.preventDefault();selectFile(event.dataTransfer.files[0]);};
   }
   function columnOptions(value,optional=false) { return `${optional?'<option value="">不映射</option>':'<option value="">请选择列</option>'}`+task.headers.map((name,i)=>(task.empty_col_idxs||[]).includes(i)?'':`<option value="${i}" ${value===i?'selected':''}>${h(name)}（第 ${i+1} 列）</option>`).join(''); }
   function feedbackText(row) {
@@ -201,7 +448,7 @@ window.GroupTasks = (() => {
   const recordsAvailable = value => !!value?.annotation?.complete && value.annotation.options?.quality !== false;
   const recordsConfirmed = () => recordsAvailable(task) && task.confirmed_version===task.version && !(task.confirmation_issues||[]).length && !busy();
   function resultTabs() {
-    return '<div class="gw-result-tabs" role="tablist" aria-label="结果查看方式">'+[['quality','质量复核'],['records','任务记录']].map(([value,label])=>`<button type="button" id="gw-tab-${value}" role="tab" data-gw="result-tab" data-tab="${value}" aria-selected="${resultTab===value}" aria-controls="gw-result-body" ${value==='records'&&!recordsAvailable(task)?'disabled title="完成质量标注后可查看任务记录"':''}>${label}</button>`).join('')+'</div>';
+    return '<div class="gw-result-tabs" role="tablist" aria-label="结果查看方式">'+[['quality','全部标注结果'],['records','任务记录']].map(([value,label])=>`<button type="button" id="gw-tab-${value}" role="tab" data-gw="result-tab" data-tab="${value}" aria-selected="${resultTab===value}" aria-controls="gw-result-body" ${value==='records'&&!recordsAvailable(task)?'disabled title="完成质量标注后可查看任务记录"':''}>${label}</button>`).join('')+'</div>';
   }
   function recordIssues() {
     const confirmed=recordsConfirmed();
@@ -222,7 +469,7 @@ window.GroupTasks = (() => {
     const players=all.filter(p=>!groupFilter||p.source_id===groupFilter), copyPlayers=players.filter(p=>!p.reward_excluded), confirmed=recordsConfirmed();
     const scope=groupFilter?groups.find(([id])=>id===groupFilter)[1]:'全部群';
     const total=key=>players.every(p=>p[key]!==null&&p[key]!==undefined)?players.reduce((sum,p)=>sum+p[key],0).toLocaleString():'待补齐';
-    const notice=recordBusy?recordNotice:confirmed?(copyPlayers.length?'当前任务记录已确认，可以复制':'当前任务记录已确认，本范围没有可复制玩家'):!task.roster_snapshot?'请先读取最新名单，核对玩家账号和群内状态':(task.confirmation_issues||[]).length?'仍有事项待核对，暂不能复制':'当前记录尚未确认或结果已有更新，请核对后确认';
+    const notice=recordBusy?recordNotice:confirmed?(copyPlayers.length?'当前任务记录已确认，可以复制':'当前任务记录已确认，本范围没有可复制玩家'):task.quality_edit_lock?'当前版本的任务记录尚未确认，锁定期间无法确认或复制':!task.roster_snapshot?'请先读取最新名单，核对玩家账号和群内状态':(task.confirmation_issues||[]).length?'仍有事项待核对，暂不能复制':'当前记录尚未确认或结果已有更新，请核对后确认';
     const status=task.roster_snapshot?`名单读取时间：${h(workflowTime(task.roster_snapshot.read_at))}`:'读取已配置的名单后，在此处理身份匹配和账号冲突。';
     const tableRows=players.map(p=>{const cells=[task.rules.payout_date,task.rules.name,p.player_id,p.ori||'待匹配',p.adv||'—',p.reward_excluded?'已排除奖励':p.identity?.status||'待匹配',p.form_valid?'是':'否',p.data_value??'待补齐',p.data_pass===null?'不适用':p.data_pass?'是':'否',p.base??'待补齐',p.excellent??'待补齐',0];return '<tr>'+cells.map(cell=>`<td>${h(cell)}</td>`).join('')+'</tr>';}).join('');
     $('gw-result-body').innerHTML=`<section class="gw-records"><div class="workflow-heading"><div><h2>任务记录</h2><p class="workflow-muted">一位玩家一行，按固定 12 列复制到现有飞书表格。</p></div>${btn('copy',recordBusy&&recordNotice.includes('复制')?'正在复制…':'复制任务记录',true,!confirmed||recordBusy||!copyPlayers.length)}</div>
@@ -320,12 +567,11 @@ const annState = {
 };
 const ANN_EDITABLE_QUALITY_LABELS = ["无效反馈", "有效反馈", "优秀反馈"];
 const annTemplates = {
-  "1": "<div class=\"panel__header\">\n          <h1 class=\"panel__title\">数据标注 · 上传文件</h1>\n          <p class=\"panel__desc\">上传问卷原始数据，支持 CSV / Excel（最大 50MB）</p>\n        </div>\n        <div class=\"upload-zone\" id=\"ga-upload-zone\">\n          <input type=\"file\" id=\"ga-file-input\" accept=\".csv,.xlsx\" hidden />\n          <div class=\"upload-zone__icon\">\n            <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\">\n              <path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\" />\n              <polyline points=\"17 8 12 3 7 8\" />\n              <line x1=\"12\" y1=\"3\" x2=\"12\" y2=\"15\" />\n            </svg>\n          </div>\n          <div class=\"upload-zone__text\">\n            <span class=\"upload-zone__primary\">拖放文件到这里，或点击选择</span>\n            <span class=\"upload-zone__secondary\">支持 CSV / Excel（最大 50MB）</span>\n          </div>\n        </div>",
   "2": "<div class=\"panel__header\">\n          <h1 class=\"panel__title\">列确认 &amp; 标注任务选择</h1>\n          <p class=\"panel__desc\" id=\"ga-preview-meta\">已读取文件</p>\n        </div>\n\n        <!-- 任务选择 -->\n        <div class=\"ann-tasks\" id=\"ga-tasks\">\n          <div class=\"plan-section__title\" style=\"margin-bottom:12px\">\n            <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\">\n              <circle cx=\"12\" cy=\"12\" r=\"10\" />\n              <path d=\"M12 8v4l3 3\" />\n            </svg>\n            选择标注任务（可多选）\n          </div>\n          <label class=\"ann-task-option\">\n            <input type=\"checkbox\" id=\"ga-task-ai-detect\" />\n            <span class=\"ann-task-label\">\n              <strong>AI 作答识别</strong>\n              <span>识别观点和实质内容可能由 AI 生成的回答；AI 润色单独展示，不作为违规依据</span>\n            </span>\n          </label>\n          <label class=\"ann-task-option\">\n            <input type=\"checkbox\" id=\"ga-task-quality\" />\n            <span class=\"ann-task-label\">\n              <strong>回答质量打标</strong>\n              <span>为每道已回答的主观题打上 无效反馈 / 有效反馈 / 优秀反馈 标签；未回答题记为 N/A</span>\n            </span>\n          </label>\n        </div>\n\n        <!-- 调研背景（可选，用于 AI 识别） -->\n        <div class=\"ann-background-block\" id=\"ga-background-block\" style=\"display:none\">\n          <div class=\"ann-background-head\">\n            <label class=\"ann-label\">调研背景说明（可选）</label>\n            <span>仅帮助判断 AI 作答，不会写入导出结果</span>\n          </div>\n          <textarea class=\"plan-input ann-background-textarea\" id=\"ga-background\" rows=\"5\"\n            placeholder=\"例如：这是一份 MLBB 玩家对新英雄技能满意度的调研，主要了解玩家对新英雄操作手感、强度感知和对局体验的看法。可以补充样本来源、活动背景、预期回答风格等。\"></textarea>\n        </div>\n\n        <!-- 列确认 -->\n        <div class=\"col-confirm-header\">\n          <div class=\"plan-section__title\">\n            <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\">\n              <path d=\"M9 11l3 3L22 4\" />\n              <path d=\"M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11\" />\n            </svg>\n            列设置\n          </div>\n        </div>\n        <p class=\"panel__desc\">AI 已自动检测 ID 列和主观题列，请核对。主观题列将用于 AI 识别和质量打标。</p>\n\n        <div class=\"ann-col-config\" id=\"ga-col-config\">\n          <!-- 由 JS 渲染：ID 列选择 + 主观题列多选 -->\n        </div>\n\n        <div class=\"col-confirm-actions\">\n          <button class=\"btn btn--primary\" id=\"ga-btn-start\" disabled>\n            <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\">\n              <polygon points=\"5 3 19 12 5 21 5 3\" />\n            </svg>\n            开始标注\n          </button>\n        </div>",
   "3": "<div class=\"panel__header\">\n          <h1 class=\"panel__title\">AI 作答识别中…</h1>\n          <p class=\"panel__desc\">正在分批分析受访者回答，请耐心等待</p>\n        </div>\n        <div class=\"ann-progress-block\" id=\"ga-ai-progress\">\n          <div class=\"ann-progress-bar-wrap\">\n            <div class=\"ann-progress-bar\" id=\"ga-ai-progress-bar\" style=\"width:0%\"></div>\n          </div>\n          <div class=\"ann-progress-msg\" id=\"ga-ai-progress-msg\">准备中…</div>\n        </div>\n        <div class=\"ann-warn-log\" id=\"ga-ai-warn-log\"></div>",
   "4": "<div class=\"panel__header ann-ai-confirm-header\">\n          <div>\n            <h1 class=\"panel__title\">AI 作答识别结果确认</h1>\n            <p class=\"panel__desc\" id=\"ga-confirm-desc\">先看候选人风险概览，再进入玩家档案逐题确认</p>\n          </div>\n        </div>\n        <div class=\"ann-ai-confirm-summary\">\n          <div class=\"ann-ai-summary-stat\"><span>待复核</span><strong id=\"ga-ai-review-total\">0 位玩家</strong></div>\n          <div class=\"ann-ai-summary-stat\"><span>系统预选</span><strong id=\"ga-ai-default-total\">0 位 AI 作答</strong></div>\n          <div class=\"ann-ai-summary-stat\"><span>人工进度</span><strong id=\"ga-ai-reviewed-total\">0 / 0</strong></div>\n          <div class=\"ann-ai-summary-progress\" id=\"ga-ai-summary-progress\" role=\"progressbar\" aria-label=\"人工复核进度\"\n            aria-valuemin=\"0\" aria-valuemax=\"0\" aria-valuenow=\"0\"><span id=\"ga-ai-summary-progress-bar\"></span></div>\n        </div>\n        <div class=\"ann-ai-confirm-workspace\" id=\"ga-ai-confirm-workspace\">\n          <aside class=\"ann-ai-candidate-pane\" aria-label=\"候选人概览\">\n            <div class=\"ann-ai-pane-heading\">\n              <div><strong>候选人概览</strong><span>按内容生成概率从高到低排列</span></div>\n            </div>\n            <div class=\"ann-ai-candidate-list\" id=\"ga-ai-candidate-list\"></div>\n          </aside>\n          <section class=\"ann-ai-profile-pane\" aria-label=\"玩家档案\">\n            <div class=\"ann-ai-player-nav\">\n              <button type=\"button\" id=\"ga-ai-prev-player\" aria-label=\"上一位玩家\">\n                <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><polyline points=\"15 18 9 12 15 6\" /></svg>\n              </button>\n              <span id=\"ga-ai-player-index\">玩家 0 / 0</span>\n              <button type=\"button\" id=\"ga-ai-next-player\" aria-label=\"下一位玩家\">\n                <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><polyline points=\"9 18 15 12 9 6\" /></svg>\n              </button>\n            </div>\n            <div class=\"ann-ai-profile-header\">\n              <div class=\"ann-ai-player-identity\">\n                <span>玩家档案</span>\n                <h2 id=\"ga-ai-player-id\">—</h2>\n                <em id=\"ga-ai-review-state\">待人工确认</em>\n              </div>\n              <div class=\"ann-ai-probability-grid\">\n                <div><span>内容生成概率</span><strong id=\"ga-ai-probability\">0%</strong></div>\n                <div><span>润色概率</span><strong id=\"ga-ai-polish-probability\">0%</strong></div>\n              </div>\n            </div>\n            <div class=\"ann-ai-judgement\">\n              <div><strong id=\"ga-ai-suggestion\">AI 建议</strong><span>润色概率仅供参考，不参与违规判断</span></div>\n              <p id=\"ga-ai-reason\"></p>\n            </div>\n            <div class=\"ann-ai-evidence-grid\">\n              <div>\n                <strong>AI 支持证据</strong>\n                <p id=\"ga-ai-evidence\"></p>\n              </div>\n              <div>\n                <strong>反向证据</strong>\n                <p id=\"ga-ai-counter-evidence\"></p>\n              </div>\n            </div>\n            <div class=\"ann-ai-question-panel\">\n              <div class=\"ann-ai-question-heading\">\n                <div><span id=\"ga-ai-question-index\">第 0 / 0 题</span><strong id=\"ga-ai-question-title\">—</strong></div>\n                <div class=\"ann-ai-question-nav\">\n                  <button type=\"button\" id=\"ga-ai-prev-question\">上一题</button>\n                  <button type=\"button\" id=\"ga-ai-next-question\">下一题</button>\n                </div>\n              </div>\n              <div class=\"ann-ai-question-dots\" id=\"ga-ai-question-dots\" aria-label=\"题目列表\"></div>\n              <div class=\"ann-ai-answer-block\"><span>玩家原文</span><p id=\"ga-ai-answer-original\"></p></div>\n              <div class=\"ann-ai-answer-block ann-ai-answer-block--translation\"><span>中文翻译</span><p id=\"ga-ai-answer-translation\"></p></div>\n            </div>\n            <div class=\"ann-ai-decision\" role=\"group\" aria-label=\"对这位玩家的整体人工判定\">\n              <strong>对这位玩家的整体人工判定</strong>\n              <div>\n                <button class=\"ann-ai-decision-btn\" id=\"ga-ai-mark-normal\" type=\"button\">\n                  <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M20 21a8 8 0 0 0-16 0\"/><circle cx=\"12\" cy=\"7\" r=\"4\"/><polyline points=\"16 11 18 13 22 9\"/></svg>\n                  正常反馈\n                </button>\n                <button class=\"ann-ai-decision-btn\" id=\"ga-ai-mark-ai\" type=\"button\">\n                  <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><rect x=\"4\" y=\"7\" width=\"16\" height=\"12\" rx=\"2\"/><path d=\"M9 3h6M12 3v4M8 12h.01M16 12h.01M9 16h6\"/></svg>\n                  AI 作答\n                </button>\n              </div>\n            </div>\n          </section>\n        </div>\n        <div class=\"col-confirm-actions ann-ai-confirm-footer\">\n          <span id=\"ga-ai-confirm-footer-status\">请逐位完成人工确认</span>\n          <button class=\"btn btn--primary\" id=\"ga-btn-confirm-ai\">\n            <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.5\">\n              <polyline points=\"20 6 9 17 4 12\" />\n            </svg>\n            确认标注结果，继续下一步\n          </button>\n        </div>",
   "5": "<div class=\"panel__header\">\n          <h1 class=\"panel__title\">回答质量打标中…</h1>\n          <p class=\"panel__desc\">正在分批标注每道主观题的回答质量，请耐心等待</p>\n        </div>\n        <div class=\"ann-progress-block\" id=\"ga-quality-progress\">\n          <div class=\"ann-progress-bar-wrap\">\n            <div class=\"ann-progress-bar\" id=\"ga-quality-progress-bar\" style=\"width:0%\"></div>\n          </div>\n          <div class=\"ann-progress-msg\" id=\"ga-quality-progress-msg\">准备中…</div>\n        </div>\n        <div class=\"ann-warn-log\" id=\"ga-quality-warn-log\"></div>",
-  "6": "<div class=\"panel__header\">\n          <h1 class=\"panel__title\">标注结果预览</h1>\n          <p class=\"panel__desc\">查看完整标注、判断依据与回答原文，确认后下载结果</p>\n        </div>\n        <div class=\"ann-done-block\">\n          <div class=\"ann-result-summary\">\n            <div class=\"ann-done-icon\">\n              <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\">\n                <path d=\"M22 11.08V12a10 10 0 1 1-5.93-9.14\" />\n                <polyline points=\"22 4 12 14.01 9 11.01\" />\n              </svg>\n            </div>\n            <div class=\"ann-done-text\" id=\"ga-done-text\">标注完成</div>\n          </div>\n          <div class=\"ann-review-block\" id=\"ga-quality-preview-block\" hidden>\n            <div class=\"ann-quality-review-header\">\n              <div class=\"ann-quality-filter-toolbar\">\n                <label>\n                  <span>整体质量</span>\n                  <select class=\"type-select\" id=\"ga-quality-overall-filter\">\n                    <option value=\"all\">全部整体质量</option>\n                    <option value=\"无效反馈\">无效反馈</option>\n                    <option value=\"有效反馈\">有效反馈</option>\n                    <option value=\"优秀反馈\">优秀反馈</option>\n                  </select>\n                </label>\n                <label>\n                  <span>逐题标签</span>\n                  <select class=\"type-select\" id=\"ga-quality-question-filter\">\n                    <option value=\"all\">全部逐题标签</option>\n                    <option value=\"无效反馈\">含无效反馈</option>\n                    <option value=\"有效反馈\">含有效反馈</option>\n                    <option value=\"优秀反馈\">含优秀反馈</option>\n                    <option value=\"N/A\">含 N/A</option>\n                  </select>\n                </label>\n                <label>\n                  <span>人工修改状态</span>\n                  <select class=\"type-select\" id=\"ga-quality-adjustment-filter\">\n                    <option value=\"all\">全部复核状态</option>\n                    <option value=\"adjusted\">仅看人工改过</option>\n                    <option value=\"untouched\">尚未修改</option>\n                  </select>\n                </label>\n                <span class=\"ann-quality-filter-count\" id=\"ga-quality-filter-count\"></span>\n              </div>\n              \n            </div>\n            <div class=\"ann-quality-summary-grid\" id=\"ga-quality-summary-grid\" aria-live=\"polite\"></div>\n            <div class=\"ann-ai-confirm-workspace ann-quality-review-workspace\" id=\"ga-quality-review-workspace\">\n              <aside class=\"ann-ai-candidate-pane\" aria-label=\"质量结果玩家列表\">\n                <div class=\"ann-ai-pane-heading\">\n                  <div><strong>玩家列表</strong><span>点击进入档案，筛选后只显示匹配玩家</span></div>\n                </div>\n                <div class=\"ann-ai-candidate-list\" id=\"ga-quality-player-list\"></div>\n              </aside>\n              <section class=\"ann-ai-profile-pane ann-quality-profile-pane\" id=\"ga-quality-profile-pane\" aria-label=\"玩家质量档案\"></section>\n            </div>\n          </div>\n          <div class=\"ann-result-actions\">\n            <div class=\"ann-result-actions__primary\">\n              <button class=\"btn btn--primary\" id=\"ga-btn-download\">\n                <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\">\n                  <path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\" />\n                  <polyline points=\"7 10 12 15 17 10\" />\n                  <line x1=\"12\" y1=\"15\" x2=\"12\" y2=\"3\" />\n                </svg>\n                下载标注结果 Excel\n              </button>\n            </div>\n          </div>\n        </div>"
+  "6": "<div class=\"panel__header gw-m3-results-heading\">\n  <div><h2>标注结果</h2><p class=\"panel__desc\">查看玩家整体与逐题标签，或查看任务记录并复制到飞书。</p></div>\n</div>\n<div class=\"ann-done-block\">\n  <div id=\"ga-done-text\" class=\"gw-m3-annotation-summary\" aria-live=\"polite\"></div>\n  <div class=\"ann-quality-review-header gw-m3-result-toolbar\">\n    <div class=\"ann-quality-filter-toolbar\" id=\"ga-quality-filters\">\n      <select class=\"type-select\" aria-label=\"整体质量\" id=\"ga-quality-overall-filter\">\n        <option value=\"all\">全部整体质量</option><option value=\"无效反馈\">无效反馈</option><option value=\"有效反馈\">有效反馈</option><option value=\"优秀反馈\">优秀反馈</option>\n      </select>\n      <select class=\"type-select\" aria-label=\"逐题标签\" id=\"ga-quality-question-filter\">\n        <option value=\"all\">全部逐题标签</option><option value=\"无效反馈\">含无效反馈</option><option value=\"有效反馈\">含有效反馈</option><option value=\"优秀反馈\">含优秀反馈</option><option value=\"N/A\">含 N/A</option>\n      </select>\n      <select class=\"type-select\" aria-label=\"人工修改状态\" id=\"ga-quality-adjustment-filter\">\n        <option value=\"all\">全部复核状态</option><option value=\"adjusted\">仅看人工改过</option><option value=\"untouched\">尚未修改</option>\n      </select>\n      <span class=\"ann-quality-filter-count\" id=\"ga-quality-filter-count\"></span>\n    </div>\n    <button class=\"btn btn--primary\" type=\"button\" id=\"ga-btn-download\">下载标注结果 Excel</button>\n  </div>\n  <div class=\"ann-review-block\" id=\"ga-quality-preview-block\" hidden>\n    <div class=\"ann-quality-summary-grid\" id=\"ga-quality-summary-grid\" aria-live=\"polite\"></div>\n    <div class=\"ann-ai-confirm-workspace ann-quality-review-workspace\" id=\"ga-quality-review-workspace\">\n      <aside class=\"ann-ai-candidate-pane\" aria-label=\"质量结果玩家列表\">\n        <h3 class=\"gw-m3-list-title\">玩家列表</h3>\n        <div class=\"ann-ai-candidate-list\" id=\"ga-quality-player-list\"></div>\n      </aside>\n      <section class=\"ann-ai-profile-pane ann-quality-profile-pane\" id=\"ga-quality-profile-pane\" aria-label=\"玩家质量档案\"></section>\n    </div>\n  </div>\n</div>"
 };
 function annRenderColConfig(headers, idCol, openTextCols, headersZh, matrixIdxs, emptyColIdxs) {
   const zh = headersZh || headers;
@@ -549,7 +795,7 @@ function annBuildDoneSummary() {
   if (annState.tasks.quality) {
     const counts = { '优秀反馈': 0, '有效反馈': 0, '无效反馈': 0 };
     annState.qualityResults.forEach(result => {
-      const overall = annCanonicalQualityLabel(result.overall, true);
+      const overall = annQualityOverallLabel(result);
       if (Object.hasOwn(counts, overall)) counts[overall] += 1;
     });
     lines.push(
@@ -576,6 +822,9 @@ function annQualityQuestionLabel(result, key) {
   const label = annCanonicalQualityLabel((result?.q_labels || {})[key]);
   return ANN_EDITABLE_QUALITY_LABELS.includes(label) ? label : '待补齐';
 }
+function annQualityOverallLabel(result) {
+  return annCanonicalQualityLabel(result.manual_quality?.label || result.overall, true) || '待补齐';
+}
 function annQualityLabelClass(label) {
   return {
     '无效反馈': 'ann-quality-badge--invalid',
@@ -599,13 +848,13 @@ function annQualityBaseline(result, key, emptyAnswer = false) {
 function annQualityMatchesQuestionFilters(result, questionFilter, adjustmentFilter) {
   const reviews = annQualityHumanReviews(result);
   const keys = annState.openTextCols.map(col => `col_${col}`);
-  if (questionFilter !== 'all' && adjustmentFilter === 'adjusted') {
+  if (questionFilter !== 'all' && adjustmentFilter === 'adjusted' && !result.manual_quality) {
     return keys.some(key => annQualityQuestionLabel(result, key) === questionFilter && reviews[key]);
   }
   if (questionFilter !== 'all' && !keys.some(key => annQualityQuestionLabel(result, key) === questionFilter)) {
     return false;
   }
-  const hasAdjustment = Object.keys(reviews).length > 0;
+  const hasAdjustment = Boolean(result.manual_quality) || Object.keys(reviews).length > 0;
   if (adjustmentFilter === 'adjusted') return hasAdjustment;
   if (adjustmentFilter === 'untouched') return !hasAdjustment;
   return true;
@@ -615,7 +864,7 @@ function annFilteredQualityResults() {
   const questionFilter = annElement('ann-quality-question-filter').value;
   const adjustmentFilter = annElement('ann-quality-adjustment-filter').value;
   return annState.qualityResults.filter(result => (
-    (overallFilter === 'all' || annCanonicalQualityLabel(result.overall, true) === overallFilter)
+    (overallFilter === 'all' || annQualityOverallLabel(result) === overallFilter)
     && annQualityMatchesQuestionFilters(result, questionFilter, adjustmentFilter)
   ));
 }
@@ -643,7 +892,7 @@ function annPreferredQualityQuestionIndex(result) {
 function annRenderQualitySummary() {
   const counts = { '无效反馈': 0, '有效反馈': 0, '优秀反馈': 0 };
   annState.qualityResults.forEach(result => {
-    const overall = annCanonicalQualityLabel(result.overall, true);
+    const overall = annQualityOverallLabel(result);
     if (Object.hasOwn(counts, overall)) counts[overall] += 1;
   });
   annElement('ann-quality-summary-grid').innerHTML = [
@@ -675,14 +924,16 @@ function annRenderQualityPlayerList(results) {
   list.innerHTML = results.map(result => {
     const adjustedCount = Object.keys(annQualityHumanReviews(result)).length;
     const active = String(result.id) === String(annState.qualityReviewPlayerId);
-    const overall = annCanonicalQualityLabel(result.overall, true) || '无效反馈';
+    const overall = annQualityOverallLabel(result);
     return `<button class="ann-ai-candidate-card ann-quality-player-card${active ? ' ann-ai-candidate-card--active' : ''}"
       type="button" data-ann-quality-player-id="${esc(result.id)}">
-      <span class="ann-ai-candidate-id">${esc(result.player_id || result.id)}</span>
-      <span class="ann-quality-badge ${annQualityLabelClass(overall)}">${esc(overall)}</span>
+      <span class="gw-m3-player-line"><span class="ann-ai-candidate-id">${esc(result.player_id || result.id)}</span>
+      <span class="ann-quality-badge ${annQualityLabelClass(overall)}">${esc(overall)}</span></span>
+      ${result.source_row ? `<span class="gw-m3-source-row">第 ${esc(result.source_row)} 行</span>` : ''}
       <span class="ann-ai-candidate-reason">${esc(
-        adjustedCount ? `已人工调整 ${adjustedCount} 道题` : (result.overall_reason || '暂无整体判断依据')
+        result.manual_quality?.note || (adjustedCount ? `已人工调整 ${adjustedCount} 道题` : (result.overall_reason || '暂无整体判断依据'))
       )}</span>
+      ${result.manual_quality ? '<em class="ann-quality-review-status ann-quality-review-status--adjusted">人工判定整体标签</em>' : ''}
       ${adjustedCount ? `<em class="ann-quality-review-status ann-quality-review-status--adjusted">已人工调整 ${adjustedCount} 道题</em>` : ''}
     </button>`;
   }).join('');
@@ -709,7 +960,16 @@ function annRenderQualityProfile(results) {
   const review = annQualityHumanReviews(result)[key];
   const adjustedCount = Object.keys(annQualityHumanReviews(result)).length;
   const incomplete = label === '待补齐' || !task.annotation.complete;
-  const disabled = emptyAnswer || incomplete || annState.qualityReviewSaving || !editable();
+  const canReview = qualityEditable() && !annState.qualityReviewSaving;
+  const disabled = emptyAnswer || incomplete || !canReview;
+  const overall = annQualityOverallLabel(result);
+  const manual = result.manual_quality;
+  const reward = result.outcome?.complete ? (result.outcome.base ?? 0) + (result.outcome.excellent ?? 0) : null;
+  const previousNote = pane.querySelector('[data-ann-quality-overall-note]');
+  const noteDraft = previousNote?.dataset.annQualityOverallNote === String(result.id) ? previousNote.value : '';
+  const overallButtons = ANN_EDITABLE_QUALITY_LABELS.map(option => `
+    <button type="button" class="ann-quality-label-btn ${annQualityLabelClass(option)}"
+      data-ann-quality-overall-label="${option}" aria-pressed="${overall === option}"${canReview ? '' : ' disabled'}>${option}</button>`).join('');
   const questionDots = annState.openTextCols.map((questionCol, index) => {
     const questionKey = `col_${questionCol}`;
     const questionLabel = annQualityQuestionLabel(result, questionKey);
@@ -724,21 +984,34 @@ function annRenderQualityProfile(results) {
 
   pane.innerHTML = `
     <div class="ann-quality-profile-header">
-      <div class="ann-ai-player-identity">
-        <span>玩家档案</span>
+      <div class="gw-m3-profile-identity">
         <h2>${esc(result.player_id || result.id)}</h2>
+        <span class="gw-m3-source-badge${manual?' gw-m3-source-badge--manual':''}">${manual?'人工判定':'模型原判'}</span>
+        ${result.source_row ? `<span class="gw-m3-source-row">第 ${esc(result.source_row)} 行</span>` : ''}
         ${adjustedCount ? `<em class="ann-quality-review-status ann-quality-review-status--adjusted">已人工调整 ${adjustedCount} 道题</em>` : ''}
       </div>
-      <div class="ann-quality-overall-card">
-        <span>当前整体质量</span>
-        <strong class="ann-quality-badge ${annQualityLabelClass(annCanonicalQualityLabel(result.overall, true))}">${esc(annCanonicalQualityLabel(result.overall, true) || '无效反馈')}</strong>
-        <p>${esc(result.overall_reason || '')}</p>
+      <div class="gw-m3-profile-navigation">
+        <span>待结算奖励：<strong>${reward===null?'待补齐':esc(reward)+' 钻石'}</strong></span>
+        <div class="ann-ai-player-nav" aria-label="玩家翻页">
+          <button type="button" data-ann-quality-player-nav="prev" aria-label="上一位玩家"${playerIndex === 0 ? ' disabled' : ''}>‹</button>
+          <span>玩家 ${playerIndex + 1} / ${results.length}</span>
+          <button type="button" data-ann-quality-player-nav="next" aria-label="下一位玩家"${playerIndex === results.length - 1 ? ' disabled' : ''}>›</button>
+        </div>
       </div>
     </div>
-    <div class="ann-ai-player-nav">
-      <button type="button" data-ann-quality-player-nav="prev" aria-label="上一位玩家"${playerIndex === 0 ? ' disabled' : ''}>‹</button>
-      <span>玩家 ${playerIndex + 1} / ${results.length}</span>
-      <button type="button" data-ann-quality-player-nav="next" aria-label="下一位玩家"${playerIndex === results.length - 1 ? ' disabled' : ''}>›</button>
+    <div class="ann-quality-overall-card">
+      <div class="gw-m3-overall-heading">
+        <span><strong>当前整体质量</strong> <strong class="ann-quality-badge ${annQualityLabelClass(overall)}">${esc(overall)}</strong></span>
+        <p>原判 ${esc(annCanonicalQualityLabel(result.overall, true))} · ${esc(result.overall_reason || '未提供判断依据')}</p>
+      </div>
+      ${manual ? `<p class="gw-m3-overall-note">人工说明：${esc(manual.note)}</p>` : ''}
+      <div class="ann-quality-label-actions" role="group" aria-label="修改玩家整体标签">
+        <span>修改整体标签：</span>${overallButtons}
+        <button type="button" class="btn btn--ghost" data-ann-quality-overall-restore${canReview && manual ? '' : ' disabled'}>恢复原判</button>
+      </div>
+      <input id="ga-quality-overall-note" type="text" maxlength="2000" aria-label="整体调整说明（选填）"
+        placeholder="可选：输入整体判定说明（留空将自动填入默认说明）" data-ann-quality-overall-note="${esc(result.id)}" value="${esc(noteDraft)}"${canReview ? '' : ' disabled'}>
+      ${annState.qualityReviewSaving ? '<p role="status">正在保存质量标签…</p>' : ''}
     </div>
     <div class="ann-ai-question-panel ann-quality-question-panel">
       <div class="ann-ai-question-heading">
@@ -816,21 +1089,18 @@ function syncAnnotation() {
   annState.reviewAiResults=annState.aiResults.filter(r=>a.review_ids.includes(r.id)).sort((x,y)=>y.ai_prob-x.ai_prob);
   annState.aiReviewedIds=new Set(a.reviewed_ids);
   annState.confirmedAiIds=new Set(task.feedback.filter(r=>a.review_ids.includes(r.id)&&(r.ai_reviewed?r.ai_decision:task.ai_confirmation_complete?r.confirmed_ai:Number(r.ai?.ai_prob)>=a.high_threshold)).map(r=>r.id));
-  annState.qualityResults=task.feedback.filter(r=>!r.excluded&&!r.confirmed_ai&&r.quality_complete).map(r=>adapt(r,{...r.quality,...(r.manual_quality?{overall:r.manual_quality.label,overall_reason:r.manual_quality.note}:{})}));
+  const qualityRows=task.feedback.filter(r=>!r.excluded&&!r.confirmed_ai&&r.quality_complete);
+  const responseCounts=new Map();
+  for(const row of qualityRows)responseCounts.set(row.player_id,(responseCounts.get(row.player_id)||0)+1);
+  annState.qualityResults=qualityRows.map(r=>adapt(r,{
+    ...r.quality, manual_quality:r.manual_quality, outcome:r.outcome,
+    source_row:responseCounts.get(r.player_id)>1?r.source_row:null,
+  }));
   annState.qualityCount=annState.qualityResults.length;
   annState.qualityDurationSeconds=[...(task.runs||[]),task.run].filter(r=>r?.stage==='quality').reduce((sum,r)=>sum+(r.execution_seconds||0),0);
 }
-function annSteps(n) {
-  const names=['上传数据','列确认 & 任务','AI 作答识别','AI 确认','质量打标','结果预览'];
-  return `<div class="step-bar" aria-label="标注进度">${names.map((label,i)=>`<button type="button" disabled class="step-bar__item ${i+1===n?'step-bar__item--active':i+1<n?'step-bar__item--done':''}"><span class="step-bar__num">${i+1}</span><span class="step-bar__label">${label}</span></button>`).join('')}</div>`;
-}
 function annPage(n) {
-  const navigation=$('gw-annotation-navigation');
-  navigation.hidden=false;
-  navigation.innerHTML=annSteps(n)+btn('back','← 返回任务列表');
   $('gw-content').innerHTML=`<div id="ga-panel-${n}" class="group-annotation-page">${annTemplates[n]}</div>`;
-  const bar=navigation.querySelector('.step-bar'),active=bar.querySelector('.step-bar__item--active');
-  if(active)bar.scrollLeft=Math.max(0,active.getBoundingClientRect().right-bar.getBoundingClientRect().right);
 }
 function bindAnn(id,fn) { const el=annElement(id);if(el)el.onclick=async event=>{if(el.disabled)return;try{await fn(event);}catch(e){error(e);}}; }
 function annUpdateStartBtn() {
@@ -847,27 +1117,8 @@ function annUpdateStartBtn() {
   const hint=$('gw-ann-validation');if(hint)hint.textContent=issues.join('；');
   annElement('ann-btn-start').disabled=!editable()||!!issues.length;
 }
-function renderUpload() {
-  annPage(1);
-  const input=annElement('ann-file-input'),zone=annElement('ann-upload-zone');
-  input.disabled=!editable();input.onchange=()=>uploadAnnotationFile(input.files[0]);
-  zone.onclick=()=>{if(editable())input.click();};
-  zone.ondragover=e=>{e.preventDefault();};zone.ondrop=e=>{e.preventDefault();if(editable())uploadAnnotationFile(e.dataTransfer.files[0]);};
-  if(task.headers.length)$('gw-content').insertAdjacentHTML('beforeend',`<div class="workflow-toolbar">${btn('columns','返回列确认',true)}</div>`);
-}
-async function uploadAnnotationFile(file) {
-  if(!file)return;
-  requestBusy++;
-  try {
-    if(task.feedback.length)throw new Error('该任务已有原始反馈，反馈变动请新建任务');
-    const zone=annElement('ann-upload-zone');zone.classList.add('upload-zone--loading');
-    zone.querySelector('.upload-zone__primary').textContent='正在读取：'+file.name;
-    const form=new FormData();form.append('file',file);form.append('expected_version',String(task.version));
-    task=await api(`/api/group-tasks/${task.id}/upload`,{method:'POST',body:form});dirty=false;uploadView=false;step=2;render();
-  }catch(e){if(!e.scopeChanged){error(e);renderUpload();}}finally{requestBusy--;}
-}
 function renderInputs() {
-  if(!task.headers.length||uploadView){renderUpload();return;}
+  if(!task.headers.length){step=1;render();return;}
   syncAnnotation();annPage(2);
   annElement('ann-preview-meta').textContent=`${task.uploads.at(-1)?.filename||''} · ${task.feedback.length} 行数据 · ${task.headers.length} 列`;
   const mapping=task.mapping||{...task.mapping_suggestion,id_col:task.mapping_suggestion?.id_col??task.detected_id_col??0,open_text_cols:task.detected_open_text_cols||[]};
@@ -880,10 +1131,10 @@ function renderInputs() {
   annArrangeStep2Layout();
   annElement('task-ai-detect').checked=annState.tasks.ai_detect;annElement('task-quality').checked=annState.tasks.quality;
   annElement('ann-background').value=task.annotation.options.background;
-  const sync=()=>{annState.tasks={ai_detect:annElement('task-ai-detect').checked,quality:annElement('task-quality').checked};annElement('ann-background-block').style.display=annState.tasks.ai_detect?'':'none';annSyncTaskCards();annUpdateStartBtn();};
+  const sync=()=>{annState.tasks={ai_detect:annElement('task-ai-detect').checked,quality:annElement('task-quality').checked};annElement('ann-background-block').style.display=annState.tasks.ai_detect?'':'none';annSyncTaskCards();annUpdateStartBtn();renderPipeline(annState.tasks);};
   annElement('task-ai-detect').onchange=sync;annElement('task-quality').onchange=sync;
   annElement('ann-btn-start').parentElement.insertAdjacentHTML('beforebegin','<p id="gw-ann-validation" class="workflow-error" role="status"></p>');
-  if(task.header_translation_warning)annElement('ann-col-config').insertAdjacentHTML('beforebegin',`<p class="workflow-notice">${h(task.header_translation_warning)} ${btn('translate-headers','重试列名翻译',false,!editable())}</p>`);
+  if(task.header_translation_warning)annElement('ann-col-config').insertAdjacentHTML('beforebegin',`<p class="workflow-notice">${h(task.header_translation_warning)} ${btn('translate-headers','重试列名翻译',false,!editableBeforeBatchLock())}</p>`);
   if((task.annotation_issues||[]).some(i=>!['upload','mapping'].includes(i.kind))){annElement('ann-tasks').insertAdjacentHTML('beforebegin',renderInputIssues(false));bindInputIssues();}
   root.querySelectorAll('#ga-panel-2 input,#ga-panel-2 select,#ga-panel-2 textarea').forEach(el=>el.disabled=!editable());
   sync();bindAnn('ann-btn-start',startAnnotation);
@@ -895,7 +1146,7 @@ async function startAnnotation() {
   const mapping={id_col:annState.idCol,open_text_cols:[...annState.openTextCols],count_col:task.rules.requires_count?+$('gw-map-count').value:null,adv_col:task.mapping?.adv_col??null};
   if(task.rules.requires_count&&+$('gw-min-count').value!==task.rules.min_count)throw new Error('数据校验条件已固定，请新建任务');
   task=await api(`/api/group-tasks/${task.id}/mapping`,{method:'PUT',body:{expected_version:task.version,mapping,annotation_options:options}});
-  dirty=false;changedFields.clear();
+  dirty=false;requestedStage='';changedFields.clear();
   if(task.annotation_issues.length){render();return;}
   step=options.ai_detect?3:4;render();
   await startAnnotationStage();
@@ -906,13 +1157,16 @@ async function startAnnotationStage() {
   const stage=phase==='ai_progress'?'ai':'quality';
   await mutate('run',{stage});
 }
-function renderAnnotationProgress(stage) {
+function renderAnnotationProgress(stage, readOnly=false) {
   const ai=stage==='ai',a=task.annotation,run=task.run,active=run?.stage===stage&&['running','queued'].includes(run.status);
   const suspended=['paused','pausing'].includes(task.status);
   annPage(ai?3:5);
   const prefix=ai?'ai':'quality',done=ai?a.ai_done:a.quality_done,total=ai?a.total:a.quality_total;
   annElement(`ann-${prefix}-progress-bar`).style.width=`${total?done/total*100:100}%`;
-  annElement(`ann-${prefix}-progress-msg`).textContent=suspended?`${statusNames[task.status]}：已完成 ${done} / ${total} 份反馈`:active?`${run.status==='queued'?'排队等待中':'正在分批分析'}：已完成 ${done} / ${total} 份反馈`: `${ai?'AI 识别':'质量打标'}未完成：${done} 条有效结果，仍有 ${total-done} 行未回填`;
+  annElement(`ann-${prefix}-progress-msg`).textContent=readOnly?`已完成 ${done} / ${total} 份反馈`
+    :suspended?`${statusNames[task.status]}：已完成 ${done} / ${total} 份反馈`
+    :active?`${run.status==='queued'?'排队等待中':'正在分批分析'}：已完成 ${done} / ${total} 份反馈`
+    :`${ai?'AI 识别':'质量打标'}未完成：${done} 条有效结果，仍有 ${total-done} 行未回填`;
   if(suspended){
     const panel=annElement(`ann-panel-${ai?3:5}`);
     const title=`${ai?'AI 作答识别':'回答质量打标'} · ${statusNames[task.status]}`;
@@ -929,7 +1183,9 @@ function renderAnnotationProgress(stage) {
   if(run?.stage===stage&&run.error)errors.push(run.error);
   if(task.annotation_auto_error)errors.push(task.annotation_auto_error);
   annElement(`ann-${prefix}-warn-log`).innerHTML=errors.map(message=>`<div class="ann-warn-item">${h(message)}</div>`).join('')+(!active&&!suspended&&errors.length?`<div class="ann-warn-item ann-warn-item--error">仍有 ${total-done} 行没有得到完整结果，已停止后续${ai?'质量打标':'结果预览'}。请重试${ai?' AI 识别':'质量打标'}。</div>`:'');
-  $('gw-content').insertAdjacentHTML('beforeend',`<div class="workflow-toolbar">${!active&&!suspended?btn('annotation-run',run?.stage===stage?ai?'重试 AI 识别':'重试质量打标':ai?'开始 AI 作答识别':'开始质量打标',true,!editable()):''}</div>`);
+  if(!active&&!suspended&&!readOnly){
+    $('gw-content').insertAdjacentHTML('beforeend',`<div class="workflow-toolbar">${btn('annotation-run',run?.stage===stage?ai?'重试 AI 识别':'重试质量打标':ai?'开始 AI 作答识别':'开始质量打标',true,!editableBeforeBatchLock())}</div>`);
+  }
 }
 function renderAI() {
   if(task.annotation.phase==='ai_progress'){renderAnnotationProgress('ai');return;}
@@ -946,8 +1202,33 @@ async function annSetAiDecision(decision) {
   try { await mutate(`feedback/${current.id}/ai-review`,{is_ai:decision==='ai'},'PUT'); } catch(e){error(e);} finally {annState.aiReviewSaving=false;}
 }
 async function finishAIReview() {
+  if(!editable())return;
   if(annState.aiReviewedIds.size!==annState.reviewAiResults.length)throw new Error('请先完成所有待复核玩家的人工判定');
+  requestedStage='';
   await mutate('confirm-ai',{response_ids:[...annState.confirmedAiIds]});step=4;render();await startAnnotationStage();
+}
+function renderQualityReviewStage() {
+  syncAnnotation();
+  const queue=task.annotation.quality_review;
+  const canReview=qualityEditable()&&!annState.qualityReviewSaving;
+  const cards=annState.qualityResults.filter(result=>Object.hasOwn(queue.columns_by_response,String(result.id))).map(result=>{
+    const overall=annQualityOverallLabel(result);
+    const columns=queue.columns_by_response[String(result.id)];
+    const idAttr=`data-id="${h(result.id)}"`;
+    return `<article class="gw-m3-review-card">
+      <div class="gw-m3-review-card-heading"><div><strong>${h(result.player_id||result.id)}</strong>
+        <span class="ann-quality-badge ${annQualityLabelClass(overall)}">${h(overall)}</span></div>
+        <span class="workflow-muted">模型原判依据：${h(result.overall_reason || '未提供判断依据')}</span></div>
+      <div class="gw-m3-review-card-actions"><span>快速调整整体标签：</span>
+        ${ANN_EDITABLE_QUALITY_LABELS.map(label=>`<button type="button" class="ann-quality-label-btn" data-gw="quick-quality-review" ${idAttr}
+          data-label="${label}" aria-pressed="${overall===label}"${canReview?'':' disabled'}>${label}</button>`).join('')}
+        ${btn('review-player',`查看逐题证据 · ${columns.length} 题`,false,annState.qualityReviewSaving,`${idAttr} data-column="${columns[0]}"`)}
+      </div></article>`;
+  });
+  $('gw-content').innerHTML=`<section class="gw-m3-review-stage"><header>
+    <div><h2>质量打标复核</h2><p class="workflow-muted">核对系统建议复核的玩家。全部玩家的标签仍可在「标注结果」中调整。</p></div>
+    ${btn('complete-quality-review','完成复核，进入标注结果 →',true,!canReview)}</header>
+    ${cards.join('')}${annState.qualityReviewSaving?'<p role="status">正在保存质量标签…</p>':''}</section>`;
 }
 function renderJudgments() {
   if(task.annotation.phase==='ai_progress'||task.annotation.phase==='ai_review'){step=3;renderAI();return;}
@@ -955,24 +1236,64 @@ function renderJudgments() {
   if(!recordsAvailable(task))resultTab='quality';
   syncAnnotation();annPage(6);
   const panel=$('ga-panel-6');
-  panel.querySelector('.panel__desc').textContent='查看质量复核，或按玩家汇总任务完成情况并复制到飞书';
-  panel.querySelector('.panel__header').insertAdjacentHTML('afterend',resultTabs());
+  panel.querySelector('.panel__header').insertAdjacentHTML('beforeend',resultTabs());
   const body=panel.querySelector('.ann-done-block');body.id='gw-result-body';body.setAttribute('role','tabpanel');body.setAttribute('aria-labelledby','gw-tab-'+resultTab);
   if(resultTab==='records'&&recordsAvailable(task)){renderRecords();return;}
   annElement('ann-done-text').innerHTML=annBuildDoneSummary();
+  annElement('ann-done-text').classList.toggle('gw-m3-summary--assistive',annState.tasks.quality);
+  annElement('ann-quality-filters').hidden=!annState.tasks.quality;
   annRenderQualityPreview();bindQualityReview();
   bindAnn('ann-btn-download',()=>{window.location.href=`/api/group-tasks/${task.id}/annotation-download`;});
-  annElement('ann-btn-download').disabled=!task.annotation.complete;
+  annElement('ann-btn-download').disabled=!task.annotation.complete||annState.qualityReviewSaving;
 }
 async function annApplyQualityLabel(label) {
   const result=annCurrentQualityResult(),column=annState.openTextCols[annState.qualityQuestionIndex];
-  if(!result||!editable()||annState.qualityReviewSaving||!task.annotation.complete||annQualityQuestionLabel(result,`col_${column}`)==='待补齐')return;
-  annState.qualityReviewSaving=true;annRenderQualityProfile(annFilteredQualityResults());
+  if(!result||!ANN_EDITABLE_QUALITY_LABELS.includes(annQualityQuestionLabel(result,`col_${column}`)))return;
+  await annSaveQualityReview(result, {column_index:column,label,note:'逐题人工复核'}, '人工标签已保存');
+}
+async function annApplyOverallQuality(result, label, restore) {
+  if (restore ? !result.manual_quality : !ANN_EDITABLE_QUALITY_LABELS.includes(label)) return;
+  const input = annElement('ann-quality-profile-pane').querySelector('[data-ann-quality-overall-note]');
+  const note = input?.value.trim() || (restore ? '恢复整体质量原判' : '人工调整整体质量');
+  await annSaveQualityReview(result, restore ? {restore:true,note} : {label,note},
+    restore ? '已恢复整体质量原判' : '人工整体标签已保存');
+}
+async function annSaveQualityReview(result, review, message) {
+  if (!qualityEditable() || annState.qualityReviewSaving) return;
+  const taskId = task.id, epoch = scopeEpoch;
+  const isCurrent = () => task?.id === taskId && scopeEpoch === epoch;
+  const inQueue=activePipelineStage()==='quality_review';
+  annState.qualityReviewSaving = true;
+  if(inQueue)renderQualityReviewStage();
+  else{
+    annElement('ann-btn-download').disabled = true;
+    annRenderQualityProfile(annFilteredQualityResults());
+  }
+  let saved;
   try {
-    task=await api(`/api/group-tasks/${task.id}/feedback/${result.id}/quality`,{method:'PUT',body:{expected_version:task.version,column_index:column,label,note:'逐题人工复核'}});
-    annState.qualityReviewSaving=false;dirty=false;syncAnnotation();annElement('ann-done-text').innerHTML=annBuildDoneSummary();annRenderQualityPreview();
-    showToast('人工标签已保存','success');
-  }catch(e){annState.qualityReviewSaving=false;if(!e.scopeChanged){annRenderQualityPreview();error(e);}}
+    saved = await api(`/api/group-tasks/${encodeURIComponent(taskId)}/feedback/${encodeURIComponent(result.id)}/quality`, {
+      method:'PUT', body:{expected_version:task.version,...review},
+    });
+  } catch (e) {
+    if (isCurrent()) error(e);
+  } finally {
+    if (isCurrent()) annState.qualityReviewSaving = false;
+  }
+  if (!isCurrent()) return;
+  if (saved) {
+    task = saved;
+    if (!inQueue && review.column_index === undefined) {
+      const input = annElement('ann-quality-profile-pane').querySelector('[data-ann-quality-overall-note]');
+      if (input?.dataset.annQualityOverallNote === String(result.id)) input.value = '';
+    }
+    dirty = false;
+    syncAnnotation();
+    if(!inQueue)annElement('ann-done-text').innerHTML = annBuildDoneSummary();
+    showToast(message, 'success');
+  }
+  if(inQueue){render();return;}
+  annElement('ann-btn-download').disabled = !task.annotation.complete;
+  annRenderQualityPreview();
 }
 function bindAIReview(){
 annElement('ann-ai-candidate-list').addEventListener('click', event => {
@@ -1033,6 +1354,11 @@ annElement('ann-quality-profile-pane').addEventListener('click', event => {
     annRenderQualityProfile(results);
     return;
   }
+  const overallButton = event.target.closest('[data-ann-quality-overall-label], [data-ann-quality-overall-restore]');
+  if (overallButton) {
+    return annApplyOverallQuality(current, overallButton.dataset.annQualityOverallLabel,
+      overallButton.hasAttribute('data-ann-quality-overall-restore'));
+  }
   const labelButton = event.target.closest('[data-ann-quality-label]');
   if (labelButton) annApplyQualityLabel(labelButton.dataset.annQualityLabel);
 });
@@ -1060,7 +1386,22 @@ for (const filterId of [
     const notice=$('gw-rule-save-status');
     if(notice){notice.textContent=message;notice.hidden=false;notice.classList.toggle('workflow-error',failed);}
   }
-  async function saveRuleForm(path, body) {
+  async function uploadSavedTaskDraft(file, id, version) {
+    const form=new FormData();
+    form.append('file',file);
+    form.append('expected_version',String(version));
+    const url=`/api/group-tasks/${id}`;
+    try {
+      return await api(url+'/upload',{method:'POST',body:form});
+    } catch (error) {
+      if(error.scopeChanged)throw error;
+      // The file may have been saved before the response or header translation failed.
+      const latest=await api(url).catch(()=>null);
+      if(latest?.uploads?.length)return latest;
+      throw error;
+    }
+  }
+  async function saveRuleForm(path, body, incomplete=false) {
     if(ruleSave)return;
     const pending={taskId:task.id,epoch:scopeEpoch},url=`/api/group-tasks/${task.id}/${path}`;
     const controls=[...root.querySelectorAll('input,textarea,select,button')].map(el=>[el,el.disabled]);
@@ -1068,28 +1409,50 @@ for (const filterId of [
     ruleSave=pending;
     controls.forEach(([el])=>el.disabled=true);
     showRuleSaveNotice('正在保存任务信息，请等待保存结束 · '+workflowTime(new Date().toISOString()));
+    let uploading=false;
     try {
       const value=await api(url,{method:'PUT',body:payload});
       if(ruleSave!==pending||task?.id!==pending.taskId)return;
-      task=value.task||value;aiChoices=null;dirty=false;changedFields.clear();ruleSave=null;
-      if(path==='rules')step=Math.min(2,maxStep());
-      const message=path==='settings'?'任务设置已保存，标注结果保持不变':maxStep()<2?'规则已保存，请补齐任务名称、日期、奖励和次数要求':'任务规则已保存';
+      task=value.task||value;
+      if(path==='rules'){
+        const file=uploadDraft?.taskId===task.id ? uploadDraft.file : null;
+        if(!incomplete&&maxStep()>=2&&!task.uploads?.length&&file){
+          uploading=true;
+          showRuleSaveNotice('规则已保存，正在上传反馈表…');
+          const uploaded=await uploadSavedTaskDraft(file,task.id,task.version);
+          if(ruleSave!==pending||task?.id!==pending.taskId)return;
+          task=uploaded;
+        }
+        if(task.uploads?.length)uploadDraft=null;
+        requestedStage='';
+        step=!incomplete&&task.headers?.length&&maxStep()>=2?2:1;
+      }
+      aiChoices=null;dirty=Boolean(uploadDraft);changedFields.clear();ruleSave=null;
+      const message=path==='settings'?'任务设置已保存，标注结果保持不变'
+        :incomplete?'规则草稿已保存'
+        :maxStep()<2?'规则已保存，请补齐任务名称、日期、奖励和次数要求'
+        :step===2?'任务规则与反馈表已保存':'任务规则已保存，请选择反馈表后继续';
       ruleSaveNotice={taskId:task.id,message:message+' · '+workflowTime(new Date().toISOString()),failed:false};
-      render();showToast(ruleSaveNotice.message,'success');
+      render();
+      if(!incomplete)showToast(ruleSaveNotice.message,'success');
     } catch(e) {
       if(!e.scopeChanged&&scopeEpoch===pending.epoch&&task?.id===pending.taskId){
-        const recovery=e.status===409?'填写内容已保留，请先核对最新任务后再保存':'填写内容已保留，请核对后重试';
-        const message='未能确认保存成功：'+e.message+(e.status?'（HTTP '+e.status+'）':'')+'；请求：'+url+'；'+recovery+' · '+workflowTime(new Date().toISOString());
-        showRuleSaveNotice(message,true);showToast(message,'error',6500);
+        const recovery=uploading?'已保存任务规则，所选文件已保留，可以重试上传'
+          :e.status===409?'填写内容已保留，请先核对最新任务后再保存':'填写内容已保留，请核对后重试';
+        const message=(uploading?'上传反馈表失败：':'未能确认保存成功：')+e.message+(e.status?'（HTTP '+e.status+'）':'')+'；请求：'+(uploading?url.replace(/rules$/,'upload'):url)+'；'+recovery+' · '+workflowTime(new Date().toISOString());
+        showRuleSaveNotice(message,true);
+        if(!incomplete)showToast(message,'error',6500);
       }
     } finally {
       if(ruleSave===pending)ruleSave=null;
       controls.forEach(([el,wasDisabled])=>{if(el.isConnected)el.disabled=wasDisabled;});
+      if(incomplete&&task?.id===pending.taskId&&scopeEpoch===pending.epoch)renderRuleValidation(true);
     }
   }
   async function mutate(path,body,method='POST') { const value=await api(`/api/group-tasks/${task.id}/${path}`,{method,body:{expected_version:task.version,...body}}); task=value.task||value; aiChoices=null; dirty=false;changedFields.clear();render();return value; }
   async function action(button) {
     const name=button.dataset.gw;
+    if(task?.quality_edit_lock&&batchEditActions.has(name))throw new Error('任务编辑已锁定，请核对关联的奖励批次');
     if(name==='pause'||name==='resume'){
       const id=button.dataset.id,current=task?.id===id?task:latestList.find(t=>t.id===id);
       if(!current?.can_edit)throw new Error('当前仅可查看任务，不能暂停或继续');
@@ -1101,9 +1464,9 @@ for (const filterId of [
       if(!await mayLeave())return;await fetchGroups();task=await api(`/api/group-tasks/${button.dataset.id}`);settingsView=true;render();return;
     }
     if(name==='save-settings'){
+      if(validateRuleForm())return;
       const body={};root.querySelectorAll('[data-rule]').forEach(el=>{body[el.dataset.rule]=['base_reward','excellent_reward'].includes(el.dataset.rule)?el.value===''?null:Number(el.value):el.value;});
       body.group_source_ids=selectedGroupIds();
-      if(!body.name.trim()||!body.payout_date||body.base_reward===null||body.excellent_reward===null)throw new Error('请补齐任务名称、发奖日期和两项奖励金额（允许 0）');
       await saveRuleForm('settings',body);return;
     }
     if(name==='delete-task'){
@@ -1112,13 +1475,50 @@ for (const filterId of [
       await api(`/api/group-tasks/${task.id}`,{method:'DELETE',body:{expected_version:task.version}});dirty=false;await list();showToast('任务已删除','success');return;
     }
     if(name==='annotation-run'){await startAnnotationStage();return;}
+    if(name==='pipeline-stage'){
+      const stage=button.dataset.stage;
+      if(stage===activePipelineStage()||!await mayLeave())return;
+      if(stage==='confirm'&&!task.headers?.length)return;
+      if(stage==='results'&&!task.annotation?.complete)return;
+      if(stage==='quality_review'&&!task.annotation?.quality_review)return;
+      step=stage==='setup'?1:stage==='confirm'?2:stage.startsWith('ai_')?3:4;
+      requestedStage=stage;
+      render();
+      return;
+    }
+    if(name==='complete-quality-review'){
+      const key=task.annotation.quality_review?.key;
+      if(!key||!qualityEditable()||annState.qualityReviewSaving)return;
+      await mutate(`quality-review/${encodeURIComponent(key)}/complete`,{});
+      showToast('已完成质量打标复核','success');
+      return;
+    }
+    if(name==='quick-quality-review'){
+      const result=annState.qualityResults.find(value=>String(value.id)===button.dataset.id);
+      const label=button.dataset.label;
+      if(!result||!ANN_EDITABLE_QUALITY_LABELS.includes(label))return;
+      await annSaveQualityReview(result,{label,note:'质量复核调整'},'人工整体标签已保存');
+      return;
+    }
+    if(name==='review-player'){
+      requestedStage='results';resultTab='quality';step=4;render();
+      annGoToQualityPlayer(button.dataset.id);
+      const index=annState.openTextCols.indexOf(Number(button.dataset.column));
+      if(index>=0){annState.qualityQuestionIndex=index;annRenderQualityProfile(annFilteredQualityResults());}
+      return;
+    }
     if(name==='result-tab'){
       if(button.dataset.tab==='records'&&!recordsAvailable(task))throw new Error('完成质量标注后可查看任务记录');
-      if(await mayLeave()){resultTab=button.dataset.tab;step=4;render();root.querySelector('#gw-tab-'+resultTab)?.focus();}return;
+      if(await mayLeave()){requestedStage='results';resultTab=button.dataset.tab;step=4;render();root.querySelector('#gw-tab-'+resultTab)?.focus();}return;
     }
     if(['copy','record-roster','record-confirm','record-identity','record-duplicate','record-adv','record-exclude','record-restore-reward'].includes(name)){await recordAction(name,button);return;}
-    if(name==='annotation-results'){resultTab='quality';step=4;render();return;}
-    if(name==='upload-view'||name==='columns'){uploadView=name==='upload-view';step=2;render();return;}
+    if(name==='annotation-results'){requestedStage='results';resultTab='quality';step=4;render();return;}
+    if(name==='open-reward-batch'){
+      const lock=task.quality_edit_lock;
+      if(canOpenQualityBatch(lock))await switchMode('reward',{rewardBatchId:lock.batch_id});
+      return;
+    }
+    if(name==='upload-view'||name==='columns'){requestedStage='';step=name==='upload-view'?1:2;render();return;}
 
     if(name==='quality-filter'){if(!await mayLeave())return;qualityFilter=button.dataset.value;renderJudgments();return;}
     if(name==='record-response'){
@@ -1130,38 +1530,42 @@ for (const filterId of [
         if(!line.nextElementSibling?.classList.contains('gw-record-evidence'))line.insertAdjacentHTML('afterend','<div class="gw-record-evidence">'+feedbackText(row)+'<p>'+h(row.outcome?.reason||'未进入质量打标，请结合原文和任务规则核对')+'</p></div>');
         return;
       }
-      selectedResponse=row.id;qualityFilter='';resultTab='quality';step=4;render();
+      requestedStage='results';selectedResponse=row.id;qualityFilter='';resultTab='quality';step=4;render();
       ['ann-quality-overall-filter','ann-quality-question-filter','ann-quality-adjustment-filter'].forEach(id=>annElement(id).value='all');
       annGoToQualityPlayer(selectedResponse);return;
     }
     if(name==='response'){if(step!==3&&!await mayLeave())return;selectedResponse=button.dataset.id;render();return;}
     if(name==='rewards'){if(await mayLeave())switchMode('reward');return;}
-    if(name==='new'){if(!await mayLeave())return;settingsView=false;await fetchGroups();task=await api('/api/group-tasks',{method:'POST',body:{}});uploadView=false;step=1;render();return;}
+    if(name==='new'){if(!await mayLeave())return;settingsView=false;requestedStage='';await fetchGroups();task=await api('/api/group-tasks',{method:'POST',body:{}});step=1;render();return;}
     if(name==='back'||name==='list'){if(await mayLeave())await list();return;}
-    if(name==='view'||name==='records'){if(await mayLeave()){settingsView=false;resultTab=name==='records'?'records':'quality';recordNotice='';await fetchGroups();task=await api(`/api/group-tasks/${button.dataset.id}`);selectedResponse='';groupFilter='';qualityFilter='';uploadView=false;if(resultTab==='records'&&!recordsAvailable(task)){resultTab='quality';throw new Error('完成质量标注后可查看任务记录');}step=task.annotation?.complete?4:maxStep();render();}return;}
+    if(name==='view'||name==='records'){if(await mayLeave()){settingsView=false;requestedStage=name==='records'?'results':'';resultTab=name==='records'?'records':'quality';recordNotice='';await fetchGroups();task=await api(`/api/group-tasks/${button.dataset.id}`);selectedResponse='';groupFilter='';qualityFilter='';if(resultTab==='records'&&!recordsAvailable(task)){resultTab='quality';throw new Error('完成质量标注后可查看任务记录');}step=task.annotation?.complete?4:maxStep();render();}return;}
     if(name==='step'){if(+button.dataset.step>maxStep())throw new Error('请先完成前面的步骤');if(await mayLeave()){step=+button.dataset.step;render();root.scrollIntoView({block:'start'});}return;}
     if(name==='reload'){if(await mayLeave())await load(task.id);return;}
     if(name==='save-rules') {
+      const incomplete=validateRuleForm();
       const rules={...task.rules};root.querySelectorAll('[data-rule]').forEach(el=>{const key=el.dataset.rule;rules[key]=['requires_count','allow_repeat','ai_detect'].includes(key)?el.value==='true':['base_reward','excellent_reward','min_count'].includes(key)?el.value===''?null:Number(el.value):key==='payout_date'?el.value||null:el.value;});
+      if(!validMinimumCount(rules.min_count))rules.min_count=null;
       rules.group_source_ids=selectedGroupIds();
-      await saveRuleForm('rules',{rules});return;
+      await saveRuleForm('rules',{rules},incomplete);return;
     }
     if(name==='extract') {
       const taskId=task.id,status=$('gw-extraction-status');status.textContent='识别中…';status.dataset.state='running';
       try {
       const result=await api('/api/group-tasks/announcement',{method:'POST',body:{announcement:root.querySelector('[data-rule="announcement"]').value}});
       if(task?.id!==taskId||!status.isConnected)return;
+      if(task.quality_edit_lock){status.dataset.state='error';status.textContent='任务编辑已锁定，已保留当前填写内容';return;}
       if(ruleSave){status.dataset.state='success';status.textContent='正在保存，本次识别建议未应用；保存后可重新识别';return;}
       const hasSavedRules=task.version>1||task.rules_initialized||Boolean(task.rules.name?.trim());
       let conflicts=0;
       Object.entries(result.suggestions).forEach(([key,item])=>{
         const field=root.querySelector(`[data-rule="${key}"]`),hint=root.querySelector(`[data-suggestion="${key}"]`); if(!field)return;
         const saved=task.rules[key],protectSaved=hasSavedRules&&saved!==null&&saved!==undefined&&String(saved).trim()!=='';
-        if((changedFields.has(key)||protectSaved)&&String(item.value)!==field.value){conflicts++;if(hint){hint.textContent=`原值已保留；新识别建议：${item.value}。`;const adopt=document.createElement('button');adopt.type='button';adopt.className='btn btn--ghost btn--sm';adopt.textContent='采用识别值';adopt.onclick=()=>{if(ruleSave)return;field.value=String(item.value);dirty=true;changedFields.add(key);updateFieldState(field);hint.textContent='已采用识别值，请保存规则';root.querySelector('[data-rule="requires_count"]').onchange();};hint.append(adopt);}}
+        if((changedFields.has(key)||protectSaved)&&String(item.value)!==field.value){conflicts++;if(hint){hint.textContent=`原值已保留；新识别建议：${item.value}。`;const adopt=document.createElement('button');adopt.type='button';adopt.className='btn btn--ghost btn--sm';adopt.dataset.ruleAdopt='';adopt.textContent='采用识别值';adopt.onclick=()=>{if(ruleSave||task.quality_edit_lock)return;field.value=String(item.value);dirty=true;changedFields.add(key);updateFieldState(field);hint.textContent='已采用识别值，请保存规则';root.querySelector('[data-rule="requires_count"]').onchange();};hint.append(adopt);}}
         else {field.value=String(item.value); if(hint)hint.textContent=`识别依据：${item.evidence}`;dirty=true;}
       });
       root.querySelector('[data-rule="requires_count"]').onchange();
       root.querySelectorAll('[data-rule]').forEach(updateFieldState);
+      renderRuleValidation();
       const missing=[...root.querySelectorAll('input[required]')].filter(el=>!el.closest('label').hidden&&el.value.trim()==='');
       status.dataset.state='success';status.textContent=(conflicts?`识别完成，${conflicts} 项建议与现有规则不同，原值已保留；采用后请保存。`:'识别成功，请核对下方规则。')+(missing.length?'请补齐标出的必填项。':'')+' · '+workflowTime(new Date().toISOString());
       }catch(e){if(status.isConnected){status.dataset.state='error';status.textContent='识别失败：'+e.message+'；可重试或手动填写';}throw e;}return;
@@ -1188,12 +1592,30 @@ for (const filterId of [
   }
   root.addEventListener('input', e=>{
     const el=e.target;
+    if(el.hasAttribute?.('data-group-search')){
+      const options=el.closest('.gw-task-group-options'), query=el.value.trim().toLowerCase();
+      let visible=0;
+      options.querySelectorAll('[data-group-option]').forEach(row=>{
+        row.hidden=!row.textContent.toLowerCase().includes(query);
+        if(!row.hidden)visible++;
+      });
+      options.querySelector('[data-group-empty]').hidden=visible>0;
+      return;
+    }
+    if(el.hasAttribute?.('data-setup-file'))return;
     if(!task||!el.matches('input,textarea,select')||el.matches('[data-filter],#gw-show-all,[id^=ga-quality-]'))return;
-    dirty=true;if(el.dataset.rule){changedFields.add(el.dataset.rule);updateFieldState(el);}
+    dirty=true;if(el.dataset.rule){changedFields.add(el.dataset.rule);updateFieldState(el);renderRuleValidation();}
     if(el.matches('[data-task-group]'))updateGroupSummary(el);
   });
+  root.addEventListener('change',e=>{
+    if(!task||!e.target.dataset?.rule)return;
+    updateFieldState(e.target);renderRuleValidation();
+  });
   window.addEventListener('click',event=>{
-    root.querySelectorAll('.gw-task-group-select[open]').forEach(control=>{if(!control.contains(event.target))control.open=false;});
+    root.querySelectorAll('.gw-task-group-select').forEach(control=>{
+      const inside=event.composedPath?.().includes(control)||control.contains(event.target);
+      if(!inside&&control.querySelector('[data-group-summary]').getAttribute('aria-expanded')==='true')setGroupMenu(control,false);
+    });
   });
   root.addEventListener('keydown',event=>{
     const tab=event.target.closest('[data-gw="result-tab"]');
@@ -1204,10 +1626,12 @@ for (const filterId of [
       tabs[next]?.focus();tabs[next]?.click();return;
     }
     const control=event.target.closest('.gw-task-group-select');
-    if(event.key==='Escape'&&control?.open){control.open=false;control.querySelector('summary').focus();event.preventDefault();}
+    if(event.key==='Escape'&&control?.querySelector('[data-group-summary]').getAttribute('aria-expanded')==='true'){
+      setGroupMenu(control,false);control.querySelector('[data-group-summary]').focus();event.preventDefault();
+    }
   });
   root.addEventListener('click',async e=>{
-    if(e.target.closest('[data-group-summary]')&&!editable()){e.preventDefault();return;}
+    if(handleGroupControl(e))return;
     const date=e.target;
     if(date.matches?.('input[type="date"][data-rule="payout_date"]')){
       if(!date.disabled&&!date.readOnly&&typeof date.showPicker==='function'){
@@ -1218,24 +1642,34 @@ for (const filterId of [
     const button=e.target.closest('[data-gw]');if(!button||button.disabled||ruleSave)return;button.disabled=true;requestBusy++;try{await action(button);}catch(err){error(err);}finally{requestBusy--;if(button.isConnected)button.disabled=false;}
   });
   setInterval(async()=>{
-    if(pollBusy||requestBusy||root.classList.contains('panel--hidden')||document.hidden)return;
+    if(pollBusy||requestBusy||annState.qualityReviewSaving||root.classList.contains('panel--hidden')||document.hidden)return;
     pollBusy=true;
     try {
       if(!task){const data=await api('/api/group-tasks');if(!task&&$('gw-task-list'))renderList(data.tasks);}
-      else {const before=task,id=task.id,latest=await api(`/api/group-tasks/${id}`);if(task!==before||requestBusy)return;
+      else {const before=task,id=task.id,latest=await api(`/api/group-tasks/${id}`);if(task!==before||requestBusy||annState.qualityReviewSaving)return;
         $('gw-progress').textContent=progress(latest);$('gw-task-meta').textContent=`${latest.rules.group_name?latest.rules.group_name+' · ':''}${latest.owner_name} · ${statusNames[latest.status]}`;
         $('gw-progress-track').innerHTML=progressBar(latest);
-        if(latest.updated_at!==task.updated_at||latest.status!==task.status){
+        const previousLock = task.quality_edit_lock, nextLock = latest.quality_edit_lock;
+        const lockChanged = previousLock?.batch_id !== nextLock?.batch_id || previousLock?.status !== nextLock?.status
+          || previousLock?.can_open !== nextLock?.can_open;
+        if(latest.updated_at!==task.updated_at||latest.status!==task.status||lockChanged){
           if(!dirty){
             const wasProgress=['ai_progress','quality_progress'].includes(task.annotation?.phase)&&step>=3;
             task=latest;if(wasProgress&&!settingsView)step=['ai_progress','ai_review'].includes(task.annotation.phase)?3:4;render();
-          }else if(latest.version!==task.version)$('gw-update-hint').hidden=false;
+          }else{
+            if(lockChanged){
+              task={...task,quality_edit_lock:nextLock};
+              $('gw-quality-edit-lock').innerHTML=qualityLockBanner(nextLock);
+              syncBatchLockOnDraft();
+            }
+            if(latest.version!==task.version)$('gw-update-hint').hidden=false;
+          }
         }
       }
     }catch{}finally{pollBusy=false;}
   },3000);
   window.addEventListener('group-management-scope-changed', () => {
-    scopeEpoch++; task=null; dirty=false; settingsView=false; resultTab='quality';recordNotice=''; aiChoices=null; clipboardPreview=null;ruleSave=null;ruleSaveNotice=null;
+    scopeEpoch++; task=null; dirty=false; settingsView=false; resultTab='quality';recordNotice=''; aiChoices=null; clipboardPreview=null;ruleSave=null;ruleSaveNotice=null;ruleValidation=null;uploadDraft=null;requestedStage='';
     changedFields.clear(); latestList=[]; step=1;
     Object.assign(annState, {headers:[], headersZh:[], openTextCols:[], aiResults:[], reviewAiResults:[],
       qualityResults:[], qualityCount:0, aiReviewedIds:new Set(), confirmedAiIds:new Set(),

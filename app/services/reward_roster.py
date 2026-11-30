@@ -13,7 +13,7 @@ from io import BytesIO
 from pathlib import Path
 
 from fastapi import HTTPException
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
 from app.core.config import (
@@ -29,9 +29,26 @@ from app.storage import group_workflow as workflow_store
 
 
 _ACCOUNT_RE = re.compile(r"^\s*(\d+)\s*\(\s*(\d+)\s*\)\s*$")
-_DATE_HEADER_ALIASES = ("奖励发放日期", "奖励日期", "日期", "date")
+_DATE_HEADER_ALIASES = ("奖励发放日期", "发奖日期", "奖励日期", "日期", "date")
+_TEMPLATE_HEADERS = (
+    "奖励发放日期", "任务", "所属群组", "playerid", "MLBBaccountid", "当前状态",
+    "普通奖励", "优秀追加奖励", "其他奖励",
+)
 _SESSIONS: dict[str, dict] = {}
 _SESSION_LOCK = threading.RLock()
+
+
+def reward_workbook_template() -> bytes:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "奖励明细"
+    sheet.append(_TEMPLATE_HEADERS)
+    sheet.freeze_panes = "A2"
+    for column in ("D", "E"):
+        sheet.column_dimensions[column].number_format = "@"
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
 
 
 def _now() -> float:
@@ -290,6 +307,7 @@ def _mapping_indexes(mapping) -> list[int]:
     return [index for index in [
         mapping.date_col,
         mapping.task_col,
+        mapping.group_col,
         mapping.player_id_col,
         mapping.account_id_col,
         mapping.status_col,
@@ -305,6 +323,18 @@ def _conflict_id(account: str) -> str:
 
 
 def _build_conflicts(rows: list[dict]) -> tuple[list[dict], set[str]]:
+    def scopes(entries):
+        groups, sheets = set(), set()
+        for row in entries:
+            identity = row.get("identity")
+            if identity:
+                groups.add(identity.get("source_id") or identity["group_name"])
+            if row.get("source_kind") == "import":
+                sheets.add((row["import_id"], row.get("import_sheet") or row["sheet"]))
+            elif not row.get("source_kind"):
+                sheets.add(("", row["sheet"]))
+        return len(groups) > 1 or len(sheets) > 1
+
     by_account: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
         by_account[row["account"]].append(row)
@@ -312,19 +342,17 @@ def _build_conflicts(rows: list[dict]) -> tuple[list[dict], set[str]]:
     conflicts: list[dict] = []
     conflict_row_ids: set[str] = set()
     for account, account_rows in sorted(by_account.items()):
-        sheets = {row["sheet"] for row in account_rows}
-        same_task_groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
         task_groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
         for row in account_rows:
             task_key = row.get("reward_event_key") or row["task"]
-            same_task_groups[(row["sheet"], row["date"], task_key)].append(row)
             task_groups[(row["date"], task_key)].append(row)
+        repeated = [group for group in task_groups.values() if len(group) > 1]
         reasons = []
-        if len(sheets) > 1:
+        if scopes(account_rows):
             reasons.append("cross_sheet_account")
-        if any(len({row["sheet"] for row in group}) > 1 for group in task_groups.values()):
+        if any(scopes(group) for group in repeated):
             reasons.append("cross_sheet_same_task")
-        if any(len(group) > 1 for group in same_task_groups.values()):
+        if any(not scopes(group) for group in repeated):
             reasons.append("same_sheet_duplicate")
         if not reasons:
             continue
@@ -359,6 +387,18 @@ def analyze_reward_session(session_id: str, request: RewardAnalyzeRequest, *, la
     if missing_mappings:
         raise HTTPException(status_code=400, detail=f"以下 sheet 尚未完成字段映射：{'、'.join(missing_mappings)}")
 
+    background = request.background
+    background_date = _parse_date(background.payout_date) if background.payout_date.strip() else None
+    if background.payout_date.strip() and not background_date:
+        raise HTTPException(422, "补充背景的奖励发放日期无效")
+    background_task = background.task_name.strip()
+    for name in selected:
+        mapping = request.mappings[name]
+        if mapping.date_col is None and not background_date:
+            raise HTTPException(422, f"sheet“{name}”请映射奖励发放日期列或填写背景日期")
+        if mapping.task_col is None and not background_task:
+            raise HTTPException(422, f"sheet“{name}”请映射任务列或填写背景任务名称")
+
     reward_dates = []
     for value in request.reward_dates:
         parsed_date = _parse_date(value)
@@ -373,9 +413,8 @@ def analyze_reward_session(session_id: str, request: RewardAnalyzeRequest, *, la
         for sheet in session["sheets"]
         for date_value in sheet.get("date_counts", {})
     }
-    unknown_dates = [value for value in reward_dates if value not in available_dates]
-    if unknown_dates:
-        raise HTTPException(status_code=400, detail=f"Excel 中找不到奖励日期：{'、'.join(unknown_dates)}")
+    if any(request.mappings[name].date_col is None for name in selected):
+        available_dates.add(background_date)
     reward_date_set = set(reward_dates)
 
     workbook = _open_workbook(session["content"])
@@ -392,7 +431,7 @@ def analyze_reward_session(session_id: str, request: RewardAnalyzeRequest, *, la
                 raise HTTPException(400, "未读取最新名单时必须指定状态列")
             indexes = _mapping_indexes(mapping)
             if len(set(indexes)) != len(indexes):
-                raise HTTPException(status_code=400, detail=f"sheet“{sheet_name}”的八个字段不能映射到同一列")
+                raise HTTPException(status_code=400, detail=f"sheet“{sheet_name}”的多个字段不能映射到同一列")
             if max(indexes) >= len(info["headers"]):
                 raise HTTPException(status_code=400, detail=f"sheet“{sheet_name}”的字段映射超出表头范围")
 
@@ -409,8 +448,9 @@ def analyze_reward_session(session_id: str, request: RewardAnalyzeRequest, *, la
                 if not latest_roster and status != REWARD_ROSTER_ELIGIBLE_STATUS:
                     ignored["ineligible_status"] += 1
                     continue
-                date_value = values[mapping.date_col] if mapping.date_col < len(values) else None
-                row_date = _parse_date(date_value)
+                row_date = background_date if mapping.date_col is None else _parse_date(
+                    values[mapping.date_col] if mapping.date_col < len(values) else None
+                )
                 if not row_date:
                     invalid_rows.append({
                         "sheet": sheet_name,
@@ -418,6 +458,7 @@ def analyze_reward_session(session_id: str, request: RewardAnalyzeRequest, *, la
                         "issue": "奖励日期无法识别",
                     })
                     continue
+                available_dates.add(row_date)
                 if row_date not in reward_date_set:
                     ignored["other_date"] += 1
                     continue
@@ -440,9 +481,12 @@ def analyze_reward_session(session_id: str, request: RewardAnalyzeRequest, *, la
                         uid, zoneid, account = "", "", _display_value(values[mapping.account_id_col])
                     else:
                         uid, zoneid, account = _parse_account(values[mapping.account_id_col])
-                    task = _display_value(values[mapping.task_col])
+                    task = background_task if mapping.task_col is None else _display_value(values[mapping.task_col])
                     if not task:
                         raise ValueError("任务名称不能为空")
+                    group = background.group.strip() if mapping.group_col is None else _display_value(values[mapping.group_col])
+                    if mapping.group_col is not None and not group:
+                        raise ValueError("所属群组不能为空")
                     player_id = _display_value(values[mapping.player_id_col])
                     if latest_roster:
                         raw_player = values[mapping.player_id_col]
@@ -463,6 +507,7 @@ def analyze_reward_session(session_id: str, request: RewardAnalyzeRequest, *, la
                     "row_number": row_number,
                     "date": row_date,
                     "task": task,
+                    "group": group,
                     "player_id": player_id,
                     "account": account,
                     "previous_status": status,
@@ -476,7 +521,10 @@ def analyze_reward_session(session_id: str, request: RewardAnalyzeRequest, *, la
     finally:
         workbook.close()
 
-    conflicts, conflict_row_ids = _build_conflicts(eligible_rows)
+    unknown_dates = [value for value in reward_dates if value not in available_dates]
+    if unknown_dates:
+        raise HTTPException(status_code=400, detail=f"Excel 与补充背景中找不到奖励日期：{'、'.join(unknown_dates)}")
+    conflicts, conflict_row_ids = _build_conflicts([row for row in eligible_rows if row["account"]])
     analysis = {
         "reward_dates": reward_dates,
         "selected_sheets": selected,
@@ -514,13 +562,24 @@ def _analysis_response(session: dict) -> dict:
         "selected_sheets": analysis["selected_sheets"],
         "eligible_status": REWARD_ROSTER_ELIGIBLE_STATUS,
         "eligible_row_count": len(analysis["eligible_rows"]),
+        "requires_live_roster": analysis["requires_live_roster"],
         "potential_total_diamonds": sum(row["total_reward"] for row in analysis["eligible_rows"]),
+        "task_totals": _import_task_totals(analysis["eligible_rows"]),
         "invalid_rows": analysis["invalid_rows"],
         "conflicts": analysis["conflicts"],
         "ignored": analysis["ignored"],
         "export_ready": session["result"] is not None,
         "result": session["result"],
     }
+
+
+def _import_task_totals(rows: list[dict]) -> list[dict]:
+    totals = defaultdict(lambda: {"row_count": 0, "diamonds": 0})
+    for row in rows:
+        total = totals[row["task"]]
+        total["row_count"] += 1
+        total["diamonds"] += row["total_reward"]
+    return [{"task": task, **total} for task, total in sorted(totals.items())]
 
 
 def resolve_reward_conflicts(session_id: str, request: RewardResolveRequest) -> dict:
@@ -557,8 +616,8 @@ def resolve_reward_conflicts(session_id: str, request: RewardResolveRequest) -> 
         retained_tasks = [(row["date"], row["task"]) for row in retained]
         if len(retained_tasks) != len(set(retained_tasks)):
             raise HTTPException(
-                status_code=400,
-                detail=f"账号 {conflict['account']} 的同一任务只能保留一条奖励记录",
+                status_code=422,
+                detail=f"账号 {conflict['account']} 的同日同一任务只能保留一条奖励记录",
             )
         selected_rows.extend(retained)
 
