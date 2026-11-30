@@ -29,11 +29,10 @@ _STAGES = {
     "writing": "撰写报告",
     "writer": "撰写初稿",
     "writer_capacity": "检查写作容量",
+    "comparison": "运行 Python 量表比较校验",
     "registry": "整理报告中需要核对的内容",
     "meaning": "核对原意和引用",
     "quantity": "核对人数范围",
-    "quick_statistics": "整理客观题统计",
-    "quick_questions": "逐题整理主观回复",
     "finalize": "整理最终结果",
     "saving": "保存报告结果",
 }
@@ -190,7 +189,7 @@ def log_model_attempt(event, *, reference_id="", state=None):
 class SurveyProgressLog:
     """One request's last known stage. No report text or raw vendor errors are logged."""
 
-    def __init__(self, session_id, kind="report", *, retry_failed=False, generation_kind=None):
+    def __init__(self, session_id, kind="report", *, resume_audit=False, generation_kind=None):
         self.session_id = session_id
         self.run_id = None
         self.kind = kind
@@ -198,8 +197,7 @@ class SurveyProgressLog:
         self.started = self.changed = self.last_wait = time.monotonic()
         self.ended = False
         self.last_progress = None
-        self.last_question_counts = None
-        self.retry_failed = retry_failed
+        self.resume_audit = resume_audit
         self.generation_kind = generation_kind
         self.model_log_state = {}
 
@@ -212,7 +210,7 @@ class SurveyProgressLog:
 
     @_logging_only
     def start(self):
-        action = "开始补全报告未完成项" if self.retry_failed else (
+        action = "开始继续核验原报告" if self.resume_audit else (
             "开始重新生成报告" if self.generation_kind == "regenerate" else "开始处理报告生成请求"
         )
         if self.kind != "report":
@@ -311,13 +309,6 @@ class SurveyProgressLog:
                                   if type(percent) in (int, float) and math.isfinite(percent) and percent >= 0 else "")
                         self.emit("info" if status == "sufficient" else "warning",
                                   prefix + descriptions[status] + "。报告继续生成。")
-            if stage == "quick_questions":
-                completed, total = payload.get("run_completed"), payload.get("run_total")
-                counts = (completed, total)
-                if (type(completed) is int and type(total) is int and 0 <= completed <= total
-                        and counts != self.last_question_counts):
-                    self.last_question_counts = counts
-                    self.emit("progress", f"本轮已完成 {completed}/{total} 道题目；最终结果以保存状态为准")
         elif kind in {"columns_ready", "plan_ready", "report_done"}:
             self.ended = True
             if kind == "columns_ready":
@@ -327,12 +318,24 @@ class SurveyProgressLog:
             else:
                 audit = payload.get("report_audit") or {}
                 status = payload.get("report_status") or audit.get("status")
-                if payload.get("audit_updated"):
+                audit_state = audit.get("audit_state")
+                if payload.get("audit_unchanged"):
+                    self.emit("info", "所选结论已核验，直接返回已保存结果", version=payload.get("version"))
+                elif audit_state == "not_started":
+                    self.emit("success", "快速总结正文已保存，Python 自动校验已结束，AI 结论与统计核验未启动",
+                              version=payload.get("version"))
+                elif audit_state == "scoped_partial":
+                    self.emit("success", "原版本局部结论与统计核验已更新，仍可核验其余结论",
+                              version=payload.get("version"))
+                elif audit_state == "partial" and payload.get("audit_updated"):
+                    self.emit("warning" if audit.get("stop_reason") == "cancelled" else "error",
+                              "原版本结论与统计核验中断，已完成的结果已保存", version=payload.get("version"))
+                elif payload.get("audit_updated"):
                     text = ("原版本核验结果已更新，尚有部分核验未完成；正文已保留，未新增报告版本"
                             if status == "partial" else "原版本核验结果已更新；未新增报告版本，提示仍需人工审阅")
                     self.emit("warning" if status == "partial" else "success", text, version=payload.get("version"))
                 elif status == "partial":
-                    text = "报告已保存，但部分核验或题目尚未完成；请在页面查看未完成项，并使用页面提供的补全操作"
+                    text = "报告已保存，但部分核验尚未完成；请在页面查看未完成项并继续核验"
                     self.emit("warning", text, version=payload.get("version"))
                 else:
                     self.emit("success", "报告结果已生成并保存；请在页面查看报告和核验提示，此记录不代表所有内容已经人工确认", version=payload.get("version"))
@@ -383,7 +386,7 @@ def log_survey_stream(kind):
     def decorate(func):
         @wraps(func)
         async def observed(session_id, *args, **kwargs):
-            progress = SurveyProgressLog(session_id, kind, retry_failed=kwargs.get("retry_failed", False),
+            progress = SurveyProgressLog(session_id, kind, resume_audit=kwargs.get("resume_audit", False),
                                          generation_kind=kwargs.get("generation_kind"))
             source = func(session_id, *args, **kwargs)
             parent_observer = current_llm_attempt_observer()

@@ -3434,12 +3434,13 @@ def _format_rows_for_qa(rows: list[list], plan: dict) -> str:
 
 def _describe_qa_context_scope(qa_context: str) -> str:
     """Return a user-facing summary of the raw-feedback coverage in QA context."""
+    if qa_context.startswith("当前版本的报告正文及冻结问卷材料。"):
+        return "所选版本的报告正文、冻结的问卷原文及统计材料。"
+    if qa_context.startswith("当前版本的报告、原文及核验提示。"):
+        return "所选版本的报告正文、冻结的问卷原文及核验提示；追问回答未另做核验。"
     rows_match = re.search(r"<rows>\s*(.*?)\s*</rows>", qa_context or "", re.DOTALL)
     rows_block = rows_match.group(1).strip() if rows_match else ""
     base = "报告正文、分析方案、统计结果和业务背景"
-    if "<quick_summary_context>" in qa_context:
-        count = sum(1 for line in rows_block.splitlines() if line.strip())
-        return f"所选快速总结版本、必要背景及全部 {count} 条主观回复；没有精确观点人数统计。"
     if not rows_block or rows_block == "（无数据）":
         return f"{base}；该记录未保留可用的原始玩家反馈。"
 

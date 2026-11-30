@@ -37,9 +37,6 @@ EXPECTED_PROMPT_KEYS = {
     "report_writer_system",
     "writer_requirements",
     "large_sample_writer_requirements",
-    "quick_question_summary_system",
-    "quick_batch_summary_system",
-    "quick_question_merge_system",
     "insight_writer_requirements",
     "insight_core_requirements",
     "report_source_translation_system",
@@ -145,11 +142,11 @@ class PromptCatalogTests(unittest.TestCase):
                 self.assertEqual(saved["history"], prior_history)
                 self.assertEqual(saved["version"], 2)
 
-    def test_catalog_has_44_current_non_dify_entries_in_seven_groups(self):
+    def test_catalog_has_41_current_non_dify_entries_in_seven_groups(self):
         catalog = prompt_storage.DEFAULT_PROMPTS
 
         self.assertEqual(set(catalog), EXPECTED_PROMPT_KEYS)
-        self.assertEqual(len(catalog), 44)
+        self.assertEqual(len(catalog), 41)
         self.assertNotIn("upload_guide", catalog)
         self.assertNotIn("quick_writer_requirements", catalog)
         self.assertEqual(
@@ -245,19 +242,19 @@ class PromptCatalogTests(unittest.TestCase):
         self.assertEqual(migrated["future_prompt"]["current"], "keep me")
         self.assertIn("dify_analyst_system", migrated)
 
-    def test_retired_quick_global_prompt_cannot_override_new_question_contract(self):
-        legacy = {"quick_writer_requirements": {
-            "current": "OLD GLOBAL: classify every answer and write 5000 words",
-            "history": [{"content": "customized old global workflow"}], "version": 1,
-        }}
+    def test_retired_quick_prompts_stay_in_storage_but_out_of_the_catalog(self):
+        keys = {"quick_writer_requirements", "quick_question_summary_system",
+                "quick_batch_summary_system", "quick_question_merge_system"}
+        archived = {key: {"current": "合成旧提示词", "history": [], "version": 1} for key in keys}
         with tempfile.TemporaryDirectory(prefix="quick-prompt-isolation-") as temp_dir:
             prompt_file = os.path.join(temp_dir, "prompts.json")
-            _write_json(prompt_file, legacy)
+            _write_json(prompt_file, archived)
             with patch.object(prompt_storage, "PROMPTS_FILE", prompt_file):
-                for key in ("quick_question_summary_system", "quick_batch_summary_system", "quick_question_merge_system"):
-                    current = prompt_storage._get_prompt_text(key)
-                    self.assertEqual(current, prompt_storage.DEFAULT_PROMPTS[key]["current"])
-                    self.assertNotIn("OLD GLOBAL", current)
+                saved = prompt_storage._load_prompts()
+                self.assertTrue(keys.isdisjoint(prompt_storage.DEFAULT_PROMPTS))
+                self.assertEqual({key: saved[key] for key in keys}, archived)
+                self.assertEqual(prompt_storage._get_prompt_text("postwrite_writer_system"),
+                                 prompt_storage.DEFAULT_POSTWRITE_WRITER)
 
     def test_version_bumps_refresh_defaults_but_preserve_custom_content(self):
         for key, previous_version in (

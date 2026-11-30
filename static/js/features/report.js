@@ -1,3 +1,7 @@
+function revealReportTarget(target) {
+  for(let ancestor=target?.parentElement;ancestor;ancestor=ancestor.parentElement)if(ancestor.tagName==='DETAILS')ancestor.open=true;
+}
+function reportModeLabel(mode) {return {quick:'快速总结',insight:'观点洞察',statistics:'统计解读'}[mode]||'观点洞察';}
 // ============================================================
 // STEP 4: Stats + Report
 // ============================================================
@@ -7,6 +11,7 @@ function resetReportFailureUi() {
   state.sessionReport.reportLlmUsage = null;
   const box = $('report-error');
   if (box) box.hidden = true;
+  $('ps-stats')?.classList.remove('progress-step--failed');
   $('ps-writing')?.classList.remove('progress-step--failed');
   const indicator = $('report-stream-container')?.querySelector('.stream-indicator');
   indicator?.classList.remove('stream-indicator--failed');
@@ -42,8 +47,11 @@ function showReportFailureUi(message) {
     cleanMessage = `${cleanMessage.slice(0, 300)}…`;
   }
   state.sessionReport.error = cleanMessage;
-  $('ps-writing')?.classList.remove('progress-step--active', 'progress-step--done');
-  $('ps-writing')?.classList.add('progress-step--failed');
+  const writing = $('ps-stats');
+  const failedStep = state.sessionReport.reportMode === 'quick' && writing?.classList.contains('progress-step--active')
+    ? writing : $('ps-writing');
+  failedStep?.classList.remove('progress-step--active', 'progress-step--done');
+  failedStep?.classList.add('progress-step--failed');
 
   const box = $('report-error');
   const messageEl = $('report-error-message');
@@ -100,6 +108,7 @@ const REPORT_PHASE_LABELS = {
   finalize: '校验并保存',
 };
 const REPORT_PHASE_ORDER = Object.keys(REPORT_PHASE_LABELS);
+const REPORT_USAGE_PHASE_LABELS = {...REPORT_PHASE_LABELS, audit: 'AI 结论与统计核验'};
 const REPORT_LLM_LEGACY_TEXT = '该版本未记录模型/token用量';
 
 const REPORT_STATUS_LABELS = {
@@ -151,7 +160,7 @@ function normalizeReportLlmUsage(raw) {
   };
   const phases = {};
   let hasAnySignal = false;
-  REPORT_PHASE_ORDER.forEach(phase => {
+  Object.keys(REPORT_USAGE_PHASE_LABELS).forEach(phase => {
     phases[phase] = normalizeNode(raw.phases?.[phase]);
     const phaseUsage = phases[phase];
     if (
@@ -351,7 +360,15 @@ function renderReportLlmUsage({ progressState = null, running = false } = {}) {
   if (!toolbarVisible) setReportLlmPopoverOpen(false);
   toolbarTotal.textContent = summary.total || REPORT_LLM_LEGACY_TEXT;
   toolbarNote.textContent = summary.note;
-  toolbarPhases.innerHTML = REPORT_PHASE_ORDER.map(phase => {
+  const quick = ctx?.reportMode === 'quick';
+  const phases = quick ? ['writing', 'audit'] : REPORT_PHASE_ORDER;
+  toolbarPhases.innerHTML = phases.map(phase => {
+    if (quick && phase === 'audit' && ctx?.reportAudit?.audit_state === 'not_started') {
+      return '<div class="report-toolbar__llm-phase"><strong>AI 结论与统计核验</strong><span>尚未启动</span></div>';
+    }
+    if (quick && hasReport && phase === 'audit' && !ctx?.reportAudit?.audit_state) return '';
+    const phaseLabel = quick && hasReport && phase === 'writing' && !ctx?.reportAudit?.usage_split
+      ? '历史记录：写作与核验合计' : REPORT_USAGE_PHASE_LABELS[phase];
     const phaseUsage = usageState?.phases?.[phase] || null;
     const hasPhaseData = Boolean(
       phaseUsage
@@ -379,7 +396,7 @@ function renderReportLlmUsage({ progressState = null, running = false } = {}) {
     const detailLines = _reportUsagePhaseDetailLines(phaseUsage, meta);
     return `
       <div class="${className}">
-        <strong>${esc(REPORT_PHASE_LABELS[phase])}</strong>
+        <strong>${esc(phaseLabel)}</strong>
         <div class="report-toolbar__llm-phase-details" title="${esc(detailLines.join('；'))}">
           ${detailLines.map(line => `<span>${esc(line)}</span>`).join('')}
         </div>
@@ -443,7 +460,6 @@ function _appendReportProgressDetail(progressState, message) {
 }
 
 function _reportQuestionLabel(item) {
-  if (item.phase === 'quick_questions') return item.question_name || item.question || `原始题目 ${item.question_key || ''}`;
   const part = Number(item.part_index) > 0
     ? `Part ${item.part_index}${item.part_name ? ` · ${item.part_name}` : ''}`
     : (item.part_name || '未分章开放题');
@@ -451,13 +467,6 @@ function _reportQuestionLabel(item) {
 }
 
 function _applyAnalysisProgress(progressState, event) {
-  if (event.phase === 'quick_statistics') {
-    event = {...event, status:{complete:'completed',running:'active'}[event.status] || event.status, phase_index:1, phase_total:1, item_total:event.total, item_index:event.completed};
-  }
-  if (event.phase === 'quick_questions') {
-    const status = {complete:'completed',reused:'completed',running:'active'}[event.status] || event.status;
-    event = {...event, scope_key:event.question_key, question_name:event.question, status, phase_index:1, phase_total:1, item_total:event.total, item_index:event.completed, message:status === 'completed' ? '本题已保存' : (status === 'failed' ? '本题未完成，可单独重试' : '正在整理本题全部回复')};
-  }
   progressState.structured = true;
   progressState.phase = event.phase || progressState.phase;
   progressState.phases[event.phase] = event.status || 'active';
@@ -472,8 +481,8 @@ function _applyAnalysisProgress(progressState, event) {
     });
   }
 
-  const phaseIndex = Number(event.phase_index) || 1;
   if (event.phase === 'postwrite') return;
+  const phaseIndex = Number(event.phase_index) || 1;
   for (const [phase, index] of Object.keys(REPORT_PHASE_LABELS).map((phase, index) => [phase, index + 1])) {
     if (index < phaseIndex && !progressState.phases[phase]) {
       progressState.phases[phase] = 'completed';
@@ -483,13 +492,11 @@ function _applyAnalysisProgress(progressState, event) {
 
 function _reportProgressPercent(progressState) {
   const current = progressState.current || {};
-  if (current.phase === 'postwrite') return ({writer_capacity:5, writer:10, registry:35, meaning:60, quantity:85})[current.stage] || 5;
-  if (current.phase === 'quick_statistics') return current.status === 'completed' ? 20 : 5;
-  if (current.phase === 'quick_questions') return Math.min(99, 20 + Math.round((Number(current.completed) || 0) / Math.max(1, Number(current.total) || 1) * 79));
+  if (current.phase === 'postwrite') return ({writer_capacity:5, writer:10, comparison:90, registry:35, meaning:60, quantity:85})[current.stage] || 5;
   const phaseIndex = Math.max(1, Number(current.phase_index) || 1);
   const phaseTotal = Math.max(1, Number(current.phase_total) || 4);
   let withinPhase = ['completed', 'degraded', 'skipped'].includes(current.status) ? 1 : 0.08;
-  if (['themes','quick_questions'].includes(current.phase) && Number(current.item_total)) {
+  if (current.phase === 'themes' && Number(current.item_total)) {
     const itemTotal = Number(current.item_total);
     const completedItems = [...progressState.items.values()].filter(item =>
       ['completed', 'degraded', 'skipped'].includes(item.status)
@@ -519,9 +526,11 @@ function _renderReportPhaseTrack(progressState) {
 
 function _reportRemainingText(progressState) {
   const current = progressState.current || {};
+  if (current.phase === 'postwrite' && progressState.quickWriting) {
+    return current.stage === 'comparison' ? '量表比较由 Python 自动处理，正文保存后可阅读。'
+      : '写作完成后自动核对量表均值和排序。';
+  }
   if (current.phase === 'postwrite') return ({writer_capacity:'容量检查仅作提示，随后自动开始写作。', writer:'初稿完成后，整理核对清单并核对原意与人数。', registry:'核对清单整理完成后，检查原意与人数；提示将单独保存。', meaning:'正在逐批核对原意；随后汇总人数并保存人工复核提示。', quantity:'正在核对人数范围；完成后保存正文和提示。'})[current.stage] || '正在保存核验进度';
-  if (current.phase === 'quick_statistics') return '客观题统计完成后，继续总结已选主观题（如有）并保存报告。';
-  if (current.phase === 'quick_questions') return '逐题完成后保存；已完成题目会保留，失败题目可单独重试。';
   if (current.phase === 'themes') {
     const total = Number(current.item_total) || 0;
     const completed = [...progressState.items.values()].filter(item =>
@@ -564,7 +573,7 @@ function _renderReportPreparationSteps(element, progressState) {
     const sample = document.createElement('span');
     sample.className = 'report-current-task__sample';
     const unit = current.count_unit === 'players' ? '名玩家' : '条回答';
-    sample.textContent = current.phase === 'quick_questions' && current.respondent_count == null ? '' : `${Number(current.respondent_count) || 0} ${unit}`;
+    sample.textContent = `${Number(current.respondent_count) || 0} ${unit}`;
     const message = document.createElement('p');
     message.textContent = current.message || '正在处理';
     currentCard.append(eyebrow, title, sample, message);
@@ -613,7 +622,7 @@ function _renderReportPreparationSteps(element, progressState) {
     label.textContent = _reportQuestionLabel(step);
     const unit = step.count_unit === 'players' ? '名玩家' : '条回答';
     const summary = document.createElement('small');
-    summary.textContent = step.phase === 'quick_questions' && step.respondent_count == null ? (step.message || '等待处理') : `${Number(step.respondent_count) || 0} ${unit} · ${step.message || '等待处理'}`;
+    summary.textContent = `${Number(step.respondent_count) || 0} ${unit} · ${step.message || '等待处理'}`;
     copy.append(label, summary);
     if (step.impact && step.impact !== 'none') {
       const impact = document.createElement('small');
@@ -663,15 +672,14 @@ function normalizeReportVersions(versions) {
         const isRerun = kind === 'regenerate' || kind === 'rerun' || item.base_version != null;
         return {
           version,
-          quick_completion_revision: Number(item.quick_completion_revision || 0),
           label: item.label || `V${version}`,
           created_at: item.created_at || '',
           instruction: rawInstruction || (isRerun ? EMPTY_RERUN_INSTRUCTION : ''),
           kind,
           base_version: toFiniteVersion(item.base_version),
           title: item.title || '',
-          report_style: item.report_style === 'quick' ? 'quick' : 'full',
-          report_mode: item.report_mode || (item.report_style === 'quick' ? 'quick' : 'insight'),
+          report_style: 'full',
+          report_mode: item.report_mode || 'insight',
           report_status: item.report_status || 'complete',
           plan_approved_at: item.plan_approved_at || '',
           report_completed_at: item.report_completed_at || '',
@@ -704,7 +712,7 @@ async function ensureQuickRegenerationAllowed() {
   if (ctx.reportMode !== 'quick') return true;
   if (quickRegenerationChecking) return false;
   const full = () => (ctx.versions || []).length >= Number(ctx.maxVersions || 5);
-  const notifyFull = () => showToast(`报告版本已达上限（${ctx.maxVersions || 5} 个），请先删除一个旧版本。失败题目仍可补全当前版本。`, 'info', 7000);
+  const notifyFull = () => showToast(`报告版本已达上限（${ctx.maxVersions || 5} 个），请先删除一个旧版本。`, 'info', 7000);
   if (full()) { notifyFull(); return false; }
   const reportId = activeReportId(), mode = state.viewMode, version = activeVersionNumber();
   quickRegenerationChecking = true;
@@ -731,10 +739,9 @@ async function ensureQuickRegenerationAllowed() {
   }
 }
 
-function reportInteractionBusy() {
+function reportInteractionBusy({allowQuickAuditRead = false} = {}) {
   return !!(
-    quickRegenerationChecking || state.sessionReport.running
-    || (typeof isQuickRetryRunning === 'function' && isQuickRetryRunning())
+    quickRegenerationChecking || (!allowQuickAuditRead && activeQuickAudit) || state.sessionReport.running
     || partialRerunRunning
     || state.qaLoading
     || state.reportVersionLoading
@@ -744,8 +751,7 @@ function reportInteractionBusy() {
 
 function activeReportInteractionBusy() {
   return !!(
-    quickRegenerationChecking || partialRerunRunning
-    || (typeof isQuickRetryRunning === 'function' && isQuickRetryRunning())
+    quickRegenerationChecking || (activeQuickAudit && quickAuditViewMatches(activeQuickAudit)) || partialRerunRunning
     ||
     state.qaLoading
     || state.reportVersionLoading
@@ -761,17 +767,15 @@ function updateReportActionAvailability() {
   const regenerateBtn = $('btn-report-regenerate');
   if (regenerateBtn) regenerateBtn.disabled = !activeReportId() || busy;
   document.querySelectorAll('[data-report-export], [data-export-format-trigger]').forEach(button => { button.disabled = busy; });
-  document.querySelectorAll('[data-quick-retry-failed]').forEach(button => { button.disabled = reportInteractionBusy(); });
-  document.querySelectorAll('[data-postwrite-action]').forEach(button => { button.disabled = busy || activeReportCtx()?.canEdit === false; });
+  document.querySelectorAll('[data-postwrite-action]').forEach(button => { button.disabled = busy || activeReportCtx()?.canEdit === false || window.PlatformPermissions?.canUse('survey') === false; });
   document.querySelectorAll('[data-postwrite-locate]').forEach(button => { button.disabled = reportInteractionBusy(); });
   const exportDropdown = $('btn-export-dropdown');
   if (exportDropdown) exportDropdown.disabled = busy;
   const partialRerunBtn = $('btn-report-partial-rerun');
   if (partialRerunBtn) {
-    const quick = activeReportCtx()?.reportStyle === 'quick';
     const postwrite = !!activeReportCtx()?.reportAudit;
-    partialRerunBtn.disabled = !activeReportId() || busy || quick || postwrite;
-    partialRerunBtn.title = postwrite ? '此版本可整份重写或继续未完成核验，暂不支持按章节重做' : (quick ? '快速报告暂不支持按 Part 局部重做' : '');
+    partialRerunBtn.disabled = !activeReportId() || busy || postwrite;
+    partialRerunBtn.title = postwrite ? '此版本可整份重写或继续未完成核验，暂不支持按章节重做' : '';
   }
   const validationBtn = $('btn-comparison-validation');
   if (validationBtn) validationBtn.disabled = !activeReportId() || busy;
@@ -813,15 +817,13 @@ function syncReportVersionMeta(target, meta = {}) {
   if (selectedVersion != null) target.selectedVersion = selectedVersion;
   if (!target.selectedVersion) target.selectedVersion = target.version || target.activeVersion || normalized.at(-1)?.version || null;
   const selectedSummary = normalized.find(item => item.version === target.selectedVersion);
-  target.reportStyle = (meta.report_style ?? selectedSummary?.report_style) === 'quick' ? 'quick' : 'full';
-  target.reportMode = meta.report_mode || selectedSummary?.report_mode || (target.reportStyle === 'quick' ? 'quick' : 'insight');
+  target.reportStyle = 'full';
+  target.reportMode = meta.report_mode || selectedSummary?.report_mode || 'insight';
   target.reportStatus = meta.report_status || selectedSummary?.report_status || 'complete';
   const snapshotMetaKey = `${target.id || state.sessionId}:${target.selectedVersion}`;
   const sameSnapshot = target.snapshotMetaKey === snapshotMetaKey;
-  target.quickSummary = Object.prototype.hasOwnProperty.call(meta, 'quick_summary') ? meta.quick_summary : (sameSnapshot ? target.quickSummary : null);
   target.reportAudit = Object.prototype.hasOwnProperty.call(meta, 'report_audit') ? meta.report_audit : (sameSnapshot ? target.reportAudit : null);
   target.inputSnapshot = Object.prototype.hasOwnProperty.call(meta, 'input_snapshot') ? meta.input_snapshot : (sameSnapshot ? target.inputSnapshot : null);
-  target.quickOutline = Object.prototype.hasOwnProperty.call(meta, 'quick_outline') ? meta.quick_outline : (sameSnapshot ? target.quickOutline : null);
   target.snapshotMetaKey = snapshotMetaKey;
   const hasDuration = Object.prototype.hasOwnProperty.call(meta, 'report_duration_seconds')
     || Object.prototype.hasOwnProperty.call(selectedSummary || {}, 'report_duration_seconds');
@@ -1020,18 +1022,17 @@ function restorePostwriteAuditReport(saved, event = null) {
 }
 
 async function runStats(options = {}) {
-  if (options.retryFailed && !activeReportCtx()?.reportAudit && typeof retryFailedQuickReport === 'function') return retryFailedQuickReport();
-  if (typeof isQuickRetryRunning === 'function' && isQuickRetryRunning()) return;
   if (state.sessionReport.running) return;
   const viewedReport = activeReportCtx();
-  const auditResume = !!options.retryFailed && !!viewedReport.reportAudit;
+  const auditResume = !!options.resumeAudit && !!viewedReport.reportAudit;
+  if (auditResume && viewedReport.reportMode === 'quick') return runQuickAudit(options.auditScope);
   if (options.regenerate && viewedReport.reportMode === 'quick' && !await ensureQuickRegenerationAllowed()) return false;
-  const returnToReport = (options.regenerate || options.retryFailed) && (viewedReport.reportMode === 'quick' || viewedReport.reportAudit)
+  const returnToReport = (options.regenerate || options.resumeAudit) && (viewedReport.reportMode === 'quick' || viewedReport.reportAudit)
     ? {viewMode:state.viewMode, historyId:state.historyId, sessionId:state.sessionId, reportMode:state.reportMode,
        sessionReport:JSON.parse(JSON.stringify(state.sessionReport)), historyReport:state.historyReport} : null;
-  const generationMode = options.quick ? 'quick' : ((options.regenerate || options.retryFailed) ? viewedReport.reportMode : state.reportMode);
-  let generationSessionId = options.historyId && (options.retryFailed || options.regenerate) ? options.historyId : state.sessionId;
-  if (options.historyId && (options.retryFailed || options.regenerate)) state.sessionId = generationSessionId;
+  const generationMode = (options.regenerate || options.resumeAudit) ? viewedReport.reportMode : state.reportMode;
+  let generationSessionId = options.historyId && (options.resumeAudit || options.regenerate) ? options.historyId : state.sessionId;
+  if (options.historyId && (options.resumeAudit || options.regenerate)) state.sessionId = generationSessionId;
   if (!generationSessionId) {
     showToast('当前分析任务已失效，请重新上传文件', 'error');
     return;
@@ -1068,7 +1069,7 @@ async function runStats(options = {}) {
   state.historyId = null;
   state.reportMode = generationMode || 'insight';
   state.sessionReport.reportMode = state.reportMode;
-  state.sessionReport.reportStyle = state.reportMode === 'quick' ? 'quick' : 'full';
+  state.sessionReport.reportStyle = 'full';
   state.sessionReport.running = true;
   state.sessionReport.stream = '';
   state.sessionReport.reportMd = null;
@@ -1080,7 +1081,9 @@ async function runStats(options = {}) {
   const quickRun = generationMode === 'quick';
   $('report-generation-title').textContent = quickRun ? '生成快速总结' : (generationMode === 'statistics' ? '生成统计解读' : '生成观点洞察');
   $('report-generation-description').textContent = quickRun
-    ? '正在计算已选客观题统计，并逐题整理主观题全部回复、粗略频次与必要风险。'
+    ? (options.regenerate
+      ? '沿用所选版本的资料整份重写，随后由 Python 自动核对量表比较。'
+      : '按已确认的分析重点和大纲整份写作，随后由 Python 自动核对量表比较。')
     : (generationMode === 'statistics'
       ? '正在基于统计结果与开放题反馈生成解读，章节完成并校验后会自动展示。'
       : '正在围绕研究目标分析已选题目，整理影响决策的重要发现，完成后会自动展示。');
@@ -1091,10 +1094,10 @@ async function runStats(options = {}) {
   $('btn-report-cancel').disabled = false;
   $('btn-report-cancel').textContent = '停止生成';
   if (auditResume) $('btn-report-cancel').textContent = '停止核验';
-  $('ps-stats').querySelector('.progress-step__label').textContent = quickRun ? '整理题目与客观统计' : '计算统计数据';
-  $('ps-stats').querySelector('.progress-step__sub').textContent = quickRun ? '已选客观题统计、主观题与其他填空' : '频数 / 占比 / 交叉表（由 Python 精确计算）';
-  $('ps-writing').querySelector('.progress-step__label').textContent = quickRun ? '逐题总结' : '生成报告';
-  $('ps-writing').querySelector('.progress-step__sub').textContent = quickRun ? '按题目顺序整理重点与粗略频次' : '逐章生成并校验，完成后展示';
+  $('ps-stats').querySelector('.progress-step__label').textContent = quickRun ? '写作' : '计算统计数据';
+  $('ps-stats').querySelector('.progress-step__sub').textContent = quickRun ? '结合已选题目、统计和原始回答撰写整份报告' : '频数 / 占比 / 交叉表（由 Python 精确计算）';
+  $('ps-writing').querySelector('.progress-step__label').textContent = quickRun ? 'Python 自动量表比较校验' : '生成报告';
+  $('ps-writing').querySelector('.progress-step__sub').textContent = quickRun ? '核对量表均值高低与排序' : '逐章生成并校验，完成后展示';
   $('report-phase-track').hidden = quickRun;
   resetReportFailureUi();
   $('ps-stats').classList.remove('progress-step--done', 'progress-step--failed');
@@ -1111,7 +1114,7 @@ async function runStats(options = {}) {
   let generationCancelled = false;
 
   try {
-    if (!quickRun && !options.retryFailed && !options.regenerate) {
+    if (!quickRun && !options.resumeAudit && !options.regenerate) {
       const statsResp = await fetch(`/api/stats/${generationSessionId}`, { method: 'POST' });
       if (!isCurrentGeneration()) return;
       if (!statsResp.ok) {
@@ -1119,9 +1122,11 @@ async function runStats(options = {}) {
         throw new Error(d.detail || '统计计算失败');
       }
     }
-    $('ps-stats').classList.remove('progress-step--active');
-    $('ps-stats').classList.add('progress-step--done');
-    $('ps-writing').classList.add('progress-step--active');
+    if (!quickRun) {
+      $('ps-stats').classList.remove('progress-step--active');
+      $('ps-stats').classList.add('progress-step--done');
+      $('ps-writing').classList.add('progress-step--active');
+    }
     $('report-stream-container').style.display = 'block';
     if (isLinkedRerun && targetVersion) showToast(`开始生成 V${targetVersion}`, 'info', 3000);
     let fullReport = '';
@@ -1138,9 +1143,9 @@ async function runStats(options = {}) {
       const now = Date.now();
       const waitedMs = now - stepStartedAt;
       const connectionText = now - lastSignalAt < 45000 ? '连接正常' : '正在等待服务响应';
-      const waitingText = waitedMs >= 60000
-        ? '本步骤内容较多，AI 仍在生成和校验'
-        : '本步骤完成并校验后会一次性显示';
+      const waitingText = quickRun ? '正在处理本步骤，报告保存后可阅读'
+        : waitedMs >= 60000 ? '本步骤内容较多，AI 仍在生成和校验'
+          : '本步骤完成并校验后会一次性显示';
       const title = $('report-stream-status-title');
       const meta = $('report-stream-status-meta');
       const count = $('report-stream-count');
@@ -1164,9 +1169,7 @@ async function runStats(options = {}) {
         meta.textContent = `${statusText} · ${connectionText} · 已等待 ${_formatReportWaitTime(waitedMs)}`;
       }
       if (count) {
-        if (structuredCurrent?.phase === 'quick_statistics') {
-          count.textContent = `客观题统计 ${Number(structuredCurrent.completed) || 0}/${Number(structuredCurrent.total) || 0} 道题`;
-        } else if (['themes', 'quick_questions'].includes(structuredCurrent?.phase) && Number(structuredCurrent.item_total)) {
+        if (structuredCurrent?.phase === 'themes' && Number(structuredCurrent.item_total)) {
           const done = [...taskProgress.items.values()].filter(item =>
             ['completed', 'degraded', 'skipped'].includes(item.status)
           ).length;
@@ -1198,7 +1201,19 @@ async function runStats(options = {}) {
       }
       lastSignalAt = Date.now();
       if (ev.type === 'analysis_progress') {
-        _applyAnalysisProgress(taskProgress, ev);
+        if (quickRun && ev.phase === 'postwrite') {
+          taskProgress.quickWriting = true;
+          taskProgress.structured = true;
+          taskProgress.current = ev;
+          if (ev.stage === 'comparison') {
+            $('ps-stats').classList.remove('progress-step--active');
+            $('ps-stats').classList.add('progress-step--done');
+            $('ps-writing').classList.toggle('progress-step--active', ev.status !== 'completed');
+            $('ps-writing').classList.toggle('progress-step--done', ev.status === 'completed');
+          }
+        } else {
+          _applyAnalysisProgress(taskProgress, ev);
+        }
         if (ev.phase === 'postwrite' && ev.stage === 'writer_capacity') {
           _renderWriterCapacity(ev.writer_capacity);
         }
@@ -1328,8 +1343,8 @@ async function runStats(options = {}) {
         }
       }
     };
-    if (options.retryFailed || options.regenerate) {
-      await consumeSSEPost(`/api/report/${generationSessionId}/${options.retryFailed ? 'retry-failed' : 'versions'}`, {base_version: generationBaseVersion || options.baseVersion, instruction:generationInstruction, ...(options.historyId ? {history_id:options.historyId} : {})}, onReportEvent);
+    if (options.resumeAudit || options.regenerate) {
+      await consumeSSEPost(`/api/report/${generationSessionId}/${options.resumeAudit ? 'audit/resume' : 'versions'}`, {base_version: generationBaseVersion || options.baseVersion, instruction:generationInstruction, ...(options.historyId ? {history_id:options.historyId} : {})}, onReportEvent);
     } else await consumeSSE(`/api/report/${generationSessionId}`, onReportEvent);
     if (!generationCompleted && !generationCancelled) throw new Error('连接结束，尚未收到报告保存确认，请重试');
   } catch (e) {
@@ -1342,7 +1357,7 @@ async function runStats(options = {}) {
     if (returnToReport && /报告版本已达上限/.test(e.message)) {
       Object.assign(state, returnToReport);
       renderReportWorkspace(activeReportCtx().reportMd, {preserveQa:true});
-      showToast(`${e.message}，当前报告已保留，失败题目仍可补全。`, 'info', 7000);
+      showToast(`${e.message}，当前报告已保留。`, 'info', 7000);
       return false;
     }
     if (isLinkedRerun) {
@@ -1415,7 +1430,9 @@ function applyCoreHighlight() {
   let coreH2 = null;
   for (const h of content.querySelectorAll('h2')) {
     const title = h.textContent.trim();
-    if (title === '核心结论') { coreH2 = h; break; }
+    if (title === '核心结论' || (
+      /^[一二三四五六七八九十\d]+[、.．)）]\s*核心结论$/.test(title) && activeReportCtx()?.reportMode === 'quick'
+    )) { coreH2 = h; break; }
     const match = title.match(/^核心结论\s*(?:（(.+)）|\((.+)\))$/);
     const sampleNote = (match?.[1] || match?.[2] || '').trim();
     // 必须以明确的样本数量开头，避免移动业务限定标题中的普通文字。
@@ -1492,14 +1509,28 @@ function playerCaseLabelKind(text) {
   return /^典型玩家案例\s*(?:[:：｜|]\s*\S|\n\s*R\d+)/.test(text) ? 'inline' : '';
 }
 
+const playerCasePerson = /^R[0-9]+(?:\s*[:：｜|]|\s*(?:号)?玩家|\s+)/i;
+const playerCaseFollowUp = /^(?:该玩家|这位玩家|这名玩家)\s*(?:(?:也|还|又|进一步|特别|另外|再次)\s*)*(?:说|解释|说明|补充|提到|表示|指出|强调|回忆|描述|反馈|分享)/;
+const playerCaseExampleLead = /(?:例如|比如|如下|举例)\s*[:：]\s*$/;
+const playerCaseAnalysis = /^(?:(?:(?:从|由)\s*)?(?:这个|该|本|这一)(?:玩家)?案例|总体(?:而言|来看)|综上|本节小结|(?:小结|分析|结论|建议)\s*[:：])/;
+
 function playerCaseBody(element) {
-  const player = /^R\d+(?:\s*[:：]|\s*玩家|\s+)/;
-  if (element.tagName === 'P') return player.test(playerCaseText(element).trim());
+  if (element.tagName === 'P') return playerCasePerson.test(playerCaseText(element).trim());
   if (['UL', 'OL'].includes(element.tagName)) {
     const items = Array.from(element.children).filter(item => item.tagName === 'LI');
-    return items.length > 0 && items.every(item => player.test(playerCaseText(item).trim()));
+    return items.length > 0 && items.every(item => playerCasePerson.test(playerCaseText(item).trim()));
   }
   return false;
+}
+
+function playerCaseExampleList(element) {
+  if (!['UL', 'OL'].includes(element.tagName)) return false;
+  const items = Array.from(element.querySelectorAll('li'));
+  return items.length > 0 && items.every(item => {
+    const text = playerCaseText(item).trim();
+    return text && !playerCasePerson.test(text) && !playerCaseLabelKind(text)
+      && !text.split('\n').some(line => playerCaseAnalysis.test(line.trim()));
+  });
 }
 
 function playerCaseGroups(elements) {
@@ -1507,10 +1538,25 @@ function playerCaseGroups(elements) {
   for (let i = 0; i < elements.length; i++) {
     const first = elements[i];
     if (!/^(P|H[1-6])$/.test(first.tagName)) continue;
-    const kind = playerCaseLabelKind(playerCaseText(first));
+    const firstText = playerCaseText(first).trim();
+    const kind = playerCaseLabelKind(firstText);
     if (!kind) continue;
     const items = [first];
-    while (i + 1 < elements.length && playerCaseBody(elements[i + 1])) items.push(elements[++i]);
+    let hasPlayer = kind === 'inline' && playerCasePerson.test(firstText.replace(/^典型玩家案例\s*[:：｜|]?\s*/, ''));
+    let expectsExamples = hasPlayer && playerCaseExampleLead.test(firstText);
+    while (i + 1 < elements.length) {
+      const next = elements[i + 1];
+      const paragraph = next.tagName === 'P' ? playerCaseText(next).trim() : '';
+      if (playerCaseBody(next) || (hasPlayer && playerCaseFollowUp.test(paragraph))) {
+        hasPlayer = true;
+        expectsExamples = playerCaseExampleLead.test(paragraph);
+      } else if (expectsExamples && playerCaseExampleList(next)) {
+        expectsExamples = false;
+      } else {
+        break;
+      }
+      items.push(elements[++i]);
+    }
     if (kind === 'inline' || items.length > 1) groups.push(items);
   }
   return groups;
@@ -1574,6 +1620,36 @@ function wrapPlayerCaseQuoteRemainder(quote) {
   quote.classList.add('report-player-case-quote');
 }
 
+function createPlayerCaseBox(doc) {
+  const box = doc.createElement('section');
+  box.className = 'report-player-case';
+  box.setAttribute('aria-label', '典型玩家案例');
+  return box;
+}
+
+function wrapMarkedPlayerCaseListItems(content) {
+  for (const item of content.querySelectorAll('ul > li, ol > li')) {
+    if (item.closest('.report-player-case, .report-player-case-list-item, pre, code, table')) continue;
+    const first = Array.from(item.childNodes).find(node => node.nodeType === 1 || (node.nodeType === 3 && node.textContent.trim()));
+    if (!first) continue;
+    const paragraph = first.tagName === 'P' ? first : null;
+    let labelText = paragraph ? playerCaseText(paragraph) : '';
+    // Tight lists have inline nodes directly inside the list item. Stop
+    // before child lists so a case in a nested item cannot label its parent.
+    if (!paragraph) {
+      for (let node = first; node && !/^(P|UL|OL|H[1-6]|BLOCKQUOTE|TABLE|PRE|DIV|SECTION|HR)$/.test(node.tagName); node = node.nextSibling) {
+        if (node.nodeType === 1 || node.nodeType === 3) labelText += node.tagName === 'BR' ? '\n' : playerCaseText(node);
+      }
+    }
+    if (playerCaseLabelKind(labelText) !== 'inline') continue;
+    const box = createPlayerCaseBox(content.ownerDocument);
+    box.append(...item.childNodes);
+    item.appendChild(box);
+    item.classList.add('report-player-case-list-item');
+    stylePlayerCaseLabel(paragraph || box);
+  }
+}
+
 function applyPostwritePlayerCases(content, ctx) {
   if (!content) return;
   const audit = ctx?.reportAudit;
@@ -1590,6 +1666,10 @@ function applyPostwritePlayerCases(content, ctx) {
     content.querySelectorAll('.report-player-case__separator').forEach(separator => separator.replaceWith(...separator.childNodes));
     content.querySelectorAll('.report-player-case__label').forEach(label => label.replaceWith(...label.childNodes));
     content.querySelectorAll('.report-player-case').forEach(box => box.replaceWith(...box.childNodes));
+    content.querySelectorAll('.report-player-case-list-item').forEach(item => {
+      item.classList.remove('report-player-case-list-item');
+      if (!item.getAttribute('class')) item.removeAttribute('class');
+    });
     content.querySelectorAll('.report-player-case-quote__remainder').forEach(quote => quote.replaceWith(...quote.childNodes));
     content.querySelectorAll('.report-player-case-quote').forEach(quote => {
       quote.classList.remove('report-player-case-quote');
@@ -1599,16 +1679,14 @@ function applyPostwritePlayerCases(content, ctx) {
     return;
   }
   const parents = [content, ...content.querySelectorAll('.core-summary-box, .core-highlight-box, .chapter-summary-box')];
-  // Do not interpret table/list/code contents or previously formatted remnants as cases.
+  // Standalone groups are processed separately from individual list items.
   const quotes = Array.from(content.querySelectorAll('blockquote')).filter(quote =>
     !quote.closest('.report-player-case, .report-player-case-quote__remainder, pre, code, table, ul, ol'));
   parents.push(...quotes.reverse());
   for (const parent of parents) {
     const groups = playerCaseGroups(Array.from(parent.children));
     for (const items of groups) {
-      const box = content.ownerDocument.createElement('section');
-      box.className = 'report-player-case';
-      box.setAttribute('aria-label', '典型玩家案例');
+      const box = createPlayerCaseBox(content.ownerDocument);
       parent.insertBefore(box, items[0]);
       const after = items.at(-1).nextSibling;
       let node = items[0];
@@ -1622,11 +1700,70 @@ function applyPostwritePlayerCases(content, ctx) {
     }
     if (groups.length && parent.tagName === 'BLOCKQUOTE') wrapPlayerCaseQuoteRemainder(parent);
   }
+  wrapMarkedPlayerCaseListItems(content);
 }
 // POSTWRITE_PLAYER_CASES_END
 
 function prepareReportMarkdownForPreview(md) {
-  return String(md || '').replace(/(\d)~(?=\d)/g, (_, digit) => `${digit}\\~`);
+  const text = String(md || '');
+  if (!text.includes('~')) return text;
+
+  // Single tildes can end both the spoken phrase and its parenthesized
+  // translation. Leave explicit Markdown deletion and code spans intact.
+  const codeSpan = String.raw`(?<!\x60)(\x60+)(?!\x60)(?:(?!\r?\n[ \t]*\r?\n)[\s\S])*?(?<!\x60)\1(?!\x60)`;
+  const singleTilde = String.raw`(?<![\\~])~`;
+  const speech = ['""', "''", '“”', '‘’', '「」', '『』']
+    .map(([open, close]) => String.raw`${open}[^${close}\r\n]*${singleTilde}${close}`).join('|');
+  const translation = String.raw`[ \t]*(?:（[^（）\r\n]*${singleTilde}）|\([^()\r\n]*${singleTilde}\))`;
+  const inline = new RegExp(String.raw`${codeSpan}|(${speech})(${translation})|(\d)~(?=\d)`, 'g');
+  const escapeEndingTilde = part => part.slice(0, -2) + '\\' + part.slice(-2);
+  const escapeProse = value => value.replace(inline, (match, ticks, spoken, translation, digit) => {
+    if (ticks) return match;
+    if (digit) return digit + '\\~';
+    const pair = escapeEndingTilde(spoken) + escapeEndingTilde(translation);
+    return pair.replace(/(\d)~(?=\d)/g, '$1\\~');
+  });
+
+  const lines = text.split('\n');
+  const indentedCode = new Set();
+  if (lines.some(line => /^(?: {4}|\t).*~/.test(line))) {
+    // Ask the Markdown parser whether indentation is code or list prose.
+    let start = 0;
+    for (const token of marked.lexer(text)) {
+      const rawLines = token.raw.split('\n');
+      if (token.type === 'code' && token.codeBlockStyle === 'indented') {
+        rawLines.forEach((line, offset) => { if (line) indentedCode.add(start + offset); });
+      }
+      start += rawLines.length - 1;
+    }
+  }
+  const output = [];
+  let prose = [];
+  let fence = '';
+  const flushProse = () => {
+    if (prose.length) output.push(escapeProse(prose.join('\n')));
+    prose = [];
+  };
+  for (const [index, line] of lines.entries()) {
+    if (!fence && indentedCode.has(index)) {
+      flushProse();
+      output.push(line);
+      continue;
+    }
+    const marker = /^[ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?(\x60{3,}|~{3,})([^\r\n]*)/.exec(line);
+    if (!fence && marker && !(marker[1][0] === '\x60' && marker[2].includes('\x60'))) {
+      flushProse();
+      fence = marker[1];
+      output.push(line);
+    } else if (fence) {
+      output.push(line);
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = '';
+    } else {
+      prose.push(line);
+    }
+  }
+  flushProse();
+  return output.join('\n');
 }
 
 function removeLegacyStatsChartPayloads() {
@@ -1701,7 +1838,7 @@ function enhanceReportTables() {
         table.parentNode.insertBefore(wrapper, table);
         wrapper.appendChild(table);
       }
-      if (headers.length > 3 && (activeReportCtx()?.reportMode === 'quick' || activeReportCtx()?.reportStyle === 'quick')) {
+      if (headers.length > 3 && (activeReportCtx()?.reportMode === 'quick')) {
         table.parentElement.tabIndex = 0;
         table.parentElement.setAttribute('role', 'region');
         table.parentElement.setAttribute('aria-label', '统计表，可横向滚动查看其他列');
@@ -1750,7 +1887,6 @@ function buildTOC() {
   const filtered = headings.filter((h, idx) => {
     if (h.tagName === 'H1' && idx === 0) return false;
     if (h.closest('.core-summary-box') && h.tagName !== 'H2') return false;
-    if (h.closest('.quick-evidence')) return false;
     return true;
   });
   const reportBody = document.querySelector('#panel-5 .report-document .report-body');
@@ -1762,22 +1898,19 @@ function buildTOC() {
   $('report-toc').style.display = '';
   tocList.innerHTML = '';
   const links = [];
-  let groupList = null;
-  let groupDetails = null;
-  const linkGroups = [];
   filtered.forEach((h, idx) => {
     if (!h.id) h.id = `toc-h-${idx}`;
     const li = document.createElement('li');
     const a = document.createElement('a');
     a.href = `#${h.id}`;
-    const headingTitle = h.dataset.quickTitle || h.textContent;
+    const headingTitle = h.textContent;
     a.textContent = headingTitle;
     a.title = headingTitle;
     a.setAttribute('aria-label', headingTitle);
     a.classList.add(`report-toc__link--${h.tagName.toLowerCase()}`);
     a.addEventListener('click', e => {
       e.preventDefault();
-      revealQuickTarget(h);
+      revealReportTarget(h);
       if (reportBody) {
         const top = h.getBoundingClientRect().top - reportBody.getBoundingClientRect().top + reportBody.scrollTop - 24;
         reportBody.scrollTo({ top, behavior: 'smooth' });
@@ -1786,29 +1919,11 @@ function buildTOC() {
       }
     });
     links.push(a);
-    if (h.dataset.quickOutlineGroup) {
-      groupDetails = document.createElement('details');
-      groupDetails.className = 'quick-toc-group';
-      groupDetails.open = true;
-      const summary = document.createElement('summary');
-      summary.appendChild(a);
-      groupList = document.createElement('ul');
-      groupDetails.append(summary, groupList);
-      li.appendChild(groupDetails);
-      tocList.appendChild(li);
-    } else if (h.dataset.quickOutlineLeaf && groupList) {
-      li.appendChild(a);
-      groupList.appendChild(li);
-    } else {
-      groupList = null; groupDetails = null;
-      li.appendChild(a);
-      tocList.appendChild(li);
-    }
-    linkGroups.push(groupDetails);
+    li.appendChild(a);
+    tocList.appendChild(li);
   });
 
   if (reportBody) {
-    let previousActiveIndex = -1;
     const updateActiveToc = () => {
       const marker = reportBody.scrollTop + 72;
       let activeIndex = 0;
@@ -1819,8 +1934,6 @@ function buildTOC() {
         if (top <= marker) activeIndex = index;
       });
       links.forEach((link, index) => link.classList.toggle('toc-active', index === activeIndex));
-      if (activeIndex !== previousActiveIndex && linkGroups[activeIndex]) linkGroups[activeIndex].open = true;
-      previousActiveIndex = activeIndex;
     };
     let activeFrame = null;
     _reportTocScrollHandler = () => {
@@ -1915,7 +2028,7 @@ function renderReportBreadcrumb() {
   const el = $('report-breadcrumb');
   if (!el) return;
   const isCrosstab = state.mode === 'crosstab';
-  const quick = activeReportCtx()?.reportMode === 'quick' || activeReportCtx()?.reportStyle === 'quick';
+  const quick = activeReportCtx()?.reportMode === 'quick';
   const steps = quick
     ? [{ n: 1, label: '上传数据' }, { n: 2, label: '数据确认' }, { n: 4, label: '生成总结' }, { n: 5, label: '报告 & 追问' }]
     : isCrosstab
@@ -2005,8 +2118,7 @@ function applyQAAvailability() {
     btn.disabled = true;
     return;
   }
-  if ((state.viewMode === 'session' && state.sessionReport.running)
-      || (typeof isQuickRetryRunning === 'function' && isQuickRetryRunning())) {
+  if (state.viewMode === 'session' && state.sessionReport.running) {
     input.placeholder = '报告生成中，暂时不能追问';
     input.disabled = true;
     btn.disabled = true;
@@ -2076,7 +2188,6 @@ function normalizedComparisonValidationStatus(validation = activeReportCtx()?.co
 }
 
 function confirmComparisonValidationExport() {
-  if (activeReportCtx()?.reportMode === 'quick' || activeReportCtx()?.reportStyle === 'quick') return true;
   const audit = activeReportCtx()?.comparisonValidation || {};
   const status = normalizedComparisonValidationStatus(audit);
   if (status !== 'needs_review' && status !== 'incomplete') return true;
@@ -2099,15 +2210,6 @@ function renderComparisonValidation(validation) {
   const body = $('comparison-validation-body');
   if (!panel || !trigger || !triggerLabel || !alert || !alertTitle || !alertText
     || !statusNode || !countsNode || !body) return;
-
-  const quick = activeReportCtx()?.reportMode === 'quick' || activeReportCtx()?.reportStyle === 'quick';
-  trigger.hidden = quick;
-  trigger.style.display = quick ? 'none' : '';
-  if (quick) {
-    alert.hidden = true;
-    setComparisonValidationModalOpen(false);
-    return;
-  }
 
   const audit = validation && typeof validation === 'object' ? validation : {};
   const status = normalizedComparisonValidationStatus(audit);
@@ -2137,7 +2239,12 @@ function renderComparisonValidation(validation) {
 
   panel.dataset.status = status;
   trigger.dataset.status = status;
-  triggerLabel.textContent = triggerLabels[status];
+  const quick = activeReportCtx()?.reportMode === 'quick' || Boolean(activeReportCtx()?.reportAudit);
+  const checkResult = {
+    passed: '通过', needs_review: unresolved ? '待确认 ' + unresolved : '待确认',
+    not_applicable: '无适用项', failed: '异常', incomplete: '异常',
+  };
+  triggerLabel.textContent = quick ? '量表比较校验：' + (checkResult[status] || triggerLabels[status]) : triggerLabels[status];
   trigger.title = labels[status];
   statusNode.textContent = (
     status === 'passed' && Number(audit.catalog_group_count || 0) === 0
@@ -2234,20 +2341,23 @@ function renderComparisonValidation(validation) {
   }
 }
 
-function setPostwriteReviewOpen(open, { restoreFocus = true } = {}) {
+function setPostwriteReviewOpen(open, { restoreFocus = true, claimIds = [] } = {}) {
   const drawer = $('postwrite-review-drawer');
   const trigger = $('btn-report-postwrite-review');
   if (!drawer) return;
   open = !!open && !!activeReportCtx()?.reportAudit;
-  if (open && reportInteractionBusy()) return;
+  if (open && reportInteractionBusy({allowQuickAuditRead: true})) return;
   const wasOpen = !drawer.hidden;
   drawer.hidden = !open;
   drawer.inert = !open;
   drawer.classList.toggle('drawer--open', open);
   drawer.setAttribute('aria-hidden', String(!open));
   trigger?.setAttribute('aria-expanded', String(open));
-  if (open) $('btn-postwrite-review-close')?.focus();
-  else if (wasOpen && restoreFocus && trigger && !trigger.hidden) trigger.focus();
+  if (open) {
+    if (!window.PostwriteReview?.focusResults?.($('report-postwrite-audit'), claimIds)) {
+      $('btn-postwrite-review-close')?.focus();
+    }
+  } else if (wasOpen && restoreFocus && trigger && !trigger.hidden) trigger.focus();
 }
 
 function handlePostwriteReviewKeydown(event) {
@@ -2258,7 +2368,7 @@ function handlePostwriteReviewKeydown(event) {
     event.stopPropagation();
     setPostwriteReviewOpen(false);
   } else if (event.key === 'Tab') {
-    const items = Array.from(drawer.querySelectorAll('button:not([disabled]), summary, a[href], [tabindex="0"]'))
+    const items = Array.from(drawer.querySelectorAll('button:not([disabled]):not([tabindex="-1"]), summary, a[href], [tabindex="0"]'))
       .filter(el => !el.hidden && el.getClientRects().length > 0);
     event.preventDefault();
     event.stopPropagation();
@@ -2270,6 +2380,147 @@ function handlePostwriteReviewKeydown(event) {
     }
   }
 }
+
+let activeQuickAudit = null;
+
+function quickAuditViewMatches(run) {
+  const ctx = activeReportCtx();
+  return state.viewMode === run.viewMode && activeReportId() === run.id
+    && activeVersionNumber(ctx) === run.version;
+}
+
+function preserveQuickAuditReadingPosition(update) {
+  const content = $('report-content');
+  const anchor = [...(content?.querySelectorAll('h2,h3,p') || [])].find(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.bottom > 95 && rect.top < innerHeight;
+  });
+  const top = anchor?.getBoundingClientRect().top;
+  update();
+  if (!anchor?.isConnected) return;
+  const delta = anchor.getBoundingClientRect().top - top;
+  if (!delta) return;
+  let scroller = anchor.parentElement;
+  while (scroller && !/auto|scroll/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+  if (scroller && scroller.scrollHeight > scroller.clientHeight) scroller.scrollTop += delta;
+  else window.scrollBy(0, delta);
+}
+
+function renderQuickAuditProgress() {
+  const panel = $('report-audit-progress');
+  if (!panel) return;
+  const run = activeQuickAudit;
+  panel.hidden = !run || !quickAuditViewMatches(run);
+  if (panel.hidden) return;
+  $('report-audit-progress-title').textContent = run.scope.mode === 'selection' ? '正在核验所选结论' : '正在核验全篇结论';
+  $('report-audit-progress-status').textContent = run.message;
+  $('btn-report-audit-stop').disabled = !run.sessionId || run.stopping;
+  $('btn-report-audit-stop').textContent = run.stopping ? '正在停止…' : '停止核验';
+}
+
+function decorateQuickAudit(ctx = activeReportCtx(), model) {
+  const review = window.PostwriteReview;
+  if (!review?.decorate) return;
+  return review.decorate($('report-content'), model ?? (ctx?.reportAudit ? review.build(ctx) : null), {
+    canEdit: ctx?.canEdit !== false && window.PlatformPermissions?.canUse('survey') !== false,
+    busy: reportInteractionBusy(), isBusy: reportInteractionBusy,
+    onResume: scope => runQuickAudit(scope),
+    onDetails: claimIds => setPostwriteReviewOpen(true, {claimIds}),
+  });
+}
+
+async function runQuickAudit(scope = null) {
+  const ctx = activeReportCtx();
+  const id = activeReportId();
+  const version = activeVersionNumber(ctx);
+  if (!id || !version || ctx?.reportMode !== 'quick' || !ctx.reportAudit
+      || ctx.reportAudit.status === 'complete' || reportInteractionBusy()
+      || ctx.canEdit === false || window.PlatformPermissions?.canUse('survey') === false) return false;
+  const run = {
+    id, version, viewMode: state.viewMode, scope: scope || {mode: 'full'},
+    sessionId: '', stopping: false, message: '正在读取所选版本和已保存的核验结果',
+  };
+  activeQuickAudit = run;
+  preserveQuickAuditReadingPosition(() => {
+    setPostwriteReviewOpen(false, {restoreFocus: false});
+    renderQuickAuditProgress();
+    renderPostwriteAudit(ctx);
+  });
+  updateReportActionAvailability();
+  let saved = null;
+  try {
+    const request = {base_version: version, audit_scope: run.scope};
+    if (run.viewMode === 'history') request.history_id = id;
+    await consumeSSEPost('/api/report/' + encodeURIComponent(id) + '/audit/resume', request, ev => {
+      if (activeQuickAudit !== run) return;
+      if (ev.type === 'session_ready') run.sessionId = ev.session_id;
+      else if (ev.type === 'analysis_progress' && !run.stopping) run.message = ev.message || run.message;
+      else if (ev.type === 'error') throw new Error(ev.message || '核验未完成');
+      else if (ev.type === 'cancelled' && !saved) run.message = '核验已停止';
+      else if (ev.type === 'report_done' && (ev.audit_updated || ev.audit_unchanged) && toFiniteVersion(ev.version) === version) saved = ev;
+      renderQuickAuditProgress();
+    });
+    if (!saved) {
+      if (run.stopping) showToast('核验已停止，当前正文已保留。', 'info');
+      else throw new Error('尚未收到保存确认，请刷新查看已保存进度');
+      return false;
+    }
+    if (quickAuditViewMatches(run)) {
+      const target = activeReportCtx();
+      syncReportVersionMeta(target, {...saved, selected_version: version});
+      target.reportAudit = saved.report_audit;
+      target.reportLlmUsage = normalizeReportLlmUsage(saved.report_llm_usage);
+      target.reportStatus = saved.report_status;
+      if (saved.qa_messages) target.qaMessages = saved.qa_messages;
+      renderReportLlmUsage();
+    }
+    if (saved.audit_unchanged) {
+      showToast('所选结论已核验，可在核验详情中查看。', 'info');
+      return true;
+    }
+    const status = saved.report_audit?.audit_state;
+    showToast(status === 'partial' ? '核验已中断，已完成项已保存，可继续核验。'
+      : status === 'scoped_partial' ? '本轮局部核验已保存，可继续核验其余结论。'
+      : '结论与统计核验已保存。', status === 'partial' ? 'info' : 'success');
+    if (run.viewMode === 'history' && typeof refreshHistoryEntryAfterGeneration === 'function') {
+      refreshHistoryEntryAfterGeneration(id).catch(error => console.warn('[report] Refresh audit metadata failed:', error));
+    }
+    return true;
+  } catch (error) {
+    showToast('核验未完成。' + (error.message || '') + ' 当前正文已保留。', 'error', 7000);
+    return false;
+  } finally {
+    if (activeQuickAudit === run) {
+      activeQuickAudit = null;
+      preserveQuickAuditReadingPosition(() => {
+        renderQuickAuditProgress();
+        renderPostwriteAudit();
+      });
+      updateReportActionAvailability();
+    }
+  }
+}
+
+$('btn-report-audit-stop')?.addEventListener('click', async () => {
+  const run = activeQuickAudit;
+  if (!run?.sessionId || run.stopping) return;
+  run.stopping = true;
+  run.message = '正在停止并保存已完成的结果';
+  renderQuickAuditProgress();
+  try {
+    const response = await fetch('/api/report/' + encodeURIComponent(run.sessionId) + '/cancel', {method: 'POST'});
+    if (!response.ok) throw new Error('停止请求失败');
+  } catch (error) {
+    run.stopping = false;
+    run.message = '停止请求失败，可再次尝试';
+    renderQuickAuditProgress();
+    showToast(error.message, 'error');
+  }
+});
+
+document.addEventListener('selectionchange', () => {
+  window.PostwriteReview?.updateSelection?.($('report-content'));
+});
 
 function renderPostwriteAudit(ctx = activeReportCtx()) {
   const panel = $('report-postwrite-audit');
@@ -2285,23 +2536,43 @@ function renderPostwriteAudit(ctx = activeReportCtx()) {
   }
   if (drawer) drawer.dataset.reviewKey = reviewKey;
   const title = $('postwrite-review-title');
-  if (title) title.textContent = `核验审阅 · ${activeVersionNumber(ctx) ? `V${activeVersionNumber(ctx)}` : '当前版本'}`;
+  if (title) title.textContent = `结论与统计核验 · ${activeVersionNumber(ctx) ? `V${activeVersionNumber(ctx)}` : '当前版本'}`;
   panel.hidden = !audit;
-  if (!audit) return;
   const review = window.PostwriteReview;
   if (!review) return;
-  const model = review.build(ctx);
-  const action = retryFailed => {
+  const model = audit ? review.build(ctx) : null;
+  const groups = decorateQuickAudit(ctx, model);
+  if (!model) return;
+  if (trigger) {
+    const concerns = model.issues.length ? model.issues.length + ' 项关注' : '';
+    const checked = '已核 ' + Number(audit.checked_claims || 0) + ' 条';
+    const status = model.status === 'not_started' ? '未启动'
+      : model.status === 'partial' ? ['未完成', concerns].filter(Boolean).join(' · ')
+      : model.status === 'scoped_partial' ? ['已局部核验', checked, concerns].filter(Boolean).join(' · ')
+      : concerns || checked;
+    trigger.textContent = '结论与统计核验（' + status + '）';
+    trigger.dataset.auditState = model.status;
+    trigger.dataset.quickAudit = String(model.quick);
+  }
+  const action = (resumeAudit, scope) => {
     if (reportInteractionBusy()) return;
     setPostwriteReviewOpen(false, { restoreFocus: false });
-    return runStats({retryFailed, regenerate: !retryFailed, baseVersion: activeVersionNumber(ctx),
+    if (model.quick && resumeAudit) return runQuickAudit(scope);
+    return runStats({resumeAudit, regenerate: !resumeAudit, baseVersion: activeVersionNumber(ctx),
       ...(state.viewMode === 'history' ? {historyId: ctx.id} : {})});
   };
-  review.render(panel, model, {
+  review.render(panel, {...model, groups}, {
+    reviewKey, running: !!activeQuickAudit && quickAuditViewMatches(activeQuickAudit),
     canEdit: ctx.canEdit !== false && window.PlatformPermissions?.canUse('survey') !== false,
     busy: reportInteractionBusy(), atVersionLimit: ctx.versions?.length >= ctx.maxVersions,
-    onResume: () => action(true), onRegenerate: () => action(false),
+    onResume: scope => action(true, scope), onRegenerate: () => action(false),
+    onBackToBody: () => {
+      setPostwriteReviewOpen(false, {restoreFocus: false});
+      trigger?.focus({preventScroll: true});
+      showToast('可点击正文观点或小节旁的核验按钮，也可划选想核验的句子。', 'info');
+    },
     onLocate: issue => {
+      if (reportInteractionBusy()) return;
       setPostwriteReviewOpen(false, { restoreFocus: false });
       if (!review.locate($('report-content'), issue)) {
         showToast('暂未在当前显示内容中唯一定位到这句话，请按面板中的章节和原句查看。', 'info');
@@ -2316,7 +2587,6 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   else goStep(5);
 
   const ctx = activeReportCtx();
-  renderPostwriteAudit(ctx);
   renderComparisonValidation(ctx.comparisonValidation);
   const title = ctx.title || reportTitleFromMarkdown(md);
   $('report-title-display').textContent = title;
@@ -2329,10 +2599,7 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
 
   const reportContent = $('report-content');
   try {
-    const previewMd = ctx.reportMode === 'quick' ? String(md || '')
-      .replace(/^(\s*[-*] \*\*)反复出现(?=\*\*[：:]| · )/gm, '$1反复提及')
-      .replace(/^(\s*[-*] \*\*(?:反复提及|部分提及|零散提及) · )风险待核实(?=\*\*[：:])/gm, '$1风险') : md;
-    reportContent.innerHTML = renderMarkdown(prepareReportMarkdownForPreview(previewMd));
+    reportContent.innerHTML = renderMarkdown(prepareReportMarkdownForPreview(md));
   } catch (error) {
     console.error('[report] Markdown render failed, falling back to plain text:', error);
     reportContent.textContent = md || '';
@@ -2358,10 +2625,10 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   applyPostwritePlayerCases(reportContent, ctx);
   removeLegacyStatsChartPayloads();
   enhanceReportTables();
-  renderQuickReportNavigation(md, ctx);
-  if (ctx.reportAudit) $('report-evidence-tools')?.querySelector('.quick-partial-notice')?.remove();
+  renderReportSourcesToolbar(ctx);
+  renderPostwriteAudit(ctx);
+  renderQuickAuditProgress();
   buildTOC();
-  if (typeof renderQuickRetryStatus === 'function') renderQuickRetryStatus();
   switchReportTab('report');
   renderReportBreadcrumb();
   updateQaBadge();
@@ -2372,7 +2639,13 @@ function showReport(md, { notify = true } = {}) {
   ctx.reportMd = md;
   ctx.title = reportTitleFromMarkdown(md);
   renderReportWorkspace(md, { preserveQa: true });
-  if (notify && state.viewMode === 'session') showToast(ctx.reportStatus === 'partial' ? '已保存部分报告，可单独重试未完成题目' : '报告生成完毕！', ctx.reportStatus === 'partial' ? 'info' : 'success');
+  if (notify && state.viewMode === 'session') {
+    if (ctx.reportAudit?.audit_state === 'not_started') {
+      showToast('快速总结正文已保存，Python 自动校验已结束。可在报告页按需发起 AI 核验。', 'success');
+    } else {
+      showToast(ctx.reportStatus === 'partial' ? '正文已保存，可继续未完成的核验' : '报告生成完毕！', ctx.reportStatus === 'partial' ? 'info' : 'success');
+    }
+  }
 }
 
 function switchReportContext(mode) {
@@ -2397,9 +2670,11 @@ function switchReportContext(mode) {
     goStep(4);
     $('report-stream-container').style.display = 'block';
     $('report-stream-content').textContent = state.sessionReport.stream || '';
-    $('ps-stats').classList.remove('progress-step--active');
-    $('ps-stats').classList.add('progress-step--done');
-    $('ps-writing').classList.add('progress-step--active');
+    if (state.sessionReport.reportMode !== 'quick') {
+      $('ps-stats').classList.remove('progress-step--active');
+      $('ps-stats').classList.add('progress-step--done');
+      $('ps-writing').classList.add('progress-step--active');
+    }
     renderReportLlmUsage({ running: true });
   } else if (state.sessionReport.error) {
     goStep(4);
@@ -3271,3 +3546,27 @@ function appendQABubble(role, text, isTyping = false) {
   if (!isTyping) updateQaBadge();
   return bubble;
 }
+
+$('btn-report-cancel').addEventListener('click',async()=>{
+  if(!state.sessionReport.running)return;
+  const button=$('btn-report-cancel');button.disabled=true;button.textContent='正在停止…';
+  try {
+    const response=await fetch(`/api/report/${state.sessionId}/cancel`,{method:'POST'});const data=await response.json();
+    if(!response.ok)throw new Error(data.detail||'停止失败');
+    showToast('已请求停止，正在等待本轮结果','info');
+  } catch(error){showToast(error.message,'error');button.disabled=false;button.textContent='停止生成';}
+});
+
+$('btn-report-regenerate').addEventListener('click',async()=>{
+  if(reportInteractionBusy())return;
+  const ctx=activeReportCtx();
+  if(ctx.reportMode==='quick' && !await ensureQuickRegenerationAllowed())return;
+  if(state.viewMode==='history' && !ctx.reportAudit){showToast('请重新上传同一份数据，从重复报告入口生成新版本。','info');return;}
+  $('report-regenerate-base').textContent=`沿用 V${activeVersionNumber()} 的题目、背景与报告方式（${reportModeLabel(ctx.reportMode)}），重新生成整份报告。已有版本保留。`;
+  $('report-regenerate-instruction').value='';$('report-regenerate-dialog').showModal();
+});
+$('report-regenerate-close').addEventListener('click',()=>{$('report-regenerate-dialog').close();});
+$('report-regenerate-start').addEventListener('click',()=>{
+  const options={regenerate:true,baseVersion:activeVersionNumber(),instruction:$('report-regenerate-instruction').value.trim(),...(state.viewMode==='history'?{historyId:state.historyId}:{})};
+  $('report-regenerate-dialog').close();runStats(options);
+});

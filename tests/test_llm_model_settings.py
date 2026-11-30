@@ -109,7 +109,7 @@ class ModelSettingsTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_default_stages_and_postwrite_rules_preserved(self):
         state = await service.get_model_settings()
         self.assertEqual(len({s["key"] for s in task_catalog()}), len(task_catalog()))
-        self.assertEqual(len(state["tasks"]), 38)
+        self.assertEqual(len(state["tasks"]), 37)
         cfg = state["configuration"]["tasks"]["insight.writer"]
         self.assertEqual(cfg["primary"]["model"], config.LLM_POSTWRITE_MODEL)
         self.assertEqual(cfg["primary"]["max_tokens"], config.POSTWRITE_WRITER_OUTPUT_TOKENS)

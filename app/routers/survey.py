@@ -334,29 +334,30 @@ async def generate_report_version(
     req: ReportVersionRequest,
     request: Request,
 ):
-    return await _report_rerun_response(session_id, req, request, retry_failed=False)
+    return await _report_rerun_response(session_id, req, request, resume_audit=False)
 
 
-async def _report_rerun_response(session_id, req, request, *, retry_failed):
+async def _report_rerun_response(session_id, req, request, *, resume_audit):
     if req.history_id:
         login = await _current_login(request)
-        session_id = prepare_report_history_session(req.history_id, login, req.base_version)
+        session_id = prepare_report_history_session(req.history_id, login, req.base_version, resume_audit=resume_audit)
     else:
         await require_session_request_access(request, session_id, login_resolver=_current_login)
     api_key = await require_request_llm_api_key(request)
+    scope = {"audit_scope": req.audit_scope.model_dump()} if resume_audit and req.audit_scope is not None else {}
     return StreamingResponse(
         stream_with_llm_api_key(
             report_stream(session_id, request, instruction=req.instruction,
-                          base_version=req.base_version, generation_kind="regenerate", retry_failed=retry_failed),
-            api_key, request=request, category="survey", action="失败题目重试" if retry_failed else "重新生成报告",
+                          base_version=req.base_version, generation_kind="regenerate", resume_audit=resume_audit, **scope),
+            api_key, request=request, category="survey", action="继续核验" if resume_audit else "重新生成报告",
             reference_id=session_id, history_id=req.history_id or session_id,
         ), media_type="text/event-stream",
     )
 
 
-@router.post("/api/report/{session_id}/retry-failed")
-async def retry_failed_questions(session_id: str, req: ReportVersionRequest, request: Request):
-    return await _report_rerun_response(session_id, req, request, retry_failed=True)
+@router.post("/api/report/{session_id}/audit/resume")
+async def resume_report_audit(session_id: str, req: ReportVersionRequest, request: Request):
+    return await _report_rerun_response(session_id, req, request, resume_audit=True)
 
 
 @router.post("/api/report/{session_id}/cancel")

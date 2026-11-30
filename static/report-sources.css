@@ -1,0 +1,74 @@
+/* Shared report sources, export and progress controls. */
+.report-export-scope {display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-2);white-space:nowrap;}
+.report-export-scope select {font:inherit;color:var(--text);border:1px solid var(--border);background:var(--surface);border-radius:7px;padding:8px;}
+.report-source-search {display:flex;gap:10px;padding:16px 28px;border-bottom:1px solid var(--border);flex-shrink:0;}
+.report-source-item {padding:16px 0;border-bottom:1px solid var(--border);}
+.report-source-item strong {font-size:12px;color:var(--text-2);overflow-wrap:anywhere;}
+.report-source-item p {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;}
+.report-source-label {display:block;font-size:11px;font-weight:600;color:var(--text-3);line-height:1.5;}
+.report-source-translation {padding:12px 14px;margin-top:12px;border-radius:9px;background:var(--accent-soft);}
+.report-source-translation p,.report-source-original p {margin:5px 0 0;}
+.report-source-translation[data-status=pending] p {font-size:12px;color:var(--text-2);}
+.report-source-translation[data-status=failed] p {font-size:12px;color:var(--red);}
+.report-source-original {padding:12px 14px 0;}
+.report-source-retry {margin-top:8px;font-size:12px;padding:6px 10px;}
+#report-phase-track[hidden] {display:none!important;}
+
+/* Source controls live outside the Markdown container and survive body rendering. */
+#report-evidence-tools {min-width:0;}
+#report-evidence-tools:empty {display:none;}
+#export-dropdown-menu {overflow:visible;min-width:166px;}
+.report-export-format {position:relative;}
+.report-export-format>.export-dropdown__item {display:flex;justify-content:space-between;width:100%;}
+.report-export-format.is-open>.export-dropdown__item {background:var(--accent-soft);color:var(--accent);}
+.report-export-submenu {position:absolute;right:calc(100% - 2px);top:0;min-width:164px;padding:6px;background:var(--surface);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow-lg);z-index:3;}
+.report-export-submenu[hidden] {display:none!important;}
+.report-export-submenu button {display:block;width:100%;border:0;padding:11px 14px;text-align:left;font:inherit;font-size:13px;color:var(--text);background:transparent;border-radius:6px;cursor:pointer;white-space:nowrap;}
+.report-export-submenu button:hover,.report-export-submenu button:focus-visible {background:var(--accent-soft);color:var(--accent);}
+#panel-4 .report-progress--compact {display:flex;align-items:center;justify-content:space-between;gap:18px;padding:16px 20px;max-width:860px;width:100%;box-sizing:border-box;margin-bottom:12px;}
+#panel-4 .report-progress--compact .progress-steps {display:flex;flex:1;min-width:0;align-items:center;gap:14px;margin:0;}
+#panel-4 .report-progress--compact .progress-step {min-width:0;flex:1;gap:9px;}
+#panel-4 .report-progress--compact .progress-connector {width:24px;flex:0 0 24px;margin:0;}
+#panel-4 .report-progress--compact .progress-step__label {font-size:13px;}
+#panel-4 .report-progress--compact .progress-step__sub {font-size:11px;line-height:1.5;margin-top:3px;}
+#panel-4 .report-progress--compact #btn-report-cancel {flex-shrink:0;align-self:center;margin:0;}
+#panel-4 {row-gap:12px;}
+#panel-4 .report-progress--compact {margin-bottom:0;}
+#panel-4 #report-stream-container {margin-top:0;}
+#panel-4 .report-preparation__item--failed .report-preparation__status {color:var(--red);}
+@media(max-width:640px){
+  /* Stack toolbar sections before allowing their controls to wrap. */
+  #report-toolbar {flex-direction:column;align-items:stretch;gap:10px;min-height:0;}
+  #report-toolbar .report-toolbar__left {flex:0 0 auto;width:100%;min-width:0;gap:8px;}
+  #report-toolbar .report-toolbar__title-line {flex-direction:column;align-items:stretch;gap:8px;}
+  #report-toolbar .report-toolbar__title-area,
+  #report-toolbar .report-title-row {width:100%;min-width:0;}
+  #report-toolbar .report-toolbar__title {flex:1;min-width:0;max-width:100%;}
+  #report-toolbar .report-title-edit {min-width:0;max-width:100%;}
+  #report-toolbar .report-context-switch {align-self:flex-start;flex:0 0 auto;width:auto;max-width:100%;}
+  #report-toolbar .report-context-switch__btn {flex:0 0 auto;white-space:nowrap;}
+  #report-toolbar .report-toolbar__status-line {flex-wrap:wrap;gap:6px 10px;min-height:0;}
+  #report-toolbar .report-toolbar__steps {flex-wrap:wrap;max-width:100%;}
+  #report-toolbar .report-toolbar__step {white-space:nowrap;}
+  #report-toolbar .report-version-bar {width:auto;max-width:100%;margin:0;flex-wrap:wrap;}
+  #report-toolbar .report-toolbar__history-meta {flex-wrap:wrap;max-width:100%;white-space:normal;gap:6px;}
+  #report-toolbar .report-toolbar__actions {flex:0 0 auto;align-self:stretch;width:100%;min-width:0;max-width:100%;gap:6px;}
+  #report-toolbar .report-toolbar__actions > * {flex:0 0 auto;max-width:100%;}
+  #report-toolbar .report-toolbar__actions .btn {white-space:nowrap;}
+  .report-export-submenu {position:static;box-shadow:none;min-width:0;margin:0 6px 6px;border-color:var(--border);background:var(--surface-2);}
+  #panel-4 .report-progress--compact {padding:13px;gap:10px;align-items:flex-start;}
+  #panel-4 .report-progress--compact .progress-steps {display:grid;grid-template-columns:1fr;gap:10px;}
+  #panel-4 .report-progress--compact .progress-connector {display:none;}
+  #panel-4 .report-progress--compact #btn-report-cancel {padding:8px 10px;font-size:12px;align-self:flex-start;}
+}
+
+.report-source-item {padding:16px;margin:0 0 16px;border:1px solid var(--border);border-radius:12px;background:var(--surface);}
+.report-source-player {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px;padding:12px;margin:12px 0 0;background:var(--surface-2);border-radius:8px;}
+.report-source-player__field {min-width:0;}
+.report-source-player dt {color:var(--text-3);font-size:11px;line-height:1.5;}
+.report-source-player dd {margin:3px 0 0;color:var(--text);font-size:12px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;}
+@media(max-width:480px){.report-source-player {grid-template-columns:1fr;}.report-source-item {padding:12px;}}
+#report-evidence-tools { margin-bottom: 16px; }
+.report-source-search { flex-wrap: wrap; }
+.report-source-search select { max-width: 100%; min-width: 0; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px; }
+@media (max-width: 640px) { .report-source-search { padding: 12px 20px; } .report-source-search select { flex: 1 0 100%; } }

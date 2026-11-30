@@ -27,7 +27,6 @@ const state = {
   reportVersionLoading: false,
   historyLoading: false,
   reportGenerationSerial: 0,
-  quickRetry: null, // Running work is separate from the version being read.
   viewMode: 'session', // 'session' | 'history'
   historyId: null,     // 当前查看/续聊的历史 id
   reportStyleSelection: { sessionId: null, value: 'full', enabled: false, locked: false },
@@ -157,8 +156,7 @@ function renderStepBars() {
 
 // All questionnaire imports share five steps, including external statistics.
 function applyStepBarForMode() {
-  const quick = state.reportMode === 'quick';
-  const seq = quick ? [1, 2, 4, 5] : [1, 2, 3, 4, 5];
+  const seq = [1, 2, 3, 4, 5];
   document.querySelectorAll('.step-bar').forEach(bar => {
     bar.querySelectorAll('[data-survey-step]').forEach(btn => {
       const step = Number(btn.dataset.surveyStep);

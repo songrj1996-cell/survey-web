@@ -17,7 +17,7 @@ class SurveyAnalysisSettingsRequest(BaseModel):
 class PlanConfirmRequest(BaseModel):
     session_id: str
     user_text: str
-    report_style: Literal["full", "quick"] = "full"
+    report_style: Literal["full"] = "full"
     plan: dict | None = None
 
 
@@ -25,10 +25,22 @@ class AnalysisPresetApplyRequest(BaseModel):
     preset_id: str
 
 
+class ReportAuditFullScope(BaseModel):
+    mode: Literal["full"] = "full"
+
+
+class ReportAuditSelectionScope(BaseModel):
+    mode: Literal["selection"]
+    block_ids: list[str] = Field(min_length=1, max_length=300)
+    selected_text: str = Field(min_length=1, max_length=30000)
+    candidate_ids: list[str] | None = Field(default=None, min_length=1, max_length=1000)
+
+
 class ReportVersionRequest(BaseModel):
     instruction: str = Field(default="", max_length=4000)
     base_version: int | None = Field(default=None, ge=1)
     history_id: str | None = Field(default=None, max_length=128)
+    audit_scope: ReportAuditSelectionScope | ReportAuditFullScope | None = Field(default=None, discriminator="mode")
 
 
 class ReportSourceTranslationRequest(BaseModel):
@@ -117,7 +129,6 @@ class AppSettingsPatch(BaseModel):
     survey_duplicate_reminder_enabled: bool | None = None
     google_forms_entry_enabled: bool | None = None
     report_quick_mode_enabled: bool | None = None
-    report_postwrite_enabled: bool | None = None
 
 
 class UserLlmKeyUpdateRequest(BaseModel):

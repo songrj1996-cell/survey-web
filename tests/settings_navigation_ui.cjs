@@ -88,7 +88,7 @@ uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_
     assert.equal(await page.locator('#stab-content-functions #setting-group-only-self').count(), 0);
     const initial = await settings();
     const fields = {'setting-survey-duplicate':'survey_duplicate_reminder_enabled','setting-comment-duplicate':'comment_duplicate_reminder_enabled',
-      'setting-google-forms-entry':'google_forms_entry_enabled','setting-report-quick-mode':'report_quick_mode_enabled','setting-report-postwrite':'report_postwrite_enabled'};
+      'setting-google-forms-entry':'google_forms_entry_enabled','setting-report-quick-mode':'report_quick_mode_enabled'};
     for (const [id,key] of Object.entries(fields)) {
       const changed = page.waitForResponse(r => r.url()===base+'/api/app-settings' && r.request().method()==='PATCH');
       await page.locator('#'+id).setChecked(!initial[key]);

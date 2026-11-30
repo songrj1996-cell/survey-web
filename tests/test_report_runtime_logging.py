@@ -52,16 +52,16 @@ class ProgressTests(unittest.TestCase):
         self.assertIn("个人模型凭据", output.getvalue())
         self.assertNotIn("PRIVATE", output.getvalue())
 
-    def test_quick_progress_counts_are_deduplicated_without_question_text(self):
+    def test_audit_stage_is_logged_once_without_source_text(self):
         output = io.StringIO()
+        event = sse_event({"type": "analysis_progress", "phase": "postwrite",
+                           "stage": "registry", "status": "running", "source": "PRIVATE_SOURCE"})
         with redirect_stdout(output):
             progress = logs.SurveyProgressLog("synthetic")
-            for completed in (0, 0, 1, 1, 2):
-                progress.observe(sse_event({"type": "analysis_progress", "phase": "quick_questions",
-                    "run_completed": completed, "run_total": 2, "question": "PRIVATE_QUESTION"}))
-        self.assertEqual(output.getvalue().count("本轮已完成"), 3)
-        self.assertIn("2/2 道题目", output.getvalue())
-        self.assertNotIn("PRIVATE", output.getvalue())
+            progress.observe(event)
+            progress.observe(event)
+        self.assertEqual(output.getvalue().count("正在整理报告中需要核对的内容"), 1)
+        self.assertNotIn("PRIVATE_SOURCE", output.getvalue())
 
     def test_waiting_is_throttled_and_only_claims_last_known_stage(self):
         clock = [0.0]
@@ -96,7 +96,7 @@ class ProgressTests(unittest.TestCase):
                     progress.observe(sse_event(event))
                 self.assertNotIn("报告结果已生成并保存", output.getvalue())
                 self.assertNotIn("PRIVATE", output.getvalue())
-                self.assertIn("截断" if event["type"] == "error" else "部分核验或题目尚未完成", output.getvalue())
+                self.assertIn("截断" if event["type"] == "error" else "部分核验尚未完成", output.getvalue())
 
     def test_save_failure_is_distinct_and_queued_progress_cannot_change_saving(self):
         output = io.StringIO()
@@ -168,7 +168,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("PRIVATE_REPORT_BODY", output.getvalue())
                 self.assertNotIn("PRIVATE_DISK_DETAILS", output.getvalue())
 
-    async def test_real_postwrite_partial_preserves_draft_and_logs_incomplete_audit(self):
+    async def test_quick_writer_success_logs_deferred_audit_without_warning(self):
         from tests.test_report_postwrite_flow import runtime, fake_collect, session
         sess = session()
         calls = []
@@ -182,12 +182,25 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             result = [json.loads(event[6:]) async for event in service.report_stream("partial-check", None)]
         done = next(event for event in result if event.get("type") == "report_done")
         self.assertEqual(done["report_status"], "partial")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1)
         self.assertTrue(sess["report_md"])
-        self.assertIn("部分核验或题目尚未完成", output.getvalue())
+        self.assertIn("AI 结论与统计核验未启动", output.getvalue())
         self.assertNotIn("报告结果已生成并保存", output.getvalue())
         self.assertNotIn("PRIVATE_AUDIT_BODY", output.getvalue())
         self.assertIn(sess["postwrite_run_id"][-8:], output.getvalue())
+
+    def test_saved_scoped_and_interrupted_audits_use_distinct_messages_and_levels(self):
+        for state, reason, level, expected in (
+            ("scoped_partial", "", "success", "局部结论与统计核验已更新"),
+            ("partial", "cancelled", "warning", "结论与统计核验中断"),
+            ("partial", "synthetic failure", "error", "结论与统计核验中断"),
+        ):
+            progress = logs.SurveyProgressLog("synthetic", resume_audit=True)
+            with patch.object(progress, "emit") as emit:
+                progress.observe(sse_event({"type": "report_done", "version": 2, "audit_updated": True,
+                    "report_audit": {"status": "partial", "audit_state": state, "stop_reason": reason}}))
+            self.assertEqual(emit.call_args.args[0], level)
+            self.assertIn(expected, emit.call_args.args[1])
 
     async def test_observer_preserves_every_byte_and_original_exception(self):
         events = [sse_event({"type": "chunk", "content": "PRIVATE_ANSWER"}),
@@ -267,7 +280,7 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(logs._CURRENT.get())
 
     async def test_real_report_dispatch_does_not_change_mode_calls_or_saved_completion(self):
-        for mode in ("full", "quick", "postwrite"):
+        for mode in ("insight", "statistics", "quick", "retained"):
             with self.subTest(mode=mode):
                 events = [sse_event({"type": "analysis_progress", "phase": "writing", "status": "running"}),
                           sse_event({"type": "report_done", "report_status": "complete", "version": 1})]
@@ -278,34 +291,40 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                         for event in events:
                             yield event
                     return engine
-                sess = {"report_mode": "quick" if mode == "quick" else "insight"}
+                sess = {"report_mode": "insight" if mode == "retained" else mode}
+                if mode == "retained":
+                    sess["input_snapshot"] = {"report_engine": "postwrite-v1"}
+                expected = "postwrite" if mode in {"quick", "retained"} else "full"
                 output = io.StringIO()
                 with ExitStack() as stack, redirect_stdout(output):
                     stack.enter_context(patch.object(service, "_current_login", AsyncMock(return_value=None)))
                     stack.enter_context(patch.object(service, "require_session_access", return_value=deepcopy(sess)))
-                    stack.enter_context(patch.object(service, "_use_postwrite_engine", return_value=mode == "postwrite"))
-                    for name, engine_mode in (("_full_report_stream", "full"), ("_quick_report_stream", "quick"),
-                                              ("_postwrite_report_stream", "postwrite")):
+                    for name, engine_mode in (("_full_report_stream", "full"), ("_postwrite_report_stream", "postwrite")):
                         stack.enter_context(patch.object(service, name, engine_for(engine_mode)))
                     result = [event async for event in service.report_stream("dispatch-test", None)]
                 self.assertEqual(result[1:], events)
                 self.assertEqual(len(called), 1)
-                self.assertEqual(called[0][0], mode)
-                self.assertEqual("retry_failed" in called[0][2], mode != "full")
+                self.assertEqual(called[0][0], expected)
+                self.assertEqual("resume_audit" in called[0][2], expected == "postwrite")
                 self.assertIn("报告结果已生成并保存", output.getvalue())
                 self.assertNotIn("dispatch-test", service._REPORT_CANCEL_EVENTS)
 
 
-class PostwriteAuditCopyLogTests(unittest.TestCase):
-    def test_resume_logs_original_version_and_preserves_event(self):
-        stream = logs.SurveyProgressLog("synthetic",retry_failed=True)
+class PostwriteAuditCopyLogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_logs_original_version_and_preserves_event(self):
+        @logs.log_survey_stream("report")
+        async def stream(session_id, *, resume_audit, generation_kind):
+            self.assertTrue(resume_audit)
+            yield sse_event({"type": "analysis_progress", "phase": "postwrite", "stage": "registry"})
+            yield raw
         output = io.StringIO()
         raw = sse_event({"type":"report_done","audit_updated":True,"version":4,"report_status":"partial"})
         with redirect_stdout(output):
-            stream.start()
-            stream.observe(sse_event({"type":"analysis_progress","phase":"postwrite","stage":"registry"}))
-            stream.observe(raw)
+            received = [event async for event in stream("synthetic", resume_audit=True, generation_kind="regenerate")]
         text = output.getvalue()
+        self.assertEqual(received[-1], raw)
+        self.assertIn("开始继续核验原报告", text)
+        self.assertNotIn("开始重新生成报告", text)
         self.assertIn("整理报告中需要核对的内容",text)
         self.assertIn("原版本核验结果已更新",text)
         self.assertIn("未新增报告版本",text)

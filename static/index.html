@@ -11,9 +11,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=79" />
+  <link rel="stylesheet" href="/static/style.css?v=86" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=1" />
-  <link rel="stylesheet" href="/static/report-quick.css?v=11" />
+  <link rel="stylesheet" href="/static/report-sources.css?v=1" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=8" />
 </head>
 
@@ -261,7 +261,7 @@
             <div class="qe-focus-options" role="radiogroup" aria-label="报告方式">
               <button class="qe-focus-choice" type="button" role="radio" aria-checked="false" data-entry-focus="quick">
                 <span class="qe-choice-title"><strong>快速总结</strong><span class="qe-badge" data-entry-focus-badge="quick">可选择</span></span>
-                <p>呈现已选客观题统计，按原题顺序总结主观题回复与粗略频次。确认题目后直接开始。</p>
+                <p>基于已选题目的统计与回答写作，再核对来源、原意与人数范围。</p>
                 <small id="qe-quick-availability" role="status"></small>
               </button>
               <button class="qe-focus-choice" type="button" role="radio" aria-checked="true" data-entry-focus="insight" aria-describedby="qe-insight-disabled">
@@ -556,7 +556,7 @@
           </div>
           <div class="report-toolbar__actions">
             <button class="btn btn--ghost" id="btn-report-postwrite-review" type="button" hidden
-              aria-haspopup="dialog" aria-expanded="false" aria-controls="postwrite-review-drawer">核验审阅</button>
+              aria-haspopup="dialog" aria-expanded="false" aria-controls="postwrite-review-drawer" data-review-only="true">结论与统计核验</button>
             <button class="btn btn--ghost" id="btn-report-regenerate" type="button">重新生成整份报告</button>
             <button class="btn btn--ghost" id="btn-report-partial-rerun" type="button">
               局部重做
@@ -568,7 +568,7 @@
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                 <polyline points="9 12 11 14 15 10" />
               </svg>
-              <span id="comparison-validation-trigger-label">校验结果</span>
+              <span id="comparison-validation-trigger-label">量表比较校验</span>
             </button>
             <div class="report-llm-popover" id="report-llm-popover" hidden>
               <button class="btn btn--ghost report-llm-popover__trigger" id="btn-report-llm-usage" type="button"
@@ -640,6 +640,14 @@
 
         <!-- Report + QA sidebar -->
         <div id="report-pane-report">
+          <section class="report-audit-progress" id="report-audit-progress" data-review-only="true" hidden
+            aria-label="AI 结论与统计核验进度">
+            <div><strong id="report-audit-progress-title"></strong>
+              <span id="report-audit-progress-status" role="status"></span></div>
+            <progress aria-label="核验处理中"></progress>
+            <button id="btn-report-audit-stop" class="btn btn--ghost" type="button">停止核验</button>
+          </section>
+          <div class="report-audit-selection" id="report-audit-selection" data-review-only="true" hidden></div>
           <div class="report-layout">
             <div class="report-document">
               <nav class="report-toc" id="report-toc">
@@ -654,8 +662,7 @@
                   </div>
                   <button type="button" id="btn-comparison-validation-alert">查看详情</button>
                 </div>
-                <section id="quick-retry-status" class="quick-retry-status" aria-label="题目重试进度" hidden></section>
-                <section id="report-evidence-tools" aria-label="报告来源与处理状态"></section>
+                <section id="report-evidence-tools" aria-label="报告来源"></section>
                 <div class="report-content markdown-body" id="report-content"></div>
               </div>
             </div>
@@ -1863,12 +1870,12 @@
     <div class="drawer__overlay" data-postwrite-review-close aria-hidden="true"></div>
     <div class="drawer__panel" role="dialog" aria-modal="true" aria-labelledby="postwrite-review-title">
       <div class="drawer__header">
-        <div class="drawer__title" id="postwrite-review-title">核验审阅</div>
+        <div class="drawer__title" id="postwrite-review-title">结论与统计核验</div>
         <button class="drawer__close" id="btn-postwrite-review-close" type="button"
-          data-postwrite-review-close aria-label="关闭核验审阅">×</button>
+          data-postwrite-review-close aria-label="关闭结论与统计核验">×</button>
       </div>
       <div class="drawer__body">
-        <section id="report-postwrite-audit" class="postwrite-review-content" aria-label="需要人工关注的报告问题" hidden></section>
+        <section id="report-postwrite-audit" class="postwrite-review-content" data-review-only="true" aria-label="结论与统计核验清单及结果" hidden></section>
       </div>
     </div>
   </div>
@@ -2071,8 +2078,8 @@
       aria-labelledby="comparison-validation-title">
       <div class="modal-shell__header">
         <div>
-          <div class="modal-shell__title" id="comparison-validation-title">统计比较校验</div>
-          <p class="modal-shell__desc">查看报告中的量表比较是否与确定性统计结果一致。</p>
+          <div class="modal-shell__title" id="comparison-validation-title">量表比较校验</div>
+          <p class="modal-shell__desc">Python 自动完成（0 Token），仅核对量表均值高低与排序。</p>
         </div>
         <button class="modal-shell__close" id="btn-comparison-validation-close" type="button" aria-label="关闭">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -2148,22 +2155,22 @@
 
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
-<dialog class="qe-editor" id="report-sources-dialog" aria-labelledby="report-sources-title"><div class="qe-editor-head"><div><h2 id="report-sources-title">回答原文</h2><p id="report-sources-context" class="qe-hint"></p></div><button class="btn btn--ghost" type="button" id="report-sources-close">关闭</button></div><div class="report-source-tabs" role="tablist" aria-label="原文范围"><button type="button" role="tab" data-source-view="evidence" aria-selected="false">精选证据</button><button type="button" role="tab" data-source-view="all" aria-selected="true">全部原文</button></div><form class="report-source-search" id="report-sources-search"><input id="report-sources-query" aria-label="搜索回答原文" placeholder="搜索本题回答" /><button class="btn btn--ghost" type="submit">搜索</button></form><div class="qe-editor-body" id="report-sources-list" role="status"></div><div class="qe-editor-actions"><span id="report-sources-page"></span><button class="btn btn--ghost" id="report-sources-prev" type="button">上一页</button><button class="btn btn--ghost" id="report-sources-next" type="button">下一页</button></div></dialog>
+<dialog class="qe-editor" id="report-sources-dialog" aria-labelledby="report-sources-title"><div class="qe-editor-head"><div><h2 id="report-sources-title">回答原文</h2><p id="report-sources-context" class="qe-hint"></p></div><button class="btn btn--ghost" type="button" id="report-sources-close">关闭</button></div><form class="report-source-search" id="report-sources-search"><select id="report-sources-question" aria-label="筛选题目"><option value="">全部题目</option></select><input id="report-sources-query" aria-label="搜索回答原文" placeholder="搜索回答原文" /><button class="btn btn--ghost" type="submit">搜索</button></form><div class="qe-editor-body" id="report-sources-list" role="status"></div><div class="qe-editor-actions"><span id="report-sources-page"></span><button class="btn btn--ghost" id="report-sources-prev" type="button">上一页</button><button class="btn btn--ghost" id="report-sources-next" type="button">下一页</button></div></dialog>
 <dialog class="qe-editor" id="report-regenerate-dialog" aria-labelledby="report-regenerate-title"><div class="qe-editor-head"><h2 id="report-regenerate-title">生成新版本</h2><button class="btn btn--ghost" type="button" id="report-regenerate-close">关闭</button></div><div class="qe-editor-body"><p id="report-regenerate-base"></p><label class="qe-editor-field">补充要求（选填）<textarea id="report-regenerate-instruction" rows="4"></textarea></label></div><div class="qe-editor-actions"><button class="btn btn--primary" type="button" id="report-regenerate-start">重新生成</button></div></dialog>
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.0/marked.min.js"></script>
   <!-- app.js 已按业务线拆分;顺序固定:core 最先,各 feature 居中(均含原顺序的初始化代码) -->
-  <script src="/static/js/core/core.js?v=38"></script>
+  <script src="/static/js/core/core.js?v=40"></script>
   <script src="/static/js/core/feature-permissions.js?v=5"></script>
-  <script src="/static/js/features/report-quick.js?v=10"></script>
-  <script src="/static/js/features/survey.js?v=42"></script>
-  <script src="/static/js/features/survey-entry.js?v=5"></script>
+  <script src="/static/js/features/report-sources.js?v=1"></script>
+  <script src="/static/js/features/survey.js?v=45"></script>
+  <script src="/static/js/features/survey-entry.js?v=8"></script>
   <script src="/static/js/features/questionnaire-sources.js?v=2"></script>
-  <script src="/static/js/features/report-postwrite-review.js?v=1"></script>
-  <script src="/static/js/features/report.js?v=57"></script>
+  <script src="/static/js/features/report-postwrite-review.js?v=8"></script>
+  <script src="/static/js/features/report.js?v=68"></script>
   <script src="/static/js/features/profile.js?v=2"></script>
   <script src="/static/js/features/model-settings.js?v=3"></script>
-  <script src="/static/js/features/settings.js?v=44"></script>
-  <script src="/static/js/features/history.js?v=39"></script>
+  <script src="/static/js/features/settings.js?v=45"></script>
+  <script src="/static/js/features/history.js?v=40"></script>
   <script src="/static/js/features/interview.js?v=10"></script>
   <script src="/static/js/features/interview-v2.js?v=7"></script>
   <script src="/static/js/features/reward-roster.js?v=4"></script>

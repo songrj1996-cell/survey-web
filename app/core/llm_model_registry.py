@@ -111,7 +111,6 @@ TASKS = (
     TaskSpec("insight.merge", "定性与洞察报告", "逐题主题合并", "LLM_THEME_MERGE"),
     TaskSpec("insight.cross", "定性与洞察报告", "跨题观点筛选", "LLM_THEME_MERGE"),
     TaskSpec("insight.classify", "定性与洞察报告", "回答分类", "LLM_CLASSIFY"),
-    TaskSpec("quick.summary", "定性与洞察报告", "快速报告总结与合并", "LLM_QUICK_REPORT"),
     TaskSpec("evidence.translation", "定性与洞察报告", "证据中文翻译", "LLM_QUICK_REPORT", tokens_key="REPORT_SOURCE_TRANSLATION_MAX_TOKENS"),
     *(TaskSpec("comment." + key, "评论分析", label, "LLM_COMMENT_" + prefix,
                "LLM_COMMENT_" + ("FAST" if fast else "SYNTHESIS") + "_REASONING",
@@ -158,11 +157,23 @@ def environment_defaults() -> dict:
     return {"models": list(models.values()), "tasks": tasks}
 
 
-def check_configuration(configuration: dict, baseline: dict) -> dict:
+RETIRED_TASK_KEY = "quick.summary"
+
+
+def active_model_configuration(configuration: dict) -> dict:
+    """Project persisted configurations onto the currently supported task catalog."""
+    return {**configuration, "tasks": {key: value for key, value in configuration["tasks"].items()
+                                       if key != RETIRED_TASK_KEY}}
+
+
+def check_configuration(configuration: dict, baseline: dict, *, allow_retired=False) -> dict:
     """Validate declared abilities. Unchanged legacy values remain displayable."""
     problems, warnings = [], []
     expected = {s.key for s in TASKS}
-    if set(configuration["tasks"]) != expected:
+    actual = set(configuration["tasks"])
+    if allow_retired:
+        actual.discard(RETIRED_TASK_KEY)
+    if actual != expected:
         problems.append("业务环节清单与当前版本不一致，请重新加载配置后再编辑")
     models = {m["id"]: m for m in configuration["models"]}
     if len(models) != len(configuration["models"]):

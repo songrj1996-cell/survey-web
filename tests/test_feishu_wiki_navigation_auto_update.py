@@ -13,7 +13,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote, unquote
 
-TEST_ROOT = Path(__file__).resolve().parents[1] / ".test-tmp"
+validation_root = os.environ.get("QUICK_VERIFICATION_ROOT")
+TEST_ROOT = Path(validation_root) / "tmp" if validation_root else Path(__file__).resolve().parents[1] / ".test-tmp"
 TEST_ROOT.mkdir(exist_ok=True)
 os.environ.setdefault("DATA_DIR", str(TEST_ROOT / "default-data"))
 

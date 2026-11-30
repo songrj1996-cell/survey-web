@@ -28,6 +28,20 @@ def _attempt_log_entries(log) -> list[dict]:
 
 
 class ReportLLMUsageTrackerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_quick_split_preserves_unknown_attempts_and_zero_is_not_invented(self):
+        tracker = survey_service._ReportLLMUsageTracker(quick=True)
+        for phase, tokens in (("writing", 25), ("audit", None)):
+            record = tracker.callback(phase)
+            record({"status": "started", "model": "synthetic", "call_id": phase})
+            record({"status": "completed", "model": "synthetic", "call_id": phase,
+                    "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": tokens} if tokens is not None else None,
+                    "usage_complete": tokens is not None})
+        phases = tracker.snapshot()["phases"]
+        self.assertEqual(phases["writing"]["total_tokens"], 25)
+        self.assertEqual(phases["audit"]["usage_missing_call_count"], 1)
+        self.assertEqual(phases["audit"]["usage_reported_call_count"], 0)
+        self.assertEqual(tracker.snapshot()["totals"]["call_count"], 2)
+
     def test_writer_attempt_logs_correlate_runs_without_changing_usage(self):
         tracker = survey_service._ReportLLMUsageTracker()
         record = survey_service._report_writer_attempt_callback(

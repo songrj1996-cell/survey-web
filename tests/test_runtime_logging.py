@@ -47,7 +47,7 @@ class RuntimeLoggingTests(unittest.TestCase):
             ("GET", "/api/report/sid?version=1", "读取已保存的报告版本"),
             ("GET", "/api/report/sid/versions", "读取报告版本列表"),
             ("POST", "/api/report/sid/versions", "重新生成报告"),
-            ("POST", "/api/report/sid/retry-failed", "补全报告未完成项"),
+            ("POST", "/api/report/sid/audit/resume", "继续报告核验"),
             ("POST", "/api/report/sid/cancel", "提交停止生成请求"),
         )
         for method, path, phrase in cases:

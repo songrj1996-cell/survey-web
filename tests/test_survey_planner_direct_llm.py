@@ -876,6 +876,100 @@ class DirectSurveyPlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不要沿用现有 Part", revision_query)
         self.assertIn("案例仅作证据", revision_query)
 
+    async def test_quick_planning_and_revision_use_cloud_scope_and_focus_at_500_and_501(self):
+        for size in (500, 501):
+            with self.subTest(size=size):
+                enabled = size == 500
+                mode = "enabled" if enabled else "disabled"
+                sess = {
+                    "report_mode": "quick", "mode": "standard", "analysis_mode": "qualitative",
+                    "rows": [["已选反馈", "UNSELECTED_HEADER", "ID_PRIVATE", "参与"]]
+                    + [["已选样本", "UNSELECTED_ANSWER", "PLAYER_ID_PRIVATE", "参与"]] * size,
+                    "confirmed_columns": [
+                        {"role": "open_text", "name": "已选反馈", "column_indexes": [0]},
+                        {"role": "open_text", "name": "UNSELECTED_QUESTION", "column_indexes": [1]},
+                        {"role": "id", "name": "ID_PRIVATE", "column_indexes": [2]},
+                        {"role": "single_choice", "name": "参与", "column_indexes": [3], "options": ["参与"]},
+                    ],
+                    "selected_question_keys": ["0", "3"],
+                    "qualitative_context": {"problem": "定位入口问题"},
+                    "applied_analysis_preset_id": "old-preset",
+                    "preset_analysis_focus": {**_analysis_focus(), "core_question": "PRESET_MARKER"},
+                    "plan_revision_texts": ["PRESET_REVISION_MARKER"],
+                    "branch_rules": [{
+                        "parent_index": 3, "parent_name": "参与", "allowed_options": ["参与"],
+                        "targets": [{"indexes": [1], "name": "UNSELECTED_BRANCH"}],
+                    }],
+                }
+                draft = {
+                    "columns": [
+                        {"index": 0, "name": "已选反馈", "role": "open_text"},
+                        {"index": 1, "name": "UNSELECTED_QUESTION", "role": "ignore"},
+                        {"index": 2, "name": "ID_PRIVATE", "role": "id"},
+                        {"index": 3, "name": "参与", "role": "single_choice", "options": ["参与"]},
+                    ],
+                    "parts": [{"name": "初版", "column_indexes": [0, 3]}],
+                    "open_questions": [], "cross_tabs": [], "analysis_focus": _analysis_focus(),
+                }
+                revised = deepcopy(draft)
+                revised["parts"][0]["name"] = "修订大纲"
+                revised["analysis_focus"]["report_organization"] = "按使用阶段组织"
+                answers = [
+                    {k: v for k, v in item.items() if k != "analysis_focus"}
+                    for item in (draft, revised)
+                ]
+                responses = [answers[0], draft, answers[1], revised] if enabled else [draft, revised]
+                collect = AsyncMock(side_effect=[
+                    (json.dumps(item, ensure_ascii=False), "synthetic-planner")
+                    for item in responses
+                ])
+                with (
+                    patch.object(survey_service, "get_session", return_value=sess),
+                    patch.object(survey_service, "require_session_access", return_value=sess),
+                    patch.object(survey_service, "save_session"),
+                    patch.object(survey_service, "save_analysis_preset", return_value=None),
+                    patch.object(survey_service, "audit_log", new=AsyncMock()),
+                    patch.object(survey_service, "is_quick_report_enabled", return_value=True),
+                    patch.object(survey_service, "has_task_model", return_value=True),
+                    patch.object(survey_service, "collect_chat_completion", new=collect),
+                    patch.object(survey_service, "_get_survey_planner_system_prompt", return_value="planner system"),
+                    patch("app.services.report_engine._get_planner_extra", return_value="planner extra"),
+                    patch.object(survey_service, "record_model_snapshot",
+                                 side_effect=lambda target: target.update({"llm_model_snapshot": {"version": 2}})),
+                ):
+                    initial = [event async for event in survey_service.plan_stream("quick-sid", object())]
+                    self.assertTrue(any('"type": "plan_ready"' in event for event in initial), initial)
+                    self.assertEqual(any("方案格式校验中" in event for event in initial), enabled)
+                    self.assertTrue(survey_service.confirm_survey_plan("quick-sid", None, plan=sess["plan"])["approved"])
+                    approved_at = sess["plan_approved_at"]
+                    adjusted = [event async for event in survey_service.plan_revision_stream(
+                        "quick-sid", "按使用阶段组织", object(),
+                    )]
+                    self.assertTrue(any('"type": "plan_ready"' in event for event in adjusted), adjusted)
+                    self.assertEqual(any("方案格式校验中" in event for event in adjusted), enabled)
+                    self.assertEqual(sess["plan_approved_at"], approved_at)
+                    self.assertTrue(survey_service.confirm_survey_plan("quick-sid", None, plan=sess["plan"])["approved"])
+                    self.assertFalse(survey_service.validate_report_ready("quick-sid"))
+
+                self.assertEqual(collect.await_count, 4 if enabled else 2)
+                first_messages = collect.await_args_list[0].args[0]
+                revision_messages = collect.await_args_list[2 if enabled else 1].args[0]
+                for messages in (first_messages, revision_messages):
+                    self.assertIn(f"<analysis_focus_mode>{mode}</analysis_focus_mode>", messages[0]["content"])
+                    self.assertIn("UNSELECTED_BRANCH", messages[1]["content"])
+                initial_query = first_messages[1]["content"]
+                for value in ("已选样本", "UNSELECTED_HEADER", "UNSELECTED_ANSWER", "ID_PRIVATE", str(size)):
+                    self.assertIn(value, initial_query)
+                self.assertIn("列1「UNSELECTED_QUESTION」: 忽略", initial_query)
+                self.assertEqual("PRESET_MARKER" in initial_query, enabled)
+                self.assertEqual("PRESET_REVISION_MARKER" in initial_query, enabled)
+                self.assertIn("按使用阶段组织", revision_messages[1]["content"])
+                self.assertEqual(sess["plan"]["parts"], revised["parts"])
+                if enabled:
+                    self.assertEqual(sess["plan"]["analysis_focus"], revised["analysis_focus"])
+                else:
+                    self.assertNotIn("analysis_focus", sess["plan"])
+
     async def test_quantitative_and_predicted_large_plans_disable_analysis_focus(self):
         analysis_approach = "按跨案例分析主线组织报告"
         business_problem = "判断反馈是否需要安排修复"

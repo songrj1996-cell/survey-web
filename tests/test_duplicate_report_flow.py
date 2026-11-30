@@ -529,6 +529,65 @@ class DuplicatePrepareAndGenerationTests(
     TemporaryDuplicateRuntimeMixin,
     unittest.IsolatedAsyncioTestCase,
 ):
+    async def test_quick_duplicate_skips_planning_and_reuses_selected_frozen_snapshot(self):
+        from app.services.report_postwrite_inputs import freeze_inputs
+        from tests.test_report_postwrite_flow import fake_collect, quick_plan_fixture
+
+        for frozen_plan in (True, False):
+            with self.subTest(frozen_plan=frozen_plan):
+                history_id = str(uuid.uuid4())
+                original = _fingerprint_session()
+                original.update(report_mode="quick", mode="standard", selected_question_keys=["0"])
+                if frozen_plan:
+                    original["plan"] = quick_plan_fixture(original)
+                report_versions.append_report_version(original, {
+                    **_snapshot("快速旧版", qa_messages=[{"role": "user", "content": "旧追问保留"}]),
+                    "report_mode": "quick", "input_snapshot": freeze_inputs(original),
+                }, kind="initial")
+                base = report_versions.resolve_report_version(original, 1)
+                frozen = base["input_snapshot"]
+                report_history.save_to_history(history_id, original)
+                live = _fingerprint_session()
+                live.update(report_mode="quick", mode="standard", selected_question_keys=["0"])
+                live["plan"] = quick_plan_fixture(live, [{"name": "临时方案", "column_indexes": [0]}])
+                session_id = self._new_session(live)
+                writer_calls = []
+
+                async def collect(messages, **kwargs):
+                    writer_calls.append(json.loads(messages[-1]["content"]))
+                    return await fake_collect(messages, **kwargs)
+
+                with (
+                    patch.object(survey_service, "is_quick_report_enabled", return_value=True),
+                    patch.object(survey_service, "has_task_model", return_value=True),
+                    patch.object(survey_service, "_current_login", new=AsyncMock(return_value=LOGIN)),
+                    patch.object(survey_service, "collect_chat_completion", new=collect),
+                    patch.object(survey_service, "freeze_postwrite_inputs",
+                                 side_effect=AssertionError("重跑必须复用冻结快照")),
+                ):
+                    prepared = survey_service.prepare_duplicate_report_rerun(
+                        session_id, LOGIN, history_id=history_id, base_version=1, instruction="补充实际场景",
+                    )
+                    self.assertTrue(prepared["skip_plan"])
+                    self.assertNotIn("headers", prepared)
+                    self.assertEqual(prepared["plan"], frozen["plan"])
+                    stored = session_storage.get_session(session_id)
+                    self.assertEqual(stored["qualitative_context"], frozen["qualitative_context"])
+                    self.assertFalse(survey_service.validate_report_ready(session_id))
+                    output = _event_payloads([event async for event in survey_service.report_stream(
+                        session_id, None, base_version=prepared["base_version"],
+                        generation_kind="regenerate", instruction=prepared["instruction"],
+                    )])
+                self.assertFalse([item for item in output if item["type"] == "error"], output)
+                done = next(item for item in output if item["type"] == "report_done")
+                self.assertEqual((done["history_id"], done["version"], done["base_version"]), (history_id, 2, 1))
+                self.assertEqual(writer_calls, [{**frozen["postwrite_packet"], "instruction": "补充实际场景"}])
+                entry = next(item for item in history_storage._load_history() if item["id"] == history_id)
+                self.assertEqual(report_versions.resolve_report_version(entry, 1), base)
+                saved = report_versions.resolve_report_version(entry, 2)
+                self.assertEqual(saved["input_snapshot"], frozen)
+                self.assertEqual(saved["instruction"], "补充实际场景")
+
     async def test_prepare_revalidates_and_copies_plan_with_default_note(self):
         history_id, _ = self._archive_v1()
         session_id = self._new_session(_fingerprint_session(rows=[["反馈"], ["new answer"]]))

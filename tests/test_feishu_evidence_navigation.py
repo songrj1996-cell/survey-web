@@ -14,7 +14,6 @@ import markdown
 from app.integrations import feishu_client as feishu
 from app.services.export_service import _export_to_feishu
 from app.services.feishu_evidence_navigation import prepare_evidence_navigation, prepare_wiki_navigation_updates
-from app.services.report_quick_mode import render_quick_report
 from app.services.report_render import _prep_feishu_export_md
 
 
@@ -24,27 +23,68 @@ FULL = "## 核心结论\n\n正文。\n\n## 详细分析\n\n### [E1] 普通标题
 
 
 def sample_report():
-    draft = {
-        "title": "导航验收",
-        "core": [{"text": "设计 A 的总体评价更高 🧭。", "evidence_ids": ["E1", "E2"]}],
-        "risks": [{"text": "少数反馈需核实，不能据此证明因果。", "evidence_ids": ["E2"]}],
-        "actions": [{"text": "在不同屏幕尺寸中验证。", "evidence_ids": ["E1"]}],
-        "findings": [{
-            "title": title, "summary": "主要发现。", "reason": "场景。",
-            "exceptions": "少数玩家持不同意见。", "implication": "分析推断。",
-            "limitations": "定性材料不能外推。", "evidence_ids": ["E1", "E2"],
-        } for title in ("辨识度", "菜单位置")],
-    }
-    catalog = [
-        {"id": "E1", "kind": "statistics", "title": "评分与样本口径", "scope": "问卷 Q1",
-         "statistics": "| 方案 | 人数 |\n| --- | --- |\n| A | 12 |\n| B | 8 |", "player_quotes": []},
-        {"id": "E2", "kind": "theme", "title": "可见性 *细节* & 尺寸", "scope": "问卷 Q2",
-         "statistics": "2 人提及。", "quality": "degraded", "description": "保留风险边界。",
-         "player_quotes": [{"quote": "原话 [E1] **不是导航** <内容> &", "source": "匿名样本 S1"}]},
-        {"id": "E3", "kind": "theme", "title": "未在正文展开的发现", "statistics": "1 人提及。",
-         "player_quotes": [{"quote": "补充反馈。", "source": "匿名样本 S2"}]},
-    ]
-    return render_quick_report(draft, catalog)[0]
+    # Synthetic pre-existing Feishu document layout used by the navigation repair.
+    return """# 导航验收
+
+## 核心判断
+
+1. 设计 A 的总体评价更高 🧭。 [E1] [E2]
+
+### 少数但需优先核实的反馈
+
+1. 少数反馈需核实，不能据此证明因果。 [E2]
+
+### 行动建议
+
+1. 在不同屏幕尺寸中验证。 [E1]
+
+## 关键发现
+
+### 辨识度
+
+主要发现。
+
+**分析限制：** 定性材料不能外推。
+
+证据：[E1] [E2]
+
+### 菜单位置
+
+主要发现。
+
+**分析限制：** 定性材料不能外推。
+
+证据：[E1] [E2]
+
+## 发现与证据附录
+
+### 完整发现目录
+
+- [E1] 评分与样本口径
+- [E2] 可见性细节
+- [E3] 未在正文展开的发现
+
+### [E1] 评分与样本口径
+
+| 方案 | 人数 |
+| --- | --- |
+| A | 12 |
+| B | 8 |
+
+### [E2] 可见性 *细节* &amp; 尺寸
+
+2 人提及。
+
+> 原话 [E1] **不是导航** &lt;内容&gt; &amp;
+
+### [E3] 未在正文展开的发现
+
+> 补充反馈。
+
+### 阅读与统计口径
+
+合成记录，仅用于验证。
+"""
 
 
 def imported_blocks(md):

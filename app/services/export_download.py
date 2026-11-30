@@ -4,9 +4,9 @@ import re
 
 from fastapi import HTTPException
 
-from app.services.report_history import _supports_report_versions, quick_session_version_source
+from app.services.report_history import _supports_report_versions, postwrite_session_version_source
 from app.services.report_render import _prep_export_md, markdown_to_docx, report_markdown_to_pdf
-from app.services.report_modes import MODE_SNAPSHOT_FIELDS, prepare_report_markdown
+from app.services.report_modes import MODE_SNAPSHOT_FIELDS, is_retired_quick_report, prepare_report_markdown
 from app.services.report_versions import normalize_report_versions, resolve_report_version
 from app.storage.sessions import get_session
 from app.services.export_service import prepare_feishu_export_data
@@ -22,10 +22,12 @@ def _extract_title(report_md: str) -> tuple[str, str]:
 
 def _get_session_report_source(session_id: str, version=None) -> dict:
     sess = get_session(session_id)
-    if not _supports_report_versions(sess) or not normalize_report_versions(sess):
-        return sess
-    sess = quick_session_version_source(session_id, sess)
+    if is_retired_quick_report(sess):
+        raise HTTPException(status_code=409, detail="旧版逐题快速报告已停用，请使用原始数据重新生成")
     try:
+        if not _supports_report_versions(sess) or not normalize_report_versions(sess):
+            return sess
+        sess = postwrite_session_version_source(session_id, sess)
         selected = resolve_report_version(
             sess,
             None if version in (None, "") else version,

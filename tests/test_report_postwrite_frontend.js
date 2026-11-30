@@ -14,6 +14,7 @@ class Element {
   }
   setAttribute(name, value) { this.attrs[name] = value; }
   focus() { this.focused = true; }
+  scrollIntoView() { this.scrolled = true; }
   appendChild(child) { this.children.push(child); return child; }
   replaceChildren() { this.children = []; }
   text() { return this.textContent + this.children.map(c => c.text()).join('\n'); }
@@ -103,7 +104,7 @@ function fixture(audit, canEdit = true) {
   const nodes = {'report-postwrite-audit':panel, 'postwrite-review-drawer':drawer,
     'btn-report-postwrite-review':trigger, 'postwrite-review-title':title, 'btn-postwrite-review-close':close};
   const ctx = {id:'history-id', selectedVersion:2, reportAudit:audit, canEdit, versions:[{}, {}], maxVersions:5};
-  const doc = {createElement: tag => {const el = new Element(tag); el.ownerDocument = doc; return el;}, activeElement:null};
+  const doc = {createElement: tag => {const el = new Element(tag); el.ownerDocument = doc; return el;}, activeElement:null, addEventListener(){}};
   panel.ownerDocument = doc;
   close.focus = ()=>{doc.activeElement=close;};
   trigger.focus = ()=>{doc.activeElement=trigger;};
@@ -116,9 +117,43 @@ function fixture(audit, canEdit = true) {
   vm.runInContext('renderPostwriteAudit()', sandbox);
   return {panel, calls, ctx, drawer, trigger, title, doc, close,
     render:()=>vm.runInContext('renderPostwriteAudit()', sandbox),
-    open:()=>vm.runInContext('setPostwriteReviewOpen(true)', sandbox),
+    open:claimIds=>sandbox.setPostwriteReviewOpen(true, {claimIds}),
     key:event=>sandbox.handlePostwriteReviewKeydown(event)};
 }
+test('standard analysis progress records question details and fills in skipped intermediate phases', () => {
+  const sandbox = vm.createContext({REPORT_PHASE_LABELS:{themes:'主题', synthesis:'归纳', writing:'写作', finalize:'校验'}});
+  vm.runInContext(section('function _createReportTaskProgress(', 'function _renderReportPhaseTrack('), sandbox);
+  const progress = sandbox._createReportTaskProgress();
+  const first = {phase:'themes', phase_index:1, phase_total:4, scope_key:'q1',
+    question_name:'合成体验题', item_total:2, status:'active', message:'正在提炼主题'};
+  sandbox._applyAnalysisProgress(progress, first);
+  assert.equal(progress.structured, true);
+  assert.equal(progress.current, first);
+  assert.equal(progress.phase, 'themes');
+  assert.equal(progress.phases.themes, 'active');
+  assert.equal(progress.items.get('q1').question_name, '合成体验题');
+  sandbox._applyAnalysisProgress(progress, {phase:'themes', phase_index:1, phase_total:4,
+    scope_key:'q1', item_total:2, status:'completed', message:'主题已提炼'});
+  assert.equal(progress.items.get('q1').status, 'completed');
+  assert.equal(progress.items.get('q1').question_name, '合成体验题');
+  assert.equal(sandbox._reportProgressPercent(progress), 13);
+  sandbox._applyAnalysisProgress(progress, {phase:'writing', phase_index:3, phase_total:4, message:'正在写作'});
+  assert.deepEqual({...progress.phases}, {themes:'completed', synthesis:'completed', writing:'active'});
+  assert.deepEqual([...progress.details], ['正在提炼主题', '主题已提炼', '正在写作']);
+});
+test('non-quick postwrite events still update progress without applying standard phase ordering', () => {
+  const sandbox = vm.createContext({REPORT_PHASE_LABELS:{themes:'主题', writing:'写作'}});
+  vm.runInContext(section('function _createReportTaskProgress(', 'function _renderReportPhaseTrack('), sandbox);
+  const progress = sandbox._createReportTaskProgress();
+  const event = {phase:'postwrite', phase_index:3, stage:'meaning', status:'active', message:'核对原意'};
+  sandbox._applyAnalysisProgress(progress, event);
+  assert.equal(progress.structured, true);
+  assert.equal(progress.current, event);
+  assert.deepEqual({...progress.phases}, {postwrite:'active'});
+  assert.deepEqual([...progress.details], ['核对原意']);
+  assert.equal(sandbox._reportProgressPercent(progress), 60);
+});
+
 test('review lives outside report layout, with a closed dialog and print exclusion', () => {
   const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
   const layout = html.slice(html.indexOf('<div class="report-layout">'), html.indexOf('<aside class="qa-side"'));
@@ -164,6 +199,39 @@ test('issue advisory preserves original and escapes model text through textConte
   assert.equal(panel.children.some(c=>c.tagName === 'img'), false);
   assert.match(panel.text(), /合理解释/);
 });
+test('passed cards fold below issues and specific details expand and focus their result', () => {
+  const passed = {id:'C2', verdict:'supported', original:'第二句通过。', reason:'已保存的通过依据。',
+    sources:[{relation:'direct', source:{player:'R4', question:{translation:'体验'}, original:'已保存的玩家原文。'}}]};
+  const f = fixture({status:'partial', audit_state:'scoped_partial', completed_claim_ids:['C1','C2'],
+    checks:[{id:'C1', verdict:'uncertain', original:'第一句待确认。', reason:'依据不足。'}, passed]});
+  f.ctx.reportMd = '## 合成章节\n\n第一句待确认。 第二句通过。';
+  f.ctx.reportMode = 'quick';
+  f.render();
+  const group = descendants(f.panel).find(el=>el.className === 'postwrite-review-passed');
+  assert.equal(group.children[0].textContent, '已通过核验（1 条）');
+  assert.equal(group.open, false);
+  assert.match(f.trigger.textContent, /· 1 项关注/);
+  const card = descendants(group).find(el=>el.className?.includes('postwrite-review-passed-card'));
+  const [heading, body] = card.children;
+  assert.match(heading.children[0].text(), /原文直接支持.*\n合成章节/);
+  assert.equal(heading.children[1].tagName, 'strong');
+  assert.match(heading.children[1].textContent, /第二句通过/);
+  assert.match(body.text(), /通过依据.*\n已保存的通过依据。/);
+  assert.match(body.text(), /支撑的玩家原文[\s\S]*已保存的玩家原文。/);
+  assert.equal(descendants(body).find(el=>el.dataset.postwriteLocate === 'true').textContent, '定位到报告原句');
+  f.open(['C2']);
+  assert.equal(descendants(f.panel).find(el=>el.attrs.role === 'tab' && el.textContent === '核验结果').attrs['aria-selected'], 'true');
+  assert.equal(group.open, true);
+  assert.equal(card.open, true);
+  assert.equal(card.classes.has('postwrite-review-result--focused'), true);
+  assert.equal(heading.scrolled, true);
+  assert.equal(heading.focused, true);
+  f.open(['C1']);
+  assert.equal(card.classes.has('postwrite-review-result--focused'), false);
+  f.ctx.reportAudit.checks = [passed];
+  f.render();
+  assert.equal(descendants(f.panel).find(el=>el.className === 'postwrite-review-passed').open, true);
+});
 test('resume binds history and selected version and is not a full regeneration', () => {
   assert.match(source, /async function runStats\(options = \{\}\)/);
   assert.doesNotMatch(section('function renderPostwriteAudit(', 'function renderReportWorkspace('), /startReport\(/);
@@ -172,7 +240,7 @@ test('resume binds history and selected version and is not a full regeneration',
   button.onclick();
   assert.equal(calls[0].baseVersion, 2);
   assert.equal(calls[0].historyId, 'history-id');
-  assert.equal(calls[0].retryFailed, true);
+  assert.equal(calls[0].resumeAudit, true);
   assert.equal(calls[0].regenerate, false);
 });
 test('read-only history has no mutation buttons', () => {
@@ -206,7 +274,8 @@ test('postwrite progress describes remaining audit instead of old analysis steps
 test('registered pending notes do not look like completed verification or missing registration', () => {
   const {panel} = fixture({status:'partial', registration_status:'complete', registered_claims:155, checked_claims:0,
     verification_notes:['样本信息待核验', '<script>比较强度未核验</script>'], registration_notes:['报告未写的统计无需登记'],
-    usage:{requests:1,tokens:106354,usage_complete:true,model_seconds:343.533}});
+    usage:{requests:1,tokens:106354,usage_complete:true,model_seconds:343.533},
+    checkpoint:{calls:[{stage:'registry', usage:{total_tokens:106354}, usage_complete:true}]}});
   assert.match(panel.text(), /原文已核对/);
   assert.match(panel.text(), /核验尚未完成/);
   assert.match(panel.text(), /0\/155/);
@@ -267,10 +336,108 @@ test('restoring audit result keeps the same report and follow-up history', () =>
   assert.equal(state.sessionReport.running, false);
 });
 
-test('review uses requested broad right-side coverage and has local-only module', () => {
+test('review uses the wider responsive right-side layout and has a local-only module', () => {
   const css = fs.readFileSync(path.join(__dirname, '../static/style.css'),'utf8');
   const html = fs.readFileSync(path.join(__dirname, '../static/index.html'),'utf8');
-  assert.match(css, /width: calc\(72vw - 16px\)/);
+  assert.match(css, /width: calc\(72vw - 16px\);\s*max-width: calc\(100vw - 32px\)/);
+  assert.match(css, /@media \(max-width: 600px\)[\s\S]*?width: 100vw/);
   assert.match(css, /max-width: 900px/);
+  assert.match(html, /\/static\/style\.css\?v=86/);
+  assert.match(html, /report-postwrite-review\.js\?v=8/);
+  assert.match(html, /features\/report\.js\?v=68/);
   assert.ok(html.indexOf('report-postwrite-review.js') < html.indexOf('features/report.js'));
+});
+
+
+test('quick review starts on demand and separates no audit, scoped success and interruption', () => {
+  for (const [status, expected] of [['not_started','核验全部结论'], ['scoped_partial','核验其余全部'], ['partial','继续核验其余']]) {
+    const f = fixture({status:'partial', audit_state:status, checks:[], selection_blocks:[]});
+    f.ctx.reportMode = 'quick';
+    f.render();
+    assert.match(f.title.textContent, /^结论与统计核验 · V2$/);
+    const hero = f.panel.children.find(el => el.className === 'postwrite-review-status');
+    const elements = descendants(hero);
+    assert.equal(elements.find(el => el.dataset.postwriteAction === 'resume').textContent, expected);
+    assert.equal(elements.some(el => el.textContent === '回正文按观点/划选'), status === 'not_started');
+    assert.equal(elements.some(el => el.className === 'postwrite-review-coverage'), status !== 'not_started');
+    for (const label of ['核什么','跳过什么','怎么用']) {
+      assert.equal(elements.some(el => el.textContent === label), status === 'not_started');
+    }
+    assert.equal(f.trigger.dataset.auditState, status);
+  }
+});
+
+test('quick tabs show only pending groups and keep saved results and legacy usage on the results tab', () => {
+  const f = fixture({status:'partial', audit_state:'scoped_partial', checked_claims:1,
+    completed_claim_ids:['B0002-S001'],
+    selection_blocks:[
+      {id:'B0002', sentences:[{id:'B0002-S001', original:'已核原句。'}]},
+      {id:'B0004', sentences:[{id:'B0004-S001', original:'待核原句。'}]},
+    ],
+    checks:[{id:'B0002-S001', original:'已核原句。', verdict:'supported'}]});
+  f.ctx.reportMode = 'quick';
+  f.ctx.reportMd = '## 已核章节\n\n已核原句。\n\n## 待核章节\n\n待核原句。';
+  f.ctx.reportLlmUsage = {phases:{audit:{call_count:2, total_tokens:35, usage_reported_call_count:1}}};
+  f.render();
+  const nodes = () => descendants(f.panel);
+  const tabs = () => nodes().filter(el => el.attrs.role === 'tab');
+  const panels = () => nodes().filter(el => el.attrs.role === 'tabpanel');
+  assert.deepEqual(tabs().map(el => el.textContent), ['待核验清单','核验结果']);
+  assert.deepEqual(panels().map(el => el.hidden), [false,true]);
+  assert.match(panels()[0].text(), /待核章节/);
+  assert.doesNotMatch(panels()[0].text(), /已核章节/);
+  let prevented = false;
+  tabs()[0].onkeydown({key:'ArrowRight', preventDefault:()=>{prevented=true;}});
+  assert.equal(prevented, true);
+  assert.equal(tabs()[1].attrs['aria-selected'], 'true');
+  assert.equal(tabs()[1].focused, true);
+  assert.match(panels()[1].text(), /已核条数\s*1 条/);
+  assert.match(panels()[1].text(), /实际使用模型\s*未记录/);
+  assert.match(panels()[1].text(), /35 tokens（用量不完整）/);
+  assert.match(panels()[1].text(), /逻辑调用次数\s*未记录（2 次请求）/);
+  f.render();
+  assert.deepEqual(panels().map(el => el.hidden), [true,false]);
+  f.ctx.selectedVersion = 3;
+  f.render();
+  assert.deepEqual(panels().map(el => el.hidden), [false,true]);
+});
+
+test('oversized groups keep sentence access and never offer an invalid group scope', () => {
+  const originals = Array.from({length:301}, (_, i) => '合成候选 ' + (i + 1) + '。');
+  const f = fixture({status:'partial', audit_state:'not_started', selection_blocks:originals.map((original, i) => {
+    const blockId = 'B' + String(i + 2).padStart(4, '0');
+    return {id:blockId, sentences:[{id:blockId + '-S001', original}]};
+  })});
+  f.ctx.reportMode = 'quick';
+  f.ctx.reportMd = '## 合成小节\n\n' + originals.join('\n\n');
+  f.render();
+  const group = descendants(f.panel).find(el => el.className === 'postwrite-review-group');
+  assert.match(group.text(), /301 条可核验表述/);
+  assert.match(group.text(), /范围较大，可单句或全篇核验/);
+  assert.equal(descendants(group).some(el => el.dataset.postwriteAction === 'selection'), false);
+  assert.equal(descendants(group).find(el => el.textContent === '查看句子 ▾').attrs['aria-expanded'], 'false');
+});
+
+test('quick toolbar shows partial coverage with and without concerns', () => {
+  const model = {status:'partial', audit_state:'scoped_partial', checked_claims:3, selection_blocks:[]};
+  for (const checks of [[], [{id:'C1', verdict:'uncertain', original:'合成结论。', reason:'证据不足。'}]]) {
+    const f = fixture({...model, checks});
+    f.ctx.reportMode = 'quick';
+    f.ctx.reportMd = '# 报告\n\n合成结论。';
+    f.render();
+    const concerns = checks.length ? ' · 1 项关注' : '';
+    assert.equal(f.trigger.textContent, '结论与统计核验（已局部核验 · 已核 3 条' + concerns + '）');
+  }
+});
+
+test('issue header contains risk and location, then original and its reason as separate rows', () => {
+  const f = fixture({status:'complete', checks:[{id:'C1', verdict:'uncertain', original:'合成结论。', reason:'冻结证据不同。'}]});
+  f.ctx.reportMd = '# 报告\n\n## 核心结论\n\n合成结论。';
+  f.render();
+  const summary = descendants(f.panel).find(el => el.children.some(child => child.className === 'postwrite-review-sentence'));
+  assert.equal(summary.children[0].children.length, 2);
+  assert.equal(summary.children[1].tagName, 'strong');
+  assert.match(summary.children[1].textContent, /合成结论/);
+  assert.equal(summary.children[2].className, 'postwrite-review-reason');
+  assert(summary.children.every(el => el.dataset.reviewOnly === 'true'));
 });

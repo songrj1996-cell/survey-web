@@ -40,7 +40,7 @@ def frozen_report():
                       "sources": [{"response_id": f"{key}/r1", "text": f"Original answer V{version}, question {key}."}]}
                      for key in ("5", "8")]
         versions.append({"version": version, "kind": "initial" if version == 1 else "regenerate",
-                         "report_style": "quick", "report_mode": "quick",
+                         "report_style": "full", "report_mode": "insight",
                          "report_md": f"# 合成报告 V{version}", "input_snapshot": {"source_questions": questions}})
     return {"id": "history-report", "owner_key": "email:owner@example.com", "mode": "standard",
             "report_md": "# 合成报告 V2", "active_report_version": 2, "report_versions": versions,
@@ -437,6 +437,7 @@ class ReportSourceTranslationTests(unittest.IsolatedAsyncioTestCase):
     async def test_route_binds_request_credentials_and_forwards_version_history_parameters(self):
         app = FastAPI()
         app.include_router(survey_router.router)
+        app.dependency_overrides[survey_router.legacy_route_access] = lambda: None
         report = frozen_report()
         seen_keys = []
         async def collector(messages, **kwargs):
@@ -468,6 +469,7 @@ class ReportSourceTranslationTests(unittest.IsolatedAsyncioTestCase):
     async def test_route_rejects_invalid_parameters_and_missing_credentials_without_translation(self):
         app = FastAPI()
         app.include_router(survey_router.router)
+        app.dependency_overrides[survey_router.legacy_route_access] = lambda: None
         denied = AsyncMock(side_effect=HTTPException(status_code=403, detail="synthetic missing credentials"))
         translator = AsyncMock(side_effect=AssertionError("invalid request must not reach service"))
         with patch.object(survey_router, "_current_login", new=AsyncMock(return_value={"email": "owner@example.com"})), \

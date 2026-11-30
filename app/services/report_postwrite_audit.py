@@ -3,7 +3,7 @@ from copy import deepcopy
 import hashlib
 import json
 import re
-from app.services.report_postwrite_inputs import report_blocks
+from app.services.report_postwrite_inputs import audit_plain, fingerprint, report_blocks
 
 LEGACY_SOURCE_UNIT_FORMAT = """
 本批只检查targets；report提供原始段落上下文。开放题人数另按限定题目的数量任务核验，本批不猜人数，也不因未计数否定合理解释。
@@ -161,6 +161,95 @@ def validate_registry(obj, report, packet, *, raw_registry=None, legacy_note_dis
     notes = registry_notes(obj, raw_registry=raw_registry, legacy_note_dispositions=legacy_note_dispositions)
     errors.extend(notes.pop("errors"))
     return {"claims": claims, "tasks": tasks, **notes, "errors": errors, "complete": not errors}
+
+
+
+QUICK_REGISTRY_FORMAT = REGISTRY_FORMAT + """
+快速报告手动核验的范围由 candidates 决定。只登记候选中的事实、观点判断、建议的事实前提和统计或人数表述。
+每条 claim 的 id、original、block_ids 必须逐字复制候选条目。禁止合并、改写或新增条目，不把案例展开、引语、标题或过渡当作结论。
+不适用的候选必须在 ignored_candidate_ids 中逐条列出其 id；正常的结论不可跳过。每个候选恰好归入 claims 或 ignored_candidate_ids。
+忽略旧协议要求的 coverage 字段；程序按候选 ID 验证全覆盖。每个人数任务至少由一条候选引用。
+"""
+
+def quick_registry_payload(candidates, packet):
+    return {"candidates": candidates, "questions": packet["questions"],
+            "statistics_markdown": packet["statistics_markdown"],
+            "source_index": [{k: u.get(k) for k in ("ref", "player", "question_key")} for u in packet["source_units"]],
+            "statistic_refs": [u["ref"] for u in statistical_sources(packet)]}
+
+
+def audit_task_id(task):
+    return "T-" + fingerprint({k: v for k, v in task.items() if k != "id"})[:24]
+
+
+def validate_quick_registry(obj, candidates, draft, packet):
+    """Fail closed on coverage errors, especially when the writer and DOM differ."""
+    expected = {item["id"]: item for item in candidates}
+    claims = obj.get("claims")
+    skipped = obj.get("ignored_candidate_ids")
+    tasks = obj.get("tasks")
+    if (not isinstance(claims, list) or not isinstance(skipped, list) or not isinstance(tasks, list)
+            or any(not isinstance(item, dict) for item in claims + tasks)
+            or any(not isinstance(ident, str) for ident in skipped)):
+        raise ValueError("核对清单没有逐条返回本轮候选")
+    seen = []
+    for claim in claims:
+        identity = claim.get("id")
+        candidate = expected.get(identity) if isinstance(identity, str) else None
+        if (not candidate or claim.get("original") != candidate["original"]
+                or claim.get("block_ids") != candidate["block_ids"]
+                or claim.get("kind") not in {"fact", "inference", "advice"}
+                or any(not isinstance(ref, str) for ref in claim.get("review_refs") or [])
+                or any(not isinstance(tid, str) for tid in claim.get("count_task_ids") or [])):
+            raise ValueError("核对清单包含无法对齐的结论或案例文字")
+        seen.append(identity)
+    assigned = seen + skipped
+    if len(assigned) != len(set(assigned)) or set(assigned) != set(expected):
+        raise ValueError("核对清单存在漏项、重复或越界，本轮未完成")
+    referenced = {tid for claim in claims for tid in claim.get("count_task_ids") or []}
+    if any(not isinstance(task.get("id"), str) for task in tasks) or {task["id"] for task in tasks} != referenced:
+        raise ValueError("人数任务与已登记的结论不一致")
+    coverage = []
+    for block in report_blocks(draft):
+        ids = [claim["id"] for claim in claims if block["id"] in claim["block_ids"]]
+        coverage.append({"block_id": block["id"], "claim_ids": ids, "no_claim": not ids})
+    result = validate_registry({**obj, "coverage": coverage}, draft, packet)
+    if not result["complete"]:
+        raise ValueError("核对清单仍有缺项，保留已有核验结果")
+    replacement = {task["id"]: audit_task_id(task) for task in result["tasks"]}
+    for task in result["tasks"]:
+        task["id"] = replacement[task["id"]]
+    for claim in result["claims"]:
+        claim["count_task_ids"] = list(dict.fromkeys(replacement[tid] for tid in claim.get("count_task_ids") or []))
+    result["candidate_ids"] = assigned
+    return result
+
+
+def reuse_legacy_quick_checks(state):
+    """Rebind legacy results only when the original, citations and tasks still agree."""
+    old = state.get("legacy_registry") or {}
+    if not old:
+        return
+    registry = state["registry"]
+    old_tasks = {task["id"]: audit_task_id(task) for task in old.get("tasks", [])}
+    old_counts = {stable: state["steps"].get("count:" + tid) for tid, stable in old_tasks.items()}
+    old_checks = {check["id"]: check for step in state["steps"].values()
+                  for check in step.get("checks", []) if check.get("complete")}
+    for claim in registry["claims"]:
+        bind = [item for item in old.get("claims", []) if item.get("block_ids") == claim["block_ids"]
+                and audit_plain(item.get("original", "")) == audit_plain(claim["original"])
+                and item.get("kind") == claim["kind"]
+                and set(item.get("review_refs") or []) == set(claim.get("review_refs") or [])
+                and {old_tasks.get(tid) for tid in item.get("count_task_ids") or []} == set(claim["count_task_ids"])]
+        if len(bind) == 1 and bind[0]["id"] in old_checks:
+            state["steps"].setdefault("reused:" + claim["id"], {
+                "checks": [{**deepcopy(old_checks[bind[0]["id"]]), "id": claim["id"], "original": claim["original"]}],
+                "complete": True,
+            })
+    for task in registry["tasks"]:
+        count = old_counts.get(task["id"])
+        if count and count.get("reviewed", count.get("complete")):
+            state["steps"].setdefault("count:" + task["id"], {**deepcopy(count), "id": task["id"]})
 
 
 def meaning_payload(report, packet, claims):

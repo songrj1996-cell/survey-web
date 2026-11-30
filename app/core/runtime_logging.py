@@ -338,7 +338,7 @@ def _http_action(method: str, raw_path: str) -> tuple[str, str]:
         (r"/api/stats/[^/]+", "计算问卷统计结果"),
         (r"/api/report/[^/]+/options", "读取报告生成选项"),
         (r"/api/report/[^/]+/prepare-rerun", "准备重新生成报告"),
-        (r"/api/report/[^/]+/retry-failed", "补全报告未完成项"),
+        (r"/api/report/[^/]+/audit/resume", "继续报告核验"),
         (r"/api/report/[^/]+/cancel", "提交停止生成请求"),
         (r"/api/report/[^/]+/versions/[^/]+", "删除报告版本"),
         (r"/api/report/[^/]+/versions", "读取报告版本列表" if method == "GET" else "重新生成报告"),
@@ -519,7 +519,7 @@ class HumanAccessFormatter(logging.Formatter):
                     level = "progress"
                     result = "：结果传输连接已建立；任务是否完成请看后续处理日志"
                 elif streaming is None and re.fullmatch(
-                    r"/api/(?:columns/[^/]+|plan/[^/]+|report/[^/]+(?:/versions|/retry-failed)?)", path.split("?", 1)[0]
+                    r"/api/(?:columns/[^/]+|plan/[^/]+|report/[^/]+(?:/versions|/audit/resume)?)", path.split("?", 1)[0]
                 ) and "version" not in parse_qs(urlsplit(path).query):
                     level = "info"
                     result = "：请求已接收；仅凭 HTTP 状态不能确认任务完成"

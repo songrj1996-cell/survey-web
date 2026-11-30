@@ -27,7 +27,6 @@ from app.services.questionnaire_family_history import (
 )
 from app.services.report_versions import (
     append_report_version,
-    complete_quick_report_version,
     complete_postwrite_audit_version,
     delete_report_version,
     normalize_report_versions,
@@ -36,7 +35,7 @@ from app.services.report_versions import (
     sync_active_report_version,
     update_report_version,
 )
-from app.services.report_modes import MODE_SNAPSHOT_FIELDS, resolve_report_mode
+from app.services.report_modes import is_retired_quick_report, MODE_SNAPSHOT_FIELDS, resolve_report_mode
 from app.services.report_partial_rerun import (
     build_partial_rerun_source,
     build_plan_fingerprint,
@@ -77,7 +76,6 @@ _VERSION_MIRROR_FIELDS = (
     "comparison_validation",
     "report_llm_usage",
     "report_style",
-    "quick_report_diagnostics",
 )
 
 
@@ -159,8 +157,6 @@ def _history_version_source(
     for item in session_versions:
         version = item["version"]
         persisted = merged_by_version.get(version, {})
-        if int(persisted.get("quick_completion_revision") or 0) > int(item.get("quick_completion_revision") or 0):
-            continue  # An old reader/QA session must not undo a saved completion.
         if len((persisted.get("report_audit") or {}).get("resume_attempts") or []) > len((item.get("report_audit") or {}).get("resume_attempts") or []):
             # Keep newer audit metadata while allowing an independent follow-up
             # or explicit title update from this session to be saved normally.
@@ -306,7 +302,10 @@ def _has_complete_survey_duplicate_fingerprint(source: dict) -> bool:
 
 def _is_exact_survey_duplicate(entry: dict, sess: dict, login: dict | None) -> bool:
     """Match one owner's identical upload when its submitted context is >=80% similar."""
-    if not _supports_report_versions(entry) or (resolve_report_mode(entry) != "quick" and not isinstance(entry.get("plan"), dict)):
+    mode = resolve_report_mode(sess)
+    if not _supports_report_versions(entry) or is_retired_quick_report(entry) or resolve_report_mode(entry) != mode:
+        return False
+    if mode != "quick" and not isinstance(entry.get("plan"), dict):
         return False
     if not _has_complete_survey_duplicate_fingerprint(entry):
         return False
@@ -528,7 +527,7 @@ def save_to_history(
                 "active_report_version": version_source["active_report_version"],
                 "next_report_version": version_source["next_report_version"],
             })
-            for field in ("llm_model_snapshot", "report_llm_usage", "quick_report_diagnostics", *MODE_SNAPSHOT_FIELDS):
+            for field in ("llm_model_snapshot", "report_llm_usage", *MODE_SNAPSHOT_FIELDS):
                 if field in active_source:
                     entry[field] = deepcopy(active_source[field])
         if sess.get("mode") == "comment":
@@ -577,23 +576,8 @@ def _copy_report_version_state(target: dict, source: dict) -> None:
     ):
         if field in source:
             target[field] = deepcopy(source[field])
-        elif field in {"report_llm_usage", "quick_report_diagnostics", *MODE_SNAPSHOT_FIELDS}:
+        elif field in {"report_llm_usage", *MODE_SNAPSHOT_FIELDS}:
             target.pop(field, None)
-
-
-def quick_session_version_source(session_id: str, sess: dict, *, history_loader=None) -> dict:
-    """Resolve quick snapshots from their owner's archive without writing either copy."""
-    if not any(resolve_report_mode(v) == "quick" for v in normalize_report_versions(sess)):
-        return sess
-    history_id = str(sess.get("rerun_target_history_id") or session_id)
-    load = history_loader if history_loader is not None else _load_history
-    entry = next((h for h in load() if h.get("id") == history_id
-                  and _history_owner_key(h) == _history_owner_key(sess)), None)
-    if not entry:
-        return sess
-    result = deepcopy(sess)
-    _copy_report_version_state(result, entry)
-    return result
 
 
 def postwrite_session_version_source(session_id: str, sess: dict, *, history_loader=None) -> dict:
@@ -619,32 +603,6 @@ def complete_postwrite_audit_in_history(history_id: str, snapshot: dict, *, expe
             raise HTTPException(status_code=404, detail="历史报告不存在或无权访问")
         version = complete_postwrite_audit_version(entry, snapshot, expected_base=expected_base)
         return deepcopy(entry), deepcopy(version)
-    return mutate_history(persist)
-
-
-def complete_quick_report_in_history(history_id: str, snapshot: dict, *, expected_base: dict, login) -> tuple[dict, dict]:
-    """History is the authoritative completion store; publish in one atomic write."""
-    def persist(history):
-        entry = _find_history_for_login(history, history_id, login)
-        if not entry:
-            raise HTTPException(status_code=404, detail="历史报告不存在或无权访问")
-        committed = complete_quick_report_version(entry, snapshot, expected_base=expected_base)
-        return deepcopy(entry), deepcopy(committed)
-    return mutate_history(persist)
-
-
-def append_quick_rerun_to_history(history_id: str, snapshot: dict, *, base_version: int,
-                                   expected_input: dict, instruction: str, login) -> tuple[dict, dict]:
-    """Commit against the immutable selected quick version, independent of current entry settings."""
-    def persist(history):
-        entry = _find_history_for_login(history, history_id, login)
-        if not entry:
-            raise HTTPException(status_code=404, detail="历史报告不存在或无权访问")
-        base = resolve_report_version(entry, base_version)
-        if resolve_report_mode(base) != "quick" or base.get("input_snapshot") != expected_input:
-            raise HTTPException(status_code=409, detail="所选快速总结版本的来源已变化，本次结果未保存")
-        committed = append_report_version(entry, snapshot, kind="regenerate", base_version=base_version, instruction=instruction)
-        return deepcopy(entry), deepcopy(committed)
     return mutate_history(persist)
 
 

@@ -19,7 +19,7 @@ from app.services.report_versions import (
 )
 from app.services.report_partial_rerun import partial_rerun_capability
 from app.services.report_modes import MODE_SNAPSHOT_FIELDS
-from app.services.report_quick_outline import build_quick_outline
+from app.services.report_modes import is_retired_quick_report
 from app.storage.history import _load_history_with_report_numbers
 from app.storage.sessions import get_session  # kept as a stable patch seam for integrations
 from app.services.feature_access import can_read, history_feature, require_permission
@@ -41,7 +41,6 @@ _SELECTED_VERSION_FIELDS = (
     "comparison_validation",
     "report_llm_usage",
     "report_style",
-    "quick_report_diagnostics",
 )
 
 
@@ -101,6 +100,8 @@ def get_history_list(login: dict | None, mode: str = "") -> list[dict]:
         visible = [h for h in visible if (h.get("mode") or "") == mode]
     result = []
     for h in visible:
+        if is_retired_quick_report(h) or any(is_retired_quick_report(v) for v in h.get("report_versions") or []):
+            continue
         active_snapshot = (
             resolve_report_version(h)
             if _supports_report_versions(h)
@@ -195,5 +196,4 @@ def get_history_entry(
             "rerun_details": deepcopy(selected.get("rerun_details") or {}),
             "partial_rerun": partial_rerun_capability(entry, selected),
         })
-    result["quick_outline"] = build_quick_outline(result)
     return result

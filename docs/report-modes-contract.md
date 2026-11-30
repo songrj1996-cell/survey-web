@@ -1,5 +1,22 @@
 # 报告方式接入契约
 
+## 当前契约
+
+- 问卷报告保留快速总结、观点洞察、统计解读三个产品模式。专业统计表固定使用统计解读。
+- 新快速总结保存为 `report_mode=quick`、`report_style=full`，冻结引擎为 `postwrite-v1`。五步为上传、数据确认、方案确认、生成报告、报告与追问。数据确认保存选题和背景。Step 3 使用 `GET /api/plan/{session_id}` 生成方案，使用 `POST /api/plan/confirm` 修订或确认，两者沿用观点洞察的规划规则。未选题在规划定义中标为忽略，规划样例保留原表列。单道开放题超过 500 条时停用 `analysis_focus`，常规规划在有分析思路或相关预设时要求完整 `analysis_focus`。
+- 新建快速报告的页面流程在确认方案后进入写作。系统提示词由基础写作提示词和固定开篇组成。统计在 `postwrite` 冻结输入时计算，写作和追问使用所选版本的冻结方案、统计与原始材料。
+- 重复上传重跑与历史页整份重写都使用所选版本的冻结方案和写作材料，跳过规划并向原历史条目追加版本。同版本续核使用所选版本的冻结输入和检查点，旧的整份写作快照允许缺少方案。
+- 快速总结首次生成及整份重写自动执行写作容量预估、整份写作和 Python 量表比较校验，然后保存。Python 校验仅核对可识别的量表均值关系与排序，消耗 0 Token。写作完成后等待用户按需发起 AI 结论与统计核验。
+- `POST /api/report/{session_id}/audit/resume` 接受 `base_version`、可选 `history_id` 和 `audit_scope`。省略 `audit_scope` 等同于 `{"mode":"full"}`。局部传 `{"mode":"selection","block_ids":[...],"selected_text":"..."}`。由冻结的报告分段重新定位并验证选区，标题、调研背景、样本说明、Python 统计表、案例和引语不作为核验目标。混合段只有命中的有效结论及关联人数任务进入核验。
+- `report_audit.audit_state` 区分 `not_started`、`scoped_partial`、`partial`、`complete`。首次写作保存时 `report_audit.status=partial`、`registration_status=not_started`，停止原因为空。局部登记、核验结果、计数、用量和断点累计保存在原版本。全篇复用已完成的核验项。中断时可继续上轮范围。切换版本只显示所选版本的结果。
+- 在报告阅读页展示核验进度和停止按钮。段落角标、划选操作、清单及问题卡片均为独立交互。正文和追问材料不写入这些提示或 AI 核验结果。四种导出均可选择「正文」或「正文 + 证据」，取所选版本的正文及对应冻结原文。
+- `report_quick_mode_enabled` 控制快速总结的新建与整份重写。关闭后，已有快速报告仍可查看、导出、追问和核验。观点洞察、统计解读和历史非快速报告的既有引擎继续按原契约执行。
+- 旧逐题报告生成、失败补题及读取已退役。意外残留的旧报告需从原始材料重新生成。
+
+## 历史变更记录
+
+以下记录描述此前版本及当时的验收。涉及旧逐题快速总结的行为以上方当前契约为准。
+
 ## 已确认范围
 
 入口选择 `report_mode=quick|insight|statistics`，分别为快速总结、观点洞察、统计解读。原有 `mode` 保留为数据引擎类型。兼容字段由服务端派生：quick 对应 report_focus=insight、report_style=quick；insight 对应 insight/full；statistics 对应 statistics/full。外部跑数表固定 statistics。

@@ -9,12 +9,15 @@ from app.services.llm_model_settings import call_model, model_operation, task_mo
 from app.core import config
 from app.core.llm_model_registry import capacity_estimate_metadata
 from app.integrations.llm_client import collect_chat_completion
-from app.services.report_postwrite_inputs import fingerprint, validate_frozen, check_comparisons
+from app.services.report_postwrite_inputs import (
+    audit_body_index, check_comparisons, fingerprint, frozen_audit_body_index, validate_audit_selection, validate_frozen,
+)
 from app.services.report_writer_capacity import estimate_writer_capacity, unknown_capacity
 from app.services.report_postwrite_audit import (
     messages, parse_json, registry_payload, validate_registry, REGISTRY_FORMAT,
     meaning_payload, bind_meanings, count_scope, COUNT_FORMAT, bind_members, aggregate_count,
     SOURCE_UNIT_FORMAT, LEGACY_SOURCE_UNIT_FORMAT, option_values, count_method, deterministic_count,
+    QUICK_REGISTRY_FORMAT, quick_registry_payload, validate_quick_registry, reuse_legacy_quick_checks,
 )
 
 
@@ -98,6 +101,7 @@ class BoundedCaller:
             self.writer_output_tokens = writer["primary"]["max_tokens"]
         self.ledger = ledger if ledger is not None else []
         self.started = time.monotonic()
+        self.manual_deadline = None
         self.on_event = on_event
         self.reserved = sum(c.get("charged_or_reserved_tokens", 0) for c in self.ledger)
         self.previous_seconds = sum(c.get("elapsed_seconds", 0) for c in self.ledger)
@@ -112,6 +116,9 @@ class BoundedCaller:
         reserve = (estimate_tokens(request) + output_tokens) * (managed["max_http_attempts"] or 1) if managed else estimate_tokens(request) + output_tokens
         remaining = (self.max_seconds - self.previous_seconds - (time.monotonic() - self.started)
                      if self.max_seconds > 0 else None)
+        if self.manual_deadline is not None:
+            manual_remaining = self.manual_deadline - time.monotonic()
+            remaining = manual_remaining if remaining is None else min(remaining, manual_remaining)
         if (self.max_calls > 0 and len(self.ledger) >= self.max_calls
                 or self.max_tokens > 0 and self.reserved + reserve > self.max_tokens
                 or remaining is not None and remaining <= 0):
@@ -168,6 +175,8 @@ class BoundedCaller:
         except Exception as exc:
             entry.update(state="failed", error_type=type(exc).__name__)
             entry["failure"] = _call_failure(entry, exc, self.model)
+            if isinstance(exc, TimeoutError) and self.manual_deadline is not None and time.monotonic() >= self.manual_deadline:
+                entry["failure"]["message"] = "本轮手动核验已达时间预算，已完成结果已保留"
             raise
         finally:
             entry["elapsed_seconds"] = round(time.monotonic() - started, 3)
@@ -299,21 +308,36 @@ def reuse_meaning_state(frozen, *, prompts, previous, requests_by_stage, provena
     return state
 
 
-def pending_meaning_batches(state):
+def pending_meaning_batches(state, claim_ids=None):
     """Repair omissions in saved batches first; never retry within the same run."""
     done = {c["id"] for step in state["steps"].values() for c in step.get("checks", []) if c.get("complete")}
     gaps = {cid for step in state["steps"].values() for cid in step.get("missing", [])} - done
-    remaining = [c for c in state["registry"]["claims"] if c["id"] not in done]
+    remaining = [c for c in state["registry"]["claims"]
+                 if c["id"] not in done and (claim_ids is None or c["id"] in claim_ids)]
     repairs = [[c] for c in remaining if c["id"] in gaps]
     untouched = [c for c in remaining if c["id"] not in gaps]
     return repairs + [untouched[i:i + config.POSTWRITE_CLAIMS_PER_BATCH]
                       for i in range(0, len(untouched), config.POSTWRITE_CLAIMS_PER_BATCH)]
 
 
+def _merge_quick_registry(state, registered, total_ids):
+    registry = state["registry"]
+    for field in ("claims", "tasks"):
+        existing = {item["id"]: item for item in registry[field]}
+        for item in registered[field]:
+            existing.setdefault(item["id"], item)
+        registry[field] = list(existing.values())
+    for field in ("candidate_ids", "verification_notes", "registration_notes"):
+        registry[field] = list(dict.fromkeys([*registry.get(field, []), *registered.get(field, [])]))
+    registry["complete"] = set(registry["candidate_ids"]) == total_ids
+    reuse_legacy_quick_checks(state)
+
+
 @model_operation(resume_from="previous", persist_result=True)
 async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collect=None,
-                       on_progress=None, on_checkpoint=None, on_event=None, caller_options=None, stop_after=None):
-    if stop_after not in (None, "registry"):
+                       on_progress=None, on_checkpoint=None, on_event=None, caller_options=None, stop_after=None,
+                       audit_scope=None):
+    if stop_after not in (None, "writer", "registry"):
         raise ValueError("不支持的阶段停止位置")
     if stop_after == "registry" and (not previous or not previous.get("draft")):
         raise ValueError("仅登记复测必须复用已有初稿")
@@ -331,9 +355,23 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
     caller = BoundedCaller(collect=collect, ledger=state["calls"], on_event=on_event, **(caller_options or {}))
     previous_elapsed = (previous or {}).get("elapsed_seconds", caller.previous_seconds)
     caller.previous_seconds = previous_elapsed
+    run_start_call_count = len(state["calls"])
+    if audit_scope is not None:
+        caller.manual_deadline = caller.started + config.POSTWRITE_MANUAL_AUDIT_MAX_SECONDS
+        state["last_scope"] = deepcopy(audit_scope)
+        state["manual_audit"] = {"budget_seconds": config.POSTWRITE_MANUAL_AUDIT_MAX_SECONDS,
+                                 "mode": audit_scope["mode"], "planned_calls": {}}
     async def checkpoint():
         state["elapsed_seconds"] = round(previous_elapsed + time.monotonic() - caller.started, 3)
         state["usage"] = caller.summary()
+        if audit_scope is not None:
+            run_calls = state["calls"][run_start_call_count:]
+            state["manual_audit"].update(
+                elapsed_seconds=round(time.monotonic() - caller.started, 3),
+                logical_calls=len(run_calls),
+                upstream_attempts=sum(event.get("status") == "started"
+                                      for call in run_calls for event in call.get("events", [])),
+                stop_reason=state["stop_reason"])
         if on_checkpoint:
             await on_checkpoint(deepcopy(state))
     async def progress(stage, message, **extra):
@@ -398,9 +436,46 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
         if (comparison.get("status") not in {"passed", "needs_review", "not_applicable"}
                 or comparison.get("draft_fingerprint") != state["draft_fingerprint"]
                 or comparison.get("input_fingerprint") != fingerprint(frozen)):
+            if stop_after == "writer":
+                await progress("comparison", "正在由 Python 核对量表均值与排序")
             state["comparison_validation"] = check_comparisons(frozen, state["draft"])
             await checkpoint()
-        if state.get("registry_reuse"):
+        if stop_after == "writer":
+            state["selection_blocks"] = audit_body_index(state["draft"])
+            state["audit_state"] = "not_started"
+            state["usage_split"] = True
+            await progress("comparison", "Python 自动量表比较校验已结束", status="completed")
+            return state
+        target_ids = None
+        if audit_scope is not None:
+            index = frozen_audit_body_index(state) if previous else audit_body_index(state["draft"])
+            state["selection_blocks"] = index
+            target_ids = validate_audit_selection(index, audit_scope)
+            state["audit_state"] = "partial"
+            if not state.get("registry") or "candidate_ids" not in state["registry"]:
+                if state.get("registry"):
+                    state["legacy_registry"] = deepcopy(state["registry"])
+                state["registry"] = {"candidate_ids": [], "claims": [], "tasks": [], "complete": False}
+            existing = set(state["registry"]["candidate_ids"])
+            all_candidates = [
+                {**sentence, "block_ids": [block["id"]]}
+                for block in index for sentence in block["sentences"]
+            ]
+            selected_blocks = {candidate["block_ids"][0] for candidate in all_candidates if candidate["id"] in target_ids}
+            pending = [candidate for candidate in all_candidates if candidate["id"] not in existing
+                       and candidate["block_ids"][0] in selected_blocks]
+            state["manual_audit"].update(candidate_count=len(all_candidates), selected_count=len(target_ids),
+                                         registry_input_count=len(pending))
+            state["manual_audit"]["planned_calls"]["registry"] = int(bool(pending))
+            if pending:
+                raw = await invoke("registry", messages(prompts["registry"], quick_registry_payload(pending, packet),
+                                                        QUICK_REGISTRY_FORMAT))
+                registered = validate_quick_registry(parse_json(raw), pending, state["draft"], packet)
+                _merge_quick_registry(state, registered, {c["id"] for c in all_candidates})
+            state["registry"]["complete"] = len(state["registry"]["candidate_ids"]) == len(all_candidates)
+            state["manual_audit"]["registered_count"] = len(state["registry"]["claims"])
+            await checkpoint()
+        elif state.get("registry_reuse"):
             raw = state.get("registry_raw", "")
             if hashlib.sha256(raw.encode("utf-8")).hexdigest() != state["registry_reuse"]["source_response_sha256"]:
                 raise ValueError("复用登记响应发生变化")
@@ -408,20 +483,24 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
                 legacy_note_dispositions=(state.get("registry") or {}).get("note_dispositions"))
             if not state["registry"]["complete"]:
                 raise ValueError("复用登记仍有缺项，保留结果，不自动重新登记")
-        if not state["registry"] or not state["registry"].get("complete"):
+        if audit_scope is None and (not state["registry"] or not state["registry"].get("complete")):
             raw = await invoke("registry", messages(prompts["registry"], registry_payload(state["draft"], packet), REGISTRY_FORMAT))
             state["registry_raw"] = raw
             state["registry"] = validate_registry(parse_json(raw), state["draft"], packet)
             await checkpoint()
         registry = state["registry"]
-        if not registry["complete"]:
+        if audit_scope is None and not registry["complete"]:
             raise ValueError("核对清单尚未整理完成，报告正文已保留")
         if stop_after == "registry":
             state["stop_reason"] = "登记阶段已完成，按复测范围停止；原意和人数尚未核验"
             return state
         # A resumed call checks only missing claims, never repeats successful ones.
-        for batch in pending_meaning_batches(state):
-            payload = meaning_payload(state["draft"], packet, batch)
+        meaning_batches = pending_meaning_batches(state, target_ids)
+        if audit_scope is not None:
+            state["manual_audit"]["planned_calls"]["meaning"] = len(meaning_batches)
+        for batch in meaning_batches:
+            context = state["draft"] if target_ids is None else "\n\n".join(c["original"] for c in batch)
+            payload = meaning_payload(context, packet, batch)
             key = "meaning:" + fingerprint([c["id"] for c in batch])[:16]
             raw = await invoke(key, messages(prompts["audit"], payload))
             state["steps"][key] = {**bind_meanings(parse_json(raw), payload), "raw": raw}
@@ -429,8 +508,14 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
             if not state["steps"][key]["complete"]:
                 raise ValueError("原意批次返回不完整，停止后续调用并保留已完成项")
         pending_counts = []
+        task_ids = None if target_ids is None else {tid for c in registry["claims"] if c["id"] in target_ids
+                                                   for tid in c.get("count_task_ids", [])}
         for task in registry["tasks"]:
             key = "count:" + task["id"]
+            if task_ids is not None:
+                prior = state["steps"].get(key, {})
+                if task["id"] not in task_ids or prior.get("reviewed", prior.get("complete")):
+                    continue
             try:
                 players, units = count_scope(task, packet)
             except ValueError as exc:
@@ -443,7 +528,14 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
             await checkpoint()
         # Send each player block once for all applicable tasks. Each task still has
         # its own question scope and membership validation; no cross-task totals.
-        population = sorted({p for _, players, _ in pending_counts for p in players})
+        population = sorted(packet["players"] if target_ids is not None and pending_counts else
+                            {p for _, players, _ in pending_counts for p in players})
+        if audit_scope is not None:
+            covered = {player for _, players, _ in pending_counts for player in players}
+            size = config.POSTWRITE_PLAYERS_PER_BATCH
+            state["manual_audit"]["planned_calls"]["quantity_upper_bound"] = sum(
+                any(player in covered for player in population[start:start + size])
+                for start in range(0, len(population), size))
         for start in range(0, len(population), config.POSTWRITE_PLAYERS_PER_BATCH):
             group = population[start:start + config.POSTWRITE_PLAYERS_PER_BATCH]
             todo = []
@@ -497,6 +589,14 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
                 result["review_status"] = "unreviewed"
             state["steps"]["count:" + task["id"]] = result
             await checkpoint()
+        if audit_scope is not None:
+            pending = audit_summary(state)
+            counts = {c["id"]: c for c in pending["counts"]}
+            reviewed = {tid for tid, c in counts.items() if c.get("reviewed", c.get("complete"))}
+            if target_ids.intersection(pending["missing_claims"]) or task_ids - reviewed:
+                state["stop_reason"] = "本轮仍有未完成的结论或人数核验"
+            else:
+                state["audit_state"] = "complete" if pending["status"] == "complete" else "scoped_partial"
     except asyncio.CancelledError:
         state["stop_reason"] = "cancelled"
     except Exception as exc:
@@ -509,6 +609,7 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
         else:
             state["stop_reason"] = str(exc) if isinstance(exc, (ValueError, BudgetStop)) else type(exc).__name__
     finally:
+        state["usage"] = caller.summary()
         state["audit"] = audit_summary(state)
         if stop_after == "registry":
             state["audit"]["status"] = "partial"
@@ -524,12 +625,16 @@ def audit_summary(state):
         for c in step.get("checks", []):
             if c.get("complete") or c["id"] not in checks:
                 checks[c["id"]] = deepcopy(c)
-    missing = [c["id"] for c in registry.get("claims", []) if not checks.get(c["id"], {}).get("complete")]
+    quick = "audit_state" in state
+    claims = registry.get("claims", [])
+    if quick:
+        checks = {c["id"]: checks[c["id"]] for c in claims if c["id"] in checks}
+    missing = [c["id"] for c in claims if not checks.get(c["id"], {}).get("complete")]
     counts = [deepcopy(state.get("steps", {}).get("count:" + t["id"], {"id": t["id"], "complete": False})) for t in registry.get("tasks", [])]
     reviewed_counts = sum(bool(c.get("reviewed", c.get("complete", False))) for c in counts)
     ambiguous_counts = sum(c.get("review_status") == "ambiguous" for c in counts)
     complete = bool(registry.get("complete")) and not missing and reviewed_counts == len(counts)
-    return {"status": "complete" if complete else "partial", "checks": list(checks.values()), "counts": counts,
+    result = {"status": "complete" if complete else "partial", "checks": list(checks.values()), "counts": counts,
             "counts_reviewed": reviewed_counts, "counts_exact": sum(bool(c.get("exact", c.get("complete", False))) for c in counts),
             "counts_ambiguous": ambiguous_counts, "counts_unreviewed": len(counts) - reviewed_counts,
             "uncertain_members": sum(len(c.get("uncertain_players", [])) for c in counts), "has_ambiguity": bool(ambiguous_counts),
@@ -542,3 +647,18 @@ def audit_summary(state):
             "stop_reason": state.get("stop_reason", ""), "usage": deepcopy(state.get("usage") or {}),
             **({"writer_capacity": deepcopy(state["writer_capacity"])} if state.get("writer_capacity") else {}),
             "notice": "仅核对来源、原意和人数范围；提示供人工审阅，不自动改写正文。"}
+    if quick:
+        audit_state = state["audit_state"]
+        if state.get("stop_reason"):
+            audit_state = "partial"
+            result["status"] = "partial"
+        if audit_state == "not_started":
+            result["registration_status"] = "not_started"
+        reviewed_ids = {c["id"] for c in counts if c.get("reviewed", c.get("complete"))}
+        completed = [c["id"] for c in claims if checks.get(c["id"], {}).get("complete")
+                     and set(c.get("count_task_ids", [])) <= reviewed_ids]
+        result.update(audit_state=audit_state, selection_blocks=deepcopy(state["selection_blocks"]),
+                      registered_candidate_ids=deepcopy(registry.get("candidate_ids", [])),
+                      completed_claim_ids=completed, checked_claims=len(completed),
+                      last_scope=deepcopy(state.get("last_scope")), usage_split=bool(state.get("usage_split")))
+    return result

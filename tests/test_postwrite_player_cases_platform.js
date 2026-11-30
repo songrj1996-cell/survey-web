@@ -9,8 +9,8 @@ const {spawn} = require('node:child_process');
 const {chromium} = require('playwright');
 
 const repo = path.resolve(__dirname, '..');
-const runId = new Date().toISOString().replace(/[:.]/g, '-') + '-' + process.pid;
-const output = path.join(repo, '.test-artifacts', 'player-cases-platform', runId);
+const runId = 'platform-' + Date.now().toString(36) + '-' + process.pid;
+const output = path.join(repo, '.test-artifacts', 'quick-postwrite-replacement', runId);
 fs.mkdirSync(output, {recursive: true});
 for (const folder of ['vendor', 'tmp', 'browser', 'screenshots']) fs.mkdirSync(path.join(output, folder));
 process.env.TEMP = path.join(output, 'tmp');
@@ -195,8 +195,8 @@ async function locate(page, sentence, inCore) {
 }
 async function resume(page, id, expected) {
   const responsePromise = page.waitForResponse(response => response.request().method() === 'POST'
-    && response.url().endsWith(`/api/report/${id}/retry-failed`));
-  const loading = await holdRequest(page, origin + `/api/report/${id}/retry-failed`);
+    && response.url().endsWith(`/api/report/${id}/audit/resume`));
+  const loading = await holdRequest(page, origin + `/api/report/${id}/audit/resume`);
   try {
     await page.locator('[data-postwrite-action="resume"]').click();
     await loading.intercepted;
@@ -232,9 +232,9 @@ async function main() {
   try {
     await step('依赖与隔离启动', async () => {
       assert(vendorUrl, '页面未声明预期的marked版本，停止而不替换依赖');
-      const response = await fetch(vendorUrl, {signal: AbortSignal.timeout(30000)});
-      assert.equal(response.status, 200);
-      const vendor = Buffer.from(await response.arrayBuffer());
+      const vendorFile = process.env.QUICK_TEST_MARKED;
+      assert(vendorFile, '请通过 QUICK_TEST_MARKED 提供已准备的 marked 12.0.0');
+      const vendor = fs.readFileSync(vendorFile);
       fs.writeFileSync(path.join(output, 'vendor', 'marked-12.0.0.min.js'), vendor);
       save('vendor.json', {url: vendorUrl, sha256: hash(vendor), bytes: vendor.length, version: '12.0.0'});
       const port = await new Promise((resolve, reject) => {
@@ -394,6 +394,79 @@ async function main() {
     } catch { await screenshot(failure.page, 'recovery-failure'); }
     finally { await failure.context.close(); }
 
+    const quick = await pageFor();
+    try {
+      await step('快速报告历史续核 · 划选、页内停止和继续、清单单句和剩余全篇', async () => {
+        const page = quick.page, id = 'synthetic-quick-audit';
+        await page.goto(origin);
+        await openHistory(page, id);
+        const trigger = page.locator('#btn-report-postwrite-review');
+        assert.match(await trigger.innerText(), /未启动/);
+        const titleFits = await page.locator('#report-title-display').evaluate(el => el.scrollWidth <= el.clientWidth);
+        assert(titleFits, '快速核验按钮加入后，桌面报告标题仍应可读');
+        const contextHeight = await page.locator('#btn-report-history').evaluate(el => el.getBoundingClientRect().height);
+        assert(contextHeight < 48, '历史切换文字应保持单行');
+        const body = page.locator('#report-content');
+        const select = (selector, count) => body.locator(selector).evaluate((el, count) => {
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          let node; do { node = walker.nextNode(); } while (node && !node.data.trim());
+          const range = document.createRange();
+          range.setStart(node, 0); range.setEnd(node, Math.min(count ?? node.length, node.length));
+          const selection = document.getSelection();
+          selection.removeAllRanges(); selection.addRange(range);
+        }, count);
+        const bubble = page.locator('#report-audit-selection');
+        await select('.report-player-case', null);
+        await bubble.waitFor();
+        assert.equal(await bubble.locator('button').count(), 0);
+        const coreSelector = 'p:has-text("应优化活动入口")';
+        const core = body.locator(coreSelector);
+        await select(coreSelector, '应优化活动入口'.length);
+        await bubble.getByText('请完整选中句子后再核验（勿只选半句或截断相邻句）', {exact:true}).waitFor();
+        assert.equal(await bubble.getByRole('button', {name:'核验所选'}).count(), 0);
+        await select(coreSelector, '应优化活动入口。'.length);
+        const before = await page.evaluate(() => ({mode:state.viewMode, step:state.currentStep}));
+        const request = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/audit/resume'));
+        await bubble.getByRole('button', {name:'核验所选'}).click();
+        assert.deepEqual((await request).postDataJSON(), {
+          history_id:id, base_version:1,
+          audit_scope:{mode:'selection', block_ids:['B0005'], candidate_ids:['B0005-S001'],
+            selected_text:'应优化活动入口。'},
+        });
+        const progress = page.locator('#report-audit-progress');
+        await progress.waitFor();
+        await page.getByText('正在核对原意、引用和人数范围', {exact:true}).waitFor();
+        assert(await core.isVisible());
+        assert.deepEqual(await page.evaluate(() => ({mode:state.viewMode, step:state.currentStep})), before);
+        await screenshot(page, 'quick-audit-inline-progress');
+        await progress.getByRole('button', {name:'停止核验'}).click();
+        await progress.waitFor({state:'hidden'});
+        await panel(page, /本次核验已停止/);
+        await page.getByRole('button', {name:'继续核验其余', exact:true}).click();
+        await page.waitForFunction(() => document.querySelector('#btn-report-postwrite-review')?.dataset.auditState === 'scoped_partial');
+        await panel(page, /局部核验已完成/);
+        const group = page.locator('.postwrite-review-group').filter({hasText:'核心结论'});
+        await group.getByRole('button', {name:'查看句子 ▾', exact:true}).click();
+        const pending = group.locator('.postwrite-review-group__sentence').filter({hasText:'合成调查中发现两类需求。'});
+        const historySentence = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/audit/resume'));
+        await pending.getByRole('button', {name:'仅核此句'}).click();
+        assert.deepEqual((await historySentence).postDataJSON(), {
+          history_id:id, base_version:1,
+          audit_scope:{mode:'selection', block_ids:['B0005'], candidate_ids:['B0005-S002'],
+            selected_text:'合成调查中发现两类需求。'},
+        });
+        await progress.waitFor({state:'hidden'});
+        await panel(page, /局部核验已完成/);
+        await page.getByRole('button', {name:'核验其余全部', exact:true}).click();
+        await page.waitForFunction(() => document.querySelector('#btn-report-postwrite-review')?.dataset.auditState === 'complete');
+        await page.reload();
+        await openHistory(page, id);
+        assert.match(await trigger.innerText(), /已核 3 条/);
+        assert.deepEqual(await page.evaluate(() => ({mode:state.viewMode, step:state.currentStep})), before);
+        return {version:1, casesExcluded:true, readView:before};
+      });
+    } finally { await quick.context.close(); }
+
     await step('存储、调用、外部访问和生产文件完整性复核', async () => {
       const before = read('before-history.json'), after = read('data/history.json');
       save('after-history.json', after);
@@ -411,6 +484,14 @@ async function main() {
       assert.equal(actual.length, 3);
       assert(actual.every(item => item.stage === 'meaning' && JSON.stringify(item.targets) === '["C002"]'));
       assert.equal(actual.filter(item => item.result === 'controlled_failure').length, 1);
+      const quickCalls = calls.filter(item => item.phase === 'browser-quick');
+      assert.deepEqual(quickCalls.map(item => item.stage), ['registry','meaning','meaning','meaning','registry','meaning']);
+      assert.equal(quickCalls[1].result, 'cancelled');
+      assert.deepEqual(quickCalls[2].originals, ['应优化活动入口。']);
+      assert.deepEqual(quickCalls[3].originals, ['合成调查中发现两类需求。']);
+      assert.deepEqual(quickCalls[5].originals, ['建议完善按钮短文案。']);
+      assert(!JSON.stringify(quickCalls).includes('合成案例专用文字'));
+      assert.deepEqual(read('isolation.json').blocked_reads, []);
       assert(external.every(item => item.method === 'GET' && fontUrls.has(item.url)),
         '除了页面声明的字体样式请求，不应出现任何外部或导出尝试：' + JSON.stringify(external));
       assert.equal(pageErrors.length, 0);
@@ -445,7 +526,7 @@ async function main() {
     }
     save('requests.json', requests); save('responses.json', responses);
     save('browser-errors.json', {external, pageErrors});
-    save('result.json', {scope: '观点洞察 → 先写作再核验', runId, output, results,
+    save('result.json', {scope: '观点洞察历史兼容与快速总结手动局部、全篇核验', runId, output, results,
       passed: !fatal && results.every(item => item.status === 'passed'), observations, fatal,
       real_model_calls: 0, real_feishu_exports: 0, production_sources_unchanged_during_run: true,
       limitations: ['固定合成核验响应，不验证真实模型语义质量和耗时', '未做真实飞书导出',

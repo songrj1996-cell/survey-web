@@ -106,7 +106,7 @@ def adapt_full_packet(original):
               "players": [r["player"] for r in original["records"]],
               "research_task": {**deepcopy(original["research_task"]), "sample_metadata": deepcopy(original["source"])},
               "branches": deepcopy(original.get("branches", {})), "source_reference_rule": original["source_reference_rule"]}
-    frozen = {"report_engine": ENGINE, "report_mode": "insight", "postwrite_packet": packet,
+    frozen = {"report_engine": ENGINE, "report_mode": "quick", "postwrite_packet": packet,
               "packet_fingerprint": fingerprint(packet), "source_questions": source_questions,
               "source_fingerprint": fingerprint(original), "stats_md": markdown, "stats_blocks": statistics,
               "qualitative_context": deepcopy(original["research_task"])}
@@ -460,9 +460,10 @@ async def persist_full_result(output, frozen, prompts, result):
     from app.storage.history import _load_history
     from app.core import config
     sid = new_session()
-    session = {"mode": "standard", "analysis_mode": "qualitative", "report_mode": "insight"}
+    report_mode = frozen.get("report_mode", "quick")
+    session = {"mode": "standard", "analysis_mode": "qualitative", "report_mode": report_mode}
     seed = initial_draft_state(frozen, prompts=prompts, draft=result["draft"])
-    base = append_report_version(session, {"report_md": result["draft"], "report_mode": "insight", "input_snapshot": frozen,
+    base = append_report_version(session, {"report_md": result["draft"], "report_mode": report_mode, "input_snapshot": frozen,
         "report_audit": {"status": "partial", "checkpoint": seed}})
     base_before = deepcopy(base)
     save_session(sid, session)
@@ -476,11 +477,11 @@ async def persist_full_result(output, frozen, prompts, result):
         raise AssertionError("保存展示阶段禁止额外模型调用")
     async def receive():
         return {"type": "http.request", "body": b"", "more_body": False}
-    with patch.object(config, "REPORT_POSTWRITE_ENABLED", True), patch.object(config, "FEISHU_LOGIN_REQUIRED", False), \
+    with patch.object(config, "FEISHU_LOGIN_REQUIRED", False), \
          patch.object(survey_service, "run_postwrite_pipeline", new=saved_pipeline), \
          patch.object(survey_service, "collect_chat_completion", new=forbidden):
         request = Request({"type": "http", "headers": [], "method": "GET", "path": "/"}, receive=receive)
-        raw = [event async for event in survey_service.report_stream(sid, request, retry_failed=True, base_version=1)]
+        raw = [event async for event in survey_service.report_stream(sid, request, resume_audit=True, base_version=1)]
     events = [json.loads(x[6:].strip()) for x in raw if x.startswith("data: ")]
     write_json(output / "save-events.json", events)
     saved = get_session(sid)

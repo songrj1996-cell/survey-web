@@ -12,9 +12,10 @@ from fastapi.testclient import TestClient
 
 from app.routers import settings_api, survey as survey_router
 from app.schemas.requests import AppSettingsPatch
-from app.services import report_quick_pipeline, settings_service, survey_service
+from app.services import settings_service, survey_service
 from app.storage import settings as settings_storage
-from tests.test_report_quick_mode_flow import _draft, _quick_runtime, _quick_session
+from tests.test_report_postwrite_audit import session
+from tests.test_report_postwrite_flow import fake_collect, runtime
 from tests.test_survey_report_versions import _base_session, _event_payloads, _isolated_report_runtime
 
 
@@ -55,17 +56,13 @@ class QuickReportSettingTests(_IsolatedSettings, unittest.TestCase):
                     self.assertEqual(settings["report_quick_mode_enabled"], enabled)
                     self.assertEqual(detail, "快速报告模式：" + ("开启" if enabled else "关闭"))
                     self.assertEqual(survey_service.report_style_options("session")["quick_enabled"], enabled)
-                    if enabled:
-                        self.assertEqual(survey_service._validate_report_style(sess, "quick"), "quick")
-                    else:
-                        with self.assertRaises(HTTPException) as caught:
-                            survey_service._validate_report_style(sess, "quick")
-                        self.assertEqual(caught.exception.status_code, 400)
-                    self.assertEqual(survey_service._validate_report_style(sess, "full"), "full")
+                    self.assertEqual(survey_service._validate_report_style("full"), "full")
+                    with self.assertRaises(HTTPException):
+                        survey_service._validate_report_style("quick")
 
     def test_entry_allows_survey_mode_switch_but_rejects_other_report_types(self):
         self.set_enabled(True)
-        sess = {**_quick_session(), "report_mode": "statistics", "mode": "quantitative",
+        sess = {**session(), "report_mode": "statistics", "mode": "quantitative",
                 "analysis_mode": "quantitative", "pending_report_style": "full"}
         with patch.object(survey_service, "get_session", return_value=sess), patch.object(
             survey_service, "save_session"
@@ -74,8 +71,7 @@ class QuickReportSettingTests(_IsolatedSettings, unittest.TestCase):
             result = survey_service.set_survey_analysis_settings("session", report_mode="quick")
             self.assertEqual(result["report_mode"], "quick")
             self.assertEqual(result["analysis_mode"], "qualitative")
-            self.assertEqual(result["pending_report_style"], "quick")
-            self.assertEqual(survey_service._validate_report_style(sess, "quick"), "quick")
+            self.assertEqual(result["pending_report_style"], "full")
             save.assert_called_once()
 
         for fields in ({"mode": "crosstab"},
@@ -84,14 +80,15 @@ class QuickReportSettingTests(_IsolatedSettings, unittest.TestCase):
             with self.subTest(fields=fields), patch.object(survey_service, "get_session", return_value=sess):
                 self.assertFalse(survey_service.report_style_options("session")["quick_enabled"])
                 with self.assertRaises(HTTPException):
-                    survey_service._validate_report_style(sess, "quick")
+                    survey_service.set_survey_analysis_settings("session", report_mode="quick")
 
     def test_admin_save_persists_audits_and_immediately_changes_report_options(self):
         app = FastAPI()
         app.include_router(settings_api.router)
         app.include_router(survey_router.router)
+        app.dependency_overrides[survey_router.legacy_route_access] = lambda: None
         with TestClient(app) as client, ExitStack() as stack:
-            stack.enter_context(patch.object(settings_api, "_require_admin", new=AsyncMock()))
+            stack.enter_context(patch.object(settings_api, "_require_settings_access", new=AsyncMock()))
             audit = stack.enter_context(patch.object(settings_api, "audit_log", new=AsyncMock()))
             stack.enter_context(patch.object(survey_router, "require_session_request_access", new=AsyncMock()))
             stack.enter_context(patch.object(survey_service, "get_session", return_value=_base_session()))
@@ -110,7 +107,7 @@ class QuickReportSettingTests(_IsolatedSettings, unittest.TestCase):
         app = FastAPI()
         app.include_router(settings_api.router)
         denied = AsyncMock(side_effect=HTTPException(status_code=403, detail="需要管理员权限"))
-        with TestClient(app) as client, patch.object(settings_api, "_require_admin", new=denied), patch.object(
+        with TestClient(app) as client, patch.object(settings_api, "_require_settings_access", new=denied), patch.object(
             settings_api, "audit_log", new=AsyncMock()
         ) as audit:
             self.assertEqual(client.get("/api/app-settings").status_code, 403)
@@ -132,7 +129,7 @@ class QuickReportSettingTests(_IsolatedSettings, unittest.TestCase):
 
 class QuickReportRuntimeToggleTests(_IsolatedSettings, unittest.IsolatedAsyncioTestCase):
     async def test_disabling_before_generation_rejects_without_model_call_or_full_fallback(self):
-        sess = {**_base_session(), "pending_report_style": "quick"}
+        sess = {**_base_session(), "report_mode": "quick"}
         self.set_enabled(False)
         writer = AsyncMock()
         with _isolated_report_runtime(sess, writer):
@@ -142,33 +139,24 @@ class QuickReportRuntimeToggleTests(_IsolatedSettings, unittest.IsolatedAsyncioT
         self.assertFalse(any(event["type"] == "report_done" for event in events))
         self.assertNotIn("report_versions", sess)
 
-    async def test_disabling_during_question_summary_does_not_change_inflight_report_mode(self):
-        sess = _quick_session(two_questions=True)
+    async def test_disabling_during_writer_preserves_inflight_run(self):
+        sess = {**session(), "report_mode": "quick"}
         self.set_enabled(True)
-        enabled_at_question_start = []
+        switch_observations = []
 
-        async def summarize_then_disable(messages, **kwargs):
-            enabled_at_question_start.append(settings_service.is_quick_report_enabled())
-            self.set_enabled(False)
-            question = json.loads(messages[1]["content"])
-            return _draft(question["sources"][0]["response_id"]), "mock-model"
+        async def collect(messages, **kwargs):
+            switch_observations.append(settings_service.is_quick_report_enabled())
+            if len(switch_observations) == 1:
+                self.set_enabled(False)
+            return await fake_collect(messages, **kwargs)
 
-        collector = AsyncMock(side_effect=summarize_then_disable)
-        with _quick_runtime(sess, collector) as runtime, patch.object(
+        with runtime(sess, collect), patch.object(
             survey_service, "is_quick_report_enabled", side_effect=settings_service.is_quick_report_enabled
-        ), patch.object(report_quick_pipeline, "LLM_QUICK_REPORT_CONCURRENCY", 1):
+        ):
             events = _event_payloads([event async for event in survey_service.report_stream("quick-inflight", None)])
-            for forbidden in runtime["forbidden"]:
-                forbidden.assert_not_called()
-            runtime["history"].assert_called_once()
         self.assertFalse([event for event in events if event["type"] == "error"], events)
-        self.assertTrue(any(event["type"] == "report_done" and event["report_style"] == "quick" for event in events))
-        self.assertEqual(collector.await_count, 2)
-        self.assertEqual(enabled_at_question_start, [True, False])
-        self.assertEqual(sess["report_status"], "complete")
-        self.assertEqual(sess["report_mode"], "quick")
-        self.assertFalse(settings_service.is_quick_report_enabled())
-
-
-if __name__ == "__main__":
-    unittest.main()
+        done = next(event for event in events if event["type"] == "report_done")
+        self.assertEqual((done["report_mode"], done["report_style"]), ("quick", "full"))
+        self.assertTrue(switch_observations[0])
+        self.assertGreater(len(switch_observations), 1)
+        self.assertTrue(all(not enabled for enabled in switch_observations[1:]))

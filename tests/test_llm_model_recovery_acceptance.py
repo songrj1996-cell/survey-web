@@ -25,55 +25,6 @@ from app.storage import sessions
 from tests import test_llm_model_business_acceptance as helpers
 
 
-# A separate interpreter imports config only after receiving isolated environment.
-# The transport rejects every URL except the synthetic gateway, including retries.
-RESTART_CODE = r'''
-import asyncio, io, json, sys
-from contextlib import redirect_stdout
-from pathlib import Path
-import httpx
-from app.core import config
-from app.core.llm_context import bind_llm_api_key
-from app.integrations import llm_client
-from app.services.report_quick_pipeline import run_quick_pipeline
-from tests.test_report_quick_pipeline import answer
-
-folder = Path(sys.argv[1])
-payload = json.loads((folder / "restart-input.json").read_text(encoding="utf-8"))
-calls = []
-llm_client.LLM_API_BASE = "https://model-acceptance.invalid/v1"
-llm_client.LLM_REPORT_MAX_ATTEMPTS = 1
-
-async def fake_gateway(transport, request):
-    assert request.url.host == "model-acceptance.invalid", "External HTTP forbidden"
-    assert str(request.url).endswith("/responses")
-    body = json.loads(request.content)
-    calls.append(body)
-    response = answer(json.loads(body["input"][-1]["content"]))
-    events = [{"type":"response.output_text.delta", "delta":response},
-        {"type":"response.completed", "response":{"status":"completed", "model":body["model"],
-            "usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}]
-    return httpx.Response(200, headers={"content-type":"text/event-stream"},
-        content="".join("data: " + json.dumps(e, ensure_ascii=False) + "\n\n" for e in events).encode())
-
-httpx.AsyncHTTPTransport.handle_async_request = fake_gateway
-
-async def run():
-    with bind_llm_api_key("offline-acceptance-fixture"):
-        result = await run_quick_pipeline(payload["questions"], checkpoint=payload["checkpoint"],
-            retry_failed=True, collect=llm_client.collect_chat_completion)
-        first_count = len(calls)
-        repeated = await run_quick_pipeline(payload["questions"], checkpoint=result["checkpoint"],
-            retry_failed=True, collect=llm_client.collect_chat_completion)
-    return {"result":result, "calls":calls, "first_count":first_count,
-            "repeated_status":repeated["report_status"], "pid":__import__("os").getpid()}
-
-with redirect_stdout(io.StringIO()):
-    output = asyncio.run(run())
-print("RESTART_RESULT=" + json.dumps(output, ensure_ascii=False))
-'''
-
-
 class RecoveryAcceptanceTests(helpers.AcceptanceCase):
     async def test_usage_wrapper_close_releases_owned_stream_before_returning(self):
         """MM-O06: the HTTP-facing credentials/usage wrapper owns its child."""
@@ -394,43 +345,6 @@ class RecoveryAcceptanceTests(helpers.AcceptanceCase):
         self.assertEqual(len(self.calls), 1)
         self.assert_usage(["annotate.translation"], version=1)
 
-    async def test_quick_report_history_completion_preserves_success_and_frozen_inputs(self):
-        from tests.test_report_quick_pipeline import answer
-        service, sid = self.quick_report_case(two_questions=True)
-        def partial(request):
-            payload = json.loads(request["input"][-1]["content"])
-            if payload["question_key"] == "2":
-                raise httpx.ReadTimeout("synthetic question failure")
-            return answer(payload)
-        self.answers["quick.summary"] = partial
-        events = await self.consume(service.report_stream(sid, object()), sid=sid)
-        self.assertIn("report_done", [e["type"] for e in events])
-        original = deepcopy(sessions.get_session(sid)["report_versions"][0])
-        self.assertEqual(original["report_status"], "partial")
-        success = deepcopy(next(q for q in original["quick_summary"]["questions"] if q["status"] == "complete"))
-        await self.publish("b")
-        self.calls.clear()
-        self.answers["quick.summary"] = lambda request: answer(json.loads(request["input"][-1]["content"]))
-        events = await self.consume(service.report_stream(sid, object(), retry_failed=True, base_version=1), sid=sid)
-        self.assertIn("report_done", [e["type"] for e in events])
-        saved = sessions.get_session(sid)
-        completed = saved["report_versions"][0]
-        self.assertEqual(len(saved["report_versions"]), 1)
-        self.assertEqual(completed["report_status"], "complete")
-        self.assertEqual(completed["input_snapshot"], original["input_snapshot"])
-        self.assertEqual(next(q for q in completed["quick_summary"]["questions"] if q["question_key"] == success["question_key"]), success)
-        self.assertEqual(completed["llm_model_snapshot"], original["llm_model_snapshot"])
-        history_store_version = service._load_history()[0]["report_versions"][0]
-        self.assertEqual(history_store_version, completed)
-        self.assertEqual(len(self.calls), 1)
-        self.assertEqual(json.loads(self.calls[0]["input"][-1]["content"])["question_key"], "2")
-        self.assertTrue(self.calls[0]["model"].endswith("a-primary"))
-        self.assert_usage(["quick.summary"], version=1)
-        self.calls.clear()
-        await self.consume(service.report_stream(sid, object(), retry_failed=True, base_version=1), sid=sid)
-        self.assertEqual(self.calls, [])
-        self.assertEqual(service._load_history()[0]["report_versions"][0], history_store_version)
-
     async def test_inflight_fallback_stays_old_and_next_business_operation_uses_new(self):
         from app.services import survey_service as service
         from tests.test_survey_planner_direct_llm import _plan_json
@@ -464,91 +378,6 @@ class RecoveryAcceptanceTests(helpers.AcceptanceCase):
         self.assertEqual({v["model_config_version"] for v in by_id[sid_a]["model_settings_used"]}, {1})
         self.assertEqual({v["model_config_version"] for v in by_id[sid_b]["model_settings_used"]}, {2})
         self.assertEqual(self.calls[0]["input"], self.calls[1]["input"])
-
-    async def test_fresh_process_retries_only_missing_question_with_original_settings(self):
-        from app.services import report_quick_pipeline as pipeline
-        from tests.test_report_quick_pipeline import question, answer
-        questions = [question("1", ["已完成问题的完整材料"]), question("2", [helpers.PRIVATE_MATERIAL])]
-        before_hash = hashlib.sha256(json.dumps(questions, ensure_ascii=False).encode()).hexdigest()
-        def first_run(request):
-            payload = json.loads(request["input"][-1]["content"])
-            if helpers.PRIVATE_MATERIAL in json.dumps(payload, ensure_ascii=False):
-                raise httpx.ReadTimeout("synthetic process interruption")
-            return answer(payload)
-        self.answers["quick.summary"] = first_run
-        recorder = llm_usage.start_llm_usage_task(helpers.LOGIN, category="survey", action="恢复前检查点")
-        with bind_llm_api_key(helpers.FIXTURE_KEY), bind_llm_attempt_observer(recorder.on_attempt_event):
-            partial = await pipeline.run_quick_pipeline(questions, collect=llm_client.collect_chat_completion)
-        recorder.finish("failed")
-        self.assertEqual(partial["report_status"], "partial")
-        completed = deepcopy(partial["questions"][0])
-        self.assertEqual(completed["status"], "complete")
-        self.assertEqual(partial["checkpoint"]["llm_model_snapshot"]["version"], 1)
-        (self.folder / "restart-input.json").write_text(json.dumps({"questions": questions,
-            "checkpoint": partial["checkpoint"]}, ensure_ascii=False), encoding="utf-8")
-        await self.publish("b")
-        child_env = {**os.environ, "DATA_DIR": str(self.folder),
-            "LLM_MODEL_SETTINGS_FILE": str(self.folder / "models.json"),
-            "LLM_API_KEY": helpers.FIXTURE_KEY, "LLM_API_BASE": "https://model-acceptance.invalid/v1",
-            "PYTHONIOENCODING": "utf-8", "FEISHU_LOGIN_REQUIRED": "false"}
-        process = await asyncio.create_subprocess_exec(sys.executable, "-B", "-c", RESTART_CODE,
-            str(self.folder), cwd=str(Path(__file__).resolve().parents[1]), env=child_env,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=45)
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.communicate()
-        self.assertEqual(process.returncode, 0, stderr.decode("utf-8", errors="replace"))
-        line = next(value for value in stdout.decode("utf-8").splitlines() if value.startswith("RESTART_RESULT="))
-        resumed = json.loads(line.partition("=")[2])
-        self.assertNotEqual(resumed["pid"], os.getpid())
-        self.assertEqual(resumed["result"]["report_status"], "complete")
-        self.assertEqual(resumed["result"]["questions"][0], completed)
-        self.assertEqual(resumed["result"]["llm_model_snapshot"]["version"], 1)
-        self.assertEqual(resumed["first_count"], 1)
-        self.assertEqual(len(resumed["calls"]), 1, "Complete checkpoint must not call again")
-        self.assertTrue(resumed["calls"][0]["model"].endswith("-a-primary"))
-        self.assertIn(helpers.PRIVATE_MATERIAL, json.dumps(resumed["calls"], ensure_ascii=False))
-        self.assertEqual(hashlib.sha256(json.dumps(questions, ensure_ascii=False).encode()).hexdigest(), before_hash)
-
-    async def test_missing_or_damaged_checkpoint_stops_before_transport(self):
-        from app.services.report_quick_pipeline import run_quick_pipeline
-        from tests.test_report_quick_pipeline import question
-        saved = await settings.build_model_snapshot()
-        damaged = deepcopy(saved)
-        damaged["configuration"]["tasks"]["quick.summary"]["primary"]["max_tokens"] += 1
-        for previous in ({"old_partial": True}, {"llm_model_snapshot": damaged}):
-            with self.subTest(previous=list(previous)):
-                with self.assertRaisesRegex(ValueError, "缺少模型配置|快照校验"):
-                    await run_quick_pipeline([question()], checkpoint=previous, retry_failed=True,
-                                             collect=llm_client.collect_chat_completion)
-        self.assertEqual(self.calls, [])
-
-    async def test_cancelling_quick_business_cleans_pending_http_without_fallback(self):
-        from app.services.report_quick_pipeline import run_quick_pipeline
-        from tests.test_report_quick_pipeline import question
-        self.block_stage = "quick.summary"
-        self.answers["quick.summary"] = "never returned"
-        recorder = llm_usage.start_llm_usage_task(helpers.LOGIN, category="survey", action="取消快速报告")
-        async def run():
-            with bind_llm_api_key(helpers.FIXTURE_KEY), bind_llm_attempt_observer(recorder.on_attempt_event):
-                return await run_quick_pipeline([question()], collect=llm_client.collect_chat_completion)
-        running = asyncio.create_task(run())
-        try:
-            await asyncio.wait_for(self.started.wait(), timeout=10)
-            running.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await running
-            recorder.finish("cancelled")
-            record = self.assert_usage(["quick.summary"], missing=1)
-            self.assertEqual(record["status"], "cancelled")
-            self.assertEqual(len(self.calls), 1)
-        finally:
-            self.release.set()
-            running.cancel()
-            await asyncio.gather(running, return_exceptions=True)
 
     async def test_known_issue_comment_close_cancels_quote_worker(self):
         """MM-O01: closing the comment stream must reclaim its quote child."""

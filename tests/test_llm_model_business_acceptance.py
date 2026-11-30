@@ -59,7 +59,8 @@ class AcceptanceCase(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         asyncio.get_running_loop().set_debug(False)
-        root = Path(__file__).resolve().parents[1] / ".test-artifacts" / "model-management"
+        validation_root = os.environ.get("QUICK_VERIFICATION_ROOT")
+        root = Path(validation_root) / "tmp" if validation_root else Path(__file__).resolve().parents[1] / ".test-artifacts" / "model-management"
         self.assertTrue(root.is_dir(), "Use the already approved isolated artifact directory")
         # V2 resource IDs make paths long on Windows; use the native extended path
         # for both writes AND TemporaryDirectory cleanup. This is fixture setup,
@@ -224,17 +225,29 @@ class AcceptanceCase(unittest.IsolatedAsyncioTestCase):
             {"id": "P2", "key": "col_1", "translation": "我在晚上匹配不到对局。"}]
         return service, sid, sess, results
 
-    def quick_report_case(self, *, two_questions=False):
+    def quick_report_case(self):
         from app.services import survey_service as service
-        from tests.test_report_quick_mode_flow import _quick_session
-        from tests.test_report_quick_pipeline import answer
-        fixture = _quick_session(two_questions=two_questions)
-        fixture["owner_key"] = "email:" + LOGIN["email"]
+        from app.storage.report_postwrite_runs import RunStore
+        from tests.test_report_postwrite_flow import REPORT
+        from tests.test_report_postwrite_audit import session, response
+
+        fixture = {**session(), "report_mode": "quick", "owner_key": "email:" + LOGIN["email"]}
         sid = self.session(**fixture)
         self.stack.enter_context(patch.object(service, "_current_login", AsyncMock(return_value=LOGIN)))
         self.stack.enter_context(patch.object(service, "is_quick_report_enabled", return_value=True))
-        self.stack.enter_context(patch.object(service, "audit_log", AsyncMock()))
-        self.answers["quick.summary"] = lambda request: answer(json.loads(request["input"][-1]["content"]))
+        self.stack.enter_context(patch.object(service, "PostwriteRunStore", side_effect=lambda: RunStore(self.folder / "runs")))
+        self.answers["insight.writer"] = REPORT
+
+        def audit_answer(request):
+            payload = json.loads(request["input"][-1]["content"])
+            if "blocks" in payload:
+                return {"claims": [{"id": "C1", "original": REPORT.split("\n\n")[1], "block_ids": ["B0002"],
+                    "kind": "inference", "review_refs": ["q1/r4"]}],
+                    "coverage": [{"block_id": "B0001", "no_claim": True}, {"block_id": "B0002", "claim_ids": ["C1"]}],
+                    "tasks": []}
+            return {"checks": [response(item) for item in payload["targets"]]}
+
+        self.answers.update({"insight.registry": audit_answer, "insight.meaning": audit_answer})
         return service, sid
 
 
@@ -269,21 +282,21 @@ class BusinessAcceptanceTests(AcceptanceCase):
             self.assertIn(expected, cells)
 
     async def test_quick_report_service_archives_snapshot_sources_and_usage(self):
+        from tests.test_report_postwrite_flow import REPORT
         service, sid = self.quick_report_case()
-        events = await self.consume(service.report_stream(sid, object()), sid=sid)
-        self.assertIn("report_done", [event["type"] for event in events])
+        request = Request({"type": "http", "headers": []}, receive=AsyncMock(return_value={"type": "http.request"}))
+        events = await asyncio.wait_for(self.consume(service.report_stream(sid, request), sid=sid), 12)
+        self.assertIn("report_done", [item["type"] for item in events], events)
         saved = sessions.get_session(sid)
         version = saved["report_versions"][-1]
-        self.assertEqual(version["report_status"], "complete")
+        self.assertEqual((version["report_md"], version["report_mode"]), (REPORT, "quick"))
+        self.assertEqual(version["input_snapshot"]["report_engine"], "postwrite-v1")
+        self.assertTrue(version["input_snapshot"]["source_questions"])
         self.assertEqual(version["llm_model_snapshot"]["version"], 1)
-        self.assertEqual(version["quick_checkpoint"]["llm_model_snapshot"]["version"], 1)
-        self.assertEqual(len(self.calls), 1)
-        archived = history_store._load_history()[0]
-        self.assertEqual(archived["report_versions"], saved["report_versions"])
-        self.assertEqual(archived["input_snapshot"], version["input_snapshot"])
-        self.assert_usage(["quick.summary"])
+        self.assertEqual(history_store._load_history()[0]["llm_model_snapshot"]["version"], 1)
+        self.assert_usage(["insight.writer", "insight.registry", "insight.meaning"])
 
-    async def test_all_38_published_stages_reach_transport_with_independent_options(self):
+    async def test_all_37_published_stages_reach_transport_with_independent_options(self):
         self.answers = {key: "synthetic answer" for key in configuration()["tasks"]}
         recorder = llm_usage.start_llm_usage_task(LOGIN, category="other", action="38 环节验收")
         async with settings.model_operation_scope():
@@ -294,7 +307,7 @@ class BusinessAcceptanceTests(AcceptanceCase):
                     self.assertEqual(answer, "synthetic answer")
                     self.assertEqual(self.stage_for_model(model), stage)
         recorder.finish("completed")
-        self.assertEqual(len(self.calls), 38)
+        self.assertEqual(len(self.calls), 37)
         self.assert_usage(self.answers)
         self.assertTrue(all(PRIVATE_MATERIAL in json.dumps(c, ensure_ascii=False) for c in self.calls))
 
@@ -689,49 +702,6 @@ class BusinessAcceptanceTests(AcceptanceCase):
         self.assertEqual(saved["revision"]["llm_model_snapshot"]["version"], 1)
         self.assert_usage(["interview_v2.analysis"])
 
-    async def test_insight_report_entry_saves_run_version_history_and_usage(self):
-        from app.services import survey_service as service
-        from app.storage.report_postwrite_runs import RunStore
-        from tests.test_report_postwrite_flow import REPORT
-        from tests.test_report_postwrite_audit import session, response
-        self.answers["insight.writer"] = REPORT
-        def audit_answer(request):
-            payload = json.loads(request["input"][-1]["content"])
-            if "blocks" in payload:
-                return {"claims": [{"id": "C1", "original": REPORT.split("\n\n")[1], "block_ids": ["B0002"],
-                    "kind": "inference", "review_refs": ["q1/r4"]}],
-                    "coverage": [{"block_id": "B0001", "no_claim": True}, {"block_id": "B0002", "claim_ids": ["C1"]}], "tasks": []}
-            return {"checks": [response(item) for item in payload["targets"]]}
-        self.answers.update({"insight.registry": audit_answer, "insight.meaning": audit_answer})
-        sid = self.session(**session())
-        self.stack.enter_context(patch.object(service, "is_postwrite_report_enabled", return_value=True))
-        self.stack.enter_context(patch.object(service, "PostwriteRunStore", side_effect=lambda: RunStore(self.folder / "runs")))
-        self.stack.enter_context(patch.object(service, "_current_login", AsyncMock(return_value=None)))
-        self.stack.enter_context(patch.object(service, "_assign_session_owner"))
-        events = await self.consume(service.report_stream(sid, Request({"type": "http", "headers": []})), sid=sid)
-        self.assertIn("report_done", [item["type"] for item in events])
-        saved = sessions.get_session(sid)
-        self.assertIn(REPORT, saved["report_md"])
-        self.assertEqual(saved["report_versions"][-1]["llm_model_snapshot"]["version"], 1)
-        self.assertEqual(history_store._load_history()[0]["llm_model_snapshot"]["version"], 1)
-        self.assert_usage(["insight.writer", "insight.registry", "insight.meaning"])
-
-    async def test_quick_entry_saves_checkpoint_with_published_settings(self):
-        from app.services import report_quick_pipeline as service
-        from tests.test_report_quick_pipeline import question, answer
-        self.answers["quick.summary"] = lambda request: answer(json.loads(request["input"][-1]["content"]))
-        checkpoint = self.folder / "quick-checkpoint.json"
-        async def persist(value):
-            checkpoint.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-        recorder = llm_usage.start_llm_usage_task(LOGIN, category="survey", action="快速报告验收")
-        with bind_llm_api_key(FIXTURE_KEY), bind_llm_attempt_observer(recorder.on_attempt_event):
-            result = await service.run_quick_pipeline([question()], on_checkpoint=persist,
-                collect=llm_client.collect_chat_completion)
-        recorder.finish("completed")
-        self.assertEqual(result["report_status"], "complete")
-        self.assertEqual(json.loads(checkpoint.read_text(encoding="utf-8"))["llm_model_snapshot"]["version"], 1)
-        self.assert_usage(["quick.summary"])
-
     async def test_standard_report_and_qa_preserve_published_parameters_and_history(self):
         from app.services import survey_service as service
         from tests.test_survey_report_versions import _base_session, _writer
@@ -745,7 +715,6 @@ class BusinessAcceptanceTests(AcceptanceCase):
         self.stack.enter_context(patch.object(service, "_assign_session_owner"))
         self.stack.enter_context(patch.object(service, "_ensure_branch_rules", return_value=[]))
         self.stack.enter_context(patch.object(service, "audit_log", AsyncMock()))
-        self.stack.enter_context(patch.object(service, "is_postwrite_report_enabled", return_value=False))
         events = await self.consume(service.report_stream(sid, Request({"type": "http", "headers": []})), sid=sid)
         self.assertIn("report_done", [event["type"] for event in events])
         saved = sessions.get_session(sid)
@@ -772,7 +741,7 @@ class BusinessAcceptanceTests(AcceptanceCase):
         for key, value in (("_current_login", AsyncMock(return_value=None)),
                            ("_assign_session_owner", lambda *args: None), ("audit_log", AsyncMock()),
                            ("_ensure_branch_rules", lambda _: []),
-                           ("is_postwrite_report_enabled", lambda: False)):
+                           ):
             self.stack.enter_context(patch.object(service, key, value))
         events = await self.consume(service.report_stream(sid, Request({"type": "http", "headers": []})), sid=sid)
         self.assertIn("report_done", [event["type"] for event in events])

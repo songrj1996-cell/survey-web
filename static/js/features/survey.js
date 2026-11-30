@@ -404,7 +404,7 @@ function renderQuestionList() {
   $('qe-select-all').disabled = !selectableIndexes.length;
   const quick = state.reportMode==='quick';
   const subjective = valid.filter(c=>selected.includes(columnQuestionKey(c))&&isSubjectiveColumn(c)).length;
-  $('qe-selection-hint').textContent = quick ? `已选题目中的 ${subjective} 道主观题（含其他填空）将逐题总结，已选客观题会呈现统计结果。` : '题型可直接修改；选项、矩阵子项与原值映射请点击编辑。';
+  $('qe-selection-hint').textContent = quick ? `已选题目中的 ${subjective} 道主观题（含其他填空）和已选客观题统计将用于写作。量表比较由 Python 自动校验，AI 结论与统计核验可在报告页按需发起。` : '题型可直接修改；选项、矩阵子项与原值映射请点击编辑。';
 }
 $('qe-columns-panel').addEventListener('click',event=>{
   const filter=event.target.closest('[data-question-filter]');
@@ -537,6 +537,7 @@ async function startPlan() {
   const btn = $('btn-start-plan');
   if (btn) btn.disabled = true;
   clearPlanInput();
+  state.sessionReport.pendingVersionRequest = null;
   let confirmData = null;
 
   // 跑数表模式:列已在上传时确定性建好,跳过题型确认;其余模式先存用户确认的题型
@@ -613,23 +614,31 @@ async function startPlan() {
             const targetVersion = Number(
               prepared.target_version || (Number(duplicate.version_count || 1) + 1),
             ) || 2;
-            state.planData = prepared.plan || state.planData;
-            state.reportMode = prepared.report_mode || (prepared.report_style === 'quick' ? 'quick' : state.reportMode);
+            state.planData = prepared.plan || null;
+            state.reportMode = prepared.report_mode || state.reportMode;
             state.sessionReport.pendingVersionRequest = {
               linkedHistoryId: historyId,
               baseVersion,
               targetVersion,
               instruction: String(prepared.instruction ?? decision.instruction ?? '').trim(),
             };
-            const generated = await runStats({
-              linkedRerun: true,
-              historyId,
-              baseVersion,
-              targetVersion,
-              instruction: state.sessionReport.pendingVersionRequest.instruction,
-            });
-            if (!generated && btn) btn.disabled = false;
-            return;
+            if (prepared.skip_plan !== false) {
+              const generated = await runStats({
+                linkedRerun: true,
+                historyId,
+                baseVersion,
+                targetVersion,
+                instruction: state.sessionReport.pendingVersionRequest.instruction,
+              });
+              if (!generated && btn) btn.disabled = false;
+              return;
+            }
+            if (prepared.plan) {
+              goStep(3);
+              $('qe-plan-recovery').hidden = true;
+              showPlanCard(prepared.plan, prepared.headers);
+              return;
+            }
           }
         }
       } catch (e) {
@@ -640,12 +649,8 @@ async function startPlan() {
     }
   }
 
-  if (state.reportMode === 'quick') {
-    await runStats({ quick: true });
-    return;
-  }
-
   // 进入 Step 3，开始 AI 规划
+  state.planData = null;
   goStep(3);
   $('qe-plan-recovery').hidden = true;
   $('plan-thinking').style.display = 'flex';
@@ -1134,7 +1139,13 @@ async function confirmPlan(text) {
       if (approvalWarning) showToast(approvalWarning, 'info', 8000);
       $('plan-thinking').style.display = 'none';
       $('plan-card').style.display = 'block';
-      await runStats();
+      const rerun = state.sessionReport?.pendingVersionRequest;
+      if (rerun) {
+        await runStats({linkedRerun: true, historyId: rerun.linkedHistoryId,
+          baseVersion: rerun.baseVersion, targetVersion: rerun.targetVersion, instruction: rerun.instruction});
+      } else {
+        await runStats();
+      }
     }
   } catch (e) {
     showBlockingFlowError('方案修订失败', e.message);

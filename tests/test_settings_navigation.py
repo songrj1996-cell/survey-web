@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from copy import deepcopy
 import json
+import os
 import subprocess
 from pathlib import Path
 import tempfile
@@ -26,7 +27,9 @@ def make_settings_navigation_ui_app(data_root=None):
     project = Path(__file__).resolve().parents[1]
     folder = Path(data_root or config.DATA_DIR).resolve()
     normal = lambda p: Path(str(p).removeprefix("\\\\?\\"))
-    assert normal(folder).is_relative_to(project / ".test-artifacts" / "settings-navigation")
+    run = os.environ.get("QUICK_VERIFICATION_ROOT")
+    allowed = Path(run).resolve() if run else project / ".test-artifacts" / "settings-navigation"
+    assert normal(folder).is_relative_to(allowed)
     folder.mkdir(parents=True, exist_ok=True)
     roles = {
         "admin": {"email": "admin@offline.invalid", "name": "离线管理员"},
@@ -199,7 +202,7 @@ class SettingsNavigationTests(unittest.IsolatedAsyncioTestCase):
     async def test_each_function_patch_preserves_other_fields_and_records_exact_change(self):
         path = self.folder / "app_settings.json"
         keys = ["survey_duplicate_reminder_enabled", "comment_duplicate_reminder_enabled", "google_forms_entry_enabled",
-                "report_quick_mode_enabled", "report_postwrite_enabled"]
+                "report_quick_mode_enabled"]
         for key in keys:
             before = json.loads(path.read_text(encoding="utf-8"))
             requested = not before[key]

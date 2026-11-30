@@ -11,7 +11,14 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.core import config
-from app.core.llm_model_registry import check_configuration, environment_defaults, fingerprint, task_catalog
+from app.core.llm_model_registry import (
+    RETIRED_TASK_KEY,
+    active_model_configuration,
+    check_configuration,
+    environment_defaults,
+    fingerprint,
+    task_catalog,
+)
 from app.core.runtime_logging import runtime_log
 from app.core.llm_context import bind_llm_model_snapshot, current_llm_model_snapshot, bind_llm_model_budget, current_llm_model_budget
 from app.schemas.llm_model_settings import ModelConfiguration, ModelSettingsDocument
@@ -27,7 +34,7 @@ def _validated_document(raw):
         if versions != sorted(set(versions), reverse=True):
             raise ValueError("invalid versions")
         current = document["current"]["configuration"]
-        if not check_configuration(current, current)["valid"]:
+        if not check_configuration(current, current, allow_retired=True)["valid"]:
             raise ValueError("invalid current configuration")
         return document
     except (ValidationError, ValueError) as exc:
@@ -59,11 +66,16 @@ async def get_model_settings() -> dict:
     except storage.ModelSettingsStorageError as exc:
         _storage_failure(exc)
     from app.services.llm_model_catalog_sync import sync_view
+    configuration = active_model_configuration(configuration)
+    history = [] if document is None else [
+        {**item, "configuration": active_model_configuration(item["configuration"])}
+        for item in (document["current"], *document["history"])
+    ]
     sync = await asyncio.to_thread(sync_view, configuration, version)
     return {
         "sync": sync,
         "version": version, "revision": revision, "configuration": deepcopy(configuration),
-        "tasks": task_catalog(), "history": deepcopy(([document["current"], *document["history"]]) if document else []),
+        "tasks": task_catalog(), "history": deepcopy(history),
         "runtime_active": True, "source": "saved" if document else "environment",
         "message": "模型配置已接入业务；发布后用于新任务，进行中及恢复的任务沿用原配置。",
         "check": check_configuration(configuration, configuration),
@@ -98,7 +110,7 @@ async def publish_model_settings(request, actor_name: str) -> dict:
         if request.restored_from is not None:
             candidates = [document["current"], *document["history"]] if document else []
             target = next((v for v in candidates if v["version"] == request.restored_from), None)
-            if not target or fingerprint(target["configuration"]) != fingerprint(configuration):
+            if not target or fingerprint(active_model_configuration(target["configuration"])) != fingerprint(configuration):
                 raise HTTPException(status_code=409, detail="恢复草稿与所选历史版本不一致，请重新选择历史版本")
             baseline = target["configuration"]
         check = check_configuration(configuration, baseline)
@@ -126,7 +138,10 @@ async def publish_model_settings(request, actor_name: str) -> dict:
     from app.services.llm_model_catalog_sync import sync_view
     return {"sync": await asyncio.to_thread(sync_view, saved, version),
             "version": version, "revision": revision, "configuration": deepcopy(saved),
-            "tasks": task_catalog(), "history": [document["current"], *document["history"]],
+            "tasks": task_catalog(), "history": [
+                {**item, "configuration": active_model_configuration(item["configuration"])}
+                for item in (document["current"], *document["history"])
+            ],
             "runtime_active": True, "source": "saved", "message": "配置版本已发布；新任务使用此版本，进行中及恢复的任务沿用原配置。",
             "check": check_configuration(saved, saved)}
 
@@ -157,7 +172,7 @@ def validate_model_snapshot(snapshot):
         value = ModelConfiguration.model_validate(snapshot.get("configuration")).model_dump()
     except ValidationError as exc:
         raise ValueError("原任务模型配置快照无效，未切换到当前配置") from exc
-    if snapshot.get("configuration_sha256") != fingerprint(value) or not check_configuration(value, value)["valid"]:
+    if snapshot.get("configuration_sha256") != fingerprint(value) or not check_configuration(value, value, allow_retired=True)["valid"]:
         raise ValueError("原任务模型配置快照校验未通过，未切换到当前配置")
     return deepcopy(snapshot)
 
@@ -167,7 +182,15 @@ async def model_operation_scope(snapshot=None, *, resume=False):
     inherited = current_llm_model_snapshot()
     if snapshot is not None:
         selected = validate_model_snapshot(snapshot)
-        selected["use_saved_defaults"] = bool(selected.get("use_saved_defaults") or (resume and selected["version"] == 0 and selected["configuration_sha256"] != fingerprint(ModelConfiguration.model_validate(environment_defaults()).model_dump())))
+        if resume and selected["version"] == 0:
+            legacy = active_model_configuration(selected["configuration"])
+            defaults = ModelConfiguration.model_validate(environment_defaults()).model_dump()
+            used_models = {candidate["model"] for task in legacy["tasks"].values()
+                           for candidate in (task["primary"], *task["fallbacks"])}
+            legacy["models"] = [model for model in legacy["models"] if model["id"] in used_models]
+            for configuration in (legacy, defaults):
+                configuration["models"] = sorted(configuration["models"], key=lambda model: model["id"])
+            selected["use_saved_defaults"] = bool(selected.get("use_saved_defaults") or legacy != defaults)
     elif inherited is not None:
         selected = inherited
     else:
@@ -243,6 +266,8 @@ def model_operation(function=None, *, resume_from=None, persist_result=False, bu
 
 
 def task_model_settings(key: str):
+    if key == RETIRED_TASK_KEY:
+        raise ValueError("该模型业务环节已停用")
     snapshot = current_llm_model_snapshot()
     if snapshot is None or (snapshot["version"] == 0 and not snapshot.get("use_saved_defaults")):
         return None

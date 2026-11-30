@@ -20,7 +20,7 @@ function fixture(audit, postwrite = true) {
     'comparison-validation-alert', 'comparison-validation-alert-title', 'comparison-validation-alert-text',
     'comparison-validation-status', 'comparison-validation-counts', 'comparison-validation-body'];
   const nodes = Object.fromEntries(names.map(name => [name, new Element('div')]));
-  const ctx = {reportMode: 'insight', comparisonValidation: audit, reportAudit: postwrite ? {status: 'partial'} : null};
+  const ctx = {reportMode: postwrite ? 'quick' : 'insight', comparisonValidation: audit, reportAudit: postwrite ? {status: 'partial'} : null};
   const sandbox = vm.createContext({document: {createElement: tag => new Element(tag)}, $: name => nodes[name],
     activeReportCtx: () => ctx, window: {confirm: () => true}});
   vm.runInContext(code, sandbox);
@@ -32,7 +32,7 @@ function fixture(audit, postwrite = true) {
 
 test('postwrite without a record says not executed, never predates the feature', () => {
   const f = fixture({});
-  assert.equal(f.label(), '未执行');
+  assert.equal(f.label(), '量表比较校验：未执行');
   assert.match(f.body(), /尚未执行/);
   assert.doesNotMatch(f.body(), /上线之前|校验通过|未发现需要修改/);
 });
@@ -46,7 +46,7 @@ test('a non-postwrite record with unknown history does not claim an earlier crea
 
 test('no comparable scales is neutral and does not certify counts or percentages', () => {
   const f = fixture({status: 'not_applicable', catalog_group_count: 0});
-  assert.equal(f.label(), '无适用项');
+  assert.equal(f.label(), '量表比较校验：无适用项');
   assert.equal(f.nodes['comparison-validation-status'].text(), '无适用的量表比较');
   assert.match(f.body(), /不代表其他人数和比例已核验/);
   assert.equal(f.nodes['comparison-validation-counts'].text(), '');
@@ -56,14 +56,14 @@ test('no comparable scales is neutral and does not certify counts or percentages
 
 test('missing frozen scale evidence is not executed and its reason is visible', () => {
   const f = fixture({status: 'not_run', error: '此版本未保存量表比较依据，尚未执行比较校验。'});
-  assert.equal(f.label(), '未执行');
+  assert.equal(f.label(), '量表比较校验：未执行');
   assert.match(f.body(), /未保存量表比较依据/);
   assert.equal(f.nodes['comparison-validation-counts'].text(), '');
 });
 
 test('failure is distinct from no applicable items and is not displayed as zero errors', () => {
   const f = fixture({status: 'failed', error: '本版统计比较校验执行失败，报告正文保持原样。'});
-  assert.equal(f.label(), '执行失败');
+  assert.equal(f.label(), '量表比较校验：异常');
   assert.equal(f.nodes['comparison-validation-alert'].hidden, false);
   assert.match(f.body(), /正文保持原样/);
   assert.equal(f.nodes['comparison-validation-counts'].text(), '');
@@ -75,7 +75,7 @@ test('genuine contradictions display original wording and Python facts without a
   const f = fixture({status: 'needs_review', detected_count: 1, applied_count: 0, unresolved_count: 1,
     unresolved: [{original, reasons: ['概念1并非整体满意度最高项'], factual_basis: '概念3 3.92 > 概念1 3.84',
       risk: '仅核对，未自动改写正文。'}]});
-  assert.equal(f.label(), '待确认 1');
+  assert.equal(f.label(), '量表比较校验：待确认 1');
   assert.match(f.body(), /概念1的满意度均值最高/);
   assert.match(f.body(), /概念3 3.92/);
   assert.match(f.nodes['comparison-validation-counts'].text(), /修改 0/);
@@ -87,11 +87,11 @@ test('switching selected version clears stale review content, including unsafe m
   assert.equal(f.nodes['comparison-validation-body'].children.some(item => item.tagName === 'img'), false);
   f.ctx.comparisonValidation = {status: 'not_applicable'};
   f.render();
-  assert.equal(f.label(), '无适用项');
+  assert.equal(f.label(), '量表比较校验：无适用项');
   assert.doesNotMatch(f.body(), /<img/);
 });
 
 test('existing successful and repaired records retain their labels', () => {
-  assert.equal(fixture({status: 'passed', catalog_group_count: 1}).label(), '校验通过');
-  assert.equal(fixture({status: 'repaired', applied_count: 1}).label(), '已修正 1');
+  assert.equal(fixture({status: 'passed', catalog_group_count: 1}).label(), '量表比较校验：通过');
+  assert.equal(fixture({status: 'repaired', applied_count: 1}).label(), '量表比较校验：已修正 1');
 });

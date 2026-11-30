@@ -8,6 +8,7 @@ const {chromium} = require('playwright');
 const root = path.join(__dirname, '..');
 const source = fs.readFileSync(path.join(root, 'static/js/features/report.js'), 'utf8');
 const helpers = source.split('// POSTWRITE_PLAYER_CASES_START')[1].split('// POSTWRITE_PLAYER_CASES_END')[0];
+const preview = source.slice(source.indexOf('function prepareReportMarkdownForPreview('), source.indexOf('function removeLegacyStatsChartPayloads('));
 const core = fs.readFileSync(path.join(root, 'static/js/core/core.js'), 'utf8');
 const renderer = core.slice(core.indexOf('function renderMarkdown(md)'), core.indexOf('\nfunction esc(', core.indexOf('function renderMarkdown(md)')));
 const review = fs.readFileSync(path.join(root, 'static/js/features/report-postwrite-review.js'), 'utf8');
@@ -32,11 +33,11 @@ async function fixture(t, md, audit = {status: 'complete'}, width = 1100) {
     + '<style>' + css + '\nhtml,body{height:auto;min-height:100%;overflow:auto;}body{margin:0;background:var(--surface);}main{max-width:960px;margin:auto;padding:28px 20px;}</style>'
     + '<main><article id="report-content" class="markdown-body"></article></main>');
   await page.addScriptTag({content: marked});
-  await page.addScriptTag({content: 'marked.setOptions({breaks:true,gfm:true});' + renderer + helpers + review});
+  await page.addScriptTag({content: 'marked.setOptions({breaks:true,gfm:true});' + renderer + helpers + preview + review});
   await page.evaluate(({md, audit}) => {
     window.caseContext = {reportMd: md, reportAudit: audit};
     const container = document.getElementById('report-content');
-    container.innerHTML = renderMarkdown(md);
+    container.innerHTML = renderMarkdown(prepareReportMarkdownForPreview(md));
     window.beforeCaseText = container.textContent;
     window.beforeCaseHtml = container.innerHTML;
     applyPostwritePlayerCases(container, caseContext);
@@ -79,6 +80,156 @@ for (const [name, md, count] of examples) {
     if (count) assert.doesNotMatch((await page.locator('.report-player-case').allTextContents()).join(''), /普通分析|普通结论/);
   });
 }
+
+for (const variant of ['standalone-bullets', 'inline-numbered', 'quoted']) {
+  test(variant + ': one player keeps the example list and their follow-up inside the case', async t => {
+    const title = variant === 'inline-numbered' ? '典型玩家案例｜' : '**典型玩家案例**\n\n';
+    const examples = variant === 'inline-numbered'
+      ? '1. 第一种说法。\n\n2. 第二种说法。\n\n3. 第三种说法。'
+      : '- 第一种说法。\n- 第二种说法。\n- 第三种说法。';
+    const player = title + 'R94：该玩家介绍了本地说法。例如：\n\n' + examples
+      + '\n\n该玩家特别说明，这些说法语气更轻。';
+    const markdown = (variant === 'quoted' ? player.split('\n').map(line => '> ' + line).join('\n') : player)
+      + '\n\n这个案例说明了两件事。\n\n### 下一节\n\n章节正文保持原样。';
+    const page = await fixture(t, markdown, {status:'partial', audit_state:'scoped_partial'});
+    const box = page.locator('.report-player-case');
+    assert.equal(await box.count(), 1);
+    assert.equal(await box.locator('li').count(), 3);
+    assert.match(await box.innerText(), /R94[\s\S]*第一种说法[\s\S]*第三种说法[\s\S]*该玩家特别说明/);
+    assert.doesNotMatch(await box.innerText(), /这个案例说明|下一节/);
+    assert.equal(await page.locator('.markdown-body').textContent(), await page.evaluate(() => beforeCaseText));
+    await page.evaluate(() => applyPostwritePlayerCases(document.getElementById('report-content'), caseContext));
+    assert.equal(await box.count(), 1);
+    assert.equal(await box.locator('li').count(), 3);
+  });
+}
+
+test('ordinary lists and author analyses do not continue a case', async t => {
+  const md = '典型玩家案例｜R94：第一位玩家的介绍。\n\n- 独立分析。\n\n该玩家的经历说明了产品需要改进。'
+    + '\n\n典型玩家案例｜R95：第二位玩家介绍。例如：\n\n- 一种具体说法。\n\n- 这个案例说明了作者的结论。'
+    + '\n\n典型玩家案例｜R96：第三位玩家介绍。\n\n这位玩家还补充，这是轻度调侃。';
+  const page = await fixture(t, md);
+  const boxes = page.locator('.report-player-case');
+  assert.equal(await boxes.count(), 3);
+  assert.equal(await boxes.locator('li').count(), 0);
+  assert.doesNotMatch((await boxes.allTextContents()).join(''), /独立分析|经历说明|作者的结论/);
+  assert.match(await boxes.nth(2).innerText(), /这位玩家还补充/);
+});
+
+test('speech and translation tildes are literal, with deletion and code still rendered normally', async t => {
+  const phrase = '"Warna apa ya~"（选什么颜色呢~）';
+  const phrase2 = '“再来呀~” (one more~)';
+  const withRanges = '"Wait 2~5 turns~"（等 2~5 回合~）';
+  const sampleCode = phrase + ' 2~5';
+  const fence = String.fromCharCode(96).repeat(3);
+  const codeSpan = String.fromCharCode(96) + sampleCode + String.fromCharCode(96);
+  const md = '- 印尼语 ' + phrase + '，中文 ' + phrase2 + '，还有 ' + withRanges + '。'
+    + '\n\n明确标注 ~~删掉这段~~，统计范围 2~5 人，另一组 6~9 人。'
+    + '\n\n' + codeSpan + '\n\n' + fence + 'text\n' + sampleCode + '\n' + fence
+    + '\n\n~~~text\n' + sampleCode + '\n~~~'
+    + '\n\n    ' + sampleCode + '\n\n- 引用文字 ' + phrase + '。';
+  const page = await fixture(t, md);
+  const report = page.locator('#report-content');
+  assert.match(await report.locator('li').first().textContent(), /"Warna apa ya~"（选什么颜色呢~）/);
+  assert.match(await report.locator('li').first().textContent(), /“再来呀~” \(one more~\)/);
+  assert.match(await report.locator('li').first().textContent(), /"Wait 2~5 turns~"（等 2~5 回合~）/);
+  assert.match(await report.locator('li').last().textContent(), /"Warna apa ya~"（选什么颜色呢~）/);
+  assert.deepEqual(await report.locator('del').allTextContents(), ['删掉这段']);
+  assert.match(await report.textContent(), /2~5 人，另一组 6~9 人/);
+  assert.deepEqual((await report.locator('code').allTextContents()).map(text => text.trim()),
+    [sampleCode, sampleCode, sampleCode, sampleCode]);
+  assert.equal(await page.evaluate(() => caseContext.reportMd), md);
+});
+
+for (const listType of ['ul', 'ol']) {
+  test(listType + ': a marked case gets its own box in the original list position', async t => {
+    const label = listType === 'ol' ? '**典型玩家案例｜R86：**' : '典型玩家案例｜R86：';
+    const list = ['R65 玩家反馈。', label + ' 合成反馈非常轻松。\n   - 案例内的分点。', 'R87 玩家反馈。'];
+    const md = '## 第八章\n\n' + list.map((item, i) => (listType === 'ol' ? (i + 4) + '. ' : '- ') + item).join('\n')
+      + '\n\n需要区分的是，这段是作者分析。';
+    const page = await fixture(t, md, {status:'partial', audit_state:'scoped_partial'}, 390);
+    const report = page.locator('#report-content');
+    const items = report.locator(':scope > ' + listType + ' > li');
+    const box = report.locator('.report-player-case');
+    assert.equal(await items.count(), 3);
+    assert.equal(await box.count(), 1);
+    assert.equal(await items.nth(1).locator(':scope > .report-player-case').count(), 1);
+    assert.match(await box.innerText(), /R86[\s\S]*案例内的分点/);
+    assert.doesNotMatch(await box.innerText(), /R65|R87|作者分析/);
+    assert.equal(await report.locator(':scope > p').textContent(), '需要区分的是，这段是作者分析。');
+    const marker = item => item.evaluate(el => getComputedStyle(el, '::marker').color);
+    assert.equal(await marker(items.nth(1)), 'rgba(0, 0, 0, 0)');
+    assert.notEqual(await marker(items.first()), 'rgba(0, 0, 0, 0)');
+    assert.notEqual(await marker(items.last()), 'rgba(0, 0, 0, 0)');
+    if (listType === 'ol') assert.equal(await report.locator(':scope > ol').getAttribute('start'), '4');
+
+    const result = await page.evaluate(() => {
+      const root = document.getElementById('report-content');
+      const markedHtml = root.innerHTML;
+      applyPostwritePlayerCases(root, caseContext);
+      const stable = markedHtml === root.innerHTML;
+      const located = PostwriteReview.locate(root, {
+        canLocate:true, original:'合成反馈非常轻松。', locations:[{path:['第八章']}],
+      });
+      const inBox = !!root.querySelector('.report-player-case .postwrite-report-highlight');
+      PostwriteReview.clearHighlights(root);
+      applyPostwritePlayerCases(root, {reportAudit:null});
+      return {stable, located, inBox, restored:root.innerHTML === beforeCaseHtml, exactText:root.textContent === beforeCaseText};
+    });
+    assert.deepEqual(result, {stable:true, located:true, inBox:true, restored:true, exactText:true});
+  });
+}
+
+test('a nested marked list item does not label its unmarked parent or its siblings', async t => {
+  const md = '- 普通父项。\n  - 典型玩家案例｜R86：合成反馈。\n  - R87 普通反馈。\n- 普通同级。';
+  const page = await fixture(t, md);
+  const report = page.locator('#report-content');
+  assert.equal(await report.locator('.report-player-case').count(), 1);
+  assert.equal(await report.locator(':scope > ul > li > .report-player-case').count(), 0);
+  assert.equal(await report.locator(':scope > ul > li > ul > li > .report-player-case').count(), 1);
+  assert.equal(await report.textContent(), await page.evaluate(() => beforeCaseText));
+});
+
+test('a frozen historical case keeps its old candidates while body selection skips the case', async t => {
+  const example = '合成分点。';
+  const analysis = '这个案例说明了两件事。';
+  const md = '## 体验观察\n\n典型玩家案例｜R94：合成介绍。例如：\n\n- ' + example
+    + '\n\n该玩家特别说明，这是合成补充。\n\n' + analysis;
+  const audit = {status:'partial', audit_state:'scoped_partial', selection_blocks:[
+    {id:'B0003', sentences:[{id:'B0003-S001', original:'- ' + example}]},
+    {id:'B0005', sentences:[{id:'B0005-S001', original:analysis}]},
+  ]};
+  const page = await fixture(t, md, audit);
+  const outcome = await page.evaluate(() => {
+    const content = document.getElementById('report-content');
+    const prompt = document.createElement('div');
+    prompt.id = 'report-audit-selection';
+    content.after(prompt);
+    const model = PostwriteReview.build({...caseContext, reportMode:'quick'});
+    const requests = [];
+    PostwriteReview.decorate(content, model, {canEdit:true, onResume:scope => requests.push(scope)});
+    const select = element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      PostwriteReview.updateSelection(content);
+    };
+    select(content.querySelector('.report-player-case li'));
+    const caseHint = prompt.textContent;
+    const canSelectCase = !!prompt.querySelector('button');
+    select([...content.querySelectorAll('p')].find(p => p.textContent.startsWith('这个案例说明')));
+    prompt.querySelector('button')?.click();
+    return {caseHint, canSelectCase, requests, frozenIds:model.candidates.map(item => item.id)};
+  });
+  assert.match(outcome.caseHint, /典型玩家案例无需发起 AI 核验/);
+  assert.equal(outcome.canSelectCase, false);
+  assert.deepEqual(outcome.requests, [{
+    mode:'selection', block_ids:['B0005'], candidate_ids:['B0005-S001'], selected_text:analysis,
+  }]);
+  assert.deepEqual(outcome.frozenIds, ['B0003-S001','B0005-S001']);
+});
 
 test('only selected-version metadata enables cases, including interrupted verification', async t => {
   for (const audit of [null, {}, [], false, 'complete']) {

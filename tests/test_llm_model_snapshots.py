@@ -97,23 +97,6 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
             unknown = estimate_writer_capacity([], model="absent", output_tokens=4096, estimate_input=lambda _: 0)
             self.assertEqual(unknown["status"], "unknown")
 
-    async def test_quick_checkpoint_reuses_original_configuration_after_publication(self):
-        from app.services import report_quick_pipeline
-        from tests.test_report_quick_pipeline import question, answer
-        import json
-        async def collect(messages, **options):
-            return answer(json.loads(messages[-1]["content"])), options["models"][0]
-        mock = AsyncMock(side_effect=collect)
-        with bind_llm_model_snapshot(snapshot(1)):
-            first = await report_quick_pipeline.run_quick_pipeline([question()], collect=mock)
-        self.assertEqual(first["report_status"], "complete")
-        calls = mock.await_count
-        with bind_llm_model_snapshot(snapshot(2, "new", "new-backup")):
-            resumed = await report_quick_pipeline.run_quick_pipeline([question()], collect=mock,
-                checkpoint=first["checkpoint"], retry_failed=True)
-        self.assertEqual(resumed["llm_model_snapshot"]["version"], 1)
-        self.assertEqual(mock.await_count, calls)
-
     async def test_annotation_missing_rows_reuse_stage_snapshot(self):
         from app.services import annotate_workflow as annotate
         sess = {"rows": []}

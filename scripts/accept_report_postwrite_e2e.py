@@ -2,6 +2,7 @@
 
 No synthetic business result, prompt change, automatic UI action or model retry.
 Without --serve this only prepares the approved output directory.
+Use 快速总结 for a new report. Resume a saved audit on its existing version.
 """
 import argparse
 import asyncio
@@ -246,7 +247,7 @@ def configure_isolation(output, repo, env_file=None, *, resume_state=None):
               "FEISHU_WIKI_AUTO_UPDATE_ENABLED": "false", "GOOGLE_FORMS_QUALITATIVE_ENABLED": "false",
               "INTERVIEW_V2_DATA_DIR": str(output / "data" / "interview_v2"),
               "RESEARCH_ASSET_STORAGE_DIR": str(output / "data" / "research_assets"),
-              "REPORT_POSTWRITE_ENABLED": "true", "LLM_POSTWRITE_MODEL": "claude-opus-5-5",
+              "LLM_POSTWRITE_MODEL": "claude-opus-5-5",
               "LLM_POSTWRITE_REASONING": "medium", "POSTWRITE_MAX_CALLS": "14",
               "POSTWRITE_MAX_TOKENS": "2800000", "POSTWRITE_MAX_SECONDS": "3300",
               "POSTWRITE_CALL_SECONDS": "480", "POSTWRITE_OUTPUT_TOKENS": "64000",
@@ -285,9 +286,13 @@ def main():
     root = args.output_dir.resolve()
     paths = {k: str(v) for k, v in vars(config).items() if k.endswith(("_DIR", "_FILE")) and
              k in {"DATA_DIR", "INTERVIEW_V2_DATA_DIR", "RESEARCH_ASSET_STORAGE_DIR", "HISTORY_FILE",
-                   "PROMPTS_FILE", "USER_LLM_USAGE_FILE", "WEB_LOGINS_FILE", "GROUP_WORKFLOW_DATA_DIR"}}
+                   "PROMPTS_FILE", "USER_LLM_USAGE_FILE", "WEB_LOGINS_FILE", "GROUP_WORKFLOW_DATA_DIR",
+                   "APP_SETTINGS_FILE"}}
     if any(not Path(p).resolve().is_relative_to(root) for p in paths.values()):
         raise ValueError("发现隔离目录之外的数据路径")
+    from app.schemas.requests import AppSettingsPatch
+    from app.services.settings_service import update_app_settings
+    update_app_settings(AppSettingsPatch(report_quick_mode_enabled=True))
     limits = {"calls": 4, "tokens": 400000, "seconds": 1200} if resume_state else {"calls": 18, "tokens": 3000000, "seconds": 3600}
     allowed = None
     if resume_state:

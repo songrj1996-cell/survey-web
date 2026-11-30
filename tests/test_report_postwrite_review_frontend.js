@@ -24,6 +24,61 @@ test('passed source support, reasonable explanations and suggestions produce no 
     assert.equal(JSON.stringify(ctx), before);
   }
 });
+test('passed cards use saved verdicts, reasons, exact counts and supporting sources', () => {
+  const extras = [
+    {relation:'unrelated', source:{original:'不相关原文'}},
+    {relation:'direct', source:{kind:'python_statistic', original:'内部统计对象'}},
+  ];
+  for (const [verdict, label] of [['supported','原文直接支持'], ['inference','合理解释'], ['advice','合理建议']]) {
+    const result = check(verdict, {reason:'保存的通过依据', sources:[...check().sources, ...extras]});
+    const count = {id:'T001', reviewed:true, exact:true, count:2, denominator:10, percent:20, issues:[], members:[
+      {player:'R2', count:true, sources:[{relation:'direct', source:{original:'计入的原文'}}]},
+      {player:'R3', count:false, sources:[{relation:'direct', source:{original:'未计入的原文'}}]},
+    ]};
+    const ctx = fixture(result, count);
+    ctx.reportAudit.audit_state = 'scoped_partial';
+    ctx.reportAudit.completed_claim_ids = ['C001'];
+    const original = JSON.stringify(ctx);
+    const model = review.build(ctx);
+    assert.equal(model.issues.length, 0);
+    assert.deepEqual(model.counts, {high:0, low:0, uncertain:0});
+    assert.equal(model.passed.length, 1);
+    const [item] = model.passed;
+    assert.equal(item.original, sentence);
+    assert.equal(item.path, '第四章 玩法体验 › 4.1 上手过程');
+    assert.deepEqual(item.claimIds, ['C001']);
+    assert.equal(item.verdictLabel, label);
+    assert.equal(item.reason, '保存的通过依据');
+    assert.deepEqual(item.countNotes, ['核对结果为 2 / 10 人（20%）。']);
+    assert.deepEqual(item.sources.map(({player, original})=>[player, original]),
+      [['原始数据第 2 行玩家', '需要一点时间。'], ['玩家 R2', '计入的原文']]);
+    assert.equal(JSON.stringify(ctx), original);
+  }
+});
+test('unfinished and concerned checks do not become passed cards', () => {
+  const count = {id:'T001', reviewed:true, exact:true, issues:[]};
+  for (const ctx of [
+    fixture(check('supported', {complete:false}), count),
+    fixture(check('supported', {citation_issues:[{reason:'错引'}]}), count),
+    fixture(check('supported'), {...count, reviewed:false}),
+    fixture(check('supported'), {...count, exact:false, review_status:'ambiguous'}),
+    fixture(check('supported'), {...count, issues:['人数不同']}),
+    fixture(check('supported')),
+  ]) assert.equal(review.build(ctx).passed.length, 0);
+  const pending = fixture(check('supported'), count);
+  pending.reportAudit.completed_claim_ids = [];
+  assert.equal(review.build(pending).passed.length, 0);
+});
+test('legacy passed results show saved fields without inventing supporting evidence', () => {
+  const ctx = {reportMd:'## 真实章节\n\n唯一原句',
+    reportAudit:{status:'complete', checks:[{id:'old', original:'唯一原句', verdict:'inference'}]}};
+  const [result] = review.build(ctx).passed;
+  assert.equal(result.path, '真实章节');
+  assert.equal(result.verdictLabel, '合理解释');
+  assert.equal(result.reason, '');
+  assert.deepEqual(result.sources, []);
+  assert.deepEqual(result.countNotes, []);
+});
 test('a real citation issue remains visible even when meaning was supported', () => {
   const model = review.build(fixture(check('supported',{citation_issues:[{reason:'引用了其他题的回答'}]})));
   assert.equal(model.issues.length, 1);
@@ -63,6 +118,13 @@ test('headings inside fenced code do not change the report location', () => {
   const md = '# 报告\n\n## 实际章节\n\n~~~\n## 假标题\n~~~\n\n原句';
   const index = review.blockIndex(md);
   assert.deepEqual(review.locations(index,'原句')[0].path, ['实际章节']);
+});
+test('section identity follows the exact Markdown heading even when labels repeat', () => {
+  const md = '## 观察\n\n### 4.4 环节\n\n第一条。\n\n#### 补充\n\n同一个抽屉组。\n\n### 4.4 环节\n\n另一条。';
+  const index = review.blockIndex(md);
+  assert.equal(index.sectionAt(md.indexOf('第一条')), md.indexOf('### 4.4'));
+  assert.equal(index.sectionAt(md.indexOf('同一个')), md.indexOf('### 4.4'));
+  assert.equal(index.sectionAt(md.indexOf('另一条')), md.lastIndexOf('### 4.4'));
 });
 test('setext headings, table blocks, Unicode and blank-block numbering keep real positions', () => {
   const md = '报告\n===\n\n第四章\n---\n\n\n\n| 玩家 | 意见 |\n| --- | --- |\n| 玩家甲 | 有趣 |';
@@ -124,4 +186,166 @@ test('presentation code cannot call models or network services and cannot rewrit
   const text = fs.readFileSync(path.join(__dirname,'../static/js/features/report-postwrite-review.js'),'utf8');
   assert.doesNotMatch(text, /\b(?:fetch|XMLHttpRequest|WebSocket)\s*\(/);
   assert.doesNotMatch(text, /\.verdict\s*=(?!=)/);
+});
+
+
+test('the audit footer excludes the writer ledger and uses the recorded audit model names', () => {
+  const writer = {stage:'writer', actual_model:'writer-only', usage_complete:true, usage:{total_tokens:100}};
+  const ctx = {reportMode:'quick', reportAudit:{audit_state:'not_started', usage:{requests:1, tokens:100},
+    checkpoint:{calls:[writer]}}, reportLlmUsage:{phases:{writing:{models_used:['writer-only']}}}};
+  assert.equal(review.build(ctx).usage, null);
+  ctx.reportAudit.audit_state = 'scoped_partial';
+  ctx.reportAudit.checkpoint.calls.push(
+    {stage:'registry', actual_model:'ledger-registry', usage_complete:true, usage:{total_tokens:16}},
+    {stage:'meaning:1', actual_model:'ledger-audit', usage_complete:true, usage:{input_tokens:5, output_tokens:2}},
+    {stage:'quantity:1', usage_complete:false},
+  );
+  ctx.reportLlmUsage.phases.audit = {models_used:['audit-real'], fallback_models_used:['audit-real','audit-fallback']};
+  assert.deepEqual(review.build(ctx).usage, {
+    models:['audit-real','audit-fallback'], requests:3, logical:true, tokens:23, incomplete:true,
+  });
+  delete ctx.reportLlmUsage.phases.audit;
+  assert.deepEqual(review.build(ctx).usage.models, ['ledger-registry','ledger-audit']);
+});
+
+test('historical usage does not invent model names, audit totals or logical request counts', () => {
+  const ctx = {reportAudit:{status:'partial', usage:{requests:3, tokens:2000}}};
+  assert.equal(review.build(ctx).usage, null);
+  ctx.reportLlmUsage = {phases:{audit:{call_count:2, total_tokens:33, usage_reported_call_count:1}}};
+  assert.deepEqual(review.build(ctx).usage, {models:[], requests:2, logical:false, tokens:33, incomplete:true});
+  delete ctx.reportLlmUsage;
+  ctx.reportAudit.checkpoint = {calls:[{stage:'registry', usage_complete:true, usage:{total_tokens:4}}]};
+  assert.deepEqual(review.build(ctx).usage, {models:[], requests:1, logical:true, tokens:4, incomplete:false});
+});
+
+test('scope contains ordered candidate IDs, block bindings and exact sentence originals', () => {
+  assert.deepEqual(review.scopeFor([
+    {id:'B0003-S001', blockId:'B0003', original:'结论一。'},
+    {id:'B0003-S002', blockId:'B0003', original:'结论二。'},
+    {id:'B0005-S001', blockId:'B0005', original:'统计一。'},
+  ]), {mode:'selection', block_ids:['B0003','B0005'],
+    candidate_ids:['B0003-S001','B0003-S002','B0005-S001'], selected_text:'结论一。\n\n结论二。\n\n统计一。'});
+});
+
+function selectionFixture(paragraphs, completed = []) {
+  const requests = [];
+  let currentRange, offset = 0;
+  const makeRange = (start, end) => ({
+    start, end,
+    cloneRange() { return makeRange(this.start, this.end); },
+    collapse(toStart) {
+      if (toStart) this.end = this.start;
+      else this.start = this.end;
+    },
+    compareBoundaryPoints(how, other) {
+      if (how === 0) return this.start - other.start;
+      assert.equal(how, 2);
+      return this.end - other.end;
+    },
+    setStart(node, i) { this.start = node.offset + i; },
+    setEnd(node, i) { this.end = node.offset + i; },
+    getBoundingClientRect() { return {left:0, bottom:0}; },
+  });
+  const elements = paragraphs.map(() => {
+    const element = {tagName:'P', closest:selector => selector === 'p,li' ? element : null};
+    return element;
+  });
+  const nodes = paragraphs.map(({text}, i) => {
+    const node = {data:text, length:text.length, offset, parentElement:elements[i]};
+    offset += text.length + 1;
+    return node;
+  });
+  const prompt = {
+    children: [], style:{}, classList:{toggle() {}},
+    replaceChildren(...children) { this.children = children; },
+    append(child) { this.children.push(child); },
+  };
+  const doc = {
+    createRange:() => makeRange(0, 0),
+    createElement:tag => ({tag, dataset:{}}),
+    createTreeWalker() {
+      const walk = nodes.values();
+      return {nextNode:() => walk.next().value};
+    },
+    getElementById:() => prompt,
+    getSelection:() => ({
+      rangeCount:1, isCollapsed:false, anchorNode:nodes[0], focusNode:nodes.at(-1),
+      getRangeAt:() => currentRange, toString:() => '', removeAllRanges() {},
+    }),
+  };
+  const content = {
+    ownerDocument:doc, contains:node => nodes.includes(node),
+    querySelectorAll:selector => selector === '[data-review-only]' ? [] : elements,
+  };
+  const blocks = paragraphs.map(({originals}, i) => {
+    const id = 'B' + String(i + 1).padStart(4, '0');
+    return {id, sentences:originals.map((original, n) => ({
+      id: id + '-S' + String(n + 1).padStart(3, '0'), original,
+    }))};
+  });
+  const report = paragraphs.map(p => p.originals.join(' ')).join('\n\n');
+  const candidates = blocks.flatMap(block => block.sentences.map(item => ({...item, blockId:block.id})));
+  review.decorate(content, {
+    quick:true, index:review.blockIndex(report), candidates, issues:[],
+    audit:{selection_blocks:blocks, completed_claim_ids:completed},
+  }, {canEdit:true, onResume:scope => requests.push(scope)});
+  return {
+    requests,
+    select(start = 0, end = offset - 1) {
+      currentRange = makeRange(start, end);
+      review.updateSelection(content);
+      return {label:prompt.children[0].textContent, button:prompt.children.find(item => item.tag === 'button')};
+    },
+  };
+}
+
+test('only complete sentences can be submitted or opened in detail from a text selection', () => {
+  const first = '第一条结论。', second = '第二条结论。';
+  const paragraph = {text:first + ' ' + second, originals:[first, second]};
+  const fixture = selectionFixture([paragraph]);
+  for (const end of [2, first.length - 1, first.length + 2]) {
+    const selected = fixture.select(0, end);
+    assert.match(selected.label, /请完整选中句子/);
+    assert.equal(selected.button, undefined);
+  }
+  assert.deepEqual(fixture.requests, []);
+  const valid = fixture.select(0, first.length);
+  assert.equal(valid.button.textContent, '核验所选');
+  valid.button.onclick();
+  assert.deepEqual(fixture.requests, [{
+    mode:'selection', block_ids:['B0001'], candidate_ids:['B0001-S001'], selected_text:first,
+  }]);
+  const completed = selectionFixture([paragraph], ['B0001-S001']);
+  assert.equal(completed.select(0, first.length).button.textContent, '查看详情');
+  assert.equal(completed.select(0, first.length - 1).button, undefined);
+});
+
+test('selections beyond the paragraph, text or candidate limit have no audit action', () => {
+  const sentence = '结论。';
+  const many = Array(1001).fill(sentence);
+  const long = '长'.repeat(30000) + '。';
+  for (const paragraphs of [
+    Array.from({length:301}, () => ({text:sentence, originals:[sentence]})),
+    [{text:long, originals:[long]}],
+    [{text:many.join(' '), originals:many}],
+  ]) {
+    const fixture = selectionFixture(paragraphs);
+    const selected = fixture.select();
+    assert.match(selected.label, /所选范围较大/);
+    assert.equal(selected.button, undefined);
+    assert.deepEqual(fixture.requests, []);
+  }
+});
+
+test('inline HTML, common entities and Markdown escapes bind to the untouched original', () => {
+  const original = '玩家提到 <em>不同名称</em>，同时写下 1\\. 与 \\(2\\)、A &amp; B 及 3 &lt; 5。';
+  const fixture = selectionFixture([{
+    text:'玩家提到 不同名称，同时写下 1. 与 (2)、A & B 及 3 < 5。', originals:[original],
+  }]);
+  const selected = fixture.select();
+  assert.equal(selected.button.textContent, '核验所选');
+  selected.button.onclick();
+  assert.deepEqual(fixture.requests, [{
+    mode:'selection', block_ids:['B0001'], candidate_ids:['B0001-S001'], selected_text:original,
+  }]);
 });

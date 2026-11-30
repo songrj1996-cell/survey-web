@@ -39,9 +39,9 @@ class OpeningContractTests(unittest.TestCase):
         for text in ("用户填写", "未填写时", "问卷明确主题", "未提供具体调研背景", "不要求补填", "不阻止生成", "Python统计口径"):
             self.assertIn(text, config.POSTWRITE_OPENING_REQUIREMENTS)
 
-    def test_options_add_metadata_only_for_enabled_fresh_insight(self):
+    def test_opening_metadata_follows_the_fresh_quick_mode(self):
         for enabled in (False, True):
-            for changes, fresh in (({}, True), ({"report_mode": "quick"}, False),
+            for changes, quick_opening in (({}, False), ({"report_mode": "quick"}, True),
                                    ({"report_mode": "statistics"}, False), ({"mode": "crosstab"}, False),
                                    ({"mode": "quantitative"}, False), ({"mode": "comment"}, False),
                                    ({"mode": "interview"}, False), ({"report_md": REPORT}, False)):
@@ -49,10 +49,11 @@ class OpeningContractTests(unittest.TestCase):
                     sess = {**session(), **changes}
                     before = deepcopy(sess)
                     with patch.object(survey_service, "get_session", return_value=sess), \
-                         patch.object(survey_service, "is_quick_report_enabled", return_value=False), \
-                         patch.object(survey_service, "is_postwrite_report_enabled", return_value=enabled):
+                         patch.object(survey_service, "is_quick_report_enabled", return_value=enabled):
                         options = survey_service.report_style_options("synthetic")
-                    expected = list(config.POSTWRITE_OPENING_SECTIONS) if enabled and fresh else []
+                    expected = list(config.POSTWRITE_OPENING_SECTIONS) if quick_opening else []
+                    if quick_opening:
+                        self.assertEqual(options["quick_enabled"], enabled)
                     self.assertEqual(options["postwrite_opening_sections"], expected)
                     self.assertEqual(sess, before)
                     self.assertEqual(options["report_mode"], survey_service.resolve_report_mode(sess))
@@ -61,16 +62,17 @@ class OpeningContractTests(unittest.TestCase):
     def test_options_route_uses_existing_owner_guard_and_never_plans(self):
         app = FastAPI()
         app.include_router(survey_router.router)
+        sess = {**session(), "report_mode": "quick"}
         with TestClient(app) as client, \
              patch.object(survey_router, "require_session_request_access", new=AsyncMock()) as access, \
-             patch("app.storage.sessions.get_session", return_value=session()), \
-             patch.object(survey_service, "get_session", return_value=session()), \
-             patch.object(survey_service, "is_quick_report_enabled", return_value=False), \
-             patch.object(survey_service, "is_postwrite_report_enabled", return_value=True), \
+             patch("app.storage.sessions.get_session", return_value=sess), \
+             patch.object(survey_service, "get_session", return_value=sess), \
+             patch.object(survey_service, "is_quick_report_enabled", return_value=True), \
              patch.object(survey_service, "collect_chat_completion", new=AsyncMock()) as model, \
              patch.object(survey_service, "save_session") as save:
             response = client.get("/api/report/synthetic/options")
             self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()["quick_enabled"])
             self.assertEqual(response.json()["postwrite_opening_sections"], list(config.POSTWRITE_OPENING_SECTIONS))
             access.side_effect = HTTPException(status_code=403, detail="无权访问此会话")
             self.assertEqual(client.get("/api/report/synthetic/options").status_code, 403)
@@ -112,31 +114,39 @@ class OpeningWriterDeliveryTests(unittest.IsolatedAsyncioTestCase):
                     # The supplement is not an extra format gate or rewrite stage.
                     self.assertEqual(saved["report_md"], REPORT)
 
-    async def test_checkpoint_without_the_appendix_resumes_without_rewriting_or_changing_prompts(self):
+    async def test_checkpoint_without_appendix_delays_registration_until_manual_audit(self):
         sess = session()
+        initial_requests = []
 
-        async def partial(messages, **kwargs):
-            raw, model = await fake_collect(messages, **kwargs)
-            return ('{"checks":[]}', model) if "targets" in json.loads(messages[-1]["content"]) else (raw, model)
+        async def collect_initial(messages, **kwargs):
+            initial_requests.append(json.loads(messages[-1]["content"]))
+            return await fake_collect(messages, **kwargs)
 
-        with runtime(sess, partial), patch.object(config, "POSTWRITE_OPENING_REQUIREMENTS", ""):
-            _ = [e async for e in survey_service.report_stream("opening-legacy", None)]
+        with runtime(sess, collect_initial), patch.object(config, "POSTWRITE_OPENING_REQUIREMENTS", ""):
+            first = events([e async for e in survey_service.report_stream("opening-legacy", None)])
+        self.assertTrue(any(e["type"] == "report_done" for e in first), first)
         before = deepcopy(report_versions.resolve_report_version(sess, 1))
         self.assertEqual(before["report_audit"]["status"], "partial")
+        self.assertEqual(before["report_audit"]["audit_state"], "not_started")
         self.assertEqual(before["report_audit"]["checkpoint"]["prompts"]["writer"], config.DEFAULT_POSTWRITE_WRITER)
+        self.assertEqual([call["stage"] for call in before["report_audit"]["checkpoint"]["calls"]], ["writer"])
+        self.assertEqual(len(initial_requests), 1)
+
         requests = []
 
         async def resume(messages, **kwargs):
-            requests.append(deepcopy(messages))
-            self.assertIn("targets", json.loads(messages[-1]["content"]))
+            requests.append(json.loads(messages[-1]["content"]))
             return await fake_collect(messages, **kwargs)
 
         with runtime(sess, resume):
-            output = events([e async for e in survey_service.report_stream("opening-legacy", None, retry_failed=True, base_version=1)])
+            output = events([e async for e in survey_service.report_stream(
+                "opening-legacy", None, resume_audit=True, base_version=1)])
         self.assertTrue(any(e["type"] == "report_done" for e in output), output)
         after = report_versions.resolve_report_version(sess, 1)
-        self.assertTrue(requests)
-        self.assertEqual(after["report_audit"]["status"], "complete")
+        self.assertEqual(len(requests), 2)
+        self.assertIn("candidates", requests[0])
+        self.assertIn("targets", requests[1])
+        self.assertEqual(after["report_audit"]["audit_state"], "complete")
         self.assertEqual(after["report_audit"]["checkpoint"]["prompts"], before["report_audit"]["checkpoint"]["prompts"])
         self.assertEqual(after["report_md"], before["report_md"])
         self.assertEqual(after["input_snapshot"], before["input_snapshot"])

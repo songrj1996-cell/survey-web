@@ -26,6 +26,24 @@ PROMPTS = {"writer": config.DEFAULT_POSTWRITE_WRITER, "registry": config.DEFAULT
 REPORT = "# 合成报告\n\n熟悉规则可能降低门槛 [q1/r4]"
 
 
+def quick_plan_fixture(source, parts=None):
+    from app.services.report_modes import analysis_columns
+    from survey_plan import expand_confirmed_to_columns, NON_STAT_ROLES
+
+    columns = expand_confirmed_to_columns(analysis_columns(source))
+    return {
+        "columns": columns,
+        "parts": parts or [{"name": "合成分析大纲",
+                            "column_indexes": [c["index"] for c in columns if c["role"] not in NON_STAT_ROLES]}],
+        "cross_tabs": [], "open_questions": [], "branch_rules": [],
+        "analysis_focus": {
+            "core_question": "定位核心体验问题", "report_organization": "按使用场景组织",
+            "supporting_analyses": ["对照已选题目"], "evidence_role": "原文解释体验",
+            "expected_deliverables": ["提出可验证的调整方向"], "avoid_structures": ["避免逐题平铺"],
+        },
+    }
+
+
 def legacy_meaning_fixture(total=31):
     import hashlib
     from app.services.report_postwrite_inputs import fingerprint
@@ -87,7 +105,11 @@ async def fake_collect(messages, **kwargs):
     callback = kwargs.get("on_attempt_event")
     if callback:
         await callback({"status": "completed", "usage": {"input_tokens": 100, "output_tokens": 40, "total_tokens": 140}, "usage_complete": True, "finish_reason": "stop"})
-    if "blocks" in payload:
+    if "candidates" in payload:
+        answer = {"claims": [{**candidate, "kind": "inference", "review_refs": ["q1/r4"]}
+                             for candidate in payload["candidates"]],
+                  "ignored_candidate_ids": [], "tasks": []}
+    elif "blocks" in payload:
         answer = {"claims": [{"id": "C1", "original": REPORT.split("\n\n")[1], "block_ids": ["B0002"], "kind": "inference", "review_refs": ["q1/r4"]}],
                   "coverage": [{"block_id": "B0001", "no_claim": True}, {"block_id": "B0002", "claim_ids": ["C1"]}], "tasks": []}
     elif "targets" in payload:
@@ -100,10 +122,10 @@ async def fake_collect(messages, **kwargs):
 
 
 @contextmanager
-def runtime(sess, collect=fake_collect):
+def runtime(sess, collect=fake_collect, *, mode="quick"):
+    sess["report_mode"] = mode
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
-        stack.enter_context(patch.object(config, "REPORT_POSTWRITE_ENABLED", True))
-        stack.enter_context(patch.object(survey_service, "is_postwrite_report_enabled", return_value=True))
+        stack.enter_context(patch.object(survey_service, "is_quick_report_enabled", return_value=True))
         stack.enter_context(patch.object(survey_service, "PostwriteRunStore", side_effect=lambda: RunStore(folder)))
         stack.enter_context(patch.object(survey_service, "get_session", side_effect=lambda sid: deepcopy(sess)))
         stack.enter_context(patch.object(survey_service, "_current_login", new=AsyncMock(return_value=None)))
@@ -193,7 +215,7 @@ class WriterCapacityFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(c["stage"] == "writer" for c in result["calls"]))
 
     async def test_business_stream_saves_over_limit_advice_without_changing_body(self):
-        sess = session()
+        sess = {**session(), "report_mode": "quick"}
         with runtime(sess), patch.object(config, "POSTWRITE_WRITER_CONTEXT_LIMITS",
                                          json.dumps({config.LLM_POSTWRITE_MODEL: 100})):
             output = events([e async for e in survey_service.report_stream("capacity-advisory", None)])
@@ -215,7 +237,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         narrative = "# 合成案例报告\n\nR2玩家认为卡牌有趣，同时希望模式常驻。"
         for selected_writer in (config.DEFAULT_POSTWRITE_WRITER, "CUSTOM_WRITER_KEPT_BY_SETTINGS"):
             with self.subTest(custom=selected_writer != config.DEFAULT_POSTWRITE_WRITER):
-                sess = session()
+                sess = {**session(), "report_mode": "quick"}
                 writer_requests = []
 
                 async def collect(messages, **kwargs):
@@ -250,13 +272,16 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
                     **saved["input_snapshot"]["postwrite_packet"], "instruction": ""})
                 state = saved["report_audit"]["checkpoint"]
                 self.assertEqual(state["prompts"], {**PROMPTS, "writer": effective_writer})
-                sources = [item["source"] for check in saved["report_audit"]["checks"] for item in check["sources"]]
-                self.assertEqual([(s["ref"], s["source_row"], s["original"]) for s in sources],
+                self.assertEqual(saved["report_audit"]["audit_state"], "not_started")
+                self.assertEqual(saved["report_audit"]["checks"], [])
+                sources = saved["input_snapshot"]["postwrite_packet"]["source_units"]
+                bound = [s for s in sources if s["ref"] in {"q1/r2", "q2/r2"}]
+                self.assertEqual([(s["ref"], s["source_row"], s["original"]) for s in bound],
                                  [("q1/r2", 2, "卡牌有趣"), ("q2/r2", 2, "希望常驻")])
-                self.assertTrue(all(s["player"] == "P00002" for s in sources))
+                self.assertTrue(all(s["player"] == "P00002" for s in bound))
 
     async def test_old_checkpoint_keeps_writer_when_catalog_has_upgraded(self):
-        sess = session()
+        sess = {**session(), "report_mode": "quick"}
 
         async def partial(messages, **kwargs):
             raw, model = await fake_collect(messages, **kwargs)
@@ -275,11 +300,12 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
 
         async def resume(messages, **kwargs):
             requests.append(deepcopy(messages))
-            self.assertIn("targets", json.loads(messages[-1]["content"]))
+            payload = json.loads(messages[-1]["content"])
+            self.assertTrue("targets" in payload or "candidates" in payload)
             return await fake_collect(messages, **kwargs)
 
         with runtime(sess, resume):
-            output = events([e async for e in survey_service.report_stream("old-writer", None, retry_failed=True, base_version=1)])
+            output = events([e async for e in survey_service.report_stream("old-writer", None, resume_audit=True, base_version=1)])
         self.assertTrue(any(e["type"] == "report_done" for e in output), output)
         after = report_versions.resolve_report_version(sess, 1)
         self.assertTrue(requests)
@@ -711,7 +737,8 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["audit"]["status"], "partial")
 
     async def test_history_resume_from_frozen_input_without_live_rows(self):
-        sess = session()
+        sess = {**session(), "report_mode": "quick"}
+        sess.pop("plan")
         async def partial(messages, **kwargs):
             raw, model = await fake_collect(messages, **kwargs)
             return ('{"checks":[]}', model) if "targets" in json.loads(messages[-1]["content"]) else (raw, model)
@@ -725,12 +752,28 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         def mutate(callback):
             return callback([archive])
         with runtime(sess), patch.object(survey_service, "_load_history", return_value=[archive]), patch.object(survey_service, "_find_history_for_login", side_effect=lambda history, ident, login: next((x for x in history if x.get("id") == ident), None)), patch("app.services.report_history.mutate_history", side_effect=mutate):
-            result = events([e async for e in survey_service.report_stream("restore", None, retry_failed=True, base_version=1)])
+            result = events([e async for e in survey_service.report_stream("restore", None, resume_audit=True, base_version=1)])
         self.assertTrue(any(e["type"] == "report_done" and e.get("history_id") == "archive-one" for e in result), result)
         self.assertEqual(len(archive["report_versions"]), 1)
         updated = report_versions.resolve_report_version(archive, 1)
         self.assertEqual(updated["report_audit"]["status"], "complete")
         self.assertEqual(updated["report_md"], base["report_md"])
+        self.assertEqual(updated["input_snapshot"], base["input_snapshot"])
+        self.assertEqual(updated["input_snapshot"]["postwrite_packet"]["plan"], {})
+
+    async def test_existing_planless_quick_version_can_be_regenerated(self):
+        sess = {**session(), "report_mode": "quick"}
+        sess.pop("plan")
+        with runtime(sess):
+            old = events([e async for e in survey_service.report_stream("legacy-quick-regenerate", None)])
+            renewed = events([e async for e in survey_service.report_stream(
+                "legacy-quick-regenerate", None, generation_kind="regenerate", base_version=1)])
+        first = next(item for item in old if item["type"] == "report_done")
+        second = next(item for item in renewed if item["type"] == "report_done")
+        self.assertEqual((second["version"], second["base_version"]), (2, 1))
+        self.assertEqual(first["input_snapshot"], second["input_snapshot"])
+        self.assertEqual(second["input_snapshot"]["postwrite_packet"]["plan"], {})
+        self.assertEqual(second["report_audit"]["audit_state"], "not_started")
 
     async def test_truncated_response_not_certified_and_raw_diagnostic_retained(self):
         async def collect(messages, **kwargs):
@@ -814,7 +857,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["stop_reason"], "cancelled")
 
     async def test_sse_resume_updates_original_version_without_rewriting(self):
-        sess = session()
+        sess = {**session(), "report_mode": "quick"}
         async def partial(messages, **kwargs):
             result = await fake_collect(messages, **kwargs)
             return ('{"checks":[]}', "fake") if "targets" in json.loads(messages[-1]["content"]) else result
@@ -824,7 +867,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         base = report_versions.resolve_report_version(sess, 1)
         self.assertEqual(base["report_audit"]["status"], "partial")
         with runtime(sess):
-            output = events([e async for e in survey_service.report_stream("postwrite-test", None, retry_failed=True, base_version=1)])
+            output = events([e async for e in survey_service.report_stream("postwrite-test", None, resume_audit=True, base_version=1)])
         self.assertTrue(any(e["type"] == "report_done" for e in output), output)
         self.assertEqual(len(sess["report_versions"]), 1)
         self.assertEqual(sess["next_report_version"], 2)
@@ -837,10 +880,11 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(partial_rerun_capability(sess, second)["available"])
         self.assertNotIn("## 核验提示", prepare_report_markdown(second, "evidence"))
         self.assertEqual(prepare_report_markdown(second, "body"), second["report_md"])
-        self.assertIn("原文", second["qa_context_md"])
+        self.assertIn("冻结问卷材料", second["qa_context_md"])
+        self.assertNotIn('"audit":', second["qa_context_md"])
 
     async def test_resume_at_version_limit_reuses_draft_and_keeps_followups(self):
-        sess = session()
+        sess = {**session(), "report_mode": "quick"}
         async def partial(messages, **kwargs):
             raw, model = await fake_collect(messages, **kwargs)
             return ('{"checks":[]}', model) if "targets" in json.loads(messages[-1]["content"]) else (raw, model)
@@ -856,14 +900,14 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         calls = []
         async def remaining(messages, **kwargs):
             payload = json.loads(messages[-1]["content"])
-            self.assertIn("targets", payload)
+            self.assertTrue("targets" in payload or "candidates" in payload)
             calls.append(payload)
             return await fake_collect(messages, **kwargs)
         with runtime(sess, remaining):
-            output = events([e async for e in survey_service.report_stream("audit-limit", None, retry_failed=True, base_version=1)])
+            output = events([e async for e in survey_service.report_stream("audit-limit", None, resume_audit=True, base_version=1)])
         done = next(e for e in output if e["type"] == "report_done")
         self.assertEqual((done["version"], done["audit_updated"]), (1, True))
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
         self.assertEqual((len(sess["report_versions"]), sess["next_report_version"], sess["active_report_version"]), (5, 6, 5))
         updated = report_versions.resolve_report_version(sess, 1)
         self.assertEqual(updated["qa_messages"], base["qa_messages"])
@@ -871,7 +915,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sess["report_versions"][1:], before["report_versions"][1:])
 
     async def test_resume_failure_saves_partial_in_same_version_and_preserves_checkpoints(self):
-        sess = session()
+        sess = {**session(), "report_mode": "quick"}
         async def fail(messages, **kwargs):
             if "targets" in json.loads(messages[-1]["content"]):
                 raise RuntimeError("PRIVATE_MUST_NOT_LEAK")
@@ -880,17 +924,18 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             _ = [e async for e in survey_service.report_stream("audit-failure", None)]
         first = report_versions.resolve_report_version(sess, 1)
         with runtime(sess, fail):
-            output = events([e async for e in survey_service.report_stream("audit-failure", None, retry_failed=True, base_version=1)])
+            output = events([e async for e in survey_service.report_stream("audit-failure", None, resume_audit=True, base_version=1)])
         done = next(e for e in output if e["type"] == "report_done")
         self.assertEqual((done["version"], done["report_status"], len(sess["report_versions"])), (1, "partial", 1))
         self.assertTrue(done["audit_updated"])
         self.assertEqual(done["report_md"], first["report_md"])
-        self.assertEqual(done["report_audit"]["checkpoint"]["registry"], first["report_audit"]["checkpoint"]["registry"])
-        self.assertEqual(done["report_audit"]["checkpoint"]["calls"][:3], first["report_audit"]["checkpoint"]["calls"])
+        self.assertIsNone(first["report_audit"]["checkpoint"]["registry"])
+        self.assertEqual(len(done["report_audit"]["checkpoint"]["registry"]["claims"]), 1)
+        self.assertEqual(done["report_audit"]["checkpoint"]["calls"][:1], first["report_audit"]["checkpoint"]["calls"])
         self.assertNotIn("PRIVATE_MUST_NOT_LEAK", json.dumps(done))
 
     async def test_manual_stop_during_resume_saves_same_version_and_existing_results(self):
-        sess = session()
+        sess = {**session(), "report_mode": "quick"}
         async def partial(messages, **kwargs):
             raw, model = await fake_collect(messages, **kwargs)
             return ('{"checks":[]}', model) if "targets" in json.loads(messages[-1]["content"]) else (raw, model)
@@ -899,11 +944,13 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         before = report_versions.resolve_report_version(sess, 1)
         reached = asyncio.Event()
         async def waiting(messages, **kwargs):
+            if "candidates" in json.loads(messages[-1]["content"]):
+                return await fake_collect(messages, **kwargs)
             self.assertIn("targets", json.loads(messages[-1]["content"]))
             reached.set()
             await asyncio.Event().wait()
         async def consume():
-            return events([e async for e in survey_service.report_stream("audit-stop", None, retry_failed=True, base_version=1)])
+            return events([e async for e in survey_service.report_stream("audit-stop", None, resume_audit=True, base_version=1)])
         with runtime(sess, waiting):
             task = asyncio.create_task(consume())
             await asyncio.wait_for(reached.wait(), 3)
@@ -913,21 +960,21 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((done["version"],done["report_status"],len(sess["report_versions"])),(1,"partial",1))
         self.assertTrue(done["audit_updated"])
         self.assertEqual(done["report_md"],before["report_md"])
-        self.assertEqual(done["report_audit"]["checkpoint"]["registry"],before["report_audit"]["checkpoint"]["registry"])
+        self.assertEqual(done["report_audit"]["checkpoint"]["registry"]["candidate_ids"], ["B0002-S001"])
         self.assertEqual(done["report_audit"]["checkpoint"]["stop_reason"],"cancelled")
 
     async def test_old_versions_do_not_switch_when_flag_enabled(self):
-        with patch.object(survey_service, "is_postwrite_report_enabled", return_value=True):
+        with patch.object(survey_service, "is_quick_report_enabled", return_value=True):
             self.assertFalse(survey_service._use_postwrite_engine({"report_md": "old", "report_mode": "insight"}))
-            self.assertFalse(survey_service._use_postwrite_engine({"report_mode": "quick"}))
+            self.assertTrue(survey_service._use_postwrite_engine({"report_mode": "quick"}))
             self.assertFalse(survey_service._use_postwrite_engine({"report_mode": "statistics"}))
-            self.assertTrue(survey_service._use_postwrite_engine(session()))
+            self.assertFalse(survey_service._use_postwrite_engine(session()))
 
     async def test_saved_engine_disabled_does_not_fallback(self):
-        sess = session()
+        sess = {**session(), "report_mode": "quick"}
         with runtime(sess):
             _ = [e async for e in survey_service.report_stream("flag-test", None)]
-        with runtime(sess), patch.object(survey_service, "is_postwrite_report_enabled", return_value=False), patch.object(survey_service, "_full_report_stream") as old:
+        with runtime(sess), patch.object(survey_service, "is_quick_report_enabled", return_value=False), patch.object(survey_service, "_full_report_stream") as old:
             result = events([e async for e in survey_service.report_stream("flag-test", None, generation_kind="regenerate", base_version=1)])
         self.assertTrue(any(e["type"] == "error" for e in result))
         old.assert_not_called()
@@ -1134,31 +1181,34 @@ class RuntimeBudgetPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caller.ledger, [])
 
     async def test_service_resumes_unknown_usage_registry_failure_without_rewriting(self):
-        sess = session()
+        sess = {**session(), "report_mode": "quick"}
         async def first(messages, **kwargs):
-            if "blocks" in json.loads(messages[-1]["content"]):
+            if "candidates" in json.loads(messages[-1]["content"]):
                 await kwargs["on_attempt_event"]({"status": "failed", "http_status": 200,
                     "usage": {"input_tokens": 86886, "output_tokens": 8, "total_tokens": 86894},
                     "usage_complete": False, "error_category": "cancelled"})
                 raise TimeoutError("private-timeout-detail")
             return await fake_collect(messages, **kwargs)
         with runtime(sess, first):
-            first_output = events([e async for e in survey_service.report_stream("resume-usage", None)])
+            self.assertTrue(any(e["type"] == "report_done" for e in events([
+                e async for e in survey_service.report_stream("resume-usage", None)])))
+            first_output = events([e async for e in survey_service.report_stream(
+                "resume-usage", None, resume_audit=True, base_version=1)])
         self.assertTrue(any(e["type"] == "report_done" for e in first_output), first_output)
         original = deepcopy(report_versions.resolve_report_version(sess, 1))
         checkpoint = original["report_audit"]["checkpoint"]
         self.assertEqual(len(checkpoint["calls"]), 2)
-        self.assertIsNone(checkpoint["registry"])
+        self.assertEqual(checkpoint["registry"]["candidate_ids"], [])
         self.assertFalse(checkpoint["usage"]["usage_complete"])
         resumed_requests = []
         async def resume(messages, **kwargs):
             payload = json.loads(messages[-1]["content"])
-            self.assertTrue("blocks" in payload or "targets" in payload, "must not rewrite the draft")
+            self.assertTrue("candidates" in payload or "targets" in payload, "must not rewrite the draft")
             resumed_requests.append(deepcopy(messages))
             return await fake_collect(messages, **kwargs)
         with runtime(sess, resume):
             output = events([e async for e in survey_service.report_stream(
-                "resume-usage", None, retry_failed=True, base_version=1)])
+                "resume-usage", None, resume_audit=True, base_version=1)])
         self.assertTrue(any(e["type"] == "report_done" for e in output), output)
         second = report_versions.resolve_report_version(sess, 1)
         self.assertEqual(second["report_audit"]["status"], "complete")
@@ -1336,7 +1386,7 @@ class ComparisonReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["error_type"], "ValueError")
 
-    async def test_service_keeps_statistics_result_when_registry_transport_fails(self):
+    async def test_quick_writer_runs_original_statistics_without_registry(self):
         sess = comparison_session()
         draft = "# 合成报告\n\n概念1的满意度均值为3.84，是三个概念中均值最高的一个。"
         terminal = io.StringIO()
@@ -1357,13 +1407,9 @@ class ComparisonReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["comparison_validation"]["status"], "needs_review")
         self.assertEqual(saved["report_audit"]["status"], "partial")
         self.assertEqual(prepare_report_markdown(saved), draft)
-        failure = saved["report_audit"]["checkpoint"]["failure"]
-        self.assertEqual(failure["error_type"], "RemoteProtocolError")
-        self.assertEqual(failure["wrapper_error_type"], "RuntimeError")
-        self.assertEqual(failure["call_id"], "b" * 32)
-        self.assertIn("传输错误", saved["report_audit"]["stop_reason"])
-        self.assertNotIn("超时", saved["report_audit"]["stop_reason"])
-        self.assertEqual(saved["report_audit"]["usage"]["requests"], 2)
+        self.assertEqual(saved["report_audit"]["audit_state"], "not_started")
+        self.assertEqual(saved["report_audit"]["stop_reason"], "")
+        self.assertEqual(saved["report_audit"]["usage"]["requests"], 1)
         log = terminal.getvalue()
         self.assertEqual(log.count("[统计比较校验]"), 1)
         self.assertIn("待人工确认", log)
@@ -1682,13 +1728,13 @@ class CheckpointNativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_usage_resumes_without_rewriting_after_real_sharing_error(self):
         await self.exercise(RuntimeBudgetPolicyTests,
             "test_service_resumes_unknown_usage_registry_failure_without_rewriting",
-            lambda value: len(value.get("state", {}).get("calls", [])) >= 3 and not value.get("state", {}).get("registry"))
+            lambda value: len(value.get("state", {}).get("calls", [])) >= 3 and not (value.get("state", {}).get("registry") or {}).get("candidate_ids"))
 
     async def test_custom_writer_retains_source_cards_after_real_sharing_error(self):
         await self.exercise(PipelineTests, "test_business_entry_loads_selected_writer_and_keeps_r_case_sources",
             lambda value: value.get("inputs", {}).get("prompts", {}).get("writer", "").startswith("CUSTOM_WRITER_KEPT_BY_SETTINGS")
-            and (value.get("state", {}).get("registry") or {}).get("complete")
-            and len(value.get("state", {}).get("calls", [])) == 2)
+            and value.get("state", {}).get("audit_state") == "not_started"
+            and len(value.get("state", {}).get("calls", [])) == 1)
 
     async def test_resume_preserves_call_prefix_after_real_sharing_error(self):
         await self.exercise(PipelineTests, "test_resume_failure_saves_partial_in_same_version_and_preserves_checkpoints",
@@ -1697,10 +1743,10 @@ class CheckpointNativeRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_manual_stop_remains_cancelled_after_real_sharing_error(self):
         await self.exercise(PipelineTests, "test_manual_stop_during_resume_saves_same_version_and_existing_results",
-            lambda value: len(value.get("state", {}).get("calls", [])) >= 4
+            lambda value: len(value.get("state", {}).get("calls", [])) >= 3
             and value["state"]["calls"][-1].get("state") == "started"
             and (value.get("state", {}).get("registry") or {}).get("complete"))
 
     async def test_manual_stop_reaches_original_signal_without_extending_timeout(self):
         await self.exercise(PipelineTests, "test_manual_stop_during_resume_saves_same_version_and_existing_results",
-            lambda value: len(value.get("state", {}).get("calls", [])) == 2 and not value.get("state", {}).get("registry"))
+            lambda value: len(value.get("state", {}).get("calls", [])) == 2 and not (value.get("state", {}).get("registry") or {}).get("candidate_ids"))

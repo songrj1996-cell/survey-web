@@ -1,6 +1,30 @@
 // Unified questionnaire import and report-focus workflow.
 'use strict';
 
+let reportStyleRequestSerial = 0;
+function selectedReportStyle() { return 'full'; }
+function lockReportStyleSelection(locked) { state.reportStyleSelection.locked = !!locked; }
+async function loadReportStyleOptions() {
+  const sessionId=state.sessionId, serial=++reportStyleRequestSerial;
+  if(!sessionId)return;
+  if(state.reportStyleSelection.sessionId!==sessionId) state.reportStyleSelection={sessionId,value:'full',enabled:false,locked:false};
+  let currentOptions = null;
+  try {
+    const response=await fetch(`/api/report/${sessionId}/options`);
+    const options=await response.json();
+    if(!response.ok)throw new Error(options.detail||'无法读取报告方式');
+    if(serial!==reportStyleRequestSerial||sessionId!==state.sessionId)return;
+    state.reportStyleSelection.enabled=options.quick_enabled===true;
+    state.reportStyleSelection.value=selectedReportStyle();
+    currentOptions = options;
+  } catch(error) {
+    if(serial!==reportStyleRequestSerial||sessionId!==state.sessionId)return;
+    state.reportStyleSelection.enabled=false;
+  }
+  if(typeof renderSurveyFocus==='function')renderSurveyFocus();
+  return currentOptions;
+}
+
 const surveyEntry = {
   method: 'local', files: { responses: null, questionnaire: null, statistics: null },
   busy: false, sourceBusy: false, columnsLoading: false, preferredFocus: 'insight', focus: 'insight',
@@ -13,8 +37,8 @@ const ENTRY_FILE_RULES = {
 };
 const ENTRY_FOCUS = {
   quick: {
-    label: '快速总结', open: '客观题统计与主观题逐题总结',
-    outline: [['逐题重点', '直接呈现已选客观题统计，并整理主观题回复'], ['粗略频次', '反复出现、部分提及、零散提及；不做精确人数统计'], ['必要风险', '保留可能改变决策的风险，并注明待核实'], ['按需原文', '原始回答单独查看或导出']],
+    label: '快速总结', open: '综合所选题目回答，提炼核心发现及依据',
+    outline: [['调研背景', '交代业务背景和本次要回答的问题'], ['样本说明', '说明样本及适用范围'], ['核心结论与主要发现', '结合客观统计与玩家原文回答研究问题'], ['报告核对', '自动运行 Python 量表比较校验，阅读时可按需发起 AI 结论与统计核验']],
   },
   insight: {
     label: '观点洞察', open: '深入拆解观点、原因、情境与分歧',
@@ -290,7 +314,7 @@ function renderSurveyFocus() {
     document.querySelector('[data-entry-focus-badge="' + key + '"]').textContent =
       locked ? (active ? '已自动选择' : '暂不可选') : (active ? '当前选择' : '可选择');
   });
-  $('qe-focus-stats').textContent = locked ? '统计来源：已上传的专业统计表' : (surveyEntry.focus === 'quick' ? '已选客观题统计 + 主观题逐题总结 · 观点使用粗略频次' : (surveyEntry.focus === 'insight' ? '围绕研究目标解释观点、原因与关键差异，突出影响决策的发现。' : '围绕客观题分布、量表结果与人群差异组织报告，开放题辅助解释数字。'));
+  $('qe-focus-stats').textContent = locked ? '统计来源：已上传的专业统计表' : (surveyEntry.focus === 'quick' ? '先确认分析重点和大纲，再整份写作并自动运行 Python 量表比较校验。阅读时可按需发起 AI 核验。' : (surveyEntry.focus === 'insight' ? '围绕研究目标解释观点、原因与关键差异，突出影响决策的发现。' : '围绕客观题分布、量表结果与人群差异组织报告，开放题辅助解释数字。'));
   $('qe-quick-availability').textContent = state.reportStyleSelection.enabled ? '' : '管理员暂未开放快速总结';
   $('qe-focus-outline').innerHTML = ENTRY_FOCUS[surveyEntry.focus].outline
     .map(([title, text]) => '<div class="qe-outline-row"><strong>' + esc(title) + '</strong><p>' + esc(text) + '</p></div>').join('');
@@ -299,9 +323,7 @@ function renderSurveyFocus() {
   $('qe-confirm-action').textContent = surveyEntry.columnsLoading
     ? (state.questionnaireUsed ? '题型读取中，完成后可继续' : '题型识别中，完成后可继续')
     : (busy ? '正在处理…' : (state.sessionId && state.mode !== 'crosstab' && !state.columns
-      ? '请先完成题型识别' : (surveyEntry.focus === 'quick' ? '开始总结' : '确认并生成分析方案')));
-  document.querySelectorAll('#context-form-wrap .context-form__field').forEach((field,i)=>{field.hidden = surveyEntry.focus === 'quick' && i > 0;});
-  document.querySelector('label[for="ctx-problem"]').textContent = surveyEntry.focus === 'quick' ? '必要背景或术语说明（选填）' : '业务问题/业务痛点/业务规划是什么？';
+      ? '请先完成题型识别' : '确认并生成分析方案'));
   if (state.columns && state.mode !== 'crosstab') renderQuestionList();
   applyStepBarForMode();
 }

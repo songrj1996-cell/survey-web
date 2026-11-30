@@ -4,11 +4,11 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const survey = fs.readFileSync(path.join(__dirname, '../static/js/features/survey.js'), 'utf8');
-const quick = fs.readFileSync(path.join(__dirname, '../static/js/features/report-quick.js'), 'utf8');
+const entry = fs.readFileSync(path.join(__dirname, '../static/js/features/survey-entry.js'), 'utf8');
 const openings = ['调研背景', '样本说明', '核心结论'];
 const escape = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 const planSource = survey.slice(survey.indexOf('let planOpeningRequestSerial'), survey.indexOf('// ── Plan confirm', survey.indexOf('function buildPlanHTML')));
-const optionsSource = quick.slice(0, quick.indexOf('function revealQuickTarget'));
+const optionsSource = entry.slice(0, entry.indexOf('const surveyEntry'));
 const sample = () => ({columns:[{index:0, role:'open_text', name:'体验反馈'}],
   parts:[{name:'原有业务分组', column_indexes:[0]}], cross_tabs:[], branch_rules:[], open_questions:[]});
 
@@ -77,15 +77,15 @@ test('missing or empty metadata preserves the original rendering, and inserted t
   assert.doesNotMatch(html, /<img/);
 });
 
-test('already-planned session receives the preview using the existing options request, without replanning', async () => {
+test('existing options request leaves the insight plan unchanged without replanning', async () => {
   const f=fixture();let requests=0;
-  f.ctx.fetch=async url=>{requests++;assert.equal(url,'/api/report/session-a/options');return {ok:true,json:async()=>({quick_enabled:false,postwrite_opening_sections:openings})};};
+  f.ctx.fetch=async url=>{requests++;assert.equal(url,'/api/report/session-a/options');return {ok:true,json:async()=>({quick_enabled:true,postwrite_opening_sections:[]})};};
   vm.runInContext(optionsSource, f.ctx);
   f.ctx.showPlanCard(sample(), ['原问卷题目']);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(requests,1);
-  assert.match(f.nodes.get('plan-card-content').innerHTML, /固定开篇/);
-  assert.match(f.nodes.get('plan-card-content').innerHTML, /Part 4/);
+  assert.doesNotMatch(f.nodes.get('plan-card-content').innerHTML, /固定开篇/);
+  assert.match(f.nodes.get('plan-card-content').innerHTML, /Part 1/);
   assert.equal(f.nodes.get('btn-plan-ok').disabled,false);
 });
 
@@ -127,12 +127,12 @@ test('options failure keeps the old plan usable and returns no opening claim', a
 test('quick-report option state and focus refresh still work, with no additional fetch', async () => {
   const f=fixture();let requests=0,refresh=0;
   f.ctx.state.reportMode='quick';
-  f.ctx.fetch=async()=>{requests++;return {ok:true,json:async()=>({quick_enabled:true,postwrite_opening_sections:[]})};};
+  f.ctx.fetch=async()=>{requests++;return {ok:true,json:async()=>({quick_enabled:true,postwrite_opening_sections:openings})};};
   f.ctx.renderSurveyFocus=()=>{refresh++;};
   vm.runInContext(optionsSource,f.ctx);
   const options=await f.ctx.loadReportStyleOptions();
   assert.equal(f.ctx.state.reportStyleSelection.enabled,true);
-  assert.equal(f.ctx.state.reportStyleSelection.value,'quick');
-  assert.equal(options.postwrite_opening_sections.length,0);
+  assert.equal(f.ctx.state.reportStyleSelection.value,'full');
+  assert.deepEqual(options.postwrite_opening_sections,openings);
   assert.equal(requests,1);assert.equal(refresh,1);
 });

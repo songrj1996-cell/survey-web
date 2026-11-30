@@ -9,8 +9,10 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
-ROOT = Path(__file__).resolve().parents[1] / ".test-tmp"
-ROOT.mkdir(exist_ok=True)
+validation_root = os.environ.get("QUICK_VERIFICATION_ROOT")
+ROOT = Path(validation_root) / "tmp" if validation_root else Path(__file__).resolve().parents[1] / ".test-tmp"
+if not ROOT.is_dir():
+    ROOT.mkdir()
 os.environ.setdefault("DATA_DIR", str(ROOT / "notification-data"))
 os.environ.setdefault("RESEARCH_ASSET_STORAGE_DIR", str(ROOT / "notification-assets"))
 

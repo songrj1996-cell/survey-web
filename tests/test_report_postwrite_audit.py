@@ -393,3 +393,241 @@ class AuditTests(unittest.TestCase):
         result = validate_registry(obj, report, packet())
         self.assertTrue(result["complete"])
         self.assertEqual(result["claims"][0]["review_refs"], ["q1/r2", "q2/r2"])
+
+
+class QuickAuditScopeTests(unittest.TestCase):
+    def test_case_examples_and_same_player_follow_up_keep_author_claim_eligible(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        claim = "这个案例说明了两件事。"
+        for heading, listing in (
+            ("**典型玩家案例**\n\nR94：该玩家介绍了本地说法。例如：", "- 第一种说法。\n- 第二种说法。"),
+            ("典型玩家案例｜R94：该玩家介绍了本地说法。例如：", "1. 第一种说法。\n\n2. 第二种说法。"),
+            ("#### 典型玩家案例\n\nR94：该玩家介绍了本地说法。例如：", "- 第一种说法。\n- 第二种说法。"),
+            ("> 典型玩家案例｜R94：该玩家介绍了本地说法。例如：", "> - 第一种说法。\n> - 第二种说法。"),
+        ):
+            with self.subTest(heading=heading, listing=listing):
+                follow_up = "该玩家特别说明，这些说法语气更轻。"
+                if heading.startswith(">"):
+                    follow_up = "> " + follow_up
+                index = audit_body_index("\n\n".join((heading, listing, follow_up, claim)))
+                self.assertTrue(all(b["excluded"] == "case" for b in index[:-1]))
+                self.assertEqual([s["original"] for b in index for s in b["sentences"]], [claim])
+                selected = {"mode": "selection", "block_ids": [index[-1]["id"]], "selected_text": claim}
+                self.assertEqual(validate_audit_selection(index, selected), {index[-1]["sentences"][0]["id"]})
+                with self.assertRaises(ValueError):
+                    validate_audit_selection(index, {**selected, "block_ids": [index[-2]["id"]],
+                                                     "selected_text": "这些说法语气更轻"})
+
+    def test_case_expansion_stops_at_author_analysis_and_unintroduced_lists(self):
+        from app.services.report_postwrite_inputs import audit_body_index
+
+        originals = ("该玩家的经历说明了产品需要改进。", "这个案例说明了作者的结论。", "下一节的结论。")
+        draft = ("典型玩家案例｜R94：介绍。\n\n- 独立分析。\n\n" + originals[0]
+                 + "\n\n典型玩家案例｜R95：新的介绍。例如：\n\n- 一种具体说法。\n\n- " + originals[1]
+                 + "\n\n## 下一节\n\n" + originals[2])
+        found = [s["original"] for b in audit_body_index(draft) for s in b["sentences"]]
+        self.assertEqual(found, ["- 独立分析。", originals[0], "- 一种具体说法。", "- " + originals[1], originals[2]])
+
+    def test_excludes_context_titles_tables_and_case_without_excluding_mixed_conclusions(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        blocks = audit_body_index(
+            "# 报告\n\n## 1. 调研背景\n\n此次为合成测试。\n\n### 子标题\n\n仍属背景。\n\n"
+            "## 样本说明\n\n共收到三份回答。\n\n## 核心结论\n\n"
+            "**入口不清楚。** 两位玩家表示不容易找到。 典型玩家案例｜R2：原话完全不同。\n\n"
+            "典型玩家案例\n\n> R2：这段是案例。\n\n"
+            "| 项目 | 频数 |\n|---|---|\n| 好 | 2 |\n\n## 建议\n\n建议改善入口。"
+        )
+        self.assertEqual([item["original"] for block in blocks for item in block["sentences"]],
+                         ["**入口不清楚。", "** 两位玩家表示不容易找到。", "建议改善入口。"])
+        mixed = next(block for block in blocks if len(block["sentences"]) == 2)
+        select = {"mode": "selection", "block_ids": [mixed["id"]], "selected_text": "两位玩家表示不容易找到"}
+        self.assertEqual(validate_audit_selection(blocks, select), {mixed["sentences"][1]["id"]})
+        for text in ("原话完全不同", "这段是案例", "此次为合成测试", "不存在", ""):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                validate_audit_selection(blocks, {**select, "selected_text": text})
+
+    def test_attributed_quote_is_removed_before_splitting_sentences(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        index = audit_body_index("需要改进入口。玩家表示：“这个原话。第二句原话。” 建议加提示。")
+        self.assertEqual([s["original"] for s in index[0]["sentences"]], ["需要改进入口。", "建议加提示。"])
+        with self.assertRaises(ValueError):
+            validate_audit_selection(index, {
+                "mode": "selection", "block_ids": ["B0001"], "selected_text": "第二句原话",
+            })
+
+    def test_numbered_viewpoints_omit_formatting_without_splitting_decimals(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        draft = "## 核心结论\n\n**1.**\n\n**2. ** 操作更方便。平均分为 4.5。\n\n3. 建议保留本版。"
+        index = audit_body_index(draft)
+        self.assertEqual([item["original"] for block in index for item in block["sentences"]],
+                         ["操作更方便。", "平均分为 4.5。", "建议保留本版。"])
+        self.assertEqual(validate_audit_selection(index, {
+            "mode": "selection", "block_ids": ["B0003"], "selected_text": "平均分为 4.5。",
+        }), {"B0003-S002"})
+
+    def test_inline_example_chain_omits_fragments_and_keeps_complete_claims(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        draft = (
+            "不同语言的误读确实存在，例如泰语 “Tap”、印尼语 “Paldo”，因此建议统一译名。\n\n"
+            "比如 “Tap”、印尼语 “Paldo” 在语境中被误解为入口名称。\n\n"
+            "例如 “Tap”、印尼语 “Paldo”。\n\n"
+            "入口难找。玩家表示：“我找不到。”，另有三位玩家反馈误触。"
+        )
+        index = audit_body_index(draft)
+        self.assertEqual([item["original"] for block in index for item in block["sentences"]], [
+            "不同语言的误读确实存在", "因此建议统一译名。",
+            "比如 “Tap”、印尼语 “Paldo” 在语境中被误解为入口名称。",
+            "入口难找。", "另有三位玩家反馈误触。",
+        ])
+        self.assertEqual(validate_audit_selection(index, {
+            "mode": "selection", "block_ids": ["B0001"], "selected_text": "因此建议统一译名。",
+        }), {"B0001-S002"})
+        with self.assertRaises(ValueError):
+            validate_audit_selection(index, {
+                "mode": "selection", "block_ids": ["B0001"], "selected_text": '印尼语 “Paldo”',
+            })
+
+    def test_balanced_inline_quotes_keep_the_claim_and_skip_punctuation_fragments(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        first = '''印尼语 "Makan tuh!", 他加禄语 'Paldo!'、中文“入口？”都有相近用法。'''
+        second = "「先吃饭！」和『这就来。』是并列示例。"
+        third = "在 players' replies 中有人说 'don’t go!'，评分仍为 4.4。"
+        fourth = '''例如印尼语 "Makan tuh!", 他加禄语 "Paldo!"，建议保留本地表达。'''
+        draft = ("\n\n".join(("1.", "2.", '**3.**', '",', "、……", "- **4.**"))
+                 + "\n\n- **5.** " + first + " " + second + " " + third + "\n\n" + fourth)
+        index = audit_body_index(draft)
+        self.assertEqual([s["original"] for b in index for s in b["sentences"]],
+                         [first, second, third, "建议保留本地表达。"])
+        self.assertEqual(validate_audit_selection(index, {
+            "mode": "selection", "block_ids": ["B0007"], "selected_text": '''他加禄语 'Paldo!'、中文“入口？”''',
+        }), {"B0007-S001"})
+        self.assertEqual(validate_audit_selection(index, {
+            "mode": "selection", "block_ids": ["B0007", "B0008"], "selected_text": second + "\n\n建议保留本地表达。",
+        }), {"B0007-S002", "B0008-S001"})
+
+    def test_unclosed_quote_does_not_swallow_the_rest_of_the_paragraph(self):
+        from app.services.report_postwrite_inputs import audit_body_index
+
+        draft = '''玩家反馈 "入口难找。 后续建议加提示。 ‘进门！’是另一处措辞。'''
+        self.assertEqual([item["original"] for item in audit_body_index(draft)[0]["sentences"]],
+                         ['玩家反馈 "入口难找。', '后续建议加提示。', '‘进门！’是另一处措辞。'])
+
+    def test_not_started_projection_keeps_saved_ids_when_audit_activity_exists(self):
+        from app.services.report_postwrite_inputs import audit_body_index, version_audit_body_index
+
+        draft = '''1. 印尼语 "Makan tuh!", 另有类似用语。'''
+        old = audit_body_index(draft, legacy=True)
+        checkpoint = {"draft": draft, "selection_blocks": old, "calls": [{"stage": "writer"}]}
+        audit = {"status": "partial", "audit_state": "not_started"}
+        self.assertEqual(version_audit_body_index(checkpoint, audit), audit_body_index(draft))
+        for change in (
+            {"audit_state": "partial"},
+            {"registered_candidate_ids": ["B0001-S002"]},
+            {"completed_claim_ids": ["B0001-S002"]},
+            {"resume_attempts": [{"status": "partial"}]},
+        ):
+            with self.subTest(audit=change):
+                self.assertEqual(version_audit_body_index(checkpoint, {**audit, **change}), old)
+        for change in (
+            {"registry": {"candidate_ids": ["B0001-S002"]}},
+            {"calls": [{"stage": "writer"}, {"stage": "registry", "state": "failed"}]},
+            {"responses": {"registry": "{}"}},
+            {"steps": {"meaning:001": {"checks": []}}},
+        ):
+            with self.subTest(checkpoint=change):
+                self.assertEqual(version_audit_body_index({**checkpoint, **change}, audit), old)
+
+    def test_frozen_candidate_index_prefers_saved_list_and_falls_back_to_legacy_ids(self):
+        from app.services.report_postwrite_inputs import audit_body_index, frozen_audit_body_index
+
+        draft = "1. 建议保留本版。"
+        current = audit_body_index(draft)
+        old = frozen_audit_body_index({"draft": draft})
+        self.assertEqual(current[0]["sentences"][0]["id"], "B0001-S001")
+        self.assertEqual(old[0]["sentences"][0]["original"], "1.")
+        self.assertEqual(old[0]["sentences"][1]["id"], "B0001-S002")
+        self.assertEqual(frozen_audit_body_index({"draft": draft}, current), current)
+        self.assertEqual(frozen_audit_body_index({"draft": draft, "selection_blocks": old}, current), old)
+        self.assertEqual(frozen_audit_body_index({"draft": draft, "selection_blocks": []}, current), [])
+
+    def test_same_original_in_selected_distinct_blocks_is_bound_by_their_ids(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        index = audit_body_index("主张重复。第一条依据。\n\n主张重复。第二条依据。")
+        self.assertEqual(validate_audit_selection(index, {
+            "mode": "selection", "block_ids": ["B0001", "B0002"], "selected_text": "主张重复。\n\n主张重复。",
+        }), {"B0001-S001", "B0002-S001"})
+
+    def test_candidate_ids_bind_an_exact_occurrence_of_a_repeated_sentence(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        original = "玩家反馈较好。"
+        index = audit_body_index(f"{original} {original} 整体结论是{original}")
+        self.assertEqual(validate_audit_selection(index, {
+            "mode": "selection", "block_ids": ["B0001"],
+            "candidate_ids": ["B0001-S002"], "selected_text": original,
+        }), {"B0001-S002"})
+
+    def test_candidate_ids_reject_invalid_bindings_and_excerpt_changes(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        index = audit_body_index("第一句。第二句。\n\n第三句。")
+        scope = {"mode": "selection", "block_ids": ["B0001"],
+                 "candidate_ids": ["B0001-S001"], "selected_text": "第一句。"}
+        for changes in (
+            {"candidate_ids": []},
+            {"candidate_ids": ["B0001-S999"]},
+            {"candidate_ids": ["B0001-S001", "B0001-S001"], "selected_text": "第一句。\n\n第一句。"},
+            {"candidate_ids": ["B0001-S002", "B0001-S001"], "selected_text": "第二句。\n\n第一句。"},
+            {"candidate_ids": ["B0002-S001"], "selected_text": "第三句。"},
+            {"block_ids": ["B0001", "B0002"]},
+            {"selected_text": "第一句"},
+            {"selected_text": "伪造原句。"},
+            {"selected_text": "第一句。\n\n第二句。"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_audit_selection(index, {**scope, **changes})
+
+    def test_legacy_whole_sentence_matches_before_substring_ambiguity(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        original = "玩家反馈较好。"
+        index = audit_body_index(f"{original} 整体结论是{original}")
+        scope = {"mode": "selection", "block_ids": ["B0001"], "selected_text": original}
+        self.assertEqual(validate_audit_selection(index, scope), {"B0001-S001"})
+        with self.assertRaisesRegex(ValueError, "无法唯一定位"):
+            validate_audit_selection(index, {**scope, "selected_text": "玩家反馈较好"})
+        repeated = audit_body_index(f"{original} {original} 另有两项反馈。")
+        with self.assertRaisesRegex(ValueError, "无法唯一定位"):
+            validate_audit_selection(repeated, scope)
+
+    def test_legacy_whole_sentences_match_in_reading_order_across_blocks(self):
+        from app.services.report_postwrite_inputs import audit_body_index, validate_audit_selection
+
+        repeated = "共同主题。"
+        index = audit_body_index(
+            f"{repeated} 只在甲段出现。甲段补充。\n\n"
+            f"{repeated} 只在乙段出现。乙段补充。"
+        )
+        self.assertEqual(validate_audit_selection(index, {
+            "mode": "selection", "block_ids": ["B0001", "B0002"],
+            "selected_text": f"{repeated}\n\n只在甲段出现。\n\n{repeated}\n\n只在乙段出现。",
+        }), {"B0001-S001", "B0001-S002", "B0002-S001", "B0002-S002"})
+
+    def test_registry_rejects_omitted_unknown_and_merged_candidates(self):
+        from app.services.report_postwrite_audit import validate_quick_registry
+
+        original = "第一句。 第二句。"
+        candidate = {"id": "B0001-S001", "block_ids": ["B0001"], "original": "第一句。"}
+        valid = {**candidate, "kind": "fact", "review_refs": []}
+        for changes in ({"claims": []}, {"claims": [{**valid, "original": original}]},
+                        {"ignored_candidate_ids": ["B0001-S001"]}, {"tasks": [{"id": "unbound"}]}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_quick_registry({"claims": [valid], "ignored_candidate_ids": [], "tasks": [], **changes},
+                                        [candidate], original, packet())
