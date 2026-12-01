@@ -251,13 +251,13 @@ def prepare(args):
                          "actual_model_calls": 0, "actual_cost_cny": "0.00",
                          "input_reservation_basis": "max_ordinary_and_cache_write_undiscounted_rate",
                          "limitations": "预算按普通输入与缓存写入两者较高的未折扣目录价、完整输出预留及字节代理估算；不是供应商精确计数或最终账单，执行前须确认账户费率、汇率上限及其他计费边界"},
-            "not_covered": ["38环节真实调用全覆盖", "完整登记与原意/人数核验", "评论和访谈完整链路", "备用及在途切换真实验证"]}
-    inventory = [sample]
-    for label, path in [("cross_173", ROOT / "tests/fixtures/report_pipeline/cross_question_173_sanitized.json"),
-                        ("quick", ROOT / "tests/fixtures/report_pipeline/quick_mode_cases.json")]:
-        inventory.append(privacy_inventory(path, label))
+            "not_covered": ["44环节真实调用全覆盖", "完整登记与原意/人数核验", "评论和访谈完整链路", "备用及在途切换真实验证"]}
+    inventory = [
+        sample,
+        privacy_inventory(ROOT / "tests/fixtures/report_pipeline/cross_question_173_sanitized.json", "cross_173"),
+    ]
     inventory += [{"id": kind, "source_path": None, "privacy_status": "not_selected", "manual_review_required": True}
-                  for kind in ("comments", "interview")]
+                  for kind in ("quick", "comments", "interview")]
     output.mkdir(parents=True, exist_ok=True)
     write_new(output / "plan.json", plan)
     write_new(output / "sample-manifest.json", {"schema": SCHEMA, "samples": inventory, "raw_material_copied": False})
