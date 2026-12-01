@@ -468,6 +468,63 @@ def bind_members(obj, task, players, units):
             "reviewed": not errors, "complete": not errors}
 
 
+_SCOPE_LABEL_EDGES = re.compile(r"""^[\s“”"'「」『』*_]+|[\s“”"'「」『』*_]+$""")
+_SCOPE_GROUP_SUFFIX = re.compile(r"(?:的)?(?:受访玩家|受访用户|参测玩家|调研玩家|有效样本|受访者|玩家们|玩家|用户|人群|样本|人员|人|份)$")
+_SCOPE_STEM_RULES = (
+    (("有", "也有", "存在"), "objective", lambda n, d, p: n >= 1),
+    (("多名", "多位", "不止一名", "不止一位", "不止一个"), "objective", lambda n, d, p: n >= 2),
+    (("不是个别", "并非个别", "不只是个别", "绝非个别"), "objective", lambda n, d, p: n >= 3),
+    (("个别", "极个别"), "objective", lambda n, d, p: 1 <= n <= 2 and p < 50),
+    (("少数", "小部分", "少部分"), "objective", lambda n, d, p: n > 2 and p < 50),
+    (("过半", "半数以上", "超过半数", "超半数"), "objective", lambda n, d, p: 50 < p < 80),
+    (("多数", "大多数", "大部分"), "objective", lambda n, d, p: p > 50),
+    (("绝大多数",), "objective", lambda n, d, p: 80 <= p < 90),
+    (("几乎所有", "几乎全部"), "objective", lambda n, d, p: 90 <= p < 100),
+    (("所有", "全部"), "objective", lambda n, d, p: n == d),
+    (("不少", "相当一部分", "相当部分"), "qualitative", lambda n, d, p: p >= 20),
+    (("许多", "很多"), "qualitative", lambda n, d, p: p >= 30),
+)
+
+
+def normalize_scope_stem(scope_text):
+    label = _SCOPE_LABEL_EDGES.sub("", scope_text) if isinstance(scope_text, str) else ""
+    return _SCOPE_GROUP_SUFFIX.sub("", label).strip() or label
+
+
+def scope_stem_rule(stem, n, denominator):
+    if denominator <= 0 or not 0 <= n <= denominator:
+        return None
+    percent = n * 100 / denominator
+    for stems, kind, matches in _SCOPE_STEM_RULES:
+        if stem in stems:
+            return kind, matches(n, denominator, percent)
+    return None
+
+
+def _count_range_disposition(task, reviewed, exact, issues, lower, upper, denominator):
+    if not reviewed:
+        return "unreviewed"
+    if issues:
+        return "issue"
+    if exact:
+        return "exact_supported"
+    if task.get("scope_unresolved") is True:
+        return "qualitative_confirm"
+    if task.get("reported_count") is not None or task.get("reported_percent") is not None:
+        return "number_boundary"
+    stem = normalize_scope_stem(task.get("scope_text"))
+    lower_rule = scope_stem_rule(stem, lower, denominator)
+    if lower_rule is not None:
+        kind, lower_matches = lower_rule
+        upper_rule = scope_stem_rule(stem, upper, denominator)
+        # Each rule accepts a contiguous interval, so checking both endpoints covers every possible count.
+        if lower_matches and upper_rule is not None and upper_rule[1]:
+            return "range_supported"
+        if kind == "objective":
+            return "scope_boundary"
+    return "qualitative_confirm"
+
+
 def aggregate_count(task, players, members):
     by_player = {m["player"]: m for m in members if m["player"] in players}
     count = sum(m["count"] is True for m in by_player.values())
@@ -498,9 +555,11 @@ def aggregate_count(task, players, members):
                 "绝大多数": 80 <= p < 90, "几乎所有": 90 <= p < 100, "所有": p == 100, "全部": p == 100}
     if reviewed and scope in valid(count) and not any(valid(n)[scope] for n in range(count, upper + 1)):
         issues.append(f"“{scope}”与{count}/{denominator}不符" if exact else f"“{scope}”与人数范围{count}—{upper}/{denominator}不符")
+    disposition = _count_range_disposition(task, reviewed, exact, issues, count, upper, denominator)
     return {"id": task["id"], "task": deepcopy(task), "count": count if exact else None,
             "denominator": denominator, "percent": round(percent, 2) if exact else None,
             "count_min": count if reviewed else None, "count_max": upper if reviewed else None,
             "uncertain_players": uncertain, "reviewed": reviewed, "exact": exact,
             "review_status": "unreviewed" if not reviewed else ("reviewed" if exact else "ambiguous"),
-            "complete": exact, "issues": issues, "members": list(by_player.values())}
+            "complete": exact, "issues": issues, "members": list(by_player.values()),
+            "range_disposition": disposition, "scope_supported": disposition in {"exact_supported", "range_supported"}}

@@ -156,13 +156,112 @@
     return {reviewed_step_units, reviewed_member_slots};
   }
 
+  const countModePriority = {issue: 0, number_boundary: 1, scope_boundary: 2, qualitative_confirm: 3, legacy_ambiguous: 4};
+  const scopeStemRules = [
+    [['有', '也有', '存在'], 'objective', n => n >= 1],
+    [['多名', '多位', '不止一名', '不止一位', '不止一个'], 'objective', n => n >= 2],
+    [['不是个别', '并非个别', '不只是个别', '绝非个别'], 'objective', n => n >= 3],
+    [['个别', '极个别'], 'objective', (n, d, p) => n >= 1 && n <= 2 && p < 50],
+    [['少数', '小部分', '少部分'], 'objective', (n, d, p) => n > 2 && p < 50],
+    [['过半', '半数以上', '超过半数', '超半数'], 'objective', (n, d, p) => p > 50 && p < 80],
+    [['多数', '大多数', '大部分'], 'objective', (n, d, p) => p > 50],
+    [['绝大多数'], 'objective', (n, d, p) => p >= 80 && p < 90],
+    [['几乎所有', '几乎全部'], 'objective', (n, d, p) => p >= 90 && p < 100],
+    [['所有', '全部'], 'objective', (n, d) => n === d],
+    [['不少', '相当一部分', '相当部分'], 'qualitative', (n, d, p) => p >= 20],
+    [['许多', '很多'], 'qualitative', (n, d, p) => p >= 30],
+  ];
+  function countScopeLabel(task) {
+    const label = task?.scope_text;
+    return typeof label === 'string' ? label.replace(/^[\s“”"'「」『』*_]+|[\s“”"'「」『』*_]+$/g, '') : '';
+  }
+  function countRange(count) {
+    const {count_min: min, count_max: max, denominator: den} = count;
+    return [min, max, den].every(Number.isSafeInteger) && den > 0 && min >= 0 && min <= max && max <= den
+      ? {min, max, den} : null;
+  }
+  function classifyCountResult(count) {
+    if (!(count.reviewed ?? count.complete) || count.review_status === 'unreviewed') return 'unreviewed';
+    if ((count.issues || []).length) return 'issue';
+    const saved = count.range_disposition;
+    if (saved === 'range_supported') return countRange(count) ? saved : 'legacy_ambiguous';
+    if (saved === 'exact_supported' || saved === 'unreviewed' || Object.hasOwn(countModePriority, saved)) return saved;
+    if (count.review_status !== 'ambiguous') return count.exact === false ? 'unreviewed' : 'exact_supported';
+    const range = countRange(count), task = count.task;
+    if (!task || !range) return 'legacy_ambiguous';
+    if (task.scope_unresolved === true) return 'qualitative_confirm';
+    if (task.reported_count != null || task.reported_percent != null) return 'number_boundary';
+    const label = countScopeLabel(task);
+    const stem = label.replace(/(?:的)?(?:受访玩家|受访用户|参测玩家|调研玩家|有效样本|受访者|玩家们|玩家|用户|人群|样本|人员|人|份)$/, '').trim() || label;
+    const rule = scopeStemRules.find(([stems]) => stems.includes(stem));
+    if (!rule) return 'qualitative_confirm';
+    const [, kind, matches] = rule;
+    // As in aggregate_count, each rule's accepted interval is contiguous.
+    const {min, max, den} = range;
+    if ([min, max].every(n => matches(n, den, n * 100 / den))) return 'range_supported';
+    return kind === 'objective' ? 'scope_boundary' : 'qualitative_confirm';
+  }
+  function percentRange({min, max, den}) {
+    const format = n => Number((n * 100 / den).toFixed(1)) + '%';
+    return format(min) + '—' + format(max);
+  }
+  function countIssueDetail(count, mode) {
+    const range = countRange(count), task = count.task;
+    const label = countScopeLabel(task);
+    const quoted = label ? '“' + label + '”' : '';
+    const interval = range ? range.min + '—' + range.max + '/' + range.den : '';
+    const observed = interval ? '（实测 ' + interval + ' 人）' : '';
+    const fallback = '人数或群体范围需要复核';
+    const titles = {
+      issue: '人数或比例与原始数据不符，建议修改',
+      number_boundary: '报告具体数字处在模糊回答边界，需确认是否计入',
+      scope_boundary: quoted && range ? '人数处于' + quoted + '临界边界' + observed + '，建议确认措辞'
+        : '人数处于范围词临界边界，建议确认措辞',
+      qualitative_confirm: task?.scope_unresolved === true ? '统计范围尚未明确' + observed + '，建议确认口径'
+        : quoted && range ? '原句未写具体人数' + observed + '，确认符合' + quoted + '即可忽略' : '',
+    };
+    const title = titles[mode] || (range ? '部分边缘回答计入存在歧义' + observed + '，可按需复核' : fallback);
+    if (count.review_status !== 'ambiguous') return {mode, title, explanation: ''};
+    const prefix = '已核验但部分回答是否计入存在歧义：';
+    if (!range) return {mode, title, explanation: prefix + '现有记录缺少完整人数区间，可结合原文复核。'};
+    const {min, max} = range;
+    const includePercent = mode === 'scope_boundary' || mode === 'qualitative_confirm';
+    const evidence = '原始回答中明确提及的有 ' + min + ' 人，另有 ' + (max - min) + ' 人表述较模糊（合计 '
+      + interval + ' 人' + (includePercent ? '，' + percentRange(range) : '') + '）。';
+    let explanation = prefix + evidence;
+    if (mode === 'number_boundary') {
+      const reported = [
+        task?.reported_count == null ? '' : task.reported_count + ' 人',
+        task?.reported_percent == null ? '' : task.reported_percent + '%',
+      ].filter(Boolean).join('、');
+      explanation = prefix + (reported ? '报告写了具体数值（' + reported + '）。' : '') + evidence
+        + '请结合下方原文确认这 ' + (max - min) + ' 条模糊回答是否计入。';
+    } else if (mode === 'scope_boundary') {
+      explanation = prefix + (quoted ? '原句表述为' + quoted + '。' : '') + evidence
+        + '区间并非全部符合该范围词的判定条件，请确认是否调整措辞。';
+    } else if (mode === 'qualitative_confirm') {
+      explanation = task?.scope_unresolved === true
+        ? prefix + '报告的统计范围尚未明确。' + evidence + '请先确认统计口径。'
+        : prefix + (quoted ? '原句仅表述为' + quoted + '，未写具体人数。' : '') + evidence + '若认为该占比符合原句表述，无需修改。';
+    }
+    return {mode, title, explanation};
+  }
+  function supportedRangeNote(count) {
+    const range = countRange(count);
+    const {min, max, den} = range;
+    const label = countScopeLabel(count.task);
+    return '核对 ' + den + ' 份原始回答：明确提及的有 ' + min + ' 人，另有 ' + (max - min)
+      + ' 人表述较模糊（合计 ' + min + '—' + max + ' / ' + den + ' 人，' + percentRange(range)
+      + '），整个区间均支撑原句' + (label ? '“' + label + '”' : '') + '的表述，无需修改。';
+  }
+
   function build(ctx) {
     const audit = ctx?.reportAudit || ctx?.report_audit || {};
     const report = String(ctx?.reportMd ?? ctx?.report_md ?? '');
     const registry = audit.checkpoint?.registry || {};
     const index = blockIndex(report), claims = new Map((registry.claims || []).map(claim => [claim.id, claim]));
     const grouped = new Map();
-    function add(claim, risk, reason, sources, repair, kind, fallbackKey) {
+    function add(claim, risk, reason, sources, repair, kind, fallbackKey, countDetail) {
       const original = String(claim?.original || '');
       const location = boundLocation(index, original, claim?.block_ids || []);
       const [span] = location.locations;
@@ -179,6 +278,9 @@
       if (repair && !issue.repairs.includes(repair)) issue.repairs.push(repair);
       if (!issue.kinds.includes(kind)) issue.kinds.push(kind);
       if (claim?.id && !issue.claimIds.includes(claim.id)) issue.claimIds.push(claim.id);
+      if (countDetail && (!issue.countDetail || countModePriority[countDetail.mode] < countModePriority[issue.countDetail.mode])) {
+        issue.countDetail = countDetail;
+      }
     }
     for (const check of audit.checks || []) {
       // A passed interpretation is not re-judged. An independent citation issue
@@ -189,35 +291,39 @@
       add(claim, meaningRisk(check), reasons.join('；') || '现有核验结果提示需要人工确认。',
         check.sources, check.repair, '原意或引用', check.id);
     }
-    for (const count of audit.counts || []) {
-      const reviewed = count.reviewed ?? count.complete;
-      if (!reviewed) continue; // Unchecked work is progress, never a content error.
-      const ambiguous = count.review_status === 'ambiguous';
-      if (!(count.issues || []).length && !ambiguous) continue;
+    const countsById = new Map((audit.counts || []).map(count => [count.id, {count, mode: classifyCountResult(count)}]));
+    for (const {count, mode} of countsById.values()) {
+      if (mode === 'unreviewed' || mode === 'exact_supported') continue;
       const related = [...claims.values()].filter(claim => (claim.count_task_ids || []).includes(count.id));
-      const countReason = [...(count.issues || [])];
-      if (ambiguous) countReason.push('已核验但部分回答是否计入存在歧义：明确 ' + count.count_min
-        + ' 人，可能 ' + count.count_min + '—' + count.count_max + '/' + count.denominator + ' 人。');
+      if (mode === 'range_supported' && related.length) continue;
+      const detail = countIssueDetail(count, mode === 'range_supported' ? 'legacy_ambiguous' : mode);
+      const countReason = [...(count.issues || []), detail.explanation].filter(Boolean).join('；');
       const members = (count.members || []).filter(member => member.count !== false)
         .slice().sort((a, b) => Number(b.count === null) - Number(a.count === null));
       const sources = members.flatMap(member => (member.sources || []).map(source =>
         ({...source, player: source.source?.player || member.player})));
       for (const claim of related.length ? related : [{original: count.task?.original || ''}]) {
-        add(claim, (count.issues || []).length ? 'high' : 'uncertain', countReason.join('；'), sources, '', '人数范围', count.id);
+        add(claim, mode === 'issue' ? 'high' : 'uncertain', countReason, sources, '', '人数范围', count.id, detail);
       }
     }
     const issues = [...grouped.values()].sort((a, b) => rank[a.risk] - rank[b.risk]
       || (a.locations[0]?.start ?? Infinity) - (b.locations[0]?.start ?? Infinity));
     for (const issue of issues) {
-      issue.title = issue.kinds.includes('人数范围') ? '人数或群体范围需要复核'
-        : issue.risk === 'high' ? '原意或引用可能存在实质差异'
-        : issue.risk === 'low' ? '措辞程度略有差异，可选调整' : '现有依据尚不能确认，需要人工判断';
+      const detail = issue.countDetail;
+      const hasMeaningIssue = issue.kinds.includes('原意或引用');
+      if (detail?.mode === 'issue' && hasMeaningIssue) {
+        issue.title = '原意或人数统计与原始数据不符，建议修改';
+      } else if (detail && (!hasMeaningIssue || issue.risk !== 'high')) {
+        issue.title = detail.title + (hasMeaningIssue ? '，原意或引用也请复核' : '');
+      } else {
+        issue.title = issue.risk === 'high' ? '原意或引用可能存在实质差异'
+          : issue.risk === 'low' ? '措辞程度略有差异，可选调整' : '现有依据尚不能确认，需要人工判断';
+      }
     }
     const registrationComplete = audit.registration_status === 'complete' || registry.complete === true
       || (audit.registration_status == null && audit.status === 'complete');
     const status = audit.audit_state || (audit.status === 'complete' ? 'complete' : 'partial');
     const quick = (ctx?.reportMode ?? ctx?.report_mode) === 'quick';
-    const countsById = new Map((audit.counts || []).map(count => [count.id, count]));
     const completed = Array.isArray(audit.completed_claim_ids) ? new Set(audit.completed_claim_ids) : null;
     const passed = [];
     for (const check of audit.checks || []) {
@@ -227,14 +333,14 @@
       const original = String(claim?.original || check.original || '');
       if (!original) continue;
       const counts = (claim?.count_task_ids || []).map(id => countsById.get(id));
-      if (counts.some(count => !count || !(count.reviewed ?? count.complete) || count.exact === false
-          || count.review_status === 'ambiguous' || (count.issues || []).length)) continue;
-      const memberSources = counts.flatMap(count => (count.members || []).filter(member => member.count === true)
+      if (counts.some(item => !item || !['exact_supported', 'range_supported'].includes(item.mode))) continue;
+      const memberSources = counts.flatMap(({count}) => (count.members || []).filter(member => member.count === true)
         .flatMap(member => (member.sources || []).map(source => ({...source, player: member.player}))));
       const sources = [];
       addAuditSources(sources, [...(check.sources || []), ...memberSources].filter(source =>
         ['direct', 'inference'].includes(source.relation) && source.source?.kind !== 'python_statistic'));
-      const countNotes = counts.map(count => {
+      const countNotes = counts.map(({count, mode}) => {
+        if (mode === 'range_supported') return supportedRangeNote(count);
         if (!Number.isFinite(count.count) || !Number.isFinite(count.denominator)) return '人数核对已通过，旧结果未保存具体数值。';
         return '核对结果为 ' + count.count + ' / ' + count.denominator + ' 人'
           + (Number.isFinite(count.percent) ? '（' + count.percent + '%）' : '') + '。';

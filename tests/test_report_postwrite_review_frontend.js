@@ -156,6 +156,104 @@ test('reviewed count ambiguity remains a visible range and is not mistaken for u
   assert.equal(model.issues[0].risk,'uncertain');
   assert.match(model.issues[0].reasons[0], /2—3\/24/);
 });
+
+function ambiguousCount(min, max, denominator, task, extra = {}) {
+  const direct = original => [{relation: 'direct', source: {original}}];
+  return {id: 'T001', reviewed: true, exact: false, complete: false, review_status: 'ambiguous',
+    count_min: min, count_max: max, denominator, task, issues: [], members: [
+      {player: 'R2', count: true, sources: direct('明确提及的原文')},
+      {player: 'R3', count: null, sources: direct('表述较模糊的原文')},
+      {player: 'R4', count: false, sources: direct('未计入的原文')},
+    ], ...extra};
+}
+
+test('supported ranges in new and old snapshots move to passed with only definite count evidence', () => {
+  const cases = [
+    ['不少玩家', 38, 43, 110], ['不是个别玩家', 31, 37, 110], ['有玩家', 1, 3, 110],
+    ['「**不少的受访玩家**」', 1, 2, 5], ['相当一部分的调研玩家', 1, 2, 5], ['相当部分有效样本', 2, 3, 10],
+    ['许多玩家', 3, 4, 10], ['_很多受访者_', 2, 3, 6],
+  ];
+  for (const [scope, lower, upper, den] of cases) {
+    for (const saved of [false, true]) {
+      const ctx = fixture(check('supported', {sources: []}), ambiguousCount(lower, upper, den, {scope_text: scope},
+        saved ? {range_disposition: 'range_supported', scope_supported: true} : {}));
+      const before = JSON.stringify(ctx);
+      const model = review.build(ctx);
+      assert.equal(model.issues.length, 0, scope);
+      assert.equal(model.passed.length, 1, scope);
+      assert.ok(model.passed[0].countNotes[0].includes('核对 ' + den + ' 份原始回答：明确提及的有 ' + lower + ' 人'));
+      assert.ok(model.passed[0].countNotes[0].includes('另有 ' + (upper - lower) + ' 人表述较模糊'));
+      assert.match(model.passed[0].countNotes[0], /整个区间均支撑.*无需修改/);
+      assert.deepEqual(model.passed[0].sources.map(source => source.original), ['明确提及的原文']);
+      assert.equal(JSON.stringify(ctx), before);
+    }
+  }
+});
+
+test('ranges that require attention show specific titles, evidence, and requested action', () => {
+  const cases = [
+    [ambiguousCount(1, 2, 3, {scope_text: '多数', reported_count: 2}),
+      'number_boundary', '报告具体数字处在模糊回答边界，需确认是否计入', /报告写了具体数值（2 人）.*请结合下方原文确认/],
+    [ambiguousCount(3, 4, 10, {scope_text: '很多', reported_percent: 35}),
+      'number_boundary', '报告具体数字处在模糊回答边界，需确认是否计入', /报告写了具体数值（35%）/],
+    [ambiguousCount(52, 58, 110, {scope_text: '过半玩家'}),
+      'scope_boundary', '人数处于“过半玩家”临界边界（实测 52—58/110 人），建议确认措辞', /请确认是否调整措辞/],
+    [ambiguousCount(0, 2, 110, {scope_text: '有玩家'}),
+      'scope_boundary', '人数处于“有玩家”临界边界（实测 0—2/110 人），建议确认措辞', /请确认是否调整措辞/],
+    [ambiguousCount(8, 10, 110, {scope_text: '不少玩家'}),
+      'qualitative_confirm', '原句未写具体人数（实测 8—10/110 人），确认符合“不少玩家”即可忽略', /若认为该占比符合原句表述，无需修改/],
+    [ambiguousCount(15, 20, 110, {scope_text: '部分玩家'}),
+      'qualitative_confirm', '原句未写具体人数（实测 15—20/110 人），确认符合“部分玩家”即可忽略', /若认为该占比符合原句表述，无需修改/],
+    [ambiguousCount(1, 2, 6, {scope_text: '不少玩家'}),
+      'qualitative_confirm', '原句未写具体人数（实测 1—2/6 人），确认符合“不少玩家”即可忽略', /16.7%—33.3%/],
+    [ambiguousCount(2, 3, 10, {scope_text: '许多玩家'}),
+      'qualitative_confirm', '原句未写具体人数（实测 2—3/10 人），确认符合“许多玩家”即可忽略', /20%—30%/],
+    [ambiguousCount(3, 4, 10, {scope_text: '很多玩家', reported_percent: 35, scope_unresolved: true}),
+      'qualitative_confirm', '统计范围尚未明确（实测 3—4/10 人），建议确认口径', /请先确认统计口径/],
+    [ambiguousCount(2, 3, 24),
+      'legacy_ambiguous', '部分边缘回答计入存在歧义（实测 2—3/24 人），可按需复核', /另有 1 人表述较模糊/],
+    [ambiguousCount(2, 3, 24, {reported_count: 12}, {issues: ['reported_count:报告为12，不在已核验人数范围2—3内']}),
+      'issue', '人数或比例与原始数据不符，建议修改', /报告人数：报告为12/],
+  ];
+  for (const [count, mode, title, reason] of cases) {
+    for (const saved of [false, true]) {
+      const ctx = fixture(check('supported'), {...count, ...(saved ? {range_disposition: mode} : {})});
+      const before = JSON.stringify(ctx);
+      const model = review.build(ctx);
+      assert.equal(model.passed.length, 0);
+      assert.equal(model.issues.length, 1);
+      const [issue] = model.issues;
+      assert.equal(issue.title, title);
+      assert.equal(issue.risk, mode === 'issue' ? 'high' : 'uncertain');
+      assert.match(issue.reasons[0], /已核验但部分回答是否计入存在歧义/);
+      assert.ok(issue.reasons[0].includes('原始回答中明确提及的有 ' + count.count_min + ' 人'));
+      assert.ok(issue.reasons[0].includes(count.count_min + '—' + count.count_max + '/' + count.denominator));
+      assert.match(issue.reasons[0], reason);
+      assert.equal(JSON.stringify(ctx), before);
+    }
+  }
+});
+
+test('range support preserves independent evidence issues, hard count issues, and unfinished work', () => {
+  const count = ambiguousCount(1, 2, 5, {scope_text: '不少玩家'}, {range_disposition: 'range_supported'});
+  const badCitation = check('supported', {citation_issues: [{reason: '原资料无法支持这处引用'}]});
+  const withCitation = review.build(fixture(badCitation, count));
+  assert.equal(withCitation.passed.length, 0);
+  assert.equal(withCitation.issues.length, 1);
+  assert.deepEqual(withCitation.issues[0].kinds, ['原意或引用']);
+
+  const hardConflict = {...count, issues: ['报告人数超出核验范围']};
+  const combined = review.build(fixture(badCitation, hardConflict));
+  assert.equal(combined.issues[0].title, '原意或人数统计与原始数据不符，建议修改');
+
+  const unchecked = review.build(fixture(check('supported'), {...count, reviewed: false}));
+  assert.equal(unchecked.passed.length, 0);
+  assert.equal(unchecked.issues.length, 0);
+  const unlinked = review.build(fixture(null, {...count, id: 'T999'}));
+  assert.equal(unlinked.issues.length, 1);
+  assert.equal(unlinked.issues[0].canLocate, false);
+});
+
 test('an unlinked count issue is retained without fabricating an original sentence', () => {
   const ctx = fixture(null,{id:'T999',reviewed:true,issues:['分母不同'],members:[]});
   assert.equal(review.build(ctx).issues[0].original,'');

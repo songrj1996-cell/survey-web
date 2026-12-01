@@ -5,7 +5,7 @@ import json
 import unittest
 from app.services.report_postwrite_inputs import freeze_inputs, validate_frozen, report_blocks
 from app.services.report_postwrite_audit import (bind_meanings, count_scope, bind_members, aggregate_count,
-    validate_registry, meaning_payload, option_values)
+    validate_registry, meaning_payload, normalize_scope_stem, option_values)
 
 
 def session():
@@ -41,6 +41,65 @@ def note_review(raw, kinds=None):
 
 
 class CountStateTests(unittest.TestCase):
+    @staticmethod
+    def count_interval(lower, upper, denominator, **task):
+        players = [f"P{i:05d}" for i in range(denominator)]
+        values = [True] * lower + [None] * (upper - lower) + [False] * (denominator - upper)
+        return aggregate_count({"id": "T1", **task}, players,
+                               [{"player": p, "count": value} for p, value in zip(players, values)])
+
+    def test_scope_stem_normalizes_markup_quotes_and_group_suffixes(self):
+        for original, expected in (
+                ("  「**不是个别受访玩家**」 ", "不是个别"), ("_不少的调研玩家_", "不少"),
+                (' "也有玩家们" ', "也有"), ("'多数有效样本'", "多数"), ("有人", "有"),
+                ("玩家", "玩家"), ("", "")):
+            with self.subTest(original=original):
+                self.assertEqual(normalize_scope_stem(original), expected)
+
+    def test_whole_ambiguous_interval_can_support_the_scope_without_becoming_exact(self):
+        for scope, lower, upper, denominator in (
+                ("不是个别玩家", 31, 37, 110), ("不少玩家", 38, 43, 110), ("有玩家", 1, 3, 110),
+                ("不少玩家", 1, 2, 5), ("相当一部分玩家", 1, 2, 5), ("相当部分有效样本", 2, 3, 10),
+                ("许多玩家", 3, 4, 10), ("很多受访者", 2, 3, 6)):
+            with self.subTest(scope=scope, interval=(lower, upper, denominator)):
+                result = self.count_interval(lower, upper, denominator, scope_text=scope)
+                self.assertEqual(result["range_disposition"], "range_supported")
+                self.assertTrue(result["scope_supported"])
+                self.assertTrue(result["reviewed"])
+                self.assertFalse(result["complete"] or result["exact"])
+                self.assertEqual(result["review_status"], "ambiguous")
+                self.assertEqual(result["issues"], [])
+
+    def test_count_range_does_not_hide_boundary_or_hard_conflicts(self):
+        cases = (
+            (0, 2, 110, {"scope_text": "有玩家"}, "scope_boundary"),
+            (1, 2, 3, {"scope_text": "多数"}, "scope_boundary"),
+            (1, 2, 3, {"scope_text": "多数", "reported_count": 2}, "number_boundary"),
+            (52, 58, 110, {"scope_text": "过半玩家"}, "scope_boundary"),
+            (7, 8, 10, {"scope_text": "半数以上玩家"}, "scope_boundary"),
+            (8, 10, 110, {"scope_text": "不少玩家"}, "qualitative_confirm"),
+            (15, 20, 110, {"scope_text": "部分玩家"}, "qualitative_confirm"),
+            (1, 2, 6, {"scope_text": "不少玩家"}, "qualitative_confirm"),
+            (2, 3, 10, {"scope_text": "许多玩家"}, "qualitative_confirm"),
+            (3, 4, 10, {"scope_text": "很多玩家", "reported_percent": 35}, "number_boundary"),
+            (3, 4, 10, {"scope_text": "很多玩家", "reported_percent": 35, "scope_unresolved": True},
+             "qualitative_confirm"),
+            (3, 4, 10, {"scope_text": "很多玩家", "reported_percent": 90}, "issue"),
+            (3, 4, 10, {"scope_text": "很多玩家", "reported_denominator": 12}, "issue"),
+            (0, 2, 110, {"scope_text": "多数"}, "issue"),
+        )
+        for lower, upper, denominator, task, mode in cases:
+            with self.subTest(task=task, interval=(lower, upper, denominator)):
+                result = self.count_interval(lower, upper, denominator, **task)
+                self.assertEqual(result["range_disposition"], mode)
+                self.assertFalse(result["scope_supported"])
+                self.assertEqual(bool(result["issues"]), mode == "issue")
+
+        exact = self.count_interval(2, 2, 5, scope_text="很多玩家")
+        self.assertEqual((exact["range_disposition"], exact["scope_supported"]), ("exact_supported", True))
+        missing = aggregate_count({"id": "T1"}, ["a"], [])
+        self.assertEqual((missing["range_disposition"], missing["scope_supported"]), ("unreviewed", False))
+
     def test_confirmed_list_aliases_drive_both_counts_and_population(self):
         from app.services.report_postwrite_audit import deterministic_count
         s = session()
