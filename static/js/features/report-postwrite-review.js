@@ -421,7 +421,15 @@
       partial: '报告已保留，核验尚未完成',
       complete: '本版核验已完成',
     };
-    node('h3', '', actions.running ? '核验进行中' : heading[model.status], summary);
+    const statusTitle = node('div', 'postwrite-review-status__title', null, summary);
+    node('h3', '', actions.running ? '核验进行中' : heading[model.status], statusTitle);
+    if (actions.running) {
+      node('span', 'postwrite-review-run-pill postwrite-review-run-pill--running', '核验运行中', statusTitle);
+    } else if (model.complete) {
+      node('span', 'postwrite-review-run-pill postwrite-review-run-pill--done', '已全部完成', statusTitle);
+    } else if (model.status !== 'not_started') {
+      node('span', 'postwrite-review-run-pill postwrite-review-run-pill--idle', '未在运行 · 不消耗 Token', statusTitle);
+    }
     if (actions.running) node('p', '', '可以查看已保存的核验结果。', summary);
     if (model.quick) {
       node('p', '', '共 ' + groups.length + ' 组观点/章节 · ' + model.candidates.length + ' 条可核验表述', summary);
@@ -660,13 +668,28 @@
     } else {
       node('p', 'postwrite-review-result-note', '暂无核验调用记录。', stats);
     }
-    if (model.status === 'not_started' && !model.issues.length && !model.passed.length) {
-      node('p', 'postwrite-review-empty', '本版暂无已保存的核验结果。', resultsPanel);
-    } else if (!model.issues.length) {
-      const empty = node('div', 'postwrite-review-empty', null, resultsPanel);
-      node('strong', '', model.complete ? '未发现需要人工关注的问题' : '暂未发现需关注的问题，核验尚未完成', empty);
-      if (model.status !== 'not_started') node('p', '', model.complete ? '已完成本版可核验结论与统计的检查。' : '其余结论的核验结果会在处理完成后显示。', empty);
-    } else if (model.issues.length) {
+    if (!model.issues.length) {
+      if (actions.running) {
+        const clean = node('div', 'postwrite-review-clean postwrite-review-clean--running', null, resultsPanel);
+        node('strong', '', '正在核验中，已完成条目暂未发现需关注的问题', clean);
+        node('p', '', '新完成的核验结果会实时更新在此处。', clean);
+      } else if (model.status === 'not_started' && !model.passed.length) {
+        node('p', 'postwrite-review-empty', '本版暂无已保存的核验结果。', resultsPanel);
+      } else if (model.complete) {
+        const clean = node('div', 'postwrite-review-clean', null, resultsPanel);
+        node('strong', '', '✓ 本版可核验结论已全部检查，未发现需人工关注的问题', clean);
+        node('p', '', model.passed.length ? '下方可展开查看已通过核验的结论与支撑依据。' : '已完成本版可核验结论与统计的检查。', clean);
+      } else if (model.passed.length || checked) {
+        const clean = node('div', 'postwrite-review-clean', null, resultsPanel);
+        const verifiedCount = checked || model.passed.length;
+        node('strong', '', '✓ 已核验的 ' + verifiedCount.toLocaleString() + ' 条结论均未发现需关注的问题', clean);
+        node('p', '', '当前没有正在运行的核验任务；其余未核结论仅在你手动点击核验后才会检查。', clean);
+      } else {
+        const empty = node('div', 'postwrite-review-empty', null, resultsPanel);
+        node('strong', '', '当前没有正在运行的核验任务，暂无已完成的单句结果', empty);
+        node('p', '', '如需检查结论，请点击上方核验按钮或回正文按需选择。', empty);
+      }
+    } else {
       const filters = node('div', 'postwrite-review-filters', null, resultsPanel);
       filters.setAttribute('role', 'group'); filters.setAttribute('aria-label', '按风险筛选问题');
       const list = node('div', 'postwrite-review-list', null, resultsPanel);

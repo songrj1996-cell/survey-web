@@ -325,7 +325,7 @@ test('scope contains ordered candidate IDs, block bindings and exact sentence or
     candidate_ids:['B0003-S001','B0003-S002','B0005-S001'], selected_text:'结论一。\n\n结论二。\n\n统计一。'});
 });
 
-function renderQuantitySummary(audit, actions) {
+function renderQuickReviewText(audit, actions, markdown = report) {
   const createElement = () => ({
     children: [], dataset: {},
     appendChild(child) { this.children.push(child); },
@@ -333,7 +333,7 @@ function renderQuantitySummary(audit, actions) {
     setAttribute() {},
   });
   const panel = {...createElement(), ownerDocument: {createElement}};
-  const model = review.build({reportMd: report, reportMode: 'quick', reportAudit: {
+  const model = review.build({reportMd: markdown, reportMode: 'quick', reportAudit: {
     status: 'partial', audit_state: 'partial', registration_status: 'complete',
     counts: [{id: 'T001', reviewed: false}, {id: 'T002', reviewed: false}],
     counts_reviewed: 0, ...audit,
@@ -345,32 +345,86 @@ function renderQuantitySummary(audit, actions) {
   return read(panel).join('\n');
 }
 
+test('paused clean results show the seven completed claims and require a manual restart', () => {
+  const sentences = Array.from({length: 107}, (_, i) => ({
+    id: 'B0002-S' + String(i + 1).padStart(3, '0'), original: '合成结论 ' + (i + 1) + '。',
+  }));
+  const completed = sentences.slice(0, 7);
+  const audit = {
+    audit_state: 'scoped_partial',
+    selection_blocks: [{id: 'B0002', sentences}],
+    completed_claim_ids: completed.map(item => item.id),
+    checks: completed.map(item => ({...item, verdict: 'supported'})),
+    counts: [],
+  };
+  const text = renderQuickReviewText(audit, {running: false}, '# 报告\n\n' + sentences.map(item => item.original).join(' '));
+  assert.match(text, /核验进度 · 7 \/ 107 条/);
+  assert.match(text, /未在运行 · 不消耗 Token/);
+  assert.match(text, /已核验的 7 条结论均未发现需关注的问题/);
+  assert.match(text, /当前没有正在运行的核验任务.*仅在你手动点击核验后才会检查/);
+  assert.match(text, /已通过核验（7 条）/);
+  assert.doesNotMatch(text, /处理完成后显示|实时更新/);
+});
+
+test('complete clean results show evidence guidance only when passed cards are available', () => {
+  const audit = {status: 'complete', audit_state: 'complete', counts: []};
+  for (const checks of [[check('supported')], []]) {
+    const text = renderQuickReviewText({...audit, checks}, {running: false});
+    assert.match(text, /已全部完成/);
+    assert.match(text, /本版可核验结论已全部检查，未发现需人工关注的问题/);
+    assert.ok(text.includes(checks.length ? '下方可展开查看已通过核验的结论与支撑依据。'
+      : '已完成本版可核验结论与统计的检查。'));
+    assert.doesNotMatch(text, /处理完成后显示|实时更新/);
+  }
+});
+
+test('idle results distinguish an interruption with zero completed items from an untouched report', () => {
+  const interrupted = renderQuickReviewText({}, {running: false});
+  assert.match(interrupted, /未在运行 · 不消耗 Token/);
+  assert.match(interrupted, /当前没有正在运行的核验任务，暂无已完成的单句结果/);
+  assert.match(interrupted, /请点击上方核验按钮或回正文按需选择/);
+  const untouched = renderQuickReviewText({audit_state: 'not_started'}, {running: false});
+  assert.match(untouched, /本版暂无已保存的核验结果/);
+  assert.doesNotMatch(untouched, /未在运行 · 不消耗 Token/);
+  assert.doesNotMatch(interrupted + untouched, /处理完成后显示|实时更新/);
+});
+
+test('running clean results advertise live updates even before the first saved result', () => {
+  for (const audit_state of ['partial', 'not_started']) {
+    const text = renderQuickReviewText({audit_state}, {running: true});
+    assert.match(text, /核验运行中/);
+    assert.match(text, /正在核验中，已完成条目暂未发现需关注的问题/);
+    assert.match(text, /新完成的核验结果会实时更新在此处/);
+    assert.doesNotMatch(text, /未在运行 · 不消耗 Token|本版暂无已保存的核验结果/);
+  }
+});
+
 test('a paused audit shows saved player-batch progress and the safe failure reason', () => {
   const audit = {stop_reason: '人数批次返回不完整', quantity_progress: {
     reviewed_step_units: 8, reviewed_member_slots: 160, completed_batches: 4, total_batches: 6,
     total_member_slots: 240, failed_reasons: ['明确提及缺少直接来源'],
   }};
-  const idle = renderQuantitySummary(audit, {running: false});
+  const idle = renderQuickReviewText(audit, {running: false});
   assert.match(idle, /本次核验已停止，后台未在继续消耗 Token/);
   assert.match(idle, /人数已检查 0\/2 项（分批已保存 4\/6 批 · 已核实 160\/240 人次）/);
   assert.match(idle, /卡点原因：明确提及缺少直接来源.*继续核验只处理未完成部分/);
-  const running = renderQuantitySummary(audit, {running: true});
+  const running = renderQuickReviewText(audit, {running: true});
   assert.match(running, /核验进行中/);
   assert.doesNotMatch(running, /未在继续消耗 Token|上次核验中断|卡点原因/);
-  const scoped = renderQuantitySummary({quantity_progress: {...audit.quantity_progress, completed_batches: 1,
+  const scoped = renderQuickReviewText({quantity_progress: {...audit.quantity_progress, completed_batches: 1,
     total_batches: 2, total_member_slots: 80, planned_reviewed_member_slots: 40}}, {running: false});
   assert.match(scoped, /本轮范围内，分批已保存 1\/2 批 · 已核实 40\/80 人次/);
 });
 
 test('old saved quantity steps are counted without guessing a denominator', () => {
-  const old = renderQuantitySummary({checkpoint: {steps: {
+  const old = renderQuickReviewText({checkpoint: {steps: {
     'members:T001:saved': {reviewed: true, members: [{}, {}]},
     'members:T002:old': {complete: true, members: [{}]},
     'members:T002:failed': {reviewed: false, members: [{}, {}]},
     'members:obsolete:old': {reviewed: true, members: [{}, {}, {}]},
   }}}, {running: false});
   assert.match(old, /人数已检查 0\/2 项（已保存 2 个完成分批 · 已核实 3 人次）/);
-  const absent = renderQuantitySummary({}, {running: false});
+  const absent = renderQuickReviewText({}, {running: false});
   assert.match(absent, /人数已检查 0\/2 项/);
   assert.doesNotMatch(absent, /人次|undefined/);
 });

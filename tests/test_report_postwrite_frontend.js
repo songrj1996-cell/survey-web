@@ -209,6 +209,7 @@ test('passed cards fold below issues and specific details expand and focus their
   f.render();
   const group = descendants(f.panel).find(el=>el.className === 'postwrite-review-passed');
   assert.equal(group.children[0].textContent, '已通过核验（1 条）');
+  assert.equal(group.children[0].children.length, 0);
   assert.equal(group.open, false);
   assert.match(f.trigger.textContent, /· 1 项关注/);
   const card = descendants(group).find(el=>el.className?.includes('postwrite-review-passed-card'));
@@ -343,11 +344,19 @@ test('review uses the wider responsive right-side layout and has a local-only mo
   assert.match(css, /@media \(max-width: 600px\)[\s\S]*?width: 100vw/);
   assert.match(css, /max-width: 900px/);
   assert.match(html, /\/static\/style\.css\?v=\d+"/);
-  assert.match(html, /report-postwrite-review\.js\?v=10/);
+  assert.match(html, /report-postwrite-review\.js\?v=11"/);
   assert.match(html, /features\/report\.js\?v=68/);
   assert.ok(html.indexOf('report-postwrite-review.js') < html.indexOf('features/report.js'));
 });
 
+test('review foldouts advertise open and closed states without extra summary elements', () => {
+  const css = fs.readFileSync(path.join(__dirname, '../static/style.css'), 'utf8');
+  assert.match(css, /\.postwrite-review-passed\s*\{[^}]*border-radius:/);
+  assert.match(css, /\.postwrite-review-passed > summary::after\s*\{[^}]*content: '展开查看 ▾'/);
+  assert.match(css, /\.postwrite-review-passed\[open\] > summary::after\s*\{[^}]*content: '收起明细 ▴'/);
+  assert.match(css, /\.postwrite-review-issue > summary::after\s*\{[^}]*content: '展开依据 ▾'/);
+  assert.match(css, /\.postwrite-review-issue\[open\] > summary::after\s*\{[^}]*content: '收起 ▴'/);
+});
 
 test('quick review starts on demand and separates no audit, scoped success and interruption', () => {
   for (const [status, expected] of [['not_started','核验全部结论'], ['scoped_partial','核验其余全部'], ['partial','继续核验其余']]) {
