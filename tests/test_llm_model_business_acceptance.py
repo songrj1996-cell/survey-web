@@ -240,11 +240,10 @@ class AcceptanceCase(unittest.IsolatedAsyncioTestCase):
 
         def audit_answer(request):
             payload = json.loads(request["input"][-1]["content"])
-            if "blocks" in payload:
-                return {"claims": [{"id": "C1", "original": REPORT.split("\n\n")[1], "block_ids": ["B0002"],
-                    "kind": "inference", "review_refs": ["q1/r4"]}],
-                    "coverage": [{"block_id": "B0001", "no_claim": True}, {"block_id": "B0002", "claim_ids": ["C1"]}],
-                    "tasks": []}
+            if "candidates" in payload:
+                return {"claims": [{**item, "kind": "inference", "review_refs": ["q1/r4"], "count_task_ids": []}
+                                   for item in payload["candidates"]],
+                        "ignored_candidate_ids": [], "tasks": []}
             return {"checks": [response(item) for item in payload["targets"]]}
 
         self.answers.update({"insight.registry": audit_answer, "insight.meaning": audit_answer})
@@ -294,11 +293,21 @@ class BusinessAcceptanceTests(AcceptanceCase):
         self.assertTrue(version["input_snapshot"]["source_questions"])
         self.assertEqual(version["llm_model_snapshot"]["version"], 1)
         self.assertEqual(history_store._load_history()[0]["llm_model_snapshot"]["version"], 1)
-        self.assert_usage(["insight.writer", "insight.registry", "insight.meaning"])
+        self.assert_usage(["insight.writer"])
+        self.calls.clear()
+        audited = await asyncio.wait_for(self.consume(
+            service.report_stream(sid, request, resume_audit=True, base_version=1), sid=sid), 12)
+        self.assertIn("report_done", [event["type"] for event in audited], audited)
+        self.assert_usage(["insight.registry", "insight.meaning"])
+        self.calls.clear()
+        self.answers["quick.qa"] = "快速总结的合成追问回答"
+        qa = await self.consume(service.qa_stream(sid, "合成报告说明了什么？", object()), sid=sid)
+        self.assertIn("qa_done", [event["type"] for event in qa], qa)
+        self.assert_usage(["quick.qa"])
 
-    async def test_all_37_published_stages_reach_transport_with_independent_options(self):
+    async def test_all_44_published_stages_reach_transport_with_independent_options(self):
         self.answers = {key: "synthetic answer" for key in configuration()["tasks"]}
-        recorder = llm_usage.start_llm_usage_task(LOGIN, category="other", action="38 环节验收")
+        recorder = llm_usage.start_llm_usage_task(LOGIN, category="other", action="44 环节验收")
         async with settings.model_operation_scope():
             with bind_llm_api_key(FIXTURE_KEY), bind_llm_attempt_observer(recorder.on_attempt_event):
                 for stage in self.answers:
@@ -307,19 +316,24 @@ class BusinessAcceptanceTests(AcceptanceCase):
                     self.assertEqual(answer, "synthetic answer")
                     self.assertEqual(self.stage_for_model(model), stage)
         recorder.finish("completed")
-        self.assertEqual(len(self.calls), 37)
+        self.assertEqual(len(self.calls), 44)
         self.assert_usage(self.answers)
         self.assertTrue(all(PRIVATE_MATERIAL in json.dumps(c, ensure_ascii=False) for c in self.calls))
 
-    async def test_survey_and_quant_plans_use_their_published_stage(self):
+    async def test_survey_modes_plan_with_their_published_stage(self):
         from app.services import survey_service as service
         from tests.test_survey_planner_direct_llm import _plan_json
-        for mode, stage in (("standard", "survey.plan"), ("crosstab", "quant.plan")):
+        for mode, fields, stage in (
+            ("insight", {"mode": "standard"}, "survey.plan"),
+            ("quick", {"mode": "standard", "report_mode": "quick"}, "quick.plan"),
+            ("quantitative", {"mode": "quantitative"}, "quant.plan"),
+            ("crosstab", {"mode": "crosstab"}, "quant.plan"),
+        ):
             with self.subTest(mode=mode):
                 self.calls.clear()
-                self.answers[stage] = (_plan_json() if mode == "standard" else {
+                self.answers[stage] = (_plan_json() if mode != "crosstab" else {
                     "parts": [{"name": "总体评价", "scope": "满意度"}], "open_questions": []})
-                sid = self.session(mode=mode, rows=[["段位", "主玩位置", "界面满意度"], ["金", "中", "4"]],
+                sid = self.session(**fields, rows=[["段位", "主玩位置", "界面满意度"], ["金", "中", "4"]],
                     confirmed_columns=[], questionnaire_text=PRIVATE_MATERIAL, crosstab_questions=["满意度"])
                 with patch.object(service, "audit_log", AsyncMock()), \
                      patch.object(service, "_ensure_branch_rules", return_value=[]):
@@ -733,7 +747,7 @@ class BusinessAcceptanceTests(AcceptanceCase):
         from tests.test_survey_report_versions import _base_session, _writer
         source = _base_session()
         source.pop("owner_key")
-        source.update(mode="quant", analysis_mode="quantitative")
+        source.update(mode="quantitative", analysis_mode="quantitative")
         sid = self.session(**source)
         outputs = iter([answer for answer, _ in _writer("定量离线报告").side_effect])
         self.answers["quant.report"] = lambda request: next(outputs)
@@ -751,6 +765,112 @@ class BusinessAcceptanceTests(AcceptanceCase):
         events = await self.consume(service.qa_stream(sid, "定量合成问题", object()), sid=sid)
         self.assertIn("qa_done", [event["type"] for event in events])
         self.assert_usage(["quant.qa"])
+
+
+
+    async def test_partial_rerun_writes_with_the_selected_statistics_version(self):
+        from app.services import survey_service as service
+        from tests.test_report_partial_rerun import _entry, _login, _theme
+
+        entry = _entry()
+        entry["mode"] = "standard"
+        entry["report_mode"] = "insight"
+        entry["report_versions"][0]["report_mode"] = "statistics"
+        prefixes = []
+
+        async def theme_batches(*_args, task_prefix, **_kwargs):
+            prefixes.append(task_prefix)
+            yield "result", {"2": _theme("2", 2, 1, "概念评价", "新决策标准")}
+
+        async def viewpoints(*_args, **_kwargs):
+            yield "result", []
+
+        outputs = iter([
+            "## Part 1 概念评价\n\n**本节总结：** 玩家更重视清晰度。",
+            "<!--CORE_START-->\n## 核心结论\n\n### 总体判断\n\n新核心判断。\n<!--CORE_END-->",
+            "PASS",
+            "## 行动建议\n\n1. **验证新概念**（优先级：高）\n   - **核心判断：** 新判断\n"
+            "   - **产品动作：** 做测试\n   - **验证方式：** A/B\n   - **依据：** 新主题\n"
+            "   - **不确定性/前提：** 样本有限",
+        ])
+        self.answers["quant.report"] = lambda _: next(outputs)
+        with (
+            patch.object(service, "_current_login", AsyncMock(return_value=_login())),
+            patch.object(service, "_load_history", return_value=[deepcopy(entry)]),
+            patch.object(service, "_batch_qualitative_analysis", theme_batches),
+            patch.object(service, "build_report_viewpoint_stats", viewpoints),
+            patch.object(service, "append_partial_rerun_to_history", return_value=(entry, {"version": 2})),
+            patch.object(service, "audit_log", AsyncMock()),
+        ):
+            events = await self.consume(service.partial_report_rerun_stream(
+                entry["id"], object(), base_version=1, target_type="question", target_key="2"))
+        self.assertEqual(events[-1]["type"], "partial_rerun_done", events)
+        self.assertEqual(prefixes, ["quant"])
+        self.assertEqual(len(self.calls), 4)
+        self.assert_usage(["quant.report"])
+
+    async def test_evidence_translation_uses_the_selected_report_way(self):
+        from app.services import survey_service as service
+
+        def answer(payload):
+            fragments = json.loads(payload["input"][-1]["content"])["sources"]
+            keys = ("response_id", "question_key", "offset", "end_offset")
+            return {"schema_version": 1, "translations": [
+                {**{key: fragment[key] for key in keys}, "translation_zh": "合成翻译"}
+                for fragment in fragments
+            ]}
+
+        for mode, stage in (("quick", "quick.evidence_translation"), ("insight", "evidence.translation"),
+                            ("statistics", "quant.evidence_translation")):
+            with self.subTest(mode=mode):
+                self.calls.clear()
+                self.answers[stage] = answer
+                snapshot = {"report_mode": mode, "input_snapshot": {"source_questions": [
+                    {"key": "1", "question_key": "1", "question": "合成题目", "sources": [
+                        {"response_id": "R1", "text": "Synthetic evidence."}
+                    ]}
+                ]}}
+                recorder = llm_usage.start_llm_usage_task(LOGIN, category="survey", action="证据翻译验收")
+                with patch.object(service, "_report_source_snapshot", return_value=snapshot), \
+                        bind_llm_api_key(FIXTURE_KEY), bind_llm_attempt_observer(recorder.on_attempt_event):
+                    result = await service.translate_report_sources(mode, version=1, response_ids=["R1"])
+                recorder.finish("completed")
+                self.assertEqual(result["items"][0]["translation_zh"], "合成翻译", result)
+                self.assert_usage([stage])
+
+    async def test_statistics_theme_phases_keep_their_keys_in_parallel_scopes_and_repairs(self):
+        from app.services import report_engine as engine
+
+        keys, classified = [], set()
+
+        async def fake_json_call(_system, query, *, model_task_key, **_kwargs):
+            keys.append(model_task_key)
+            if model_task_key.endswith(".classify"):
+                question = query.split("</question>", 1)[0]
+                classifications = [
+                    {"response_id": "0", "assignments": [{"theme_id": "T1", "sentiment": "positive"}]}
+                ] if question in classified else []
+                classified.add(question)
+                data = {"classifications": classifications}
+            else:
+                data = {"themes": [{"id": "T1", "name": "合成主题", "description": "合成范围"}]}
+            return {"data": data, "model": model_task_key, "duration_seconds": 0, "raw_len": 10}
+
+        open_text = {0: [{"text": "内容一"}], 1: [{"text": "内容二"}]}
+        plan = {"parts": [{"name": "合成章节", "column_indexes": [0, 1]}], "columns": []}
+        for prefix in ("insight", "quant"):
+            with self.subTest(prefix=prefix):
+                keys.clear()
+                classified.clear()
+                with patch.object(engine, "_direct_json_call", side_effect=fake_json_call), \
+                        patch.object(engine, "LLM_QUALITATIVE_SCOPE_CONCURRENCY", 2):
+                    events = [item async for item in engine._batch_qualitative_analysis(
+                        open_text, plan, ["题一", "题二"], "synthetic", task_prefix=prefix)]
+                self.assertTrue(any(kind == "result" for kind, _ in events))
+                self.assertEqual(keys.count(f"{prefix}.extract"), 2)
+                self.assertEqual(keys.count(f"{prefix}.merge"), 2)
+                self.assertEqual(keys.count(f"{prefix}.classify"), 4)
+                self.assertEqual({key.split(".")[0] for key in keys}, {prefix})
 
     async def test_business_http_budget_stops_before_an_extra_backup_request(self):
         from app.services import survey_service as service

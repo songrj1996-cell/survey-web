@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from app.core import config
 from app.core.feature_permissions import permission_levels
 from app.core.llm_context import bind_llm_model_snapshot, current_llm_model_snapshot
-from app.core.llm_model_registry import environment_defaults, task_catalog
+from app.core.llm_model_registry import LEGACY_TASK_INHERITANCE, RETIRED_TASK_KEY, environment_defaults, fingerprint, task_catalog
 from app.schemas.llm_model_settings import CheckModelSettingsRequest, PublishModelSettingsRequest, RestoreModelSettingsRequest
 from app.services import llm_model_settings as service
 from app.storage import llm_model_settings as storage
@@ -109,13 +109,111 @@ class ModelSettingsTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_default_stages_and_postwrite_rules_preserved(self):
         state = await service.get_model_settings()
         self.assertEqual(len({s["key"] for s in task_catalog()}), len(task_catalog()))
-        self.assertEqual(len(state["tasks"]), 37)
+        self.assertEqual(len(state["tasks"]), 44)
         cfg = state["configuration"]["tasks"]["insight.writer"]
         self.assertEqual(cfg["primary"]["model"], config.LLM_POSTWRITE_MODEL)
         self.assertEqual(cfg["primary"]["max_tokens"], config.POSTWRITE_WRITER_OUTPUT_TOKENS)
         self.assertEqual(cfg["fallbacks"], [])
         self.assertEqual(cfg["max_http_attempts"], 1)
         self.assertTrue(all(m["context_tokens"] is None for m in state["configuration"]["models"]))
+
+
+    def legacy_configuration(self, *, retired=False):
+        configuration = environment_defaults()
+        for key in LEGACY_TASK_INHERITANCE:
+            del configuration["tasks"][key]
+        configuration["tasks"]["survey.plan"]["timeout_seconds"] = 77
+        if retired:
+            configuration["tasks"][RETIRED_TASK_KEY] = deepcopy(configuration["tasks"]["insight.writer"])
+        return configuration
+
+    def write_legacy_document(self, configuration):
+        entry = {"version": 4, "configuration": configuration, "created_at": "2026-11-29T00:00:00+00:00",
+                 "actor_name": "合成管理员", "note": "", "restored_from": None}
+        self.path.write_text(json.dumps({"schema_version": 1, "current": entry, "history": []}), encoding="utf-8")
+        return self.path.read_bytes()
+
+    async def test_legacy_document_projects_on_read_and_restores_without_migration(self):
+        for retired in (False, True):
+            with self.subTest(retired=retired):
+                original = self.legacy_configuration(retired=retired)
+                self.assertEqual(len(original["tasks"]), 37 + retired)
+                before = self.write_legacy_document(original)
+                state = await service.get_model_settings()
+                active = state["configuration"]
+                self.assertTrue(state["check"]["valid"])
+                self.assertEqual(len(active["tasks"]), 44)
+                self.assertNotIn(RETIRED_TASK_KEY, active["tasks"])
+                for new_key, old_key in LEGACY_TASK_INHERITANCE.items():
+                    self.assertEqual(active["tasks"][new_key], original["tasks"][old_key])
+                    self.assertIsNot(active["tasks"][new_key], active["tasks"][old_key])
+                restored = await service.restore_model_settings(
+                    4, RestoreModelSettingsRequest(expected_revision=state["revision"]))
+                self.assertEqual(restored["configuration"], active)
+                self.assertEqual(self.path.read_bytes(), before)
+
+                with self.assertRaises(HTTPException) as unchanged:
+                    await self.publish(state, active)
+                self.assertEqual(unchanged.exception.status_code, 409)
+                self.assertEqual(self.path.read_bytes(), before)
+                modified = deepcopy(active)
+                modified["tasks"]["quick.plan"]["timeout_seconds"] = 99
+                saved = await self.publish(state, modified)
+                self.assertEqual(saved["configuration"]["tasks"]["survey.plan"]["timeout_seconds"], 77)
+                self.assertEqual(saved["configuration"]["tasks"]["quick.plan"]["timeout_seconds"], 99)
+                on_disk = json.loads(self.path.read_bytes())
+                self.assertEqual(on_disk["history"][0]["configuration"], original)
+                self.assertEqual(len(on_disk["current"]["configuration"]["tasks"]), 44)
+                published_restore = await self.publish(saved, restored["configuration"], restored_from=4)
+                self.assertEqual(published_restore["configuration"], active)
+
+
+    async def test_catalog_sync_projects_the_old_baseline_and_keeps_history(self):
+        from app.integrations.llm_model_catalog_client import parse_catalog
+        from app.services import llm_model_catalog_sync as sync
+        from tests.test_llm_model_catalog_sync import upstream
+
+        original = self.legacy_configuration(retired=True)
+        for trigger, identifier in (("manual", "synthetic-sync-one"), ("weekly", "synthetic-sync-two")):
+            with self.subTest(trigger=trigger):
+                self.write_legacy_document(original)
+                reply = parse_catalog({"data": [upstream(identifier)]})
+                with patch.object(config, "LLM_MODEL_CATALOG_SYNC_FILE", str(self.path.with_name("sync.json"))), \
+                        patch.object(sync, "fetch_catalog", AsyncMock(return_value=reply)):
+                    saved = await sync.synchronize_catalog(trigger=trigger)
+                self.assertEqual(saved["version"], 5)
+                self.assertTrue(saved["check"]["valid"])
+                self.assertIn(identifier, {model["id"] for model in saved["configuration"]["models"]})
+                on_disk = json.loads(self.path.read_bytes())
+                self.assertEqual(len(on_disk["current"]["configuration"]["tasks"]), 44)
+                self.assertEqual(on_disk["history"][0]["configuration"], original)
+
+    async def test_incomplete_old_and_new_catalogs_fail_read_only(self):
+        for configuration, missing in (
+            (self.legacy_configuration(), "survey.plan"),
+            (environment_defaults(), "quick.plan"),
+        ):
+            with self.subTest(missing=missing):
+                configuration["tasks"].pop(missing)
+                before = self.write_legacy_document(configuration)
+                with self.assertRaises(HTTPException) as damaged:
+                    await service.get_model_settings()
+                self.assertEqual(damaged.exception.status_code, 503)
+                self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_legacy_snapshot_resolves_split_keys_without_rehashing(self):
+        original = self.legacy_configuration()
+        before = self.write_legacy_document(original)
+        frozen = {"version": 4, "configuration": original, "configuration_sha256": fingerprint(original)}
+        self.assertEqual(service.validate_model_snapshot(frozen), frozen)
+        for new_key, old_key in LEGACY_TASK_INHERITANCE.items():
+            legacy = original["tasks"][old_key]
+            self.assertEqual(service.has_task_model(new_key, ()), bool(legacy["primary"]["model"] or legacy["fallbacks"]))
+            with bind_llm_model_snapshot(frozen):
+                self.assertEqual(service.task_model_settings(new_key), legacy)
+                self.assertEqual(service.has_task_model(new_key, ()), bool(legacy["primary"]["model"] or legacy["fallbacks"]))
+        self.assertEqual(frozen["configuration_sha256"], fingerprint(frozen["configuration"]))
+        self.assertEqual(self.path.read_bytes(), before)
 
     async def test_publish_and_optimistic_conflict_preserve_file(self):
         state, value = await self.draft()

@@ -28,7 +28,11 @@ const {chromium} = require('playwright');
     }
     assert(ready,'Isolated fixture did not start: '+output);
     const browserPath=process.env.MODEL_TEST_BROWSER;
-    browser=await chromium.launch({headless:true,...(browserPath?{executablePath:browserPath}:{})});
+    browser=await chromium.launch({
+      headless:true,
+      args:['--disable-background-networking','--proxy-server=http://127.0.0.1:1'],
+      ...(browserPath?{executablePath:browserPath}:{}),
+    });
     const page=await browser.newPage({viewport:{width:1024,height:1000}});
     page.setDefaultTimeout(5000);
     const errors=[],external=[];
@@ -43,6 +47,22 @@ const {chromium} = require('playwright');
 
     await page.goto(base);
     await page.getByRole('tab',{name:'模型目录',exact:true}).waitFor();
+    const groups = [
+      ['问卷分析-数据导入与题型识别', ['问卷文本翻译','题型识别']],
+      ['问卷分析-快速总结', ['方案规划','初稿写作','报告内容登记','原意与引用核验','人数范围核验','证据中文翻译','报告追问']],
+      ['问卷分析-观点洞察', ['方案规划','主题提炼','逐题主题合并','回答分类','跨题观点筛选','报告写作','证据中文翻译','报告追问']],
+      ['问卷分析-统计解读', ['方案规划','主题提炼','逐题主题合并','回答分类','报告写作','证据中文翻译','报告追问']],
+      ['访谈报告-V1 直接生成', ['证据归并','报告写作','报告审校','问题修复']],
+      ['访谈报告-V2 分组映射', ['证据归属','玩家档案','综合分析','报告写作','报告审校']],
+      ['质量标注', ['任务公告规则提取','AI 作答识别','逐题质量标注','中文翻译']],
+      ['评论分析', ['相关性筛选','主题提取','主题合并','评论分类','简报写作','原文初筛','原文精选']],
+    ];
+    assert.deepEqual(await page.locator('#ms-business option').allTextContents(), groups.map(([name])=>name));
+    for (const [name, stages] of groups) {
+      await page.locator('#ms-business').selectOption({label:name});
+      assert.deepEqual(await page.locator('[data-ms-task] strong').allTextContents(), stages, name);
+    }
+    checks.push('8 个业务下拉名称及顺序、44 个环节名称及组内顺序与原型一致');
     assert.match(await page.locator('#model-settings-root').innerText(),/发布后用于新任务/);
     assert.match(await page.locator('#model-settings-root').innerText(),/接口未提供的容量可留空/);
     assert(!fs.existsSync(configFile),'Reading settings must not create configuration');
@@ -80,7 +100,7 @@ const {chromium} = require('playwright');
       await page.getByRole('button',{name:'保存到草稿',exact:true}).click();
     }
     await page.getByRole('tab',{name:'业务配置',exact:true}).click();
-    await page.locator('#ms-business').selectOption({label:'定性与洞察报告'});
+    await page.locator('#ms-business').selectOption({label:'问卷分析-快速总结'});
     await page.getByRole('button',{name:/初稿写作/}).click();
     await chooseModel('主模型','ui-model-test');
     await page.getByRole('combobox',{name:'主模型推理程度',exact:true}).selectOption('high');
@@ -254,6 +274,32 @@ const {chromium} = require('playwright');
     await publishUi();
     for(const id of ['delete-unused-a','delete-unused-b','delete-unused-c','delete-unused-d'])assert(readSaved().current.configuration.models.some(m=>m.id===id));
     checks.push('远端删除冲突与双方同时删除均正确；历史恢复能找回已删除目录且保留历史版本');
+    await page.getByRole('tab',{name:'业务配置',exact:true}).click();
+    for (const name of ['问卷分析-快速总结','问卷分析-观点洞察']) {
+      await page.locator('#ms-business').selectOption({label:name});
+      await page.getByRole('button',{name:/方案规划/}).click();
+      const advanced = page.locator('[data-ms-advanced]');
+      if ((await advanced.getAttribute('open')) === null) await advanced.locator('summary').click();
+      await page.getByRole('spinbutton',{name:'单次最长等待',exact:true}).fill('41');
+      await page.getByRole('spinbutton',{name:'单次最长等待',exact:true}).press('Tab');
+    }
+    await remoteEdit(cfg=>{
+      cfg.tasks['quick.plan'].timeout_seconds=51;
+      cfg.tasks['survey.plan'].timeout_seconds=61;
+    });
+    await reconcileUi();
+    const conflicts = page.locator('.model-settings-conflict strong');
+    assert.deepEqual(await conflicts.allTextContents(), [
+      '问卷分析-快速总结 / 方案规划：双方均已修改',
+      '问卷分析-观点洞察 / 方案规划：双方均已修改',
+    ]);
+    await page.locator('.model-settings-conflict').first().getByRole('button',{name:'保留我的修改'}).click();
+    await page.locator('.model-settings-conflict').first().getByRole('button',{name:'采用最新修改'}).click();
+    await publishUi();
+    const planTasks = readSaved().current.configuration.tasks;
+    assert.equal(planTasks['quick.plan'].timeout_seconds,41);
+    assert.equal(planTasks['survey.plan'].timeout_seconds,61);
+    checks.push('两个同名方案规划的冲突显示业务与环节全称，各自选择后独立发布');
     for(const width of [1024,736,390,320]){
       await page.setViewportSize({width,height:1000});
       for(const label of ['业务配置','模型目录','版本历史']){

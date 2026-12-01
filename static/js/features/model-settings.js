@@ -159,7 +159,7 @@ window.ModelSettings = (() => {
     merges=[];
     for (const s of latest.tasks) {
       const a=old.tasks[s.key],b=ours.tasks[s.key],c=latest.configuration.tasks[s.key];
-      if(b && !equal(a,b)){merged.tasks[s.key]=b;if(!equal(a,c)&&!equal(b,c))merges.push({kind:'task',key:s.key,label:s.label,mine:b,theirs:c});}
+      if(b && !equal(a,b)){merged.tasks[s.key]=b;if(!equal(a,c)&&!equal(b,c))merges.push({kind:'task',key:s.key,label:`${s.business} / ${s.label}`,mine:b,theirs:c});}
     }
     for (const id of new Set([...old.models,...ours.models].map(m=>m.id))) {
       const a=old.models.find(v=>v.id===id),b=ours.models.find(v=>v.id===id),c=latest.configuration.models.find(v=>v.id===id);

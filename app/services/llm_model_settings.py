@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from app.core import config
 from app.core.llm_model_registry import (
+    LEGACY_TASK_INHERITANCE,
     RETIRED_TASK_KEY,
     active_model_configuration,
     check_configuration,
@@ -106,17 +107,18 @@ async def publish_model_settings(request, actor_name: str) -> dict:
     def update(raw):
         document, previous, version, revision = _state(raw)
         _require_revision(revision, request.expected_revision)
-        baseline = previous
+        projected_previous = active_model_configuration(previous)
+        baseline = projected_previous
         if request.restored_from is not None:
             candidates = [document["current"], *document["history"]] if document else []
             target = next((v for v in candidates if v["version"] == request.restored_from), None)
-            if not target or fingerprint(active_model_configuration(target["configuration"])) != fingerprint(configuration):
+            baseline = active_model_configuration(target["configuration"]) if target else None
+            if baseline is None or fingerprint(baseline) != fingerprint(configuration):
                 raise HTTPException(status_code=409, detail="恢复草稿与所选历史版本不一致，请重新选择历史版本")
-            baseline = target["configuration"]
         check = check_configuration(configuration, baseline)
         if not check["valid"]:
             raise HTTPException(status_code=422, detail={"message": "配置检查未通过，未保存任何修改", **check})
-        if fingerprint(configuration) == fingerprint(previous):
+        if fingerprint(configuration) == fingerprint(projected_previous):
             raise HTTPException(status_code=409, detail="配置没有变化，无需保存新版本")
         entry = {"version": version + 1, "configuration": configuration,
                  "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -265,13 +267,18 @@ def model_operation(function=None, *, resume_from=None, persist_result=False, bu
     return call
 
 
+def _configured_task(configuration: dict, key: str):
+    tasks = configuration["tasks"]
+    return tasks.get(key, tasks.get(LEGACY_TASK_INHERITANCE.get(key)))
+
+
 def task_model_settings(key: str):
     if key == RETIRED_TASK_KEY:
         raise ValueError("该模型业务环节已停用")
     snapshot = current_llm_model_snapshot()
     if snapshot is None or (snapshot["version"] == 0 and not snapshot.get("use_saved_defaults")):
         return None
-    settings = snapshot["configuration"]["tasks"].get(key)
+    settings = _configured_task(snapshot["configuration"], key)
     if settings is None:
         raise ValueError("此业务环节不在原模型配置中，请完整重新生成")
     return deepcopy(settings)
@@ -336,9 +343,22 @@ def model_configuration_fingerprint():
 
 
 def business_model_key(kind: str, source=None):
-    snapshot = current_llm_model_snapshot() or {}
-    business = (source or {}).get("mode") or snapshot.get("business")
-    return ("quant." if business in {"quant", "crosstab"} else "survey.") + kind
+    fields = source or {}
+    business = (current_llm_model_snapshot() or {}).get("business") if source is None else None
+    statistics_modes = {"quant", "quantitative", "crosstab", "statistics"}
+    if fields.get("report_mode") == "quick" or business == "quick":
+        flow = "quick"
+    elif (fields.get("report_mode") == "statistics" or fields.get("report_focus") == "statistics"
+          or fields.get("mode") in statistics_modes or fields.get("analysis_mode") == "quantitative"
+          or business in statistics_modes):
+        flow = "quant"
+    else:
+        flow = "insight"
+    if kind == "evidence_translation":
+        return "evidence.translation" if flow == "insight" else f"{flow}.{kind}"
+    if kind in {"extract", "merge", "classify"}:
+        return f"{'quant' if flow == 'quant' else 'insight'}.{kind}"
+    return f"{'survey' if flow == 'insight' else flow}.{kind}"
 
 
 def resume_model_snapshot(source: dict):
@@ -366,7 +386,9 @@ def has_task_model(key: str, legacy):
         if snapshot["version"] == 0 and not snapshot.get("use_saved_defaults"):
             return bool(any(legacy))
         configuration = snapshot["configuration"]
-    settings = configuration["tasks"][key]
+    settings = _configured_task(configuration, key)
+    if settings is None:
+        raise ValueError("此业务环节不在原模型配置中，请完整重新生成")
     return bool(settings["primary"]["model"] or any(c["model"] for c in settings["fallbacks"]))
 
 

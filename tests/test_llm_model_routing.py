@@ -36,20 +36,48 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         self.network.start()
         self.addCleanup(self.network.stop)
 
-    async def test_all_38_stages_use_their_own_candidate_parameters(self):
+    async def test_all_44_stages_use_their_own_candidate_parameters(self):
         saved = snapshot()
         collect = AsyncMock(return_value=("synthetic", "test-primary"))
+        tasks = saved["configuration"]["tasks"]
+        self.assertEqual(len(tasks), 44)
+        expected_tokens = {key: 4096 + index for index, key in enumerate(tasks)}
+        for key, tokens in expected_tokens.items():
+            tasks[key]["primary"]["max_tokens"] = tokens
+        saved["configuration_sha256"] = fingerprint(saved["configuration"])
         with bind_llm_model_snapshot(saved):
-            for key in saved["configuration"]["tasks"]:
+            for key, tokens in expected_tokens.items():
                 await settings.call_model(collect, key, [{"role": "user", "content": "fixture"}],
                                           models=("old-model",), max_tokens=9999)
                 options = collect.call_args.kwargs
                 self.assertEqual(options["models"], ("test-primary", "test-backup"))
                 self.assertEqual(options["model_task_key"], key)
                 self.assertEqual(options["model_config_version"], 1)
-                self.assertEqual(options["max_tokens"], 4096)
+                self.assertEqual(options["max_tokens"], tokens)
                 self.assertEqual(options["reasoning_effort"], "high")
                 self.assertEqual(options["candidate_settings"][1]["reasoning"], "low")
+
+
+    def test_survey_flows_select_their_own_keys(self):
+        kinds = ("plan", "report", "qa", "evidence_translation", "extract", "merge", "classify")
+        insight = ("survey.plan", "survey.report", "survey.qa", "evidence.translation",
+                   "insight.extract", "insight.merge", "insight.classify")
+        quick = ("quick.plan", "quick.report", "quick.qa", "quick.evidence_translation", *insight[4:])
+        quant = tuple(f"quant.{kind}" for kind in kinds)
+        for source, keys in [
+            ({"report_mode": "quick"}, quick),
+            ({"report_mode": "insight"}, insight),
+            ({"mode": "standard"}, insight),
+            ({"report_mode": "statistics"}, quant),
+            ({"report_focus": "statistics"}, quant),
+            ({"analysis_mode": "quantitative"}, quant),
+            *[({"mode": mode}, quant) for mode in ("quantitative", "quant", "crosstab")],
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(tuple(settings.business_model_key(kind, source) for kind in kinds), keys)
+        for business, expected in (("quick", quick), ("statistics", quant), ("quantitative", quant), ("standard", insight)):
+            with self.subTest(business=business), bind_llm_model_snapshot({**snapshot(), "business": business}):
+                self.assertEqual(tuple(settings.business_model_key(kind) for kind in kinds), expected)
 
     async def test_unpublished_defaults_leave_existing_collector_contract_unchanged(self):
         saved = snapshot(0)

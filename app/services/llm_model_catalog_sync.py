@@ -8,7 +8,7 @@ import threading
 from fastapi import HTTPException
 
 from app.core import config
-from app.core.llm_model_registry import check_configuration, fingerprint, task_catalog
+from app.core.llm_model_registry import active_model_configuration, check_configuration, fingerprint, task_catalog
 from app.core.runtime_logging import runtime_log, bind_runtime_operator, reset_runtime_operator
 from app.integrations.llm_model_catalog_client import CatalogClientError, capacity_values, fetch_catalog
 from app.schemas.llm_model_catalog_sync import SyncDocument, SyncReport, SyncedModel
@@ -205,6 +205,7 @@ async def synchronize_catalog(actor_name="管理员", trigger="manual"):
     try:
         previous = await _io(storage.read_document)
         _, baseline, _, expected_revision = settings._state(await _io(model_storage.read_document))
+        baseline = active_model_configuration(baseline)
         def started(document):
             document.update(last_attempt_at=stamp, last_trigger=trigger)
             return document
@@ -214,6 +215,7 @@ async def synchronize_catalog(actor_name="管理员", trigger="manual"):
             nonlocal report, entries
             document, configuration, version, revision = settings._state(raw)
             settings._require_revision(revision, expected_revision)
+            configuration = active_model_configuration(configuration)
             changed, entries, report = _calculate(configuration, previous, interfaces, invalid, stamp)
             if fingerprint(changed) == fingerprint(configuration):
                 return document
@@ -227,7 +229,7 @@ async def synchronize_catalog(actor_name="管理员", trigger="manual"):
         entries = {}
         saved = await _io(model_storage.update_document, publish)
         _, published, _, _ = settings._state(saved)
-        status = "no_change" if fingerprint(published) == fingerprint(baseline) else "success"
+        status = "no_change" if fingerprint(active_model_configuration(published)) == fingerprint(baseline) else "success"
         finished = now().isoformat(timespec="seconds")
         report["finished_at"] = finished
         def completed(document):

@@ -1355,6 +1355,7 @@ async def _classify_batch_direct(
     batch: list[dict],
     *,
     on_attempt_event=None,
+    model_task_key: str = "insight.classify",
 ) -> dict:
     expected_ids = [str(index) for index in range(len(batch))]
     valid_theme_ids = {theme["id"] for theme in final_themes} | {"other"}
@@ -1376,7 +1377,7 @@ async def _classify_batch_direct(
         reasoning_effort=LLM_CLASSIFY_REASONING or None,
         validator=_root_validator,
         on_attempt_event=on_attempt_event,
-        model_task_key="insight.classify",
+        model_task_key=model_task_key,
     )
     normalized = _normalize_classifications(
         first.get("data"), expected_ids, valid_theme_ids
@@ -1406,7 +1407,7 @@ async def _classify_batch_direct(
             reasoning_effort=LLM_CLASSIFY_REASONING or None,
             validator=_root_validator,
             on_attempt_event=on_attempt_event,
-            model_task_key="insight.classify",
+            model_task_key=model_task_key,
         )
         repaired = _normalize_classifications(
             miss.get("data"), response_ids, valid_theme_ids
@@ -1475,6 +1476,7 @@ async def _batch_qualitative_analysis(
     _scope_position: tuple[int, int] | None = None,
     _batch_concurrency_override: int | None = None,
     on_attempt_event=None,
+    task_prefix: str = "insight",
 ):
     """大样本定性分析四阶段批处理。
 
@@ -1522,6 +1524,7 @@ async def _batch_qualitative_analysis(
                     _scopes_override=[scope],
                     _scope_position=(scope_index + 1, len(scopes)),
                     _batch_concurrency_override=1,
+                    task_prefix=task_prefix,
                     on_attempt_event=on_attempt_event,
                 ):
                     if event[0] == "diagnostics":
@@ -1712,7 +1715,7 @@ async def _batch_qualitative_analysis(
                         {"batch": bi, "error": error}
                     ),
                     on_attempt_event=on_attempt_event,
-                    model_task_key="insight.extract",
+                    model_task_key=f"{task_prefix}.extract",
                 )
                 result["data"] = _hydrate_theme_candidate_quotes(
                     result.get("data"), source_texts
@@ -1857,7 +1860,7 @@ async def _batch_qualitative_analysis(
                     {"error": error}
                 ),
                 on_attempt_event=on_attempt_event,
-                model_task_key="insight.merge",
+                model_task_key=f"{task_prefix}.merge",
             )
 
         async for event_type, payload in _run_bounded_calls(
@@ -2001,6 +2004,7 @@ async def _batch_qualitative_analysis(
                     final_themes,
                     batch,
                     on_attempt_event=on_attempt_event,
+                    model_task_key=f"{task_prefix}.classify",
                 )
 
             classify_factories.append(_classify)

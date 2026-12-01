@@ -151,8 +151,9 @@ def _parse(answer, fragments):
     return translated, failed
 
 
-@model_operation(budget_key="evidence.translation")
-async def _translate_batch(fragments, *, system, settings, models, collect, slots, on_result):
+@model_operation(budget_key=lambda args: args.get("task_key", "evidence.translation"))
+async def _translate_batch(fragments, *, system, settings, models, collect, slots, on_result,
+                           task_key: str = "evidence.translation"):
     translated, pending, failures = {}, fragments, {}
     for repairing in (False, True):
         if not pending:
@@ -160,7 +161,7 @@ async def _translate_batch(fragments, *, system, settings, models, collect, slot
         try:
             async with slots:
                 async with asyncio.timeout(settings["call_seconds"]):
-                    output = await call_model(collect, "evidence.translation", _messages(pending, system, repairing), models=models or None,
+                    output = await call_model(collect, task_key, _messages(pending, system, repairing), models=models or None,
                                            max_tokens=settings["max_tokens"],
                                            reasoning_effort=settings["reasoning"],
                                            max_http_attempts=settings["http_attempt_cap"])
@@ -179,7 +180,7 @@ async def _translate_batch(fragments, *, system, settings, models, collect, slot
     return translated, failures
 
 
-async def _run_owned(owned, *, state, system, settings, models, collect):
+async def _run_owned(owned, *, state, system, settings, models, collect, task_key: str = "evidence.translation"):
     """One bounded shared job; each source future resolves independently."""
     outcomes, per_source, tasks = {}, {}, []
     try:
@@ -225,7 +226,7 @@ async def _run_owned(owned, *, state, system, settings, models, collect):
                             pass  # A cache failure must not erase a valid translation.
             tasks = [asyncio.create_task(_translate_batch(batch, system=system, settings=settings,
                                                         models=models, collect=collect, slots=state["slots"],
-                                                        on_result=accept_partial)) for batch in batches]
+                                                        on_result=accept_partial, task_key=task_key)) for batch in batches]
             await asyncio.gather(*tasks)
     except TimeoutError:
         for fingerprint in owned:
@@ -251,7 +252,8 @@ async def _run_owned(owned, *, state, system, settings, models, collect):
 
 
 @model_operation
-async def translate_report_source_items(items, *, namespace: str, collect=None) -> list[dict]:
+async def translate_report_source_items(items, *, namespace: str, collect=None,
+                                        task_key: str = "evidence.translation") -> list[dict]:
     """Return original-order source/translation pairs, using only verified cache.
 
     namespace must contain the caller's authenticated owner/report/version scope.
@@ -285,8 +287,8 @@ async def translate_report_source_items(items, *, namespace: str, collect=None) 
                 "http_attempt_cap": config.LLM_QUICK_REPORT_HTTP_ATTEMPT_CAP}
     models = tuple(dict.fromkeys(model for model in (config.LLM_QUICK_REPORT_MODEL,
                                                      *config.LLM_QUICK_REPORT_FALLBACK_MODELS) if model))
-    models = task_model_chain("evidence.translation", models)
-    managed = task_model_settings("evidence.translation")
+    models = task_model_chain(task_key, models)
+    managed = task_model_settings(task_key)
     if managed:
         settings["max_tokens"] = managed["primary"]["max_tokens"]
         settings["reasoning"] = None if managed["primary"]["reasoning"] == "default" else managed["primary"]["reasoning"]
@@ -313,7 +315,8 @@ async def translate_report_source_items(items, *, namespace: str, collect=None) 
         waiting.append(future)
     if owned:
         task = asyncio.create_task(_run_owned(owned, state=state, system=system, settings=settings,
-                                               models=models, collect=collect or collect_chat_completion))
+                                               models=models, collect=collect or collect_chat_completion,
+                                               task_key=task_key))
         state["jobs"].add(task)
         task.add_done_callback(state["jobs"].discard)
     results = await asyncio.shield(asyncio.gather(*waiting))

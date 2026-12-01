@@ -2066,10 +2066,11 @@ async def _direct_writer_round(
     query: str,
     *,
     on_attempt_event=None,
+    task_key: str | None = None,
 ) -> tuple[str, str]:
     """直连 LLM 完成一轮写作；成功后才把本轮加入本地对话历史。"""
     user_message = {"role": "user", "content": query}
-    answer, model = await call_model(collect_chat_completion, business_model_key("report"),
+    answer, model = await call_model(collect_chat_completion, task_key or business_model_key("report"),
         prepare_glossary_messages([*messages, user_message]),
         on_attempt_event=on_attempt_event,
     )
@@ -2184,7 +2185,10 @@ async def translate_report_sources(session_id: str, *, version: int, response_id
         raise HTTPException(status_code=400, detail="所选原文不属于当前报告版本")
     namespace = json.dumps({"report": history_id or session_id, "version": version,
                             "owner": _history_owner_key(snapshot)}, sort_keys=True)
-    items = await translate_report_source_items([sources[ref] for ref in ids], namespace=namespace)
+    items = await translate_report_source_items(
+        [sources[ref] for ref in ids], namespace=namespace,
+        task_key=business_model_key("evidence_translation", snapshot),
+    )
     return {"items": items, "version": version}
 
 
@@ -2276,7 +2280,11 @@ async def report_stream(session_id: str, request: Request, *, instruction: str =
                         options["audit_scope"] = audit_scope
                 saved = resume_model_snapshot(selected) if resume_audit else None
                 async with model_operation_scope(saved, resume=resume_audit) as model_snapshot:
-                    model_snapshot["business"] = sess.get("mode", "")
+                    report_mode = resolve_report_mode(selected)
+                    model_snapshot["business"] = (
+                        report_mode if report_mode == "statistics" or selected.get("report_mode") == report_mode
+                        else sess.get("mode", "")
+                    )
                     # Bind again because the context deliberately stores detached copies.
                     async with model_operation_scope(model_snapshot):
                         async for event in engine(session_id, request, **options):
@@ -2688,6 +2696,8 @@ async def _full_report_stream(
             quantitative_first = sess.get("analysis_mode") == "quantitative" or is_crosstab
             qualitative_context = sess.get("qualitative_context")
             use_large_mode = is_crosstab or any(len(v) > LARGE_SAMPLE_THRESHOLD for v in open_text.values())
+        writer_task_key = business_model_key("report", sess)
+        theme_task_prefix = business_model_key("extract", sess).partition(".")[0]
         frozen_inputs = freeze_report_inputs(sess)
         run_input_session = deepcopy(sess)
         concise_insight = sess.get("report_mode") == "insight" and not quantitative_first
@@ -2750,6 +2760,7 @@ async def _full_report_stream(
             task = asyncio.create_task(_direct_writer_round(
                 active_messages,
                 query,
+                task_key=writer_task_key,
                 on_attempt_event=_report_writer_attempt_callback(
                     report_llm_usage.callback(phase), session_id=session_id,
                     run_id=report_run_id, phase=phase, step=step, part_index=part_index,
@@ -2861,6 +2872,7 @@ async def _full_report_stream(
                     plan,
                     rows[0],
                     session_id,
+                    task_prefix=theme_task_prefix,
                     deduplicate_respondents=(
                         not quantitative_first and not is_crosstab
                     ),
@@ -3038,6 +3050,7 @@ async def _full_report_stream(
                         plan,
                         rows[0],
                         session_id,
+                        task_prefix=theme_task_prefix,
                         deduplicate_respondents=True,
                         on_attempt_event=report_llm_usage.callback("themes"),
                     )
@@ -3709,7 +3722,8 @@ async def partial_report_rerun_stream(
             {"role": "user", "content": query},
         ]
         task = asyncio.create_task(
-            call_model(collect_chat_completion, business_model_key("report"), prepare_glossary_messages(request_messages))
+            call_model(collect_chat_completion, business_model_key("report", report_source),
+                       prepare_glossary_messages(request_messages))
         )
         try:
             while True:
@@ -3740,6 +3754,7 @@ async def partial_report_rerun_stream(
                 f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个），请先删除一个旧版本。"
             )
         base = resolve_report_version(entry, base_version)
+        report_source = {**entry, **base}
         capability = partial_rerun_capability(entry, base)
         if not capability.get("available"):
             raise ValueError(capability.get("reason") or "该版本不能局部重做")
@@ -3801,6 +3816,7 @@ async def partial_report_rerun_stream(
                 target_id,
                 deduplicate_respondents=True,
                 _scopes_override=target_scopes,
+                task_prefix=business_model_key("extract", report_source).partition(".")[0],
             ):
                 if item[0] == "heartbeat":
                     yield sse_event({"type": "heartbeat"})
@@ -4636,9 +4652,11 @@ def validate_report_ready(session_id: str) -> bool:
 def validate_qa_ready(session_id: str, version: int | None = None) -> None:
     """校验统一直连 QA 的报告与模型配置前置条件。"""
     sess = get_session(session_id)
+    qa_source = sess
     if _uses_report_versions(sess):
         try:
-            resolve_report_version(sess, version)
+            selected = resolve_report_version(sess, version)
+            qa_source = {**sess, **selected}
         except ValueError as exc:
             if not normalize_report_versions(sess):
                 raise HTTPException(status_code=400, detail="请先生成报告") from exc
@@ -4649,7 +4667,7 @@ def validate_qa_ready(session_id: str, version: int | None = None) -> None:
         raise HTTPException(status_code=400, detail="请先生成报告")
     if not LLM_API_KEY:
         raise HTTPException(status_code=500, detail="未配置 LLM_API_KEY")
-    if not has_task_model(business_model_key("qa", sess), (LLM_QA_MODEL, *LLM_QA_FALLBACK_MODELS)):
+    if not has_task_model(business_model_key("qa", qa_source), (LLM_QA_MODEL, *LLM_QA_FALLBACK_MODELS)):
         raise HTTPException(status_code=500, detail="未配置 LLM_QA_MODEL")
 
 
@@ -4663,9 +4681,11 @@ def prepare_history_qa_context(
     entry = _find_history_for_login(history, history_id, login)
     if not entry:
         raise HTTPException(status_code=404, detail="历史记录不存在")
+    qa_source = entry
     if _uses_report_versions(entry):
         try:
-            resolve_report_version(entry, version)
+            selected = resolve_report_version(entry, version)
+            qa_source = {**entry, **selected}
         except ValueError as exc:
             if not normalize_report_versions(entry):
                 raise HTTPException(
@@ -4679,7 +4699,7 @@ def prepare_history_qa_context(
         raise HTTPException(status_code=400, detail="该历史记录没有可追问的报告")
     if not LLM_API_KEY:
         raise HTTPException(status_code=500, detail="未配置 LLM_API_KEY")
-    if not has_task_model(business_model_key("qa", entry), (LLM_QA_MODEL, *LLM_QA_FALLBACK_MODELS)):
+    if not has_task_model(business_model_key("qa", qa_source), (LLM_QA_MODEL, *LLM_QA_FALLBACK_MODELS)):
         raise HTTPException(status_code=500, detail="未配置 LLM_QA_MODEL")
     return history
 
