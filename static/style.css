@@ -13931,7 +13931,15 @@ body {
 .platform-nav-group{margin-bottom:14px}
 .platform-nav-group button.nav-item__header{border:0;background:transparent;font-family:inherit;line-height:inherit;width:100%;text-align:left}
 .platform-nav-group .nav-item--active button.nav-item__header{color:var(--accent)}
-.platform-nav-title{font-size:11px;font-weight:600;color:var(--text-2);padding:10px 14px 6px;letter-spacing:.06em}
+.platform-nav-title{font-size:11px;font-weight:600;color:var(--text-2);padding:10px 14px 6px;letter-spacing:.06em;white-space:nowrap;overflow:hidden}
+.platform-nav-group[hidden]{display:none}
+.sidebar--collapsed .platform-nav-title{display:none}
+.sidebar--collapsed .platform-nav-group{margin-bottom:0}
+.sidebar--collapsed .platform-nav-group:not([hidden]) ~ .platform-nav-group:not([hidden]) {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
 .sidebar__footer #nav-settings[hidden]{display:none}
 .workflow-panel{max-width:1220px;width:100%;margin:0 auto;padding:24px;gap:20px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-sm)}
 .workflow-panel>.workflow-heading,.workflow-panel>.workflow-toolbar{margin:0}
