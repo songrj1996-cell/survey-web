@@ -147,6 +147,191 @@ def events(raw):
     return [json.loads(e[6:].strip()) for e in raw if e.startswith("data: ")]
 
 
+class QuantityResilienceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.frozen = freeze_inputs(session())
+        self.draft = "# 合成核验\n\n一名玩家喜欢卡牌。\n\n一名玩家希望模式常驻。"
+        self.requests, self.checkpoints, self.progress = [], [], []
+
+    async def audit(self, quantity_response, *, previous=None, batch_size=2, caller_options=None):
+        async def collect(request, **kwargs):
+            payload = json.loads(request[-1]["content"])
+            raw, model = await fake_collect(request, **kwargs)
+            if "candidates" in payload:
+                tasks = [
+                    {"id": "T1", "mode": "subjective", "question_keys": ["1"], "population": "all",
+                     "predicate": "喜欢卡牌"},
+                    {"id": "T2", "mode": "subjective", "question_keys": ["2"], "population": "all",
+                     "predicate": "希望模式常驻"},
+                ]
+                claims = [{**candidate, "kind": "fact", "review_refs": [f"q{i}/r2"], "count_task_ids": [f"T{i}"]}
+                          for i, candidate in enumerate(payload["candidates"], 1)]
+                return json.dumps({"claims": claims, "ignored_candidate_ids": [], "tasks": tasks}), model
+            if "tasks" not in payload:
+                return raw, model
+            self.requests.append(payload)
+            self.assertIn("每人恰好一次", request[0]["content"])
+            answers = []
+            for item in payload["tasks"]:
+                members = []
+                for player in item["players"]:
+                    ref = next((unit["ref"] for unit in payload["source_units"]
+                                if unit["player"] == player and unit["ref"] in item["allowed_refs"]
+                                and unit["ref"].endswith("/r2")), None)
+                    members.append({"player": player, "count": ref is not None,
+                                    "sources": [{"ref": ref, "meaning": "合成原意", "relation": "direct"}] if ref else []})
+                answers.append({"id": item["id"], "members": members})
+            answer = quantity_response(payload, answers)
+            return answer if isinstance(answer, str) else json.dumps({"tasks": answer}), model
+
+        async def checkpoint(state):
+            self.checkpoints.append(state)
+
+        async def progress(event):
+            self.progress.append(event["message"])
+
+        with patch.object(config, "POSTWRITE_PLAYERS_PER_BATCH", batch_size):
+            seed = previous or initial_draft_state(self.frozen, prompts=PROMPTS, draft=self.draft)
+            return await run_pipeline(self.frozen, prompts=PROMPTS, previous=seed,
+                                      audit_scope={"mode": "full"}, collect=collect, on_checkpoint=checkpoint,
+                                      on_progress=progress, caller_options=caller_options)
+
+    @staticmethod
+    def questions(payload):
+        return [item["task"]["question_keys"][0] for item in payload["tasks"]]
+
+    def request_questions(self):
+        return [self.questions(payload) for payload in self.requests]
+
+    async def test_one_repair_receives_only_failed_task_and_its_sources(self):
+        def respond(payload, answers):
+            if "validation_errors" not in payload:
+                answers[1]["members"][0]["sources"][0]["relation"] = "inference"
+                answers[1]["members"].pop()
+            else:
+                self.assertEqual({unit["question_key"] for unit in payload["source_units"]}, {"2"})
+                self.assertEqual(set(payload["validation_errors"]), {payload["tasks"][0]["id"]})
+                errors = next(iter(payload["validation_errors"].values()))
+                self.assertEqual(errors, ["P00002:明确提及缺少直接来源", "P00004:未核验人数"])
+                self.assertTrue(any(step.get("reviewed") for key, step in self.checkpoints[-1]["steps"].items()
+                                    if key.startswith("members:")))
+            return answers
+
+        state = await self.audit(respond, batch_size=3)
+        self.assertEqual(state["audit"]["status"], "complete", state["stop_reason"])
+        self.assertEqual(self.request_questions(), [["1", "2"], ["2"]])
+        self.assertRegex(state["calls"][-1]["stage"], r"^quantity:repair:[a-f0-9]{12}$")
+        self.assertEqual(state["manual_audit"]["quantity_repair_calls"], 1)
+        self.assertEqual(state["manual_audit"]["failed_count_tasks"], 0)
+        self.assertEqual(state["audit"]["quantity_progress"]["completed_batches"], 1)
+        self.assertIn("正在核对原意、引用和人数范围", self.progress)
+        self.assertIn("正在核对人数统计（第 1/1 批，本批 2 项任务）", self.progress)
+        self.assertIn("正在修复人数统计格式（第 1/1 批，1 项任务）", self.progress)
+
+    async def test_failed_task_does_not_block_other_task_and_resume_only_rechecks_gaps(self):
+        def respond(payload, answers):
+            for question, answer in zip(self.questions(payload), answers):
+                if question == "2" and answer["members"][0]["sources"]:
+                    answer["members"][0]["sources"][0]["relation"] = "indirect"
+            return answers
+
+        state = await self.audit(respond)
+        audit = state["audit"]
+        self.assertEqual(audit["audit_state"], "partial")
+        self.assertEqual(self.request_questions(), [["1", "2"], ["2"], ["1"]])
+        self.assertEqual([count["reviewed"] for count in audit["counts"]], [True, False])
+        self.assertEqual(audit["completed_claim_ids"], [state["registry"]["claims"][0]["id"]])
+        self.assertEqual(state["stop_reason"], "人数批次返回不完整，停止后续调用并保留已完成项")
+        self.assertEqual(state["manual_audit"]["failed_count_tasks"], 1)
+        self.assertEqual(audit["quantity_progress"], {
+            "total_tasks": 2, "reviewed_tasks": 1, "total_batches": 2, "completed_batches": 0,
+            "total_step_units": 4, "reviewed_step_units": 2, "total_member_slots": 6,
+            "reviewed_member_slots": 3, "planned_reviewed_member_slots": 3, "repair_calls": 1,
+            "failed_reasons": ["明确提及缺少直接来源"],
+        })
+
+        self.requests.clear()
+        resumed = await self.audit(lambda payload, answers: answers, previous=state)
+        self.assertEqual(self.request_questions(), [["2"], ["2"]])
+        self.assertEqual(resumed["audit"]["status"], "complete")
+        self.assertEqual(resumed["calls"][:len(state["calls"])], state["calls"])
+        qp = resumed["audit"]["quantity_progress"]
+        self.assertEqual((qp["reviewed_member_slots"], qp["planned_reviewed_member_slots"], qp["total_member_slots"]),
+                         (6, 3, 3))
+        self.assertEqual(qp["failed_reasons"], [])
+
+    async def test_all_invalid_json_stops_after_one_repair_and_never_calls_next_batch(self):
+        state = await self.audit(lambda payload, answers: "not-json-player-text")
+        self.assertEqual(self.request_questions(), [["1", "2"], ["1", "2"]])
+        self.assertEqual(state["audit"]["audit_state"], "partial")
+        self.assertEqual(state["manual_audit"]["failed_count_tasks"], 2)
+        qp = state["audit"]["quantity_progress"]
+        self.assertEqual((qp["total_batches"], qp["reviewed_step_units"], qp["repair_calls"]), (2, 0, 1))
+        self.assertEqual(qp["failed_reasons"], ["任务返回缺失或JSON格式无效"])
+        self.assertNotIn("not-json-player-text", json.dumps(qp))
+
+    async def test_repair_respects_existing_call_budget(self):
+        state = await self.audit(lambda payload, answers: [answers[0]], batch_size=3, caller_options={"max_calls": 3})
+        self.assertEqual(self.request_questions(), [["1", "2"]])
+        self.assertIn("预算", state["stop_reason"])
+        self.assertEqual(state["manual_audit"]["quantity_repair_calls"], 0)
+        self.assertEqual(state["audit"]["quantity_progress"]["reviewed_member_slots"], 3)
+
+    async def test_multiple_meaning_batches_have_progress_numbers(self):
+        with patch.object(config, "POSTWRITE_CLAIMS_PER_BATCH", 1):
+            state = await self.audit(lambda payload, answers: answers)
+        self.assertEqual(state["audit"]["status"], "complete")
+        self.assertEqual([message for message in self.progress if message.startswith("正在核对原意")],
+                         ["正在核对原意与引用（第 1/2 批）", "正在核对原意与引用（第 2/2 批）"])
+
+    async def test_missing_duplicate_and_malformed_task_do_not_discard_unique_answer(self):
+        for fault, label in (("missing", "任务返回缺失或JSON格式无效"), ("duplicate", "人数任务返回重复"),
+                             ("malformed", "任务返回缺失或JSON格式无效")):
+            with self.subTest(fault=fault):
+                self.requests.clear()
+
+                def respond(payload, answers):
+                    if "validation_errors" in payload:
+                        self.assertEqual(list(payload["validation_errors"].values()), [[label]])
+                        return answers
+                    healthy, failed = answers
+                    if fault == "missing":
+                        return [healthy]
+                    if fault == "duplicate":
+                        return [healthy, failed, failed]
+                    failed["members"][0] = "malformed"
+                    return [healthy, failed]
+
+                state = await self.audit(respond, batch_size=3)
+                self.assertEqual(self.request_questions(), [["1", "2"], ["2"]])
+                self.assertEqual(state["audit"]["status"], "complete")
+
+    async def test_legacy_count_identity_reuses_completed_members_with_either_source_protocol(self):
+        from app.services.report_postwrite_audit import LEGACY_COUNT_FORMAT, LEGACY_SOURCE_UNIT_FORMAT, SOURCE_UNIT_FORMAT
+        from app.services.report_postwrite_pipeline import audit_summary, run_identity
+
+        await self.audit(lambda payload, answers: answers)
+        partial = next(saved for saved in self.checkpoints
+                       if sum(key.startswith("members:") and step.get("reviewed", False)
+                              for key, step in saved["steps"].items()) == 2)
+        partial.pop("quantity_plan")
+        partial["steps"]["members:obsolete:past"] = {"reviewed": True, "members": [{}]}
+        self.assertEqual(audit_summary(partial)["quantity_progress"]["reviewed_member_slots"], 4)
+        for source_protocol in (SOURCE_UNIT_FORMAT, LEGACY_SOURCE_UNIT_FORMAT):
+            with self.subTest(source_protocol=source_protocol):
+                self.requests.clear()
+                with patch.object(config, "POSTWRITE_PLAYERS_PER_BATCH", 2):
+                    partial["identity"] = run_identity(self.frozen, PROMPTS, source_protocol=source_protocol,
+                                                       count_protocol=LEGACY_COUNT_FORMAT)
+                    current_identity = run_identity(self.frozen, PROMPTS)
+                result = await self.audit(lambda payload, answers: answers, previous=partial)
+                self.assertEqual(result["audit"]["status"], "complete", result["stop_reason"])
+                self.assertEqual(result["identity"], current_identity)
+                self.assertEqual(self.request_questions(), [["1", "2"]])
+                self.assertEqual([task["players"] for task in self.requests[0]["tasks"]], [["P00004"]] * 2)
+                self.assertEqual(result["calls"][:len(partial["calls"])], partial["calls"])
+
+
 class WriterCapacityFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_advice_results_keep_the_same_complete_writer_request_and_calls(self):
         from app.services.report_postwrite_audit import messages

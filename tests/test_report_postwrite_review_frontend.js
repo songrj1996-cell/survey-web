@@ -227,6 +227,66 @@ test('scope contains ordered candidate IDs, block bindings and exact sentence or
     candidate_ids:['B0003-S001','B0003-S002','B0005-S001'], selected_text:'结论一。\n\n结论二。\n\n统计一。'});
 });
 
+function renderQuantitySummary(audit, actions) {
+  const createElement = () => ({
+    children: [], dataset: {},
+    appendChild(child) { this.children.push(child); },
+    replaceChildren() { this.children = []; },
+    setAttribute() {},
+  });
+  const panel = {...createElement(), ownerDocument: {createElement}};
+  const model = review.build({reportMd: report, reportMode: 'quick', reportAudit: {
+    status: 'partial', audit_state: 'partial', registration_status: 'complete',
+    counts: [{id: 'T001', reviewed: false}, {id: 'T002', reviewed: false}],
+    counts_reviewed: 0, ...audit,
+  }});
+  review.render(panel, {...model, groups: []}, actions);
+  function read(item) {
+    return [item.textContent, ...item.children.flatMap(read)].filter(Boolean);
+  }
+  return read(panel).join('\n');
+}
+
+test('a paused audit shows saved player-batch progress and the safe failure reason', () => {
+  const audit = {stop_reason: '人数批次返回不完整', quantity_progress: {
+    reviewed_step_units: 8, reviewed_member_slots: 160, completed_batches: 4, total_batches: 6,
+    total_member_slots: 240, failed_reasons: ['明确提及缺少直接来源'],
+  }};
+  const idle = renderQuantitySummary(audit, {running: false});
+  assert.match(idle, /本次核验已停止，后台未在继续消耗 Token/);
+  assert.match(idle, /人数已检查 0\/2 项（分批已保存 4\/6 批 · 已核实 160\/240 人次）/);
+  assert.match(idle, /卡点原因：明确提及缺少直接来源.*继续核验只处理未完成部分/);
+  const running = renderQuantitySummary(audit, {running: true});
+  assert.match(running, /核验进行中/);
+  assert.doesNotMatch(running, /未在继续消耗 Token|上次核验中断|卡点原因/);
+  const scoped = renderQuantitySummary({quantity_progress: {...audit.quantity_progress, completed_batches: 1,
+    total_batches: 2, total_member_slots: 80, planned_reviewed_member_slots: 40}}, {running: false});
+  assert.match(scoped, /本轮范围内，分批已保存 1\/2 批 · 已核实 40\/80 人次/);
+});
+
+test('old saved quantity steps are counted without guessing a denominator', () => {
+  const old = renderQuantitySummary({checkpoint: {steps: {
+    'members:T001:saved': {reviewed: true, members: [{}, {}]},
+    'members:T002:old': {complete: true, members: [{}]},
+    'members:T002:failed': {reviewed: false, members: [{}, {}]},
+    'members:obsolete:old': {reviewed: true, members: [{}, {}, {}]},
+  }}}, {running: false});
+  assert.match(old, /人数已检查 0\/2 项（已保存 2 个完成分批 · 已核实 3 人次）/);
+  const absent = renderQuantitySummary({}, {running: false});
+  assert.match(absent, /人数已检查 0\/2 项/);
+  assert.doesNotMatch(absent, /人次|undefined/);
+});
+
+test('a quantity repair is included in the saved audit request count and tokens', () => {
+  const ctx = fixture();
+  ctx.reportAudit.checkpoint.calls = [
+    {stage: 'writer', usage_complete: true, usage: {total_tokens: 40}},
+    {stage: 'quantity:original', usage_complete: true, usage: {total_tokens: 12}},
+    {stage: 'quantity:repair:targeted', usage_complete: true, usage: {total_tokens: 7}},
+  ];
+  assert.deepEqual(review.build(ctx).usage, {models: [], requests: 2, logical: true, tokens: 19, incomplete: false});
+});
+
 function selectionFixture(paragraphs, completed = []) {
   const requests = [];
   let currentRange, offset = 0;

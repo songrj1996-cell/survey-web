@@ -422,11 +422,17 @@ def deterministic_count(task, players, units, packet):
     return result
 
 
-COUNT_FORMAT = """
+LEGACY_COUNT_FORMAT = """
 只核本批task指定题目的明确提及人数，source_units已由程序限定题目及群体。不要借用同一玩家其他题目计数。
 每个players中的玩家一次；命中predicate才count=true，合理解释不能当作玩家明说。未提及或无回答为false，歧义为null。
 JSON:{"members":[{"player":"P00002","count":true,"sources":[{"ref":"q1/r2","meaning":"此原文意思","relation":"direct","part":"满足哪部分条件"}]}]}。
 非命中可不列sources。不得输出总人数或比例，Python去重汇总。"""
+
+COUNT_FORMAT = LEGACY_COUNT_FORMAT + """
+members必须逐一列出本任务players中的每位玩家，每人恰好一次。未提及或没有回答也必须输出count=false，不得省略。
+人数任务的sources中relation只可填direct。count=true仅限玩家原文直接明说，且至少有一条relation=direct的来源。
+合理解释、间接暗示或推断不得计入，也不得使用inference、indirect或inferred。未明确提及用count=false，确有歧义用count=null。
+"""
 
 
 def bind_members(obj, task, players, units):

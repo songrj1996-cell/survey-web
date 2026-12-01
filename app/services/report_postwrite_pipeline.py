@@ -15,7 +15,7 @@ from app.services.report_postwrite_inputs import (
 from app.services.report_writer_capacity import estimate_writer_capacity, unknown_capacity
 from app.services.report_postwrite_audit import (
     messages, parse_json, registry_payload, validate_registry, REGISTRY_FORMAT,
-    meaning_payload, bind_meanings, count_scope, COUNT_FORMAT, bind_members, aggregate_count,
+    meaning_payload, bind_meanings, count_scope, COUNT_FORMAT, LEGACY_COUNT_FORMAT, bind_members, aggregate_count,
     SOURCE_UNIT_FORMAT, LEGACY_SOURCE_UNIT_FORMAT, option_values, count_method, deterministic_count,
     QUICK_REGISTRY_FORMAT, quick_registry_payload, validate_quick_registry, reuse_legacy_quick_checks,
 )
@@ -194,11 +194,11 @@ class BoundedCaller:
                 "model_seconds": round(sum(c.get("elapsed_seconds", 0) for c in self.ledger), 3)}
 
 
-def run_identity(frozen, prompts, instruction="", *, source_protocol=SOURCE_UNIT_FORMAT):
+def run_identity(frozen, prompts, instruction="", *, source_protocol=SOURCE_UNIT_FORMAT, count_protocol=COUNT_FORMAT):
     validate_frozen(frozen)
     identity = {"frozen": frozen, "prompts": prompts, "instruction": instruction,
                             "model": config.LLM_POSTWRITE_MODEL, "reasoning": config.LLM_POSTWRITE_REASONING,
-                            "protocols": [REGISTRY_FORMAT, source_protocol, COUNT_FORMAT],
+                            "protocols": [REGISTRY_FORMAT, source_protocol, count_protocol],
                             "batch_sizes": [config.POSTWRITE_CLAIMS_PER_BATCH, config.POSTWRITE_PLAYERS_PER_BATCH]}
     if model_configuration_fingerprint():
         identity["model_configuration"] = model_configuration_fingerprint()
@@ -248,8 +248,13 @@ def reuse_meaning_state(frozen, *, prompts, previous, requests_by_stage, provena
     """Verify saved responses offline, preserving judgments and genuine missing items."""
     packet = validate_frozen(frozen)
     instruction = previous.get("instruction", "")
-    current = previous.get("identity") == run_identity(frozen, prompts, instruction)
-    if (not current and previous.get("identity") != run_identity(frozen, prompts, instruction, source_protocol=LEGACY_SOURCE_UNIT_FORMAT)
+    previous_identity = previous.get("identity")
+    current = any(previous_identity == run_identity(frozen, prompts, instruction, count_protocol=count_protocol)
+                  for count_protocol in (COUNT_FORMAT, LEGACY_COUNT_FORMAT))
+    if (not current and not any(
+            previous_identity == run_identity(frozen, prompts, instruction, source_protocol=LEGACY_SOURCE_UNIT_FORMAT,
+                                              count_protocol=count_protocol)
+            for count_protocol in (COUNT_FORMAT, LEGACY_COUNT_FORMAT))
             or previous.get("prompts") != prompts
             or previous.get("draft_fingerprint") != fingerprint(previous.get("draft"))):
         raise ValueError("旧原意检查点的材料、协议、初稿或业务规则不一致")
@@ -333,6 +338,68 @@ def _merge_quick_registry(state, registered, total_ids):
     reuse_legacy_quick_checks(state)
 
 
+_QUANTITY_BATCH_FORMAT = COUNT_FORMAT + (
+    '\n多任务批次：每项只使用该task的allowed_refs。返回 {"tasks":[{"id":"T001","members":[...]}]}，每个任务一次。'
+)
+_QUANTITY_RESPONSE_ERROR = "任务返回缺失或JSON格式无效"
+_QUANTITY_DUPLICATE_ERROR = "人数任务返回重复"
+_QUANTITY_STOP_REASON = "人数批次返回不完整，停止后续调用并保留已完成项"
+_QUANTITY_ERROR_LABELS = {
+    _QUANTITY_RESPONSE_ERROR, _QUANTITY_DUPLICATE_ERROR, "未知或重复计数玩家", "计数判断缺失或无效",
+    "计数来源错位", "主观计数缺少原意", "明确提及缺少直接来源", "未核验人数",
+}
+
+
+def _structural_member_errors(step):
+    return [error for error in (step or {}).get("errors", []) if not error.endswith(":计数有歧义")]
+
+
+def _quantity_batches(population, pending_counts):
+    scopes = [(task, set(players), units) for task, players, units in pending_counts]
+    size = config.POSTWRITE_PLAYERS_PER_BATCH
+    batches = []
+    for start in range(0, len(population), size):
+        group = population[start:start + size]
+        batch = []
+        for task, player_set, units in scopes:
+            players = [player for player in group if player in player_set]
+            if players:
+                key = "members:" + task["id"] + ":" + fingerprint(players)[:12]
+                batch.append((key, task, players, units))
+        if batch:
+            batches.append(batch)
+    return batches
+
+
+def _record_quantity_answers(raw, todo, steps):
+    try:
+        answers = parse_json(raw).get("tasks")
+    except ValueError:
+        answers = None
+    by_id, duplicates = {}, set()
+    if isinstance(answers, list):
+        for answer in answers:
+            if not isinstance(answer, dict) or not isinstance(answer.get("id"), str):
+                continue
+            task_id = answer["id"]
+            if task_id in by_id:
+                duplicates.add(task_id)
+            by_id[task_id] = answer
+    for key, task, players, units in todo:
+        task_id = task["id"]
+        error = _QUANTITY_DUPLICATE_ERROR if task_id in duplicates else _QUANTITY_RESPONSE_ERROR
+        if task_id in by_id and task_id not in duplicates:
+            answer = by_id[task_id]
+            if isinstance(answer.get("members"), list):
+                try:
+                    steps[key] = bind_members(answer, task, players, units)
+                    continue
+                except (AttributeError, TypeError):
+                    # A malformed member or source affects only this task.
+                    pass
+        steps[key] = {"reviewed": False, "complete": False, "errors": [error]}
+
+
 @model_operation(resume_from="previous", persist_result=True)
 async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collect=None,
                        on_progress=None, on_checkpoint=None, on_event=None, caller_options=None, stop_after=None,
@@ -343,12 +410,21 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
         raise ValueError("仅登记复测必须复用已有初稿")
     packet = validate_frozen(frozen)
     identity = run_identity(frozen, prompts, instruction)
-    if previous and previous.get("identity") != identity:
+    if previous and previous.get("identity") != identity and not any(
+            previous.get("identity") == run_identity(frozen, prompts, instruction, source_protocol=source_protocol,
+                                                     count_protocol=count_protocol)
+            for source_protocol, count_protocol in (
+                (SOURCE_UNIT_FORMAT, LEGACY_COUNT_FORMAT),
+                (LEGACY_SOURCE_UNIT_FORMAT, COUNT_FORMAT),
+                (LEGACY_SOURCE_UNIT_FORMAT, LEGACY_COUNT_FORMAT),
+            )):
         raise ValueError("来源、规则或模型配置与原核验不同，不能混用检查点")
     state = deepcopy(previous or {"identity": identity, "draft": "", "registry": None, "steps": {}, "calls": []})
+    state["identity"] = identity
     record_model_snapshot(state)
     state.pop("registration_only", None)
     state.pop("failure", None)
+    state.pop("quantity_plan", None)
     state["stop_reason"] = ""
     state["prompts"] = deepcopy(prompts)
     state["instruction"] = instruction
@@ -356,6 +432,7 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
     previous_elapsed = (previous or {}).get("elapsed_seconds", caller.previous_seconds)
     caller.previous_seconds = previous_elapsed
     run_start_call_count = len(state["calls"])
+    failed_tasks = set()
     if audit_scope is not None:
         caller.manual_deadline = caller.started + config.POSTWRITE_MANUAL_AUDIT_MAX_SECONDS
         state["last_scope"] = deepcopy(audit_scope)
@@ -364,13 +441,18 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
     async def checkpoint():
         state["elapsed_seconds"] = round(previous_elapsed + time.monotonic() - caller.started, 3)
         state["usage"] = caller.summary()
+        run_calls = state["calls"][run_start_call_count:]
+        repair_calls = sum(call["stage"].startswith("quantity:repair:") for call in run_calls)
+        if state.get("quantity_plan"):
+            state["quantity_plan"]["repair_calls"] = repair_calls
         if audit_scope is not None:
-            run_calls = state["calls"][run_start_call_count:]
             state["manual_audit"].update(
                 elapsed_seconds=round(time.monotonic() - caller.started, 3),
                 logical_calls=len(run_calls),
                 upstream_attempts=sum(event.get("status") == "started"
                                       for call in run_calls for event in call.get("events", [])),
+                quantity_repair_calls=repair_calls,
+                failed_count_tasks=len(failed_tasks),
                 stop_reason=state["stop_reason"])
         if on_checkpoint:
             await on_checkpoint(deepcopy(state))
@@ -393,8 +475,11 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
                 if hasattr(result, "__await__"):
                     await result
     caller.on_event = candidate_event
-    async def invoke(stage, request):
-        await progress(stage, {"writer": "正在依据研究目标撰写初稿", "registry": "正在整理报告中需要核对的内容"}.get(stage, "正在核对原意、引用和人数范围"))
+    async def invoke(stage, request, progress_message=None):
+        await progress(stage, progress_message if progress_message is not None else {
+            "writer": "正在依据研究目标撰写初稿",
+            "registry": "正在整理报告中需要核对的内容",
+        }.get(stage, "正在核对原意、引用和人数范围"))
         # Persist pending reservation before the network request as well as after it.
         task = asyncio.create_task(caller.call(stage, request))
         try:
@@ -411,6 +496,20 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
                 except asyncio.CancelledError:
                     pass
             await checkpoint()
+    async def check_quantity(todo, progress_message, validation_errors=None):
+        payload = {"tasks": [{"id": task["id"], "task": task, "players": players,
+                              "allowed_refs": [unit["ref"] for unit in units]} for _, task, players, units in todo],
+                   "source_units": list({unit["ref"]: unit for _, _, _, units in todo for unit in units}.values())}
+        protocol = _QUANTITY_BATCH_FORMAT
+        prefix = "quantity:"
+        if validation_errors is not None:
+            payload["validation_errors"] = validation_errors
+            protocol += "\n这是一次定向修复。只输出本次tasks，按validation_errors重新核对，并完整返回每项任务的players。"
+            prefix += "repair:"
+        stage = prefix + fingerprint([key for key, _, _, _ in todo])[:12]
+        raw = await invoke(stage, messages(prompts["audit"], payload, protocol), progress_message)
+        _record_quantity_answers(raw, todo, state["steps"])
+        await checkpoint()
     try:
         if not state["draft"]:
             writer_request = messages(prompts["writer"], {**packet, "instruction": instruction}, "")
@@ -498,11 +597,13 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
         meaning_batches = pending_meaning_batches(state, target_ids)
         if audit_scope is not None:
             state["manual_audit"]["planned_calls"]["meaning"] = len(meaning_batches)
-        for batch in meaning_batches:
+        for batch_idx, batch in enumerate(meaning_batches, 1):
             context = state["draft"] if target_ids is None else "\n\n".join(c["original"] for c in batch)
             payload = meaning_payload(context, packet, batch)
             key = "meaning:" + fingerprint([c["id"] for c in batch])[:16]
-            raw = await invoke(key, messages(prompts["audit"], payload))
+            message = (f"正在核对原意与引用（第 {batch_idx}/{len(meaning_batches)} 批）"
+                       if len(meaning_batches) > 1 else None)
+            raw = await invoke(key, messages(prompts["audit"], payload), message)
             state["steps"][key] = {**bind_meanings(parse_json(raw), payload), "raw": raw}
             await checkpoint()
             if not state["steps"][key]["complete"]:
@@ -530,54 +631,51 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
         # its own question scope and membership validation; no cross-task totals.
         population = sorted(packet["players"] if target_ids is not None and pending_counts else
                             {p for _, players, _ in pending_counts for p in players})
+        batches = _quantity_batches(population, pending_counts)
+        total_batches = len(batches)
+        step_keys = {task["id"]: [] for task, _, _ in pending_counts}
+        if batches:
+            state["quantity_plan"] = {
+                "batches": [{key: len(players) for key, _, players, _ in batch} for batch in batches],
+                "repair_calls": 0,
+            }
         if audit_scope is not None:
-            covered = {player for _, players, _ in pending_counts for player in players}
-            size = config.POSTWRITE_PLAYERS_PER_BATCH
-            state["manual_audit"]["planned_calls"]["quantity_upper_bound"] = sum(
-                any(player in covered for player in population[start:start + size])
-                for start in range(0, len(population), size))
-        for start in range(0, len(population), config.POSTWRITE_PLAYERS_PER_BATCH):
-            group = population[start:start + config.POSTWRITE_PLAYERS_PER_BATCH]
+            state["manual_audit"]["planned_calls"].update(
+                quantity_upper_bound=total_batches, quantity_repair_upper_bound=total_batches)
+        for batch_idx, batch in enumerate(batches, 1):
             todo = []
-            for task, players, units in pending_counts:
-                scoped_players = [p for p in group if p in players]
-                key = "members:" + task["id"] + ":" + fingerprint(scoped_players)[:12]
-                scoped_units = [u for u in units if u["player"] in scoped_players]
+            for key, task, players, units in batch:
+                task_id = task["id"]
+                step_keys[task_id].append(key)
+                if task_id in failed_tasks:
+                    continue
+                player_set = set(players)
+                scoped_units = [unit for unit in units if unit["player"] in player_set]
                 existing = state["steps"].get(key)
-                if scoped_players and existing is not None:
-                    rebound = bind_members({"members": existing.get("members", [])}, task, scoped_players, scoped_units)
-                    structural = [e for e in existing.get("errors", []) if not e.endswith(":计数有歧义")]
-                    rebound["errors"] = list(dict.fromkeys(rebound["errors"] + structural))
+                if existing is not None:
+                    rebound = bind_members({"members": existing.get("members", [])}, task, players, scoped_units)
+                    rebound["errors"] = list(dict.fromkeys(rebound["errors"] + _structural_member_errors(existing)))
                     rebound["reviewed"] = rebound["complete"] = not rebound["errors"]
                     state["steps"][key] = rebound
-                if scoped_players and not state["steps"].get(key, {}).get("reviewed"):
-                    todo.append((key, task, scoped_players, scoped_units))
+                if not state["steps"].get(key, {}).get("reviewed"):
+                    todo.append((key, task, players, scoped_units))
             if not todo:
                 continue
-            payload = {"tasks": [{"id": task["id"], "task": task, "players": players,
-                                  "allowed_refs": [u["ref"] for u in units]} for _, task, players, units in todo],
-                       "source_units": list({u["ref"]: u for _, _, _, units in todo for u in units}.values())}
-            protocol = COUNT_FORMAT + '\n多任务批次：每项只使用该task的allowed_refs。返回 {"tasks":[{"id":"T001","members":[...]}]}，每个任务一次。'
-            batchkey = "quantity:" + fingerprint([key for key, _, _, _ in todo])[:12]
-            raw = await invoke(batchkey, messages(prompts["audit"], payload, protocol))
-            answers = parse_json(raw).get("tasks") or []
-            ids = [a.get("id") for a in answers]
-            if len(ids) != len(set(ids)) or set(ids) != {task["id"] for _, task, _, _ in todo}:
-                raise ValueError("人数任务返回缺失或重复，本批未完成")
-            answers = {a["id"]: a for a in answers}
-            for key, task, players, units in todo:
-                state["steps"][key] = bind_members(answers[task["id"]], task, players, units)
-            await checkpoint()
-            if any(error for key, _, _, _ in todo for error in state["steps"][key].get("errors", [])
-                   if not error.endswith(":计数有歧义")):
-                raise ValueError("人数批次返回不完整，停止后续调用并保留已完成项")
-        for task, players, units in pending_counts:
+            await check_quantity(todo, f"正在核对人数统计（第 {batch_idx}/{total_batches} 批，本批 {len(todo)} 项任务）")
+            failed_todo = [item for item in todo if not state["steps"][item[0]]["reviewed"]]
+            if failed_todo:
+                validation_errors = {
+                    task["id"]: (_structural_member_errors(state["steps"][key]) or [_QUANTITY_RESPONSE_ERROR])[:20]
+                    for key, task, _, _ in failed_todo
+                }
+                await check_quantity(
+                    failed_todo, f"正在修复人数统计格式（第 {batch_idx}/{total_batches} 批，{len(failed_todo)} 项任务）",
+                    validation_errors,
+                )
+                failed_tasks.update(task["id"] for key, task, _, _ in failed_todo if not state["steps"][key]["reviewed"])
+        for task, players, _ in pending_counts:
             members, errors = [], []
-            for start in range(0, len(population), config.POSTWRITE_PLAYERS_PER_BATCH):
-                group = [p for p in population[start:start + config.POSTWRITE_PLAYERS_PER_BATCH] if p in players]
-                if not group:
-                    continue
-                key = "members:" + task["id"] + ":" + fingerprint(group)[:12]
+            for key in step_keys[task["id"]]:
                 step = state["steps"].get(key, {})
                 members.extend(step.get("members", []))
                 errors.extend(step.get("errors", []))
@@ -589,7 +687,9 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
                 result["review_status"] = "unreviewed"
             state["steps"]["count:" + task["id"]] = result
             await checkpoint()
-        if audit_scope is not None:
+        if failed_tasks:
+            state["stop_reason"] = _QUANTITY_STOP_REASON
+        elif audit_scope is not None:
             pending = audit_summary(state)
             counts = {c["id"]: c for c in pending["counts"]}
             reviewed = {tid for tid, c in counts.items() if c.get("reviewed", c.get("complete"))}
@@ -618,6 +718,43 @@ async def run_pipeline(frozen, *, prompts, instruction="", previous=None, collec
     return state
 
 
+def _quantity_progress(state, counts, reviewed_counts):
+    task_ids = {count["id"] for count in counts}
+    unreviewed_ids = {count["id"] for count in counts if not count.get("reviewed", count.get("complete"))}
+    reviewed, reasons = {}, set()
+    for key, step in state.get("steps", {}).items():
+        if not key.startswith("members:"):
+            continue
+        task_id = key.split(":", 2)[1]
+        if task_id not in task_ids:
+            continue
+        if step.get("reviewed", step.get("complete")):
+            reviewed[key] = len(step.get("members") or [])
+        elif task_id in unreviewed_ids:
+            for error in _structural_member_errors(step):
+                label = re.sub(r"^P[0-9]+:", "", error)
+                if label in _QUANTITY_ERROR_LABELS:
+                    reasons.add(label)
+    progress = {
+        "total_tasks": len(counts), "reviewed_tasks": reviewed_counts,
+        "reviewed_step_units": len(reviewed), "reviewed_member_slots": sum(reviewed.values()),
+        "failed_reasons": sorted(reasons),
+    }
+    plan = state.get("quantity_plan") or {}
+    batches = plan.get("batches", [])
+    if batches:
+        # Scoped resumes can include only a subset of previously reviewed steps.
+        progress.update(
+            total_batches=len(batches),
+            completed_batches=sum(reviewed.keys() >= batch.keys() for batch in batches),
+            total_step_units=sum(len(batch) for batch in batches),
+            total_member_slots=sum(sum(batch.values()) for batch in batches),
+            planned_reviewed_member_slots=sum(reviewed.get(key, 0) for batch in batches for key in batch),
+            repair_calls=plan["repair_calls"],
+        )
+    return progress
+
+
 def audit_summary(state):
     registry = state.get("registry") or {}
     checks = {}
@@ -635,6 +772,7 @@ def audit_summary(state):
     ambiguous_counts = sum(c.get("review_status") == "ambiguous" for c in counts)
     complete = bool(registry.get("complete")) and not missing and reviewed_counts == len(counts)
     result = {"status": "complete" if complete else "partial", "checks": list(checks.values()), "counts": counts,
+            "quantity_progress": _quantity_progress(state, counts, reviewed_counts),
             "counts_reviewed": reviewed_counts, "counts_exact": sum(bool(c.get("exact", c.get("complete", False))) for c in counts),
             "counts_ambiguous": ambiguous_counts, "counts_unreviewed": len(counts) - reviewed_counts,
             "uncertain_members": sum(len(c.get("uncertain_players", [])) for c in counts), "has_ambiguity": bool(ambiguous_counts),

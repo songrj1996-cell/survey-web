@@ -143,6 +143,19 @@
       incomplete: Number(phase.usage_reported_call_count || 0) < requests || Number(phase.usage_missing_call_count || 0) > 0};
   }
 
+  function savedQuantityProgress(audit) {
+    if (audit.quantity_progress) return audit.quantity_progress;
+    const taskIds = new Set((audit.counts || []).map(count => count.id));
+    let reviewed_step_units = 0, reviewed_member_slots = 0;
+    for (const [key, step] of Object.entries(audit.checkpoint?.steps || {})) {
+      if (!key.startsWith('members:') || !taskIds.has(key.split(':')[1])) continue;
+      if (!(step?.reviewed ?? step?.complete)) continue;
+      reviewed_step_units += 1;
+      reviewed_member_slots += Array.isArray(step.members) ? step.members.length : 0;
+    }
+    return {reviewed_step_units, reviewed_member_slots};
+  }
+
   function build(ctx) {
     const audit = ctx?.reportAudit || ctx?.report_audit || {};
     const report = String(ctx?.reportMd ?? ctx?.report_md ?? '');
@@ -307,21 +320,48 @@
     if (model.quick) {
       node('p', '', '共 ' + groups.length + ' 组观点/章节 · ' + model.candidates.length + ' 条可核验表述', summary);
     }
+    const audit = model.audit;
+    const countTotal = (audit.counts || []).length;
+    const countReviewed = Number(audit.counts_reviewed || 0);
+    const qp = countReviewed < countTotal ? savedQuantityProgress(audit) : null;
     if (!model.registrationComplete && !model.quick) {
       node('p', '', '核对清单尚未整理完成，原文与人数核验还没开始。', status);
     } else {
-      const audit = model.audit;
       const progress = [];
       if (!model.quick && Number(audit.registered_claims) > 0) progress.push('原文已核对 ' + Number(audit.checked_claims || 0) + '/' + Number(audit.registered_claims) + ' 条');
-      if ((audit.counts || []).length) progress.push('人数已检查 ' + Number(audit.counts_reviewed || 0) + '/' + audit.counts.length + ' 项');
+      if (countTotal) {
+        let quantity = '人数已检查 ' + countReviewed + '/' + countTotal + ' 项';
+        if (qp && (qp.reviewed_step_units > 0 || qp.reviewed_member_slots > 0)) {
+          const plannedMembers = qp.planned_reviewed_member_slots ?? qp.reviewed_member_slots;
+          if (qp.total_batches > 0 && qp.total_member_slots > 0 && plannedMembers > 0) {
+            const scope = plannedMembers < qp.reviewed_member_slots ? '本轮范围内，' : '';
+            quantity += '（' + scope + '分批已保存 ' + qp.completed_batches + '/' + qp.total_batches + ' 批 · 已核实 '
+              + plannedMembers + '/' + qp.total_member_slots + ' 人次）';
+          } else {
+            quantity += '（已保存 ' + qp.reviewed_step_units + ' 个完成分批 · 已核实 ' + qp.reviewed_member_slots + ' 人次）';
+          }
+        }
+        progress.push(quantity);
+      }
       if (progress.length) node('p', '', progress.join(' · '), status);
       if (!model.complete && model.status !== 'not_started') {
         node('p', '', '尚未完成的内容不代表已通过；已完成结果会保留。', status);
       }
     }
-    if (!model.complete && model.audit.stop_reason) {
-      node('p', '', model.audit.stop_reason === 'cancelled' ? '本次核验已停止，已完成结果已保留。'
-        : '上次核验中断：' + plain(model.audit.stop_reason), status);
+    if (!actions.running && !model.complete && model.status !== 'not_started') {
+      if (model.quick) {
+        node('p', '', model.status === 'partial' ? '本次核验已停止，后台未在继续消耗 Token。'
+          : '当前未在运行核验，后台未在继续消耗 Token。', status);
+      }
+      if (audit.stop_reason && (!model.quick || audit.stop_reason !== 'cancelled')) {
+        node('p', '', audit.stop_reason === 'cancelled' ? '本次核验已停止，已完成结果已保留。'
+          : '上次核验中断：' + plain(audit.stop_reason), status);
+      }
+      if (qp?.failed_reasons?.length) {
+        const reason = qp.failed_reasons.slice(0, 2).join('、');
+        node('p', '', '卡点原因：' + reason + (qp.failed_reasons.length > 2 ? '等' : '')
+          + '。已完成的任务和分批已保留，继续核验只处理未完成部分。', status);
+      }
     }
     if ((model.audit.registration_errors || []).length) node('p', '', '仍有报告内容尚未整理到核对清单，不能视为已完成核验。', status);
     if (actions.canEdit) {
