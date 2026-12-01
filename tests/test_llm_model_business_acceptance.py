@@ -782,9 +782,6 @@ class BusinessAcceptanceTests(AcceptanceCase):
             prefixes.append(task_prefix)
             yield "result", {"2": _theme("2", 2, 1, "概念评价", "新决策标准")}
 
-        async def viewpoints(*_args, **_kwargs):
-            yield "result", []
-
         outputs = iter([
             "## Part 1 概念评价\n\n**本节总结：** 玩家更重视清晰度。",
             "<!--CORE_START-->\n## 核心结论\n\n### 总体判断\n\n新核心判断。\n<!--CORE_END-->",
@@ -798,13 +795,17 @@ class BusinessAcceptanceTests(AcceptanceCase):
             patch.object(service, "_current_login", AsyncMock(return_value=_login())),
             patch.object(service, "_load_history", return_value=[deepcopy(entry)]),
             patch.object(service, "_batch_qualitative_analysis", theme_batches),
-            patch.object(service, "build_report_viewpoint_stats", viewpoints),
+            patch.object(service, "build_report_viewpoint_stats") as shared_viewpoints,
             patch.object(service, "append_partial_rerun_to_history", return_value=(entry, {"version": 2})),
             patch.object(service, "audit_log", AsyncMock()),
         ):
             events = await self.consume(service.partial_report_rerun_stream(
                 entry["id"], object(), base_version=1, target_type="question", target_key="2"))
         self.assertEqual(events[-1]["type"], "partial_rerun_done", events)
+        shared_viewpoints.assert_not_called()
+        synthesis = [event for event in events if event.get("phase") == "synthesis"]
+        self.assertEqual([(event["status"], event["message"]) for event in synthesis],
+                         [("skipped", "当前报告方式为统计解读，跳过跨题观点归纳")])
         self.assertEqual(prefixes, ["quant"])
         self.assertEqual(len(self.calls), 4)
         self.assert_usage(["quant.report"])

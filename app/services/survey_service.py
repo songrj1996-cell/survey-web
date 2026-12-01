@@ -3857,7 +3857,14 @@ async def partial_report_rerun_stream(
 
         report_viewpoints = deepcopy(artifacts.get("report_viewpoints") or [])
         viewpoint_stats_md = str(artifacts.get("viewpoint_stats_md") or "")
-        if changed_themes:
+        if resolve_report_mode(report_source) == "statistics":
+            yield progress(
+                "synthesis",
+                3,
+                "skipped",
+                "当前报告方式为统计解读，跳过跨题观点归纳",
+            )
+        elif changed_themes:
             yield progress(
                 "synthesis",
                 3,
