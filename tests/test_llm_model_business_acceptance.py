@@ -810,6 +810,23 @@ class BusinessAcceptanceTests(AcceptanceCase):
         self.assertEqual(len(self.calls), 4)
         self.assert_usage(["quant.report"])
 
+    async def test_partial_rerun_returns_original_error_and_logs_history_id(self):
+        from app.services import survey_service as service
+
+        history_id = "missing-history-12345678"
+        with (
+            patch.object(service, "_current_login", AsyncMock(return_value=LOGIN)),
+            patch.object(service, "_load_history", return_value=[]),
+        ):
+            events = await self.consume(service.partial_report_rerun_stream(
+                history_id, object(), base_version=1, target_type="question", target_key="2"))
+
+        self.assertEqual(events, [{"type": "error", "message": "历史报告不存在或无权访问"}])
+        self.assertEqual(self.calls, [])
+        logs = self.logs.getvalue()
+        self.assertRegex(logs, r"\+08:00\] \[失败\] \[问卷报告\] 局部重做失败[^\n]*历史记录：\*\*\*12345678")
+        self.assertNotIn(history_id, logs)
+
     async def test_evidence_translation_uses_the_selected_report_way(self):
         from app.services import survey_service as service
 

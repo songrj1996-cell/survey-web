@@ -4162,7 +4162,7 @@ async def partial_report_rerun_stream(
     except Exception as exc:
         runtime_log(
             "问卷报告", "error", "局部重做失败",
-            session_id=session_id,
+            history_id=target_id,
             stage="partial_rerun",
             error=exc,
         )
