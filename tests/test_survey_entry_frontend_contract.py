@@ -143,7 +143,11 @@ class SurveyEntryFrontendContractTests(unittest.TestCase):
         self.assertEqual(tabs, ["all", "subjective", "pending"])
         self.assertIn("selected_question_keys: selectedColumnsForSave", SURVEY)
         self.assertIn("state.columnFilter = 'all'", SURVEY)
-        self.assertIn("state.selectedQuestionKeys = state.columns.filter(isSelectableColumn)", SURVEY)
+        self.assertIn(
+            "state.selectedQuestionKeys = state.columns.filter(c => isSelectableColumn(c) "
+            "&& c.default_selected !== false)",
+            SURVEY,
+        )
         self.assertIn('id="qe-column-editor"', HTML)
 
     def test_manual_plan_editor_is_removed_without_removing_revision_controls(self):
