@@ -22,7 +22,8 @@ from app.services.questionnaire_family_mapping import (
     build_questionnaire_family,
 )
 from app.services.report_engine import _batch_qualitative_analysis
-from app.services.survey_service import columns_require_llm
+from app.services.report_modes import analysis_columns, question_key
+from app.services.survey_service import columns_require_llm, set_survey_columns
 from app.storage.questionnaire_families import FileQuestionnaireFamilyStorage
 from app.storage.research_assets import FileResearchAssetStorage
 from app.storage.sessions import get_session
@@ -83,8 +84,8 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
             owner_ref=OWNER,
             title=TITLE,
             variants=[
-                FamilyVariantSnapshot(language=language, snapshot=source)
-                for language, _, source in declared
+                FamilyVariantSnapshot(language=None, snapshot=en, source_label="英文核心群"),
+                FamilyVariantSnapshot(language=None, snapshot=id_form, source_label="印尼群"),
             ],
             semantic_questions=semantics(declared),
         )
@@ -149,7 +150,8 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
         ready = next(item for item in events if item.get("type") == "columns_ready")
 
         self.assertEqual(payload["total_rows"], 2)
-        self.assertEqual(payload["languages"], ["en", "id"])
+        self.assertEqual(payload["languages"], [])
+        self.assertNotIn("来源语言", payload["headers"])
         self.assertEqual(payload["duplicate_response_count"], 1)
         self.assertEqual(payload["unmatched_answer_count"], 0)
         self.assertEqual(stored["column_provider"], "questionnaire")
@@ -164,6 +166,28 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
             item for item in ready["columns"] if item["name_zh"] == REGISTRATION_TITLE
         )
         self.assertEqual(registration["response_count"], 1)
+        self.assertIs(registration["default_selected"], False)
+        self.assertEqual(registration["partial_source_label"], "仅 印尼群")
+        discord = next(item for item in ready["columns"] if item["name_zh"] == "Discord ID")
+        self.assertIs(discord["default_selected"], False)
+        self.assertEqual(discord["partial_source_label"], "仅 英文核心群")
+        common = next(item for item in ready["columns"] if item["name_zh"] == "原因")
+        self.assertNotIn("default_selected", common)
+        self.assertNotIn("partial_source_label", common)
+        with patch("app.storage.sessions._SESSION_DIR", self.session_dir):
+            confirmed = ready["columns"]
+            set_survey_columns(session_id, confirmed, [question_key(common)])
+            default_plan_inputs = analysis_columns(get_session(session_id))
+            set_survey_columns(session_id, confirmed, [question_key(common), question_key(registration)])
+            manual_plan_inputs = analysis_columns(get_session(session_id))
+        self.assertEqual(
+            next(item["role"] for item in default_plan_inputs if item["name_zh"] == REGISTRATION_TITLE),
+            "ignore",
+        )
+        self.assertEqual(
+            next(item["role"] for item in manual_plan_inputs if item["name_zh"] == REGISTRATION_TITLE),
+            "open_text",
+        )
         registration_index = registration["column_indexes"][0]
         self.assertEqual(stored["rows"][1][registration_index], "")
         self.assertEqual(stored["rows"][2][registration_index], "Synthetic registration name")
@@ -175,11 +199,11 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             stored["questionnaire_family_ref"]["languages"],
-            ["en", "id"],
+            [],
         )
         provenance = stored["google_forms_response_provenance"]
         self.assertEqual(len(provenance), 2)
-        self.assertEqual([item["language"] for item in provenance], ["en", "id"])
+        self.assertEqual([item["language"] for item in provenance], [None, None])
         self.assertEqual(
             {item["response_id"] for item in provenance},
             {"shared"},
@@ -233,12 +257,6 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
         plan = {
             "columns": [
                 {"index": 1, "name": "原因", "role": "open_text"},
-                {
-                    "index": stored["rows"][0].index("来源语言"),
-                    "name": "来源语言",
-                    "role": "single_choice",
-                    "use_as_profile": True,
-                },
                 {
                     "index": stored["rows"][0].index("Google 回答来源"),
                     "name": "Google 回答来源",
@@ -310,7 +328,7 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
         evidence = qualitative[1]["themes"][0]["quote_evidence"][0]
         self.assertEqual(evidence["quote"], "Original English")
         self.assertIn("shared", evidence["source"])
-        self.assertIn("来源语言=en", evidence["source"])
+        self.assertNotIn("来源语言", evidence["source"])
 
         archive_session = deepcopy(stored)
         archive_session.update({

@@ -100,12 +100,10 @@ class GoogleFormsFamilyReportProvenanceTests(unittest.IsolatedAsyncioTestCase):
                 {"index": 0, "name": "偏好模式", "role": "single_choice"},
                 {"index": 1, "name": "原因", "role": "open_text"},
                 {
-                    "index": 5,
-                    "name": "来源语言",
-                    "role": "single_choice",
-                    "use_as_profile": True,
+                    "index": binding.rows[0].index("Google 回答来源"),
+                    "name": "Google 回答来源",
+                    "role": "id",
                 },
-                {"index": 6, "name": "Google 回答来源", "role": "id"},
             ],
             "parts": [{"name": "Feedback", "column_indexes": [1]}],
         }
@@ -116,10 +114,11 @@ class GoogleFormsFamilyReportProvenanceTests(unittest.IsolatedAsyncioTestCase):
             "Original English",
             "Asli Indonesia",
         ])
-        self.assertEqual([item["profile"]["来源语言"] for item in entries], [
-            "en",
-            "id",
-        ])
+        self.assertTrue(all("来源语言" not in (item.get("profile") or {}) for item in entries))
+        self.assertEqual(
+            [item.provider_form_id for item in binding.response_provenance],
+            ["FORM_EN", "FORM_ID"],
+        )
         self.assertTrue(all(
             "shared-response" in item["ids"]["Google 回答来源"]
             for item in entries
@@ -186,7 +185,7 @@ class GoogleFormsFamilyReportProvenanceTests(unittest.IsolatedAsyncioTestCase):
         evidence = result[1]["themes"][0]["quote_evidence"][0]
         self.assertEqual(evidence["quote"], "Original English")
         self.assertIn("shared-response", evidence["source"])
-        self.assertIn("来源语言=en", evidence["source"])
+        self.assertNotIn("来源语言", evidence["source"])
 
 
 if __name__ == "__main__":

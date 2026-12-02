@@ -828,6 +828,7 @@ async def handle_survey_upload(
             "questionnaire_family_id": bound_questionnaire.family.family_id,
             "languages": [
                 item.language for item in bound_questionnaire.family.variants
+                if item.language is not None
             ],
             "duplicate_response_count": (
                 bound_questionnaire.duplicate_response_count

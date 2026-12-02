@@ -37,6 +37,19 @@ context.state.columnFilter='subjective';
 assert.deepEqual(plain(context.visibleQuestionIndexes()),[1,3]);
 let keys = drafts.filter(context.isSelectableColumn).map(context.columnQuestionKey);
 assert.deepEqual(plain(keys),['2','7:8','11']);
+context.renderQuestionList = () => {};
+context.refreshContextFormVisibility = () => {};
+vm.runInContext(source.slice(source.indexOf('function renderColumnRows('), source.indexOf('const CONTEXT_DRAFT_KEY')),context);
+context.state = {sessionId:'google'};
+const partial = {...sample[3],default_selected:false,partial_source_label:'仅 印尼群'};
+context.renderColumnRows([...sample.slice(0,3),partial,sample[4]]);
+assert.deepEqual(plain(context.state.selectedQuestionKeys),['2','7:8']);
+context.state.selectedQuestionKeys.push('11');
+context.renderColumnRows([]);
+assert.deepEqual(plain(context.state.selectedQuestionKeys),['2','7:8','11'],'manual selection survives rerender');
+context.state.sessionId = 'local';
+context.renderColumnRows(sample);
+assert.deepEqual(plain(context.state.selectedQuestionKeys),['2','7:8','11'],'local upload keeps existing defaults');
 keys = keys.filter(k=>k!=='2');
 // Switching display filters or report modes cannot change the authoritative list.
 for(const mode of ['quick','insight','statistics']) {

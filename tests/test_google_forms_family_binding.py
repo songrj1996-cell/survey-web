@@ -156,13 +156,16 @@ class GoogleFormsFamilyBindingTests(unittest.TestCase):
             binding.response_provenance[1].answers[1].original_values,
             ["Jawaban asli"],
         )
-        language_column = next(
-            item for item in binding.columns_detected
-            if item.source_question_id == "system:source_language"
-        )
-        self.assertEqual(language_column.role, "single_choice")
-        self.assertTrue(language_column.use_as_profile)
-        self.assertEqual(language_column.profile_scope, "analysis")
+        self.assertNotIn("来源语言", binding.rows[0])
+        session_columns = {item["name_zh"]: item for item in binding.session_columns()}
+        self.assertNotIn("来源语言", session_columns)
+        self.assertEqual(session_columns["Google 回答来源"]["role"], "id")
+        for question, source in (("Discord ID", "仅 en"), (REGISTRATION_TITLE, "仅 id")):
+            self.assertIs(session_columns[question]["default_selected"], False)
+            self.assertEqual(session_columns[question]["partial_source_label"], source)
+        for question in ("偏好模式", "原因", "功能评价", "Google 回答来源"):
+            self.assertNotIn("default_selected", session_columns[question])
+            self.assertNotIn("partial_source_label", session_columns[question])
         self.assertIn("排位", binding.rows[1])
         self.assertIn("排位", binding.rows[2])
         registration_index = binding.rows[0].index(REGISTRATION_TITLE)

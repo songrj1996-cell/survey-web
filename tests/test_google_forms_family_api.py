@@ -47,7 +47,10 @@ from app.services.google_forms_snapshot_api import (
 )
 from app.services.questionnaire_family_mapping import (
     FamilyVariantSnapshot,
+    SemanticQuestionText,
     build_questionnaire_family,
+    questionnaire_family_id,
+    snapshot_variant_id,
 )
 from app.storage.questionnaire_families import FileQuestionnaireFamilyStorage
 from app.storage.research_assets import FileResearchAssetStorage
@@ -212,7 +215,7 @@ class GoogleFormsFamilyApiTests(unittest.IsolatedAsyncioTestCase):
             "session_id": "12345678-1234-1234-1234-123456789012",
             "filename": f"google-forms-family-{family.family_id}.json",
             "total_rows": 2,
-            "headers": ["Preferred mode", "Why?", "来源语言", "Google 回答来源"],
+            "headers": ["Preferred mode", "Why?", "Google 回答来源"],
             "preview": [["排位", "Original English", "en", "en|var|shared"]],
             "source_type": "google",
             "questionnaire_used": True,
@@ -270,7 +273,7 @@ class GoogleFormsFamilyApiTests(unittest.IsolatedAsyncioTestCase):
             "session_id": "12345678-1234-1234-1234-123456789012",
             "filename": f"google-forms-family-{family.family_id}.json",
             "total_rows": 2,
-            "headers": ["偏好模式", "原因", "来源语言", "Google 回答来源"],
+            "headers": ["偏好模式", "原因", "Google 回答来源"],
             "preview": [["排位", "Original English", "en", "en|var|shared"]],
             "source_type": "google",
             "questionnaire_used": True,
@@ -307,6 +310,103 @@ class GoogleFormsFamilyApiTests(unittest.IsolatedAsyncioTestCase):
         loaded = self.family_storage.load_family(OWNER, summary.family_id)
         self.assertIsNotNone(loaded)
         self.assertEqual(loaded.variants[0].provider_form_id, CAPTURE_FORM_ID)
+
+    async def test_router_merges_three_links_with_or_without_duplicate_language_codes(self):
+        async def translator(owner, title, variants, _api_key):
+            family_id = questionnaire_family_id(
+                owner, title, [variant.snapshot.provider_form_id for variant in variants]
+            )
+            return {
+                (snapshot_variant_id(family_id, variant), question.question_id): SemanticQuestionText(
+                    title=question.title,
+                    options=tuple(option.label for option in question.options),
+                    rows=tuple(row.label for row in question.rows),
+                )
+                for variant in variants
+                for question in variant.snapshot.canonical_questions
+            }
+
+        self.api.semantic_translator.side_effect = translator
+        app = FastAPI()
+        app.include_router(create_google_forms_families_router(self.api))
+        endpoint = "/api/questionnaire-sources/google-forms/families"
+        variants = [
+            {"source_label": " 印尼群 ", "form_url": "https://docs.google.com/forms/d/FORM_ID/edit"},
+            {"source_label": "英文核心群", "form_url": "https://docs.google.com/forms/d/FORM_EN/edit"},
+            {"form_url": "https://docs.google.com/forms/d/FORM_SECOND/edit"},
+        ]
+
+        with (
+            patch("app.routers.google_forms_families._require_feature", new=AsyncMock(return_value=LOGIN)),
+            patch("app.routers.google_forms_families._owner_key", return_value=OWNER),
+            patch("app.routers.google_forms_families.require_request_llm_api_key", new=AsyncMock(return_value="synthetic")),
+        ):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                no_language = await client.post(endpoint, json={"title": "三组问卷", "variants": variants})
+                self.assertEqual(no_language.status_code, 200, no_language.text)
+                original = no_language.json()
+                self.assertEqual(original["status"], "ready")
+                self.assertEqual(original["languages"], [])
+                stored = self.family_storage.load_family(OWNER, original["family_id"])
+                self.assertEqual(len(stored.variants), 3)
+                form_title = _capture().raw_form["info"]["title"]
+                self.assertEqual(original["source_labels"], ["印尼群", "英文核心群", form_title])
+                refreshed = await client.post(f"{endpoint}/{original['family_id']}/refresh")
+                self.assertEqual(refreshed.status_code, 200, refreshed.text)
+                self.assertEqual(refreshed.json()["source_labels"], original["source_labels"])
+                catalog = await client.get(endpoint)
+                self.assertEqual(catalog.json()["items"][0]["source_labels"], original["source_labels"])
+
+                with_language = [
+                    {**item, "language": code}
+                    for item, code in zip(variants, ("id", "en", "en"))
+                ]
+                duplicate_language = await client.post(
+                    endpoint, json={"title": "三组问卷", "variants": with_language}
+                )
+                self.assertEqual(duplicate_language.status_code, 200, duplicate_language.text)
+                self.assertEqual(duplicate_language.json()["languages"], ["id", "en", "en"])
+                self.assertEqual(duplicate_language.json()["status"], "ready")
+                updated = self.family_storage.load_family(OWNER, original["family_id"])
+                self.assertEqual(
+                    [item.variant_id for item in updated.variants],
+                    [item.variant_id for item in stored.variants],
+                )
+                duplicate_form = await client.post(endpoint, json={
+                    "title": "重复问卷",
+                    "variants": [variants[0], {"form_url": variants[0]["form_url"] + "?usp=sharing"}],
+                })
+                self.assertEqual(duplicate_form.status_code, 422)
+                self.assertEqual(duplicate_form.json()["detail"]["code"], "google_forms_family_duplicate_form")
+
+    async def test_legacy_saved_json_reads_and_refreshes_with_existing_variant_id(self):
+        summary = await self.api.create_family(OWNER, "Legacy", [("en", CAPTURE_FORM_ID)])
+        family_file = self.family_storage._path(OWNER, summary.family_id)
+        raw = json.loads(family_file.read_text(encoding="utf-8"))
+        variant = raw["variants"][0]
+        old_parts = "\x1f".join((summary.family_id, "en", CAPTURE_FORM_ID))
+        old_id = f"var_{hashlib.sha256(old_parts.encode()).hexdigest()[:24]}"
+        variant["variant_id"] = old_id
+        variant.pop("source_label")
+        variant.pop("source_label_auto")
+        for question in raw["canonical_questions"]:
+            for mapping in question["variant_mappings"]:
+                mapping["variant_id"] = old_id
+        family_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+        self.assertEqual((await self.api.get_family(OWNER, summary.family_id)).source_labels, ["en"])
+        refreshed = await self.api.refresh_family(OWNER, summary.family_id)
+        self.assertEqual(refreshed.family_id, summary.family_id)
+        self.assertEqual(refreshed.source_labels, ["en"])
+        stored = self.family_storage.load_family(OWNER, summary.family_id)
+        self.assertEqual(stored.variants[0].variant_id, old_id)
+        self.assertEqual(stored.created_at.isoformat(), summary.updated_at.isoformat())
+        self.assertTrue(all(
+            mapping.variant_id == old_id
+            for question in stored.canonical_questions
+            for mapping in question.variant_mappings
+        ))
 
     async def test_empty_family_has_distinct_no_responses_error(self):
         family = _family()
@@ -828,14 +928,12 @@ class GoogleFormsFamilyApiTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(one.status_code, 200, one.text)
         self.assertEqual(ten.status_code, 200, ten.text)
-        self.assertEqual(create.await_count, 2)
-        request_key.assert_awaited_once()
-        for response in (
-            zero,
-            eleven,
-            duplicate_language,
-            duplicate_url,
-        ):
+        self.assertEqual(duplicate_language.status_code, 200, duplicate_language.text)
+        self.assertEqual(create.await_count, 3)
+        self.assertEqual(request_key.await_count, 2)
+        self.assertEqual(duplicate_url.status_code, 422)
+        self.assertEqual(duplicate_url.json()["detail"]["code"], "google_forms_family_duplicate_form")
+        for response in (zero, eleven):
             with self.subTest(response=response):
                 self.assertEqual(response.status_code, 422, response.text)
                 self.assertEqual(
@@ -1105,7 +1203,7 @@ class GoogleFormsFamilyApiTests(unittest.IsolatedAsyncioTestCase):
                     "google_forms_family_needs_review",
                 )
                 self.assertIn(
-                    "修改原 Form",
+                    "点击「重新检查」",
                     review_response.json()["detail"]["message"],
                 )
 

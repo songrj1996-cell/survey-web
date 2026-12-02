@@ -42,7 +42,8 @@ _BROWSER_FAMILY = {
     "status": "ready",
     "variant_count": 2,
     "languages": ["en", "id"],
-    "canonical_question_count": 1,
+    "source_labels": ["英文核心群", "印尼群"],
+    "canonical_question_count": 2,
     "blocking_issue_count": 0,
     "warning_count": 0,
     "diagnostics": [],
@@ -76,7 +77,10 @@ async def _browser_create_family(request: Request):
         **_BROWSER_FAMILY,
         "title": payload.get("title") or _BROWSER_FAMILY["title"],
         "variant_count": len(variants),
-        "languages": [item.get("language") for item in variants],
+        "source_labels": [
+            item.get("source_label") or f"问卷 {index}"
+            for index, item in enumerate(variants, start=1)
+        ],
     }
 
 
@@ -103,13 +107,14 @@ async def _browser_analysis_session(family_id: str):
         "id": session_id,
         "filename": "google-forms-family-browser.json",
         "source_type": "google",
-        "rows": [["反馈", "来源语言", "Google 回答来源"], ["很好", "en", "en|v1|r1"]],
+        "rows": [["反馈", "群内建议", "Google 回答来源"], ["很好", "建议回顾", "und|v1|r1"]],
         "columns_detected": [
             {"name_zh": "反馈", "role": "open_text", "column_indexes": [0]},
             {
-                "name_zh": "来源语言",
-                "role": "single_choice",
-                "use_as_profile": True,
+                "name_zh": "群内建议",
+                "role": "open_text",
+                "default_selected": False,
+                "partial_source_label": "仅 英文核心群",
                 "column_indexes": [1],
             },
             {"name_zh": "Google 回答来源", "role": "id", "column_indexes": [2]},
@@ -122,13 +127,13 @@ async def _browser_analysis_session(family_id: str):
         "session_id": session_id,
         "filename": "google-forms-family-browser.json",
         "total_rows": 1,
-        "headers": ["反馈", "来源语言", "Google 回答来源"],
-        "preview": [["很好", "en", "en|v1|r1"]],
+        "headers": ["反馈", "群内建议", "Google 回答来源"],
+        "preview": [["很好", "建议回顾", "und|v1|r1"]],
         "source_type": "google",
         "questionnaire_used": True,
-        "matched_questions": 1,
+        "matched_questions": 2,
         "questionnaire_family_id": family_id,
-        "languages": ["en", "id"],
+        "languages": [],
         "duplicate_response_count": 0,
         "unmatched_answer_count": 0,
         "file_upload_answer_count": 0,
@@ -138,11 +143,11 @@ async def _browser_analysis_session(family_id: str):
 class QuestionnaireSourceFrontendContractTests(unittest.TestCase):
     def test_assets_are_loaded_once_after_survey_ingress(self):
         self.assertEqual(
-            INDEX.count('/static/questionnaire-sources.css?v=3'),
+            INDEX.count('/static/questionnaire-sources.css?v=4'),
             1,
         )
         self.assertEqual(
-            INDEX.count('/static/js/features/questionnaire-sources.js?v=4'),
+            INDEX.count('/static/js/features/questionnaire-sources.js?v=5'),
             1,
         )
         self.assertLess(
@@ -172,18 +177,18 @@ class QuestionnaireSourceFrontendContractTests(unittest.TestCase):
 
     def test_one_to_ten_variant_controls_and_last_item_guard_are_explicit(self):
         self.assertIn('const MAX_VARIANTS = 10', JAVASCRIPT)
-        self.assertIn("variants: [{ language: '', form_url: '' }]", JAVASCRIPT)
+        self.assertIn("variants: [{ source_label: '', form_url: '' }]", JAVASCRIPT)
         self.assertIn('state.variants.length >= MAX_VARIANTS', JAVASCRIPT)
         self.assertIn('state.variants.length <= 1', JAVASCRIPT)
-        self.assertIn('已达到 10 个版本上限', JAVASCRIPT)
-        self.assertIn('添加语言版本（${state.variants.length}/10）', JAVASCRIPT)
+        self.assertIn('已达到 10 份问卷上限', JAVASCRIPT)
+        self.assertIn('+ 添加问卷链接（${state.variants.length}/10）', JAVASCRIPT)
 
     def test_saved_projects_refresh_and_continue_analysis(self):
         self.assertIn('?limit=20', JAVASCRIPT)
         self.assertIn('/refresh`', JAVASCRIPT)
         self.assertIn('/analysis-sessions`', JAVASCRIPT)
         self.assertIn('已保存调研项目', JAVASCRIPT)
-        self.assertIn('刷新结构', JAVASCRIPT)
+        self.assertIn('重新检查', JAVASCRIPT)
         self.assertIn('继续分析', JAVASCRIPT)
 
     def test_structured_errors_and_safe_rendering_are_used(self):
@@ -196,22 +201,20 @@ class QuestionnaireSourceFrontendContractTests(unittest.TestCase):
     def test_structure_summary_shows_question_titles_and_action_guidance(self):
         self.assertIn('item.question_title', JAVASCRIPT)
         self.assertIn('item.related_question_title !== item.question_title', JAVASCRIPT)
-        self.assertIn('renderDiagnosticSection(noticeItems, false, guide)', JAVASCRIPT)
-        self.assertIn('需先处理的阻断问题', JAVASCRIPT)
-        self.assertIn('已自动处理的差异提醒（不影响继续）', JAVASCRIPT)
-        self.assertIn('结构存在阻断差异，暂不能开始分析', JAVASCRIPT)
-        self.assertIn('结构检查通过（存在单边差异提醒）', JAVASCRIPT)
-        self.assertIn('点击下方「刷新结构」重新检查', JAVASCRIPT)
-        self.assertIn('按需勾选或取消勾选', JAVASCRIPT)
+        self.assertIn('存在无法自动合并的题目', JAVASCRIPT)
+        self.assertIn('部分问卷独有的题目（已自动留空合并）', JAVASCRIPT)
+        self.assertIn('暂不能合并', JAVASCRIPT)
+        self.assertIn('独有题已留空并入', JAVASCRIPT)
+        self.assertIn('保存后点击「重新检查」', JAVASCRIPT)
+        self.assertIn('默认不勾选，如需纳入分析可手动勾选', JAVASCRIPT)
         self.assertIn('.qsrc-diagnostic-section--blocking', STYLESHEET)
         self.assertIn('.qsrc-diagnostic-section--notice', STYLESHEET)
 
     def test_structure_summary_shows_badges_counts_and_quick_refresh(self):
-        for label in ('可继续', '已阻断', '已通过'):
+        for label in ('可继续', '无法合并', '已通过'):
             self.assertIn(f"'{label}'", JAVASCRIPT)
         self.assertIn('summary.blocking_issue_count', JAVASCRIPT)
-        self.assertIn('summary.warning_count', JAVASCRIPT)
-        self.assertIn('${blockingCount} 阻断 · ${noticeCount} 提醒', JAVASCRIPT)
+        self.assertIn('${blockingCount} 冲突 · ${noticeCount} 差异', JAVASCRIPT)
         self.assertIn('() => refreshFamily(summary.family_id)', JAVASCRIPT)
         self.assertIn('refresh.disabled = isBusy', JAVASCRIPT)
         self.assertIn('footer.append(', JAVASCRIPT)
@@ -219,18 +222,19 @@ class QuestionnaireSourceFrontendContractTests(unittest.TestCase):
 
     def test_nonblocking_diagnostics_do_not_disable_data_confirmation(self):
         self.assertIn('diagnostics.filter(item => item.blocking === true)', JAVASCRIPT)
-        self.assertIn('diagnostics.filter(item => item.blocking !== true)', JAVASCRIPT)
+        self.assertIn("diagnostics.filter(item => item.code === 'partial_source_question')", JAVASCRIPT)
         self.assertIn("blockingItems.length > 0 || summary.status !== 'ready'", JAVASCRIPT)
         self.assertIn('const isBusy = state.busy || state.catalogBusy', JAVASCRIPT)
         self.assertIn('start.disabled = hasBlocking || isBusy', JAVASCRIPT)
-        self.assertIn('读取最新回答并进入数据确认', JAVASCRIPT)
+        self.assertIn('读取回答并进入数据确认', JAVASCRIPT)
 
-    def test_deduplication_copy_matches_backend_contract(self):
-        self.assertIn(
-            '每个 Form 内按 responseId 防止 API 重复读取',
-            JAVASCRIPT,
-        )
-        self.assertIn('不做跨 Form 的回答内容去重', JAVASCRIPT)
+    def test_source_note_is_optional_and_only_form_ids_are_deduplicated(self):
+        self.assertIn("来源备注为选填", JAVASCRIPT)
+        self.assertIn("formIds.has(formId)", JAVASCRIPT)
+        self.assertNotIn("languages.has", JAVASCRIPT)
+        self.assertNotIn("每个 Form 内按 responseId", JAVASCRIPT)
+        self.assertIn("project.source_labels", JAVASCRIPT)
+        self.assertIn("project.languages", JAVASCRIPT)
 
     def test_family_session_enters_existing_data_confirmation_flow(self):
         self.assertIn('window.surveySessionIngress', JAVASCRIPT)

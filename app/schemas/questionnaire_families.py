@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from enum import Enum
 from typing import Annotated, Literal
@@ -24,6 +25,13 @@ LanguageCode = Annotated[
 ]
 
 
+SOURCE_LABEL_MAX_LENGTH = 60
+SourceLabel = Annotated[
+    str, StringConstraints(strip_whitespace=True, max_length=SOURCE_LABEL_MAX_LENGTH)
+]
+_PARTIAL_SOURCE_DIAGNOSTIC = "partial_source_question"
+
+
 class QuestionnaireFamilyStatus(str, Enum):
     READY = "ready"
     NEEDS_REVIEW = "needs_review"
@@ -41,7 +49,8 @@ class FamilyDiagnosticSeverity(str, Enum):
 
 
 class QuestionnaireFamilyVariantRequest(ContractModel):
-    language: LanguageCode
+    language: LanguageCode | None = None
+    source_label: SourceLabel | None = None
     form_url: str = Field(strip_whitespace=True, min_length=1, max_length=2048)
 
 
@@ -52,20 +61,12 @@ class QuestionnaireFamilyCreateRequest(ContractModel):
         max_length=10,
     )
 
-    @model_validator(mode="after")
-    def validate_unique_variants(self) -> "QuestionnaireFamilyCreateRequest":
-        urls = [item.form_url for item in self.variants]
-        if len(urls) != len(set(urls)):
-            raise ValueError("同一 Google Form 不能重复添加")
-        languages = [item.language for item in self.variants]
-        if len(languages) != len(set(languages)):
-            raise ValueError("同一问卷家族的语言标记不能重复")
-        return self
-
 
 class QuestionnaireFamilyVariant(ContractModel):
     variant_id: str = Field(min_length=1, max_length=128)
-    language: LanguageCode
+    language: LanguageCode | None = None
+    source_label: SourceLabel | None = None
+    source_label_auto: bool = False
     snapshot_id: str = Field(min_length=1, max_length=1024)
     provider_form_id: str = Field(min_length=1, max_length=256)
     question_count: int = Field(ge=0)
@@ -134,6 +135,7 @@ class QuestionnaireFamilyDiagnostic(ContractModel):
     blocking: bool
     variant_id: str | None = Field(default=None, max_length=128)
     language: LanguageCode | None = None
+    source_label: str | None = None
     canonical_question_key: str | None = Field(default=None, max_length=128)
     question_title: str | None = Field(default=None, max_length=100_000)
     related_question_title: str | None = Field(default=None, max_length=100_000)
@@ -161,9 +163,6 @@ class QuestionnaireFamily(ContractModel):
         form_ids = [item.provider_form_id for item in self.variants]
         if len(form_ids) != len(set(form_ids)):
             raise ValueError("同一 Google Form 不能属于多个 variant")
-        languages = [item.language for item in self.variants]
-        if len(languages) != len(set(languages)):
-            raise ValueError("family language 不能重复")
         question_keys = [item.canonical_question_key for item in self.canonical_questions]
         if len(question_keys) != len(set(question_keys)):
             raise ValueError("canonical_question_key 不能重复")
@@ -186,7 +185,8 @@ class QuestionnaireFamilySummary(ContractModel):
     title: str = Field(min_length=1, max_length=200)
     status: QuestionnaireFamilyStatus
     variant_count: int = Field(ge=1, le=10)
-    languages: list[LanguageCode] = Field(min_length=1, max_length=10)
+    source_labels: list[str] = Field(default_factory=list, max_length=10)
+    languages: list[LanguageCode] = Field(default_factory=list, max_length=10)
     canonical_question_count: int = Field(ge=0)
     blocking_issue_count: int = Field(ge=0)
     warning_count: int = Field(ge=0)
@@ -202,7 +202,8 @@ class QuestionnaireFamilyCatalogEntry(ContractModel):
     title: str = Field(min_length=1, max_length=200)
     status: QuestionnaireFamilyStatus
     variant_count: int = Field(ge=1, le=10)
-    languages: list[LanguageCode] = Field(min_length=1, max_length=10)
+    source_labels: list[str] = Field(default_factory=list, max_length=10)
+    languages: list[LanguageCode] = Field(default_factory=list, max_length=10)
     canonical_question_count: int = Field(ge=0)
     blocking_issue_count: int = Field(ge=0)
     warning_count: int = Field(ge=0)
@@ -224,7 +225,7 @@ class UnifiedAnswerEvidence(ContractModel):
 
 class UnifiedResponseProvenance(ContractModel):
     row_index: int = Field(ge=1)
-    language: LanguageCode
+    language: LanguageCode | None = None
     variant_id: str = Field(min_length=1, max_length=128)
     provider_form_id: str = Field(min_length=1, max_length=256)
     response_id: str = Field(min_length=1, max_length=1024)
@@ -244,28 +245,75 @@ class QuestionnaireFamilyAnalysisSessionResponse(ContractModel):
     questionnaire_used: Literal[True]
     matched_questions: int = Field(ge=1)
     questionnaire_family_id: str = Field(min_length=1, max_length=128)
-    languages: list[LanguageCode] = Field(min_length=1, max_length=10)
+    languages: list[LanguageCode] = Field(default_factory=list, max_length=10)
     duplicate_response_count: int = Field(ge=0)
     unmatched_answer_count: int = Field(ge=0)
     file_upload_answer_count: int = Field(ge=0)
 
 
+def family_source_names(variants: list[QuestionnaireFamilyVariant]) -> dict[str, str]:
+    labels = [
+        item.source_label or item.language or f"问卷 {index}"
+        for index, item in enumerate(variants, start=1)
+    ]
+    counts = Counter(labels)
+    return {
+        item.variant_id: f"{label}（问卷 {index}）" if counts[label] > 1 else label
+        for index, (item, label) in enumerate(zip(variants, labels), start=1)
+    }
+
+
+def partial_source_label(source_names: dict[str, str], mapped_ids: set[str]) -> str:
+    return "仅 " + "、".join(
+        name for variant_id, name in source_names.items() if variant_id in mapped_ids
+    )
+
+
 def family_summary(family: QuestionnaireFamily) -> QuestionnaireFamilySummary:
+    source_names = family_source_names(family.variants)
+    blocking = [
+        item.model_copy(update={"source_label": source_names.get(item.variant_id)})
+        for item in family.diagnostics if item.blocking
+    ]
+    if family.status == QuestionnaireFamilyStatus.READY:
+        partial = [
+            partial_source_diagnostic(question, source_names)
+            for question in family.canonical_questions
+            if len(question.variant_mappings) < len(source_names)
+        ]
+    else:
+        partial = [item for item in family.diagnostics if item.code == _PARTIAL_SOURCE_DIAGNOSTIC]
     return QuestionnaireFamilySummary(
         family_id=family.family_id,
         title=family.title,
         status=family.status,
         variant_count=len(family.variants),
-        languages=[item.language for item in family.variants],
+        languages=[item.language for item in family.variants if item.language is not None],
+        source_labels=list(source_names.values()),
         canonical_question_count=len(family.canonical_questions),
-        blocking_issue_count=sum(
-            item.affected_count for item in family.diagnostics if item.blocking
-        ),
-        warning_count=sum(
-            item.affected_count for item in family.diagnostics if not item.blocking
-        ),
-        diagnostics=family.diagnostics,
+        blocking_issue_count=sum(item.affected_count for item in blocking),
+        warning_count=len(partial),
+        diagnostics=blocking + partial,
         updated_at=family.updated_at,
+    )
+
+
+def partial_source_diagnostic(
+    question: FamilyCanonicalQuestion,
+    source_names: dict[str, str],
+) -> QuestionnaireFamilyDiagnostic:
+    mapped_ids = {mapping.variant_id for mapping in question.variant_mappings}
+    missing = "、".join(
+        name for variant_id, name in source_names.items() if variant_id not in mapped_ids
+    )
+    return QuestionnaireFamilyDiagnostic(
+        code=_PARTIAL_SOURCE_DIAGNOSTIC,
+        message=f"{missing}未包含此题，合并后对应回答留空。",
+        severity=FamilyDiagnosticSeverity.WARNING,
+        blocking=False,
+        source_label=partial_source_label(source_names, mapped_ids),
+        canonical_question_key=question.canonical_question_key,
+        question_title=question.title,
     )
 
 
@@ -279,6 +327,7 @@ def family_catalog_entry(
         status=summary.status,
         variant_count=summary.variant_count,
         languages=summary.languages,
+        source_labels=summary.source_labels,
         canonical_question_count=summary.canonical_question_count,
         blocking_issue_count=summary.blocking_issue_count,
         warning_count=summary.warning_count,

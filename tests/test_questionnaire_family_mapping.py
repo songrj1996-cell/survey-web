@@ -167,8 +167,8 @@ def semantics(
         [snapshot.provider_form_id or "" for _, _, snapshot in variants],
     )
     result = {}
-    for language, form_id, source in variants:
-        variant_id = questionnaire_family_variant_id(family_id, language, form_id)
+    for _, form_id, source in variants:
+        variant_id = questionnaire_family_variant_id(family_id, form_id)
         for question in source.canonical_questions:
             title = {
                 CanonicalQuestionType.SINGLE_CHOICE: "偏好模式",
@@ -233,8 +233,8 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
             "question_count": 29,
         })
         family_id = questionnaire_family_id(OWNER, TITLE, ["FORM_EN", "FORM_ID"])
-        en_variant = questionnaire_family_variant_id(family_id, "en", "FORM_EN")
-        id_variant = questionnaire_family_variant_id(family_id, "id", "FORM_ID")
+        en_variant = questionnaire_family_variant_id(family_id, "FORM_EN")
+        id_variant = questionnaire_family_variant_id(family_id, "FORM_ID")
         translated = {
             **{
                 (en_variant, f"en-core-{index}"): SemanticQuestionText(
@@ -266,7 +266,7 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
         self.assertEqual(family.status, QuestionnaireFamilyStatus.READY)
         self.assertEqual(
             {item.code for item in family.diagnostics},
-            {"optional_metadata_missing"},
+            {"partial_source_question"},
         )
         self.assertFalse(any(item.blocking for item in family.diagnostics))
 
@@ -316,8 +316,8 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
             "question_count": len(id_questions),
         })
         family_id = questionnaire_family_id(OWNER, TITLE, ["FORM_EN", "FORM_ID"])
-        en_variant = questionnaire_family_variant_id(family_id, "en", "FORM_EN")
-        id_variant = questionnaire_family_variant_id(family_id, "id", "FORM_ID")
+        en_variant = questionnaire_family_variant_id(family_id, "FORM_EN")
+        id_variant = questionnaire_family_variant_id(family_id, "FORM_ID")
         translated = {
             (en_variant, "en-discord"): SemanticQuestionText(title="Discord ID"),
             (en_variant, "en-contact"): SemanticQuestionText(title="联系账号"),
@@ -353,7 +353,7 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
         missing = [
             item
             for item in family.diagnostics
-            if item.code == "optional_metadata_missing"
+            if item.code == "partial_source_question"
         ]
         self.assertEqual(len(missing), 1)
 
@@ -381,8 +381,8 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
             "question_count": id_form.question_count + 1,
         })
         family_id = questionnaire_family_id(OWNER, TITLE, ["FORM_EN", "FORM_ID"])
-        en_variant = questionnaire_family_variant_id(family_id, "en", "FORM_EN")
-        id_variant = questionnaire_family_variant_id(family_id, "id", "FORM_ID")
+        en_variant = questionnaire_family_variant_id(family_id, "FORM_EN")
+        id_variant = questionnaire_family_variant_id(family_id, "FORM_ID")
         translated = semantics([
             ("en", "FORM_EN", en),
             ("id", "FORM_ID", id_form),
@@ -435,7 +435,7 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
         ]
         self.assertEqual(len(metadata), 1)
         self.assertEqual(len(metadata[0].variant_mappings), 1)
-        self.assertIn("optional_metadata_missing", {
+        self.assertIn("partial_source_question", {
             item.code for item in family.diagnostics
         })
         matrix = next(
@@ -444,6 +444,37 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
         )
         self.assertEqual(len(matrix.variant_mappings), 2)
         self.assertEqual(len(matrix.variant_mappings[1].row_mappings), 2)
+
+    def test_three_links_without_codes_keep_both_english_sources_on_shared_partial_question(self):
+        en_core = snapshot("FORM_EN_CORE", "en", include_discord=True)
+        en_social = snapshot("FORM_EN_SOCIAL", "en", include_discord=True)
+        id_form = snapshot("FORM_ID", "id", include_registration=True).model_copy(
+            update={"title": " "}
+        )
+        family = build_questionnaire_family(
+            owner_ref=OWNER,
+            title=TITLE,
+            variants=[
+                FamilyVariantSnapshot(None, en_core, "英文核心群"),
+                FamilyVariantSnapshot(None, en_social, "英文社媒群"),
+                FamilyVariantSnapshot(None, id_form),
+            ],
+            semantic_questions=semantics([
+                ("en", "FORM_EN_CORE", en_core),
+                ("en", "FORM_EN_SOCIAL", en_social),
+                ("id", "FORM_ID", id_form),
+            ]),
+            now=NOW,
+        )
+        summary = family_summary(family)
+        self.assertEqual(summary.status, QuestionnaireFamilyStatus.READY)
+        self.assertEqual(summary.source_labels, ["英文核心群", "英文社媒群", "问卷 3"])
+        self.assertEqual(summary.warning_count, 2)
+        diagnostic_by_question = {item.question_title: item for item in summary.diagnostics}
+        discord = diagnostic_by_question["Discord ID"]
+        self.assertEqual(discord.source_label, "仅 英文核心群、英文社媒群")
+        self.assertIn("问卷 3未包含此题", discord.message)
+        self.assertEqual(diagnostic_by_question[REGISTRATION_TITLE].source_label, "仅 问卷 3")
 
     def test_missing_baseline_core_question_is_a_nonblocking_gap(self):
         en = snapshot("FORM_EN", "en", include_discord=True)
@@ -462,11 +493,11 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
         self.assertEqual(family.status, QuestionnaireFamilyStatus.READY)
         warning = next(
             item for item in family.diagnostics
-            if item.code == "core_question_missing_in_variant"
+            if item.code == "partial_source_question" and item.question_title == "原因"
         )
         self.assertEqual(warning.severity, FamilyDiagnosticSeverity.WARNING)
         self.assertFalse(warning.blocking)
-        self.assertEqual(warning.language, "id")
+        self.assertEqual(warning.source_label, "仅 en")
         self.assertEqual(warning.question_title, "原因")
 
     def test_unrelated_same_type_questions_stay_in_separate_columns(self):
@@ -495,21 +526,21 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
             ["id-provider-registration"],
         )
         warning = next(
-            item for item in family.diagnostics if item.code == "variant_only_question_merged"
+            item for item in family.diagnostics
+            if item.code == "partial_source_question" and item.question_title == REGISTRATION_TITLE
         )
         self.assertEqual(warning.severity, FamilyDiagnosticSeverity.WARNING)
         self.assertFalse(warning.blocking)
-        self.assertEqual(warning.variant_id, family.variants[1].variant_id)
-        self.assertEqual(warning.language, "id")
+        self.assertEqual(warning.source_label, "仅 id")
         self.assertEqual(warning.question_title, REGISTRATION_TITLE)
         self.assertEqual(warning.canonical_question_key, registration.canonical_question_key)
-        self.assertIn("（en 留空）", warning.message)
+        self.assertIn("en未包含此题", warning.message)
         self.assertEqual(
             {
-                (item.language, item.question_title) for item in family.diagnostics
-                if item.code == "core_question_missing_in_variant"
+                item.source_label for item in family.diagnostics
+                if item.code == "partial_source_question" and item.question_title == "原因"
             },
-            {("id", "原因")},
+            {"仅 en"},
         )
         self.assertEqual(family_summary(family).warning_count, 2)
 
@@ -552,15 +583,16 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
         ]
         self.assertEqual(
             [item.code for item in registration_diagnostics],
-            ["variant_only_question_merged"],
+            ["partial_source_question"],
         )
-        self.assertIn("（en、vi 留空）", registration_diagnostics[0].message)
+        self.assertIn("en、vi未包含此题", registration_diagnostics[0].message)
+        self.assertEqual(registration_diagnostics[0].source_label, "仅 id、pt")
         self.assertEqual(
             {
-                (item.language, item.question_title) for item in family.diagnostics
-                if item.code == "core_question_missing_in_variant"
+                item.question_title for item in family.diagnostics
+                if item.source_label == "仅 en、id、vi"
             },
-            {("pt", "偏好模式"), ("pt", "原因"), ("pt", "功能评价")},
+            {"偏好模式", "原因", "功能评价"},
         )
 
     def test_zero_core_matches_blocks_even_with_a_unique_structural_candidate(self):
@@ -608,7 +640,7 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
         declared = [("en", "FORM_EN", en), ("id", "FORM_ID", id_form)]
         translated = semantics(declared)
         family_id = questionnaire_family_id(OWNER, TITLE, ["FORM_EN", "FORM_ID"])
-        en_variant = questionnaire_family_variant_id(family_id, "en", "FORM_EN")
+        en_variant = questionnaire_family_variant_id(family_id, "FORM_EN")
         translated[(en_variant, en_multi.question_id)] = SemanticQuestionText(
             title="其他活动", options=("排位", "经典"),
         )
@@ -722,8 +754,8 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
             "question_count": len(id_questions),
         })
         family_id = questionnaire_family_id(OWNER, TITLE, ["FORM_EN", "FORM_ID"])
-        en_variant = questionnaire_family_variant_id(family_id, "en", "FORM_EN")
-        id_variant = questionnaire_family_variant_id(family_id, "id", "FORM_ID")
+        en_variant = questionnaire_family_variant_id(family_id, "FORM_EN")
+        id_variant = questionnaire_family_variant_id(family_id, "FORM_ID")
         translated = {
             **{
                 (en_variant, question.question_id): SemanticQuestionText(
@@ -757,6 +789,7 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
             if item.code == "duplicate_semantic_position_fallback"
         )
         self.assertEqual(fallback.affected_count, 2)
+        self.assertEqual(family_summary(family).diagnostics, [])
         self.assertTrue(
             all(len(item.variant_mappings) == 2 for item in family.canonical_questions)
         )
@@ -798,8 +831,8 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
         declared = [("en", "FORM_EN", en), ("id", "FORM_ID", id_form)]
         translated = semantics(declared)
         family_id = questionnaire_family_id(OWNER, TITLE, ["FORM_EN", "FORM_ID"])
-        en_variant = questionnaire_family_variant_id(family_id, "en", "FORM_EN")
-        id_variant = questionnaire_family_variant_id(family_id, "id", "FORM_ID")
+        en_variant = questionnaire_family_variant_id(family_id, "FORM_EN")
+        id_variant = questionnaire_family_variant_id(family_id, "FORM_ID")
         translated[(en_variant, "en-choice")] = SemanticQuestionText(
             title="偏好模式",
             options=("排位", "经典", "错误的 Other 翻译"),

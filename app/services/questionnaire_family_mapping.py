@@ -33,6 +33,9 @@ from app.schemas.questionnaire_families import (
     QuestionnaireFamilyDiagnostic,
     QuestionnaireFamilyStatus,
     QuestionnaireFamilyVariant,
+    SOURCE_LABEL_MAX_LENGTH,
+    family_source_names,
+    partial_source_diagnostic,
 )
 
 
@@ -52,8 +55,10 @@ _METADATA_PATTERNS = (
 
 @dataclass(frozen=True, slots=True)
 class FamilyVariantSnapshot:
-    language: LanguageCode
+    language: LanguageCode | None
     snapshot: QuestionnaireSnapshot
+    source_label: str | None = None
+    existing_variant_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,10 +95,16 @@ def questionnaire_family_id(
 
 def questionnaire_family_variant_id(
     family_id: str,
-    language: str,
     provider_form_id: str,
 ) -> str:
-    return _stable_id("var", family_id, str(language), provider_form_id)
+    return _stable_id("var", family_id, provider_form_id)
+
+
+def snapshot_variant_id(family_id: str, variant: FamilyVariantSnapshot) -> str:
+    return variant.existing_variant_id or questionnaire_family_variant_id(
+        family_id,
+        str(variant.snapshot.provider_form_id),
+    )
 
 
 def _substantive(snapshot: QuestionnaireSnapshot) -> list[CanonicalQuestion]:
@@ -421,9 +432,6 @@ def build_questionnaire_family(
     form_ids = [item.snapshot.provider_form_id for item in variants]
     if any(not value for value in form_ids) or len(form_ids) != len(set(form_ids)):
         raise ValueError("variant 必须引用唯一 Google Form")
-    languages = [str(item.language) for item in variants]
-    if len(languages) != len(set(languages)):
-        raise ValueError("variant language 不能重复")
 
     family_id = questionnaire_family_id(
         owner_ref,
@@ -432,17 +440,19 @@ def build_questionnaire_family(
     )
     family_variants: list[QuestionnaireFamilyVariant] = []
     variant_ids: list[str] = []
-    for item in variants:
+    for index, item in enumerate(variants, start=1):
         form_id = str(item.snapshot.provider_form_id)
-        variant_id = questionnaire_family_variant_id(
-            family_id,
-            str(item.language),
-            form_id,
+        variant_id = snapshot_variant_id(family_id, item)
+        explicit_label = (item.source_label or "").strip()
+        source_label = explicit_label or item.language or (
+            item.snapshot.title.strip()[:SOURCE_LABEL_MAX_LENGTH] or f"问卷 {index}"
         )
         variant_ids.append(variant_id)
         family_variants.append(QuestionnaireFamilyVariant(
             variant_id=variant_id,
             language=item.language,
+            source_label=source_label,
+            source_label_auto=not (explicit_label or item.language),
             snapshot_id=item.snapshot.snapshot_id,
             provider_form_id=form_id,
             question_count=item.snapshot.question_count,
@@ -451,7 +461,6 @@ def build_questionnaire_family(
     base_questions = _substantive(variants[0].snapshot)
     canonical_questions: list[FamilyCanonicalQuestion] = []
     diagnostics: list[QuestionnaireFamilyDiagnostic] = []
-    merged_core_keys: set[str] = set()
     gap_allowed_variant_ids = {variant_ids[0]}
     for question in base_questions:
         semantic = _semantic(semantic_map, variant_ids[0], question)
@@ -748,7 +757,7 @@ def build_questionnaire_family(
                     )
                     diagnostics.append(QuestionnaireFamilyDiagnostic(
                         code="core_question_type_conflict",
-                        message="同一核心题在两个语言版本中的题型不一致",
+                        message="这道题在不同问卷中的题型不一致，请核对并统一题型。",
                         severity=FamilyDiagnosticSeverity.ERROR,
                         blocking=True,
                         variant_id=variant_id,
@@ -810,7 +819,6 @@ def build_questionnaire_family(
                     family_id, variant_id, question, semantic, role=FamilyQuestionRole.CORE,
                 )
                 canonical_questions.append(canonical)
-                merged_core_keys.add(canonical.canonical_question_key)
         else:
             missing_core = [
                 canonical
@@ -825,7 +833,7 @@ def build_questionnaire_family(
             for question, semantic in unresolved_questions:
                 diagnostics.append(QuestionnaireFamilyDiagnostic(
                     code="core_question_ambiguous",
-                    message="该语言版本的核心题无法唯一对应规范题，请核对所选 Form 的题目",
+                    message="无法确认这道题与其他问卷的哪道题相同，请核对题目和选项。",
                     severity=FamilyDiagnosticSeverity.ERROR,
                     blocking=True,
                     variant_id=variant_id,
@@ -835,7 +843,7 @@ def build_questionnaire_family(
             for canonical in missing_core[paired_gap_count:]:
                 diagnostics.append(QuestionnaireFamilyDiagnostic(
                     code="core_question_missing",
-                    message="该语言版本缺少核心规范题",
+                    message="这份问卷里找不到对应题目，请核对各份问卷的题目。",
                     severity=FamilyDiagnosticSeverity.ERROR,
                     blocking=True,
                     variant_id=variant_id,
@@ -844,61 +852,16 @@ def build_questionnaire_family(
                     question_title=canonical.title,
                 ))
 
-        for canonical in canonical_questions:
-            if (
-                canonical.role == FamilyQuestionRole.OPTIONAL_RESPONDENT_METADATA
-                and not any(
-                    mapping.variant_id == variant_id
-                    for mapping in canonical.variant_mappings
-                )
-            ):
-                diagnostics.append(QuestionnaireFamilyDiagnostic(
-                    code="optional_metadata_missing",
-                    message="该语言版本未收集一项可选受访者元数据，合并时留空",
-                    severity=FamilyDiagnosticSeverity.INFO,
-                    blocking=False,
-                    variant_id=variant_id,
-                    language=language,
-                    canonical_question_key=canonical.canonical_question_key,
-                    question_title=canonical.title,
-                ))
-
-    # Check final coverage so later variants can reuse columns introduced mid-build.
-    variants_by_id = {variant.variant_id: variant for variant in family_variants}
+    # Report each partial question once, after later forms have had a chance to match it.
+    source_names = family_source_names(family_variants)
     for canonical in canonical_questions:
-        if canonical.role != FamilyQuestionRole.CORE:
-            continue
         mapped_ids = {mapping.variant_id for mapping in canonical.variant_mappings}
-        missing_variants = [
-            variant for variant in family_variants
-            if variant.variant_id not in mapped_ids
-            and variant.variant_id in gap_allowed_variant_ids
-        ]
-        if canonical.canonical_question_key in merged_core_keys:
-            origin_id = canonical.variant_mappings[0].variant_id
-            missing_languages = "、".join(variant.language for variant in missing_variants)
-            diagnostics.append(QuestionnaireFamilyDiagnostic(
-                code="variant_only_question_merged",
-                message=f"此题已单独成列并入（{missing_languages} 留空）。进入数据确认后可按需取消勾选。",
-                severity=FamilyDiagnosticSeverity.WARNING,
-                blocking=False,
-                variant_id=origin_id,
-                language=variants_by_id[origin_id].language,
-                canonical_question_key=canonical.canonical_question_key,
-                question_title=canonical.title,
-            ))
-            continue
-        for variant in missing_variants:
-            diagnostics.append(QuestionnaireFamilyDiagnostic(
-                code="core_question_missing_in_variant",
-                message="该语言版本未包含此题，合并时留空。可在数据确认中取消勾选",
-                severity=FamilyDiagnosticSeverity.WARNING,
-                blocking=False,
-                variant_id=variant.variant_id,
-                language=variant.language,
-                canonical_question_key=canonical.canonical_question_key,
-                question_title=canonical.title,
-            ))
+        missing_ids = source_names.keys() - mapped_ids
+        if missing_ids and (
+            canonical.role == FamilyQuestionRole.OPTIONAL_RESPONDENT_METADATA
+            or missing_ids <= gap_allowed_variant_ids
+        ):
+            diagnostics.append(partial_source_diagnostic(canonical, source_names))
 
     current_time = now or datetime.now(timezone.utc)
     status = (

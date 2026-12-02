@@ -20,6 +20,8 @@ from app.schemas.questionnaire_families import (
     QuestionnaireFamilyStatus,
     UnifiedAnswerEvidence,
     UnifiedResponseProvenance,
+    family_source_names,
+    partial_source_label,
 )
 
 
@@ -39,6 +41,7 @@ class SnapshotDetectedColumn:
     scale_min: int | None = None
     scale_max: int | None = None
     other_text: dict[str, Any] | None = None
+    partial_source_label: str | None = None
 
     def to_session_value(self) -> dict[str, Any]:
         value: dict[str, Any] = {
@@ -47,6 +50,9 @@ class SnapshotDetectedColumn:
             "use_as_profile": self.use_as_profile,
             "column_indexes": list(self.column_indexes),
         }
+        if self.partial_source_label is not None:
+            value["default_selected"] = False
+            value["partial_source_label"] = self.partial_source_label
         if self.source_question_id is not None:
             value["source_question_id"] = self.source_question_id
         if self.use_as_profile:
@@ -125,7 +131,9 @@ class QuestionnaireFamilySurveyBinding:
             "schema_version": 1,
             "family_id": self.family.family_id,
             "mapping_fingerprint": self.family.mapping_fingerprint,
-            "languages": [item.language for item in self.family.variants],
+            "languages": [
+                item.language for item in self.family.variants if item.language is not None
+            ],
             "variant_count": len(self.family.variants),
             "canonical_question_count": len(self.family.canonical_questions),
             "duplicate_response_count": self.duplicate_response_count,
@@ -143,7 +151,12 @@ def _question_columns(
     headers: list[str] = []
     detected: list[SnapshotDetectedColumn] = []
     indexes: dict[tuple[str, str | None], int] = {}
+    source_names = family_source_names(family.variants)
     for question in family.canonical_questions:
+        source_hint = None
+        if len(question.variant_mappings) < len(source_names):
+            mapped_ids = {mapping.variant_id for mapping in question.variant_mappings}
+            source_hint = partial_source_label(source_names, mapped_ids)
         role = _ROLE_BY_TYPE.get(question.canonical_type, "ignore")
         if question.canonical_type in _MATRIX_TYPES:
             target_indexes: list[int] = []
@@ -159,6 +172,7 @@ def _question_columns(
                 source_question_id=question.canonical_question_key,
                 options=tuple(item.label for item in question.options),
                 rows=tuple(item.label for item in question.rows),
+                partial_source_label=source_hint,
             ))
             continue
         target = len(headers)
@@ -197,18 +211,8 @@ def _question_columns(
             scale_min=scale_min,
             scale_max=scale_max,
             other_text=other_text,
+            partial_source_label=source_hint,
         ))
-    language_index = len(headers)
-    headers.append("来源语言")
-    detected.append(SnapshotDetectedColumn(
-        name_zh="来源语言",
-        role="single_choice",
-        column_indexes=(language_index,),
-        use_as_profile=True,
-        profile_scope="analysis",
-        source_question_id="system:source_language",
-        options=tuple(item.language for item in family.variants),
-    ))
     response_ref_index = len(headers)
     headers.append("Google 回答来源")
     detected.append(SnapshotDetectedColumn(
@@ -217,16 +221,12 @@ def _question_columns(
         column_indexes=(response_ref_index,),
         source_question_id="system:google_response_ref",
     ))
-    indexes[("system:source_language", None)] = language_index
     indexes[("system:google_response_ref", None)] = response_ref_index
     return headers, detected, indexes
 
 
 def _questionnaire_text(family: QuestionnaireFamily) -> str:
-    lines = [
-        f"问卷家族：{family.title}",
-        "语言版本：" + "、".join(item.language for item in family.variants),
-    ]
+    lines = [f"调研问卷：{family.title}"]
     for question in family.canonical_questions:
         lines.append(
             f"{question.canonical_question_key} [{question.canonical_type.value}] "
@@ -313,9 +313,8 @@ def bind_google_forms_family_responses(
                 continue
             seen.add(identity)
             row = [""] * len(headers)
-            row[column_indexes[("system:source_language", None)]] = variant.language
             row[column_indexes[("system:google_response_ref", None)]] = (
-                f"{variant.language}|{variant.variant_id}|{response.response_id}"
+                f"{variant.language or 'und'}|{variant.variant_id}|{response.response_id}"
             )
             evidence: list[UnifiedAnswerEvidence] = []
             for answer in response.answers:

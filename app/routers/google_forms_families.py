@@ -14,6 +14,7 @@ from app.schemas.questionnaire_families import (
     QuestionnaireFamilyCatalogResponse,
     QuestionnaireFamilyCreateRequest,
     QuestionnaireFamilySummary,
+    family_summary,
 )
 from app.services.auth import _require_feature
 from app.services.google_forms_family_api import (
@@ -156,7 +157,7 @@ def _raise_family_error(error: Exception) -> None:
             status_code=503,
             detail={
                 "code": "google_forms_family_mapping_unavailable",
-                "message": "自动语义匹配暂时失败，请重试；这不代表问卷版本存在差异",
+                "message": "暂时无法检查题目能否合并，请重新检查",
             },
         ) from error
     if isinstance(error, GoogleFormsFamilyNeedsReviewError):
@@ -165,22 +166,9 @@ def _raise_family_error(error: Exception) -> None:
             detail={
                 "code": "google_forms_family_needs_review",
                 "message": (
-                    "问卷结构存在阻断差异。系统当前不能直接修改映射；"
-                    "请根据下方问题修改原 Form，然后重新检查结构。"
+                    "问卷结构有冲突，请核对原问卷中的题目，然后点击「重新检查」。"
                 ),
-                "summary": {
-                    "family_id": error.family.family_id,
-                    "status": error.family.status.value,
-                    "blocking_issue_count": sum(
-                        item.affected_count
-                        for item in error.family.diagnostics
-                        if item.blocking
-                    ),
-                    "diagnostics": [
-                        item.model_dump(mode="json")
-                        for item in error.family.diagnostics
-                    ],
-                },
+                "summary": family_summary(error.family).model_dump(mode="json"),
             },
         ) from error
     if isinstance(error, GoogleFormsFamilyNoResponsesError):
@@ -272,9 +260,20 @@ def create_google_forms_families_router(api: GoogleFormsFamilyApi) -> APIRouter:
         owner_ref = _owner_key(login)
         payload = await _parse_create_request(request)
         variants = []
+        source_labels = {}
         try:
             for item in payload.variants:
-                variants.append((item.language, parse_google_forms_edit_link(item.form_url)))
+                form_id = parse_google_forms_edit_link(item.form_url)
+                if form_id in source_labels:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={
+                            "code": "google_forms_family_duplicate_form",
+                            "message": "同一 Google Form 不能重复添加",
+                        },
+                    )
+                variants.append((item.language, form_id))
+                source_labels[form_id] = item.source_label
             llm_api_key = (
                 await require_request_llm_api_key(request)
                 if len(variants) > 1
@@ -284,6 +283,7 @@ def create_google_forms_families_router(api: GoogleFormsFamilyApi) -> APIRouter:
                 owner_ref,
                 payload.title,
                 variants,
+                source_labels=source_labels,
                 llm_api_key=llm_api_key,
             )
         except GoogleFormsLinkError as error:
@@ -291,7 +291,7 @@ def create_google_forms_families_router(api: GoogleFormsFamilyApi) -> APIRouter:
                 status_code=422,
                 detail={
                     "code": "google_forms_family_invalid_edit_link",
-                    "message": "请为每个版本填写 /forms/d/.../edit Google Forms 编辑链接",
+                    "message": "请为每份问卷填写 Google Forms 编辑链接",
                 },
             ) from error
         except HTTPException:

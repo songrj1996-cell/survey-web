@@ -56,7 +56,7 @@ from app.services.questionnaire_family_mapping import (
     SemanticQuestionText,
     build_questionnaire_family,
     questionnaire_family_id,
-    questionnaire_family_variant_id,
+    snapshot_variant_id,
 )
 from app.services.questionnaire_import import (
     build_questionnaire_translation_query,
@@ -173,7 +173,6 @@ async def translate_family_variants_with_llm(
     semantic: SemanticQuestionMap = {}
     reference_translations: list[dict[str, object]] = []
     for variant_index, variant in enumerate(variants):
-        form_id = str(variant.snapshot.provider_form_id or "")
         questions = []
         translatable_questions = [
             question
@@ -251,11 +250,7 @@ async def translate_family_variants_with_llm(
                     )
             except Exception as error:
                 raise GoogleFormsFamilyMappingUnavailableError() from error
-        semantic_variant_id = questionnaire_family_variant_id(
-            family_id,
-            str(variant.language),
-            form_id,
-        )
+        semantic_variant_id = snapshot_variant_id(family_id, variant)
         for question in variant.snapshot.canonical_questions:
             item = translated.get(question.question_id)
             if item is None:
@@ -292,11 +287,7 @@ def _semantic_translation_is_complete(
     )
     expected = {
         (
-            questionnaire_family_variant_id(
-                family_id,
-                str(variant.language),
-                str(variant.snapshot.provider_form_id or ""),
-            ),
+            snapshot_variant_id(family_id, variant),
             question.question_id,
         )
         for variant in variants
@@ -330,19 +321,30 @@ class GoogleFormsFamilyApi:
         self,
         owner_ref: str,
         title: str,
-        variants: list[tuple[LanguageCode, str]],
+        variants: list[tuple[LanguageCode | None, str]],
         *,
+        source_labels: dict[str, str | None] | None = None,
         llm_api_key: str | None = None,
     ) -> QuestionnaireFamilySummary:
         if not owner_ref.strip() or not title.strip() or not variants:
             raise GoogleFormsFamilyInvalidError()
         if len({form_id for _, form_id in variants}) != len(variants):
             raise GoogleFormsFamilyInvalidError()
-        if len({str(language) for language, _ in variants}) != len(variants):
-            raise GoogleFormsFamilyInvalidError()
-
+        family_id = questionnaire_family_id(
+            owner_ref, title, [form_id for _, form_id in variants]
+        )
+        labels_by_form = source_labels or {}
         loaded: list[FamilyVariantSnapshot] = []
         try:
+            existing = await asyncio.to_thread(
+                self.family_storage.load_family,
+                owner_ref,
+                family_id,
+            )
+            existing_ids = (
+                {variant.provider_form_id: variant.variant_id for variant in existing.variants}
+                if existing else {}
+            )
             for language, form_id in variants:
                 summary = await self.snapshot_api.import_questionnaire(
                     owner_ref,
@@ -358,6 +360,8 @@ class GoogleFormsFamilyApi:
                 loaded.append(FamilyVariantSnapshot(
                     language=language,
                     snapshot=package.bundle.snapshot,
+                    source_label=labels_by_form.get(form_id),
+                    existing_variant_id=existing_ids.get(form_id),
                 ))
             try:
                 translated = await self.semantic_translator(
@@ -388,11 +392,6 @@ class GoogleFormsFamilyApi:
                 title=title,
                 variants=loaded,
                 semantic_questions=translated,
-            )
-            existing = await asyncio.to_thread(
-                self.family_storage.load_family,
-                owner_ref,
-                family.family_id,
             )
             if existing is not None:
                 family = family.model_copy(update={
@@ -517,6 +516,10 @@ class GoogleFormsFamilyApi:
                 (variant.language, variant.provider_form_id)
                 for variant in existing.variants
             ],
+            source_labels={
+                variant.provider_form_id: variant.source_label
+                for variant in existing.variants if not variant.source_label_auto
+            },
             llm_api_key=llm_api_key,
         )
         if summary.family_id != family_id:
