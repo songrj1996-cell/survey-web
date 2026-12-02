@@ -70,7 +70,7 @@ from app.services.analysis_preferences import (
     save_analysis_preset,
 )
 from app.services.auth import _current_login
-from app.services.branch_logic import infer_branch_rules
+from app.services.branch_logic import filter_cached_branch_rules, infer_branch_rules
 from app.services.glossary_service import (
     normalize_glossary_terms,
     prepare_glossary_messages,
@@ -1173,7 +1173,7 @@ def set_survey_columns(session_id: str, columns: list, selected: list[str] | Non
     sess["confirmed_columns"] = columns
     sess["selected_question_keys"] = selection
     sess["columns_confirmed_at"] = datetime.now().isoformat(timespec="milliseconds")
-    sess["branch_rules"] = infer_branch_rules(sess.get("rows") or [], columns)
+    sess["branch_rules"] = infer_branch_rules(sess.get("rows") or [], analysis_columns(sess))
     _discard_stale_applied_analysis_preset(
         sess,
         previous_fingerprint=previous_fingerprint,
@@ -1221,13 +1221,17 @@ def _ensure_branch_rules(sess: dict) -> list[dict]:
     """兼容功能上线前已创建的 session，并确保 plan 始终携带确定性跳转关系。"""
     if sess.get("mode") == "crosstab":
         return []
-    branch_rules = sess.get("branch_rules")
-    if not isinstance(branch_rules, list):
-        branch_rules = infer_branch_rules(
-            sess.get("rows") or [],
-            sess.get("confirmed_columns") or [],
-        )
-        sess["branch_rules"] = branch_rules
+    columns = analysis_columns(sess)
+    rows = sess.get("rows") or []
+    cached = sess.get("branch_rules")
+    if isinstance(cached, list):
+        branch_rules = filter_cached_branch_rules(cached, columns)
+        if branch_rules != cached and rows:
+            # 移除无效候选后重新判断可信度，也让共有父题有机会匹配共有后续题。
+            branch_rules = infer_branch_rules(rows, columns)
+    else:
+        branch_rules = infer_branch_rules(rows, columns)
+    sess["branch_rules"] = branch_rules
     plan = sess.get("plan")
     if isinstance(plan, dict):
         plan["branch_rules"] = branch_rules

@@ -235,6 +235,32 @@ def _candidate_rank(candidate: dict) -> tuple[float, bool, float, float, int]:
     )
 
 
+def _branch_candidates(columns: list[dict]) -> tuple[list[dict], list[dict]]:
+    # 一份问卷中不存在的题产生结构性空值，不能用来推断问卷内跳转。
+    common = [question for question in columns if not _clean_text(question.get("partial_source_label"))]
+    parents = [question for question in common if question_type(question) in _PARENT_ROLES]
+    targets = [question for question in common if question_type(question) not in _SKIP_TARGET_ROLES]
+    return parents, targets
+
+
+def filter_cached_branch_rules(rules: list[dict], columns: list[dict]) -> list[dict]:
+    parents, targets = _branch_candidates(columns)
+    parent_indexes = {indexes[0] for question in parents if (indexes := _question_indexes(question))}
+    target_indexes = {tuple(_question_indexes(question)) for question in targets}
+
+    filtered = []
+    for rule in rules:
+        if rule.get("parent_index") not in parent_indexes:
+            continue
+        valid_targets = [
+            target for target in rule.get("targets") or []
+            if target.get("indexes") and tuple(target["indexes"]) in target_indexes
+        ]
+        if valid_targets:
+            filtered.append({**rule, "targets": valid_targets})
+    return filtered
+
+
 def infer_branch_rules(rows: list[list], confirmed_columns: list[dict]) -> list[dict]:
     """从全量回答中推断高置信度或疑似跳转关系。
 
@@ -246,8 +272,7 @@ def infer_branch_rules(rows: list[list], confirmed_columns: list[dict]) -> list[
 
     headers = list(rows[0])
     body = [list(row) for row in rows[1:]]
-    parents = [q for q in confirmed_columns if question_type(q) in _PARENT_ROLES]
-    targets = [q for q in confirmed_columns if question_type(q) not in _SKIP_TARGET_ROLES]
+    parents, targets = _branch_candidates(confirmed_columns)
     parent_profiles = [(parent, _parent_profile(body, parent)) for parent in parents]
     target_profiles = [(target, _target_profile(body, target)) for target in targets]
 

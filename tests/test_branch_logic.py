@@ -156,6 +156,25 @@ class BranchLogicTests(unittest.TestCase):
 
         self.assertEqual(infer_branch_rules(rows, columns), [])
 
+    def test_partial_source_columns_are_excluded_as_parents_and_targets(self):
+        columns = [
+            _question("共有父题", "single_choice", 0, options=["A", "B"]),
+            _question("甲问卷独有题", "open_text", 1, partial_source_label="甲"),
+            _question("甲问卷独有单选", "single_choice", 2, options=["X", "Y"], partial_source_label="甲"),
+            _question("共有后续题", "open_text", 3, partial_source_label=""),
+        ]
+        rows = [["共有父题", "独有题", "独有单选", "共有后续题"]]
+        rows += [["A", "意见", "X", "回答"] for _ in range(3)]
+        rows += [["B", "意见", "Y", ""] for _ in range(3)]
+        rows += [["B", "", "", ""] for _ in range(3)]
+
+        rules = infer_branch_rules(rows, columns)
+
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["parent_index"], 0)
+        self.assertEqual(rules[0]["allowed_options"], ["A"])
+        self.assertEqual([target["indexes"] for target in rules[0]["targets"]], [[3]])
+
     def test_branch_context_labels_applicable_population_and_denominator(self):
         rule = {
             "parent_index": 0,
