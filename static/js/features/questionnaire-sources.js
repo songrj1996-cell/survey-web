@@ -163,6 +163,39 @@
     }
   }
 
+  function renderDiagnosticSection(items, blocking, guide) {
+    const kind = blocking ? 'blocking' : 'notice';
+    const section = el('section', `qsrc-diagnostic-section qsrc-diagnostic-section--${kind}`);
+    section.appendChild(el(
+      'h4',
+      'qsrc-diagnostic-section__title',
+      blocking ? '需先处理的阻断问题' : '已自动处理的差异提醒（不影响继续）',
+    ));
+    const list = el('ul', 'qsrc-diagnostics');
+    items.forEach(item => {
+      const entry = el('li');
+      const header = el('div', 'qsrc-diagnostic__header');
+      const tone = blocking ? 'blocking' : item.severity === 'info' ? 'info' : 'notice';
+      const label = { blocking: '阻断', info: '说明', notice: '提醒' }[tone];
+      header.append(
+        el('span', `qsrc-diagnostic__label qsrc-diagnostic__label--${tone}`, label),
+        el('span', 'qsrc-diagnostic__language', item.language || '未记录语言'),
+      );
+      if (item.question_title) {
+        header.appendChild(el('strong', 'qsrc-diagnostic__question', `题目「${item.question_title}」`));
+      }
+      const message = el('p', 'qsrc-diagnostic__message', item.message || item.code || '结构差异');
+      if (item.related_question_title && item.related_question_title !== item.question_title) {
+        message.appendChild(el('span', 'qsrc-diagnostic__related', `对应题目「${item.related_question_title}」`));
+      }
+      entry.append(header, message);
+      list.appendChild(entry);
+    });
+    if (items.length) section.appendChild(list);
+    section.appendChild(el('p', 'qsrc-diagnostic__guide', guide));
+    return section;
+  }
+
   function renderSummary() {
     const host = document.getElementById('qsrc-summary');
     if (!host) return;
@@ -173,36 +206,88 @@
       return;
     }
     host.hidden = false;
-    host.append(
-      el('strong', '', summary.status === 'ready' ? '结构检查通过' : '结构需要复核'),
+    const diagnostics = Array.isArray(summary.diagnostics) ? summary.diagnostics : [];
+    const blockingItems = diagnostics.filter(item => item.blocking === true);
+    const noticeItems = diagnostics.filter(item => item.blocking !== true);
+    const hasBlocking = blockingItems.length > 0 || summary.status !== 'ready';
+    const isBusy = state.busy || state.catalogBusy;
+    const hasOneSidedQuestions = noticeItems.some(item =>
+      item.code === 'variant_only_question_merged' || item.code === 'core_question_missing_in_variant'
+    );
+    let title = '结构检查通过';
+    if (hasBlocking) {
+      title = '结构存在阻断差异，暂不能开始分析';
+    } else if (hasOneSidedQuestions) {
+      title = '结构检查通过（存在单边差异提醒）';
+    } else if (noticeItems.length) {
+      title = '结构检查通过（有结构提醒）';
+    }
+    const badge = hasBlocking ? '已阻断' : noticeItems.length ? '可继续' : '已通过';
+    const badgeTone = hasBlocking ? 'blocked' : 'passed';
+    const header = el('div', 'qsrc-summary__header');
+    const heading = el('div', 'qsrc-summary__heading');
+    const headingLine = el('div', 'qsrc-summary__heading-line');
+    headingLine.append(
+      el('span', `qsrc-summary__badge qsrc-summary__badge--${badgeTone}`, badge),
+      el('h3', 'qsrc-summary__title', title),
+    );
+    heading.append(
+      headingLine,
       el(
         'p',
-        '',
+        'qsrc-summary__meta',
         `${summary.variant_count} 个版本 · ${(summary.languages || []).join(' / ')}`
         + ` · ${summary.canonical_question_count} 道规范题`,
       ),
-      el(
-        'p',
-        'qsrc-note',
-        '开始分析后会读取最新回答；每个 Form 内按 responseId 防止 API 重复读取，不做跨 Form 的回答内容去重。',
-      ),
     );
-    if (Array.isArray(summary.diagnostics) && summary.diagnostics.length) {
-      const list = el('ul', 'qsrc-diagnostics');
-      summary.diagnostics.forEach(item => {
-        list.appendChild(el(
-          'li',
-          '',
-          `${item.language || '未记录语言'}：${item.message || item.code || '结构差异'}`,
-        ));
-      });
-      host.appendChild(list);
+    const blockingCount = summary.blocking_issue_count ?? blockingItems.length;
+    const noticeCount = summary.warning_count ?? noticeItems.length;
+    const count = hasBlocking || noticeItems.length
+      ? `${blockingCount} 阻断 · ${noticeCount} 提醒`
+      : '无差异';
+    header.append(heading, el('span', 'qsrc-summary__count', count));
+    host.appendChild(header);
+
+    if (hasBlocking) {
+      host.appendChild(renderDiagnosticSection(
+        blockingItems,
+        true,
+        '请先在对应 Google Form 中核对或调整题目，保存后点击下方「刷新结构」重新检查。',
+      ));
+    }
+    if (noticeItems.length) {
+      let guide = '可点击下方按钮进入「数据确认」，核对合并后的列和回答。';
+      if (hasBlocking) {
+        guide = '解决阻断问题后，可进入「数据确认」核对合并结果。';
+      } else if (hasOneSidedQuestions) {
+        guide = '单边差异题已自动留空合并，可进入「数据确认」按需勾选或取消勾选。';
+      }
+      host.appendChild(renderDiagnosticSection(noticeItems, false, guide));
+    }
+
+    const footer = el('div', 'qsrc-summary__footer');
+    const actions = el('div', 'qsrc-summary__actions');
+    if (hasBlocking) {
+      const refresh = el('button', 'btn btn--ghost', state.catalogBusy ? '正在刷新…' : '刷新结构');
+      refresh.type = 'button';
+      refresh.disabled = isBusy;
+      refresh.addEventListener('click', () => refreshFamily(summary.family_id));
+      actions.appendChild(refresh);
     }
     const start = el('button', 'btn btn--primary', '读取最新回答并进入数据确认');
     start.type = 'button';
-    start.disabled = summary.status !== 'ready' || state.busy;
+    start.disabled = hasBlocking || isBusy;
     start.addEventListener('click', () => startAnalysis(summary.family_id));
-    host.appendChild(start);
+    actions.appendChild(start);
+    footer.append(
+      el(
+        'p',
+        'qsrc-note',
+        '开始分析后会读取最新回答。每个 Form 内按 responseId 防止 API 重复读取，不做跨 Form 的回答内容去重。',
+      ),
+      actions,
+    );
+    host.appendChild(footer);
   }
 
   async function createFamily() {
@@ -274,6 +359,7 @@
     if (!familyId || state.catalogBusy || state.busy || window.surveySessionIngress?.isLocked()) return;
     state.catalogBusy = true;
     window.surveySessionIngress?.setSourceBusy(true);
+    renderSummary();
     setStatus('正在刷新已保存项目的问卷结构…', 'loading');
     try {
       state.summary = await requestJson(
@@ -288,6 +374,7 @@
     } finally {
       state.catalogBusy = false;
       window.surveySessionIngress?.setSourceBusy(false);
+      renderSummary();
     }
   }
 
@@ -393,7 +480,7 @@
     status.id = 'qsrc-status';
     status.setAttribute('aria-live', 'polite');
 
-    const summary = el('div', 'qsrc-summary');
+    const summary = el('section', 'qsrc-summary');
     summary.id = 'qsrc-summary';
     summary.hidden = true;
 

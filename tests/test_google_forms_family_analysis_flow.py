@@ -28,13 +28,13 @@ from app.storage.research_assets import FileResearchAssetStorage
 from app.storage.sessions import get_session
 from tests.test_google_forms_family_api import LOGIN, OWNER, _Client
 from tests.test_google_forms_family_binding import _response
-from tests.test_questionnaire_family_mapping import TITLE, semantics, snapshot
+from tests.test_questionnaire_family_mapping import REGISTRATION_TITLE, TITLE, semantics, snapshot
 
 
 class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(
-            prefix="google-family-analysis-flow-",
+            prefix="gf-analysis-",
         )
         root = Path(self.temporary.name)
         self.session_dir = root / "sessions"
@@ -54,7 +54,10 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
             "FORM_ID": GoogleFormResponsesCapture(
                 form_id="FORM_ID",
                 responses=(
-                    _response("shared", "id", "Mode khusus", "Jawaban asli"),
+                    _response(
+                        "shared", "id", "Mode khusus", "Jawaban asli",
+                        registration_name="Synthetic registration name",
+                    ),
                 ),
                 page_count=1,
             ),
@@ -73,7 +76,7 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         en = snapshot("FORM_EN", "en", include_discord=True, include_other=True)
         id_form = snapshot(
-            "FORM_ID", "id", reorder=True, include_other=True
+            "FORM_ID", "id", reorder=True, include_other=True, include_registration=True
         )
         declared = [("en", "FORM_EN", en), ("id", "FORM_ID", id_form)]
         family = build_questionnaire_family(
@@ -148,6 +151,7 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["total_rows"], 2)
         self.assertEqual(payload["languages"], ["en", "id"])
         self.assertEqual(payload["duplicate_response_count"], 1)
+        self.assertEqual(payload["unmatched_answer_count"], 0)
         self.assertEqual(stored["column_provider"], "questionnaire")
         persisted_view = deepcopy(ready["columns"])
         for column in persisted_view:
@@ -156,6 +160,13 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
             column.pop("response_count")
             column.pop("empty_column")
         self.assertEqual(persisted_view, stored["columns_detected"])
+        registration = next(
+            item for item in ready["columns"] if item["name_zh"] == REGISTRATION_TITLE
+        )
+        self.assertEqual(registration["response_count"], 1)
+        registration_index = registration["column_indexes"][0]
+        self.assertEqual(stored["rows"][1][registration_index], "")
+        self.assertEqual(stored["rows"][2][registration_index], "Synthetic registration name")
         self.assertTrue(all("response_count" not in column for column in stored["columns_detected"]))
         self.assertFalse(requires_llm)
         self.assertEqual(
@@ -223,12 +234,16 @@ class GoogleFormsFamilyAnalysisFlowTests(unittest.IsolatedAsyncioTestCase):
             "columns": [
                 {"index": 1, "name": "原因", "role": "open_text"},
                 {
-                    "index": 5,
+                    "index": stored["rows"][0].index("来源语言"),
                     "name": "来源语言",
                     "role": "single_choice",
                     "use_as_profile": True,
                 },
-                {"index": 6, "name": "Google 回答来源", "role": "id"},
+                {
+                    "index": stored["rows"][0].index("Google 回答来源"),
+                    "name": "Google 回答来源",
+                    "role": "id",
+                },
             ],
             "parts": [{"name": "Feedback", "column_indexes": [1]}],
         }

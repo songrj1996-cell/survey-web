@@ -20,6 +20,7 @@ from app.services.questionnaire_family_mapping import (
 from tests.test_questionnaire_family_mapping import (
     NOW,
     OWNER,
+    REGISTRATION_TITLE,
     TITLE,
     _question,
     semantics,
@@ -27,7 +28,16 @@ from tests.test_questionnaire_family_mapping import (
 )
 
 
-def _response(response_id: str, prefix: str, choice: str, open_text: str):
+def _response(
+    response_id: str, prefix: str, choice: str, open_text: str, *,
+    registration_name: str | None = None,
+):
+    registration_answers = ()
+    if registration_name is not None:
+        registration_answers = (GoogleResponseAnswer(
+            question_id=f"{prefix}-provider-registration",
+            text_values=(registration_name,),
+        ),)
     return GoogleFormResponse(
         response_id=response_id,
         create_time="2026-08-25T00:00:00Z",
@@ -50,6 +60,7 @@ def _response(response_id: str, prefix: str, choice: str, open_text: str):
                 question_id=f"{prefix}-row-b",
                 text_values=(("Bad" if prefix == "en" else "Buruk"),),
             ),
+            *registration_answers,
         ),
     )
 
@@ -97,7 +108,7 @@ class GoogleFormsFamilyBindingTests(unittest.TestCase):
 
     def test_multilingual_merge_only_guards_same_response_id_within_form(self):
         en = snapshot("FORM_EN", "en", include_discord=True)
-        id_form = snapshot("FORM_ID", "id", reorder=True)
+        id_form = snapshot("FORM_ID", "id", reorder=True, include_registration=True)
         declared = [("en", "FORM_EN", en), ("id", "FORM_ID", id_form)]
         family = build_questionnaire_family(
             owner_ref=OWNER,
@@ -122,7 +133,10 @@ class GoogleFormsFamilyBindingTests(unittest.TestCase):
             GoogleFormResponsesCapture(
                 form_id="FORM_ID",
                 responses=(
-                    _response("same-id", "id", "Peringkat", "Jawaban asli"),
+                    _response(
+                        "same-id", "id", "Peringkat", "Jawaban asli",
+                        registration_name="Synthetic registration name",
+                    ),
                 ),
                 page_count=1,
             ),
@@ -151,6 +165,14 @@ class GoogleFormsFamilyBindingTests(unittest.TestCase):
         self.assertEqual(language_column.profile_scope, "analysis")
         self.assertIn("排位", binding.rows[1])
         self.assertIn("排位", binding.rows[2])
+        registration_index = binding.rows[0].index(REGISTRATION_TITLE)
+        self.assertEqual(binding.rows[1][registration_index], "")
+        self.assertEqual(binding.rows[2][registration_index], "Synthetic registration name")
+        registration_evidence = next(
+            answer for answer in binding.response_provenance[1].answers
+            if answer.original_question_id == "id-provider-registration"
+        )
+        self.assertEqual(registration_evidence.original_values, ["Synthetic registration name"])
 
     def test_same_answers_with_distinct_response_ids_are_all_preserved(self):
         en = snapshot("FORM_EN", "en")

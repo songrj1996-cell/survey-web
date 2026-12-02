@@ -451,6 +451,8 @@ def build_questionnaire_family(
     base_questions = _substantive(variants[0].snapshot)
     canonical_questions: list[FamilyCanonicalQuestion] = []
     diagnostics: list[QuestionnaireFamilyDiagnostic] = []
+    merged_core_keys: set[str] = set()
+    gap_allowed_variant_ids = {variant_ids[0]}
     for question in base_questions:
         semantic = _semantic(semantic_map, variant_ids[0], question)
         role = (
@@ -481,6 +483,8 @@ def build_questionnaire_family(
         used_provider_ids: set[str] = set()
         unresolved_questions: list[tuple[CanonicalQuestion, SemanticQuestionText]] = []
         type_conflict_canonical_keys: set[str] = set()
+        has_ambiguous_core_match = False
+        matched_core_count = 0
 
         # Metadata is optional and may legitimately exist in only one variant.
         for metadata_provider_position, question in enumerate(provider_questions):
@@ -648,15 +652,22 @@ def build_questionnaire_family(
             item.canonical_question_key: index
             for index, item in enumerate(core_canonicals)
         }
-        core_provider_position = -1
-        duplicate_position_fallback_count = 0
-        for provider_position, question in enumerate(provider_questions):
+        core_questions = []
+        for question in provider_questions:
             if question.question_id in used_provider_ids:
                 continue
             semantic = _semantic(semantic_map, variant_id, question)
-            if _is_metadata(question, semantic.title):
+            if not _is_metadata(question, semantic.title):
+                core_questions.append((question, semantic))
+        provider_title_keys = {_norm(semantic.title) for _, semantic in core_questions}
+        duplicate_position_fallback_count = 0
+        for core_provider_position, (question, semantic) in enumerate(core_questions):
+            if question.question_id in used_provider_ids:
                 continue
-            core_provider_position += 1
+            named_canonicals = [
+                canonical for canonical in core_canonicals
+                if _labels_match(canonical.title, semantic.title)
+            ]
             compatible = [
                 canonical
                 for canonical in core_canonicals
@@ -699,34 +710,41 @@ def build_questionnaire_family(
                     chosen = positioned[0][1]
                     confidence = 0.92
                     duplicate_position_fallback = True
-            elif len(compatible) == 1:
-                chosen = compatible[0]
-                confidence = 0.88
-            elif compatible:
+            elif not named_canonicals and compatible:
+                # A unique structural candidate can still be an unrelated question.
+                # Reserve exact matches for their own provider questions.
                 ranked = sorted(
                     (
                         (_semantic_match_score(canonical, semantic), canonical)
                         for canonical in compatible
+                        if _norm(canonical.title) not in provider_title_keys
                     ),
                     key=lambda item: item[0],
                     reverse=True,
                 )
-                best_score = ranked[0][0]
-                next_score = ranked[1][0] if len(ranked) > 1 else 0.0
-                if best_score >= 0.80 and best_score - next_score >= 0.10:
-                    chosen = ranked[0][1]
-                    confidence = round(min(0.96, best_score), 4)
+                if ranked:
+                    best_score, best_candidate = ranked[0]
+                    next_score = ranked[1][0] if len(ranked) > 1 else 0.0
+                    if (
+                        len(compatible) == 1
+                        and _text_similarity(best_candidate.title, semantic.title) >= 0.70
+                    ):
+                        chosen = best_candidate
+                        confidence = 0.88
+                    elif best_score >= 0.80:
+                        if best_score - next_score >= 0.10:
+                            chosen = best_candidate
+                            confidence = round(min(0.96, best_score), 4)
+                        else:
+                            has_ambiguous_core_match = True
             if chosen is None:
-                type_conflicts = [
-                    canonical
-                    for canonical in core_canonicals
-                    if _labels_match(canonical.title, semantic.title)
-                    and canonical.canonical_type != question.canonical_type
-                ]
-                if len(type_conflicts) == 1:
-                    conflict = type_conflicts[0]
-                    type_conflict_canonical_keys.add(
-                        conflict.canonical_question_key
+                if named_canonicals and all(
+                    canonical.canonical_type != question.canonical_type
+                    for canonical in named_canonicals
+                ):
+                    conflict = named_canonicals[0]
+                    type_conflict_canonical_keys.update(
+                        canonical.canonical_question_key for canonical in named_canonicals
                     )
                     diagnostics.append(QuestionnaireFamilyDiagnostic(
                         code="core_question_type_conflict",
@@ -740,6 +758,7 @@ def build_questionnaire_family(
                         related_question_title=conflict.title,
                     ))
                 else:
+                    has_ambiguous_core_match |= bool(named_canonicals)
                     unresolved_questions.append((question, semantic))
                 continue
             mapping, semantic_structure = _variant_mapping(
@@ -751,6 +770,7 @@ def build_questionnaire_family(
             mapping = mapping.model_copy(update={"variant_id": variant_id})
             chosen.variant_mappings.append(mapping)
             used_provider_ids.add(question.question_id)
+            matched_core_count += 1
             if duplicate_position_fallback:
                 duplicate_position_fallback_count += 1
             if not semantic_structure and (chosen.options or chosen.rows):
@@ -779,41 +799,50 @@ def build_questionnaire_family(
                 affected_count=duplicate_position_fallback_count,
             ))
 
-        missing_core = [
-            canonical
-            for canonical in canonical_questions
-            if canonical.role == FamilyQuestionRole.CORE
-            and canonical.canonical_question_key not in type_conflict_canonical_keys
-            and not any(
-                mapping.variant_id == variant_id
-                for mapping in canonical.variant_mappings
-            )
-        ]
-        paired_gap_count = min(len(unresolved_questions), len(missing_core))
-        for question, semantic in unresolved_questions:
-            diagnostics.append(QuestionnaireFamilyDiagnostic(
-                code="core_question_ambiguous",
-                message=(
-                    "该语言版本的核心题无法唯一对应规范题；"
-                    "请核对两个 Form 是否为同一问卷版本"
-                ),
-                severity=FamilyDiagnosticSeverity.ERROR,
-                blocking=True,
-                variant_id=variant_id,
-                language=language,
-                question_title=semantic.title or question.title,
-            ))
-        for canonical in missing_core[paired_gap_count:]:
-            diagnostics.append(QuestionnaireFamilyDiagnostic(
-                code="core_question_missing",
-                message="该语言版本缺少核心规范题",
-                severity=FamilyDiagnosticSeverity.ERROR,
-                blocking=True,
-                variant_id=variant_id,
-                language=language,
-                canonical_question_key=canonical.canonical_question_key,
-                question_title=canonical.title,
-            ))
+        if (
+            matched_core_count >= 1
+            and not type_conflict_canonical_keys
+            and not has_ambiguous_core_match
+        ):
+            gap_allowed_variant_ids.add(variant_id)
+            for question, semantic in unresolved_questions:
+                canonical = _new_canonical(
+                    family_id, variant_id, question, semantic, role=FamilyQuestionRole.CORE,
+                )
+                canonical_questions.append(canonical)
+                merged_core_keys.add(canonical.canonical_question_key)
+        else:
+            missing_core = [
+                canonical
+                for canonical in core_canonicals
+                if canonical.canonical_question_key not in type_conflict_canonical_keys
+                and not any(
+                    mapping.variant_id == variant_id
+                    for mapping in canonical.variant_mappings
+                )
+            ]
+            paired_gap_count = min(len(unresolved_questions), len(missing_core))
+            for question, semantic in unresolved_questions:
+                diagnostics.append(QuestionnaireFamilyDiagnostic(
+                    code="core_question_ambiguous",
+                    message="该语言版本的核心题无法唯一对应规范题，请核对所选 Form 的题目",
+                    severity=FamilyDiagnosticSeverity.ERROR,
+                    blocking=True,
+                    variant_id=variant_id,
+                    language=language,
+                    question_title=semantic.title or question.title,
+                ))
+            for canonical in missing_core[paired_gap_count:]:
+                diagnostics.append(QuestionnaireFamilyDiagnostic(
+                    code="core_question_missing",
+                    message="该语言版本缺少核心规范题",
+                    severity=FamilyDiagnosticSeverity.ERROR,
+                    blocking=True,
+                    variant_id=variant_id,
+                    language=language,
+                    canonical_question_key=canonical.canonical_question_key,
+                    question_title=canonical.title,
+                ))
 
         for canonical in canonical_questions:
             if (
@@ -833,6 +862,43 @@ def build_questionnaire_family(
                     canonical_question_key=canonical.canonical_question_key,
                     question_title=canonical.title,
                 ))
+
+    # Check final coverage so later variants can reuse columns introduced mid-build.
+    variants_by_id = {variant.variant_id: variant for variant in family_variants}
+    for canonical in canonical_questions:
+        if canonical.role != FamilyQuestionRole.CORE:
+            continue
+        mapped_ids = {mapping.variant_id for mapping in canonical.variant_mappings}
+        missing_variants = [
+            variant for variant in family_variants
+            if variant.variant_id not in mapped_ids
+            and variant.variant_id in gap_allowed_variant_ids
+        ]
+        if canonical.canonical_question_key in merged_core_keys:
+            origin_id = canonical.variant_mappings[0].variant_id
+            missing_languages = "、".join(variant.language for variant in missing_variants)
+            diagnostics.append(QuestionnaireFamilyDiagnostic(
+                code="variant_only_question_merged",
+                message=f"此题已单独成列并入（{missing_languages} 留空）。进入数据确认后可按需取消勾选。",
+                severity=FamilyDiagnosticSeverity.WARNING,
+                blocking=False,
+                variant_id=origin_id,
+                language=variants_by_id[origin_id].language,
+                canonical_question_key=canonical.canonical_question_key,
+                question_title=canonical.title,
+            ))
+            continue
+        for variant in missing_variants:
+            diagnostics.append(QuestionnaireFamilyDiagnostic(
+                code="core_question_missing_in_variant",
+                message="该语言版本未包含此题，合并时留空。可在数据确认中取消勾选",
+                severity=FamilyDiagnosticSeverity.WARNING,
+                blocking=False,
+                variant_id=variant.variant_id,
+                language=variant.language,
+                canonical_question_key=canonical.canonical_question_key,
+                question_title=canonical.title,
+            ))
 
     current_time = now or datetime.now(timezone.utc)
     status = (

@@ -138,11 +138,11 @@ async def _browser_analysis_session(family_id: str):
 class QuestionnaireSourceFrontendContractTests(unittest.TestCase):
     def test_assets_are_loaded_once_after_survey_ingress(self):
         self.assertEqual(
-            INDEX.count('/static/questionnaire-sources.css?v=1'),
+            INDEX.count('/static/questionnaire-sources.css?v=3'),
             1,
         )
         self.assertEqual(
-            INDEX.count('/static/js/features/questionnaire-sources.js?'),
+            INDEX.count('/static/js/features/questionnaire-sources.js?v=4'),
             1,
         )
         self.assertLess(
@@ -192,6 +192,38 @@ class QuestionnaireSourceFrontendContractTests(unittest.TestCase):
         self.assertIn('detail?.code', JAVASCRIPT)
         self.assertIn('textContent', JAVASCRIPT)
         self.assertNotIn('.innerHTML', JAVASCRIPT)
+
+    def test_structure_summary_shows_question_titles_and_action_guidance(self):
+        self.assertIn('item.question_title', JAVASCRIPT)
+        self.assertIn('item.related_question_title !== item.question_title', JAVASCRIPT)
+        self.assertIn('renderDiagnosticSection(noticeItems, false, guide)', JAVASCRIPT)
+        self.assertIn('需先处理的阻断问题', JAVASCRIPT)
+        self.assertIn('已自动处理的差异提醒（不影响继续）', JAVASCRIPT)
+        self.assertIn('结构存在阻断差异，暂不能开始分析', JAVASCRIPT)
+        self.assertIn('结构检查通过（存在单边差异提醒）', JAVASCRIPT)
+        self.assertIn('点击下方「刷新结构」重新检查', JAVASCRIPT)
+        self.assertIn('按需勾选或取消勾选', JAVASCRIPT)
+        self.assertIn('.qsrc-diagnostic-section--blocking', STYLESHEET)
+        self.assertIn('.qsrc-diagnostic-section--notice', STYLESHEET)
+
+    def test_structure_summary_shows_badges_counts_and_quick_refresh(self):
+        for label in ('可继续', '已阻断', '已通过'):
+            self.assertIn(f"'{label}'", JAVASCRIPT)
+        self.assertIn('summary.blocking_issue_count', JAVASCRIPT)
+        self.assertIn('summary.warning_count', JAVASCRIPT)
+        self.assertIn('${blockingCount} 阻断 · ${noticeCount} 提醒', JAVASCRIPT)
+        self.assertIn('() => refreshFamily(summary.family_id)', JAVASCRIPT)
+        self.assertIn('refresh.disabled = isBusy', JAVASCRIPT)
+        self.assertIn('footer.append(', JAVASCRIPT)
+        self.assertIn('.qsrc-summary__actions', STYLESHEET)
+
+    def test_nonblocking_diagnostics_do_not_disable_data_confirmation(self):
+        self.assertIn('diagnostics.filter(item => item.blocking === true)', JAVASCRIPT)
+        self.assertIn('diagnostics.filter(item => item.blocking !== true)', JAVASCRIPT)
+        self.assertIn("blockingItems.length > 0 || summary.status !== 'ready'", JAVASCRIPT)
+        self.assertIn('const isBusy = state.busy || state.catalogBusy', JAVASCRIPT)
+        self.assertIn('start.disabled = hasBlocking || isBusy', JAVASCRIPT)
+        self.assertIn('读取最新回答并进入数据确认', JAVASCRIPT)
 
     def test_deduplication_copy_matches_backend_contract(self):
         self.assertIn(

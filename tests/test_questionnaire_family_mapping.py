@@ -16,6 +16,7 @@ from app.schemas.questionnaire import (
     QuestionnaireSourceMode,
 )
 from app.schemas.questionnaire_families import (
+    FamilyDiagnosticSeverity,
     FamilyQuestionRole,
     QuestionnaireFamilyStatus,
     family_summary,
@@ -34,6 +35,7 @@ from app.storage.questionnaire_families import FileQuestionnaireFamilyStorage
 OWNER = "owner-synthetic@example.test"
 TITLE = "Multilingual study"
 NOW = datetime(2026, 8, 25, tzinfo=timezone.utc)
+REGISTRATION_TITLE = "月初重新登记时使用的姓名"
 
 
 def _question(
@@ -82,6 +84,7 @@ def snapshot(
     choice_type: CanonicalQuestionType = CanonicalQuestionType.SINGLE_CHOICE,
     reorder: bool = False,
     include_other: bool = False,
+    include_registration: bool = False,
 ) -> QuestionnaireSnapshot:
     prefix = language
     questions = [
@@ -130,6 +133,13 @@ def snapshot(
             "Discord ID",
             CanonicalQuestionType.OPEN_TEXT,
         ))
+    if include_registration:
+        questions.insert(0, _question(
+            f"{prefix}-registration",
+            f"{prefix}-provider-registration",
+            "Nama yang digunakan saat mendaftar ulang di awal bulan",
+            CanonicalQuestionType.OPEN_TEXT,
+        ))
     return QuestionnaireSnapshot(
         snapshot_id=f"snapshot-{language}",
         document_id=f"document-{language}",
@@ -168,6 +178,8 @@ def semantics(
                 ),
                 CanonicalQuestionType.MATRIX_SINGLE: "功能评价",
             }[question.canonical_type]
+            if question.question_id.endswith("-registration"):
+                title = REGISTRATION_TITLE
             option_labels = (
                 (
                     ("排位", "经典", "Other / 其他")
@@ -433,7 +445,7 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
         self.assertEqual(len(matrix.variant_mappings), 2)
         self.assertEqual(len(matrix.variant_mappings[1].row_mappings), 2)
 
-    def test_missing_core_question_requires_review(self):
+    def test_missing_baseline_core_question_is_a_nonblocking_gap(self):
         en = snapshot("FORM_EN", "en", include_discord=True)
         id_form = snapshot("FORM_ID", "id", omit_open=True)
         declared = [("en", "FORM_EN", en), ("id", "FORM_ID", id_form)]
@@ -447,17 +459,21 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
             semantic_questions=semantics(declared),
             now=NOW,
         )
-        self.assertEqual(family.status, QuestionnaireFamilyStatus.NEEDS_REVIEW)
-        self.assertIn("core_question_missing", {
-            item.code for item in family.diagnostics if item.blocking
-        })
-
-    def test_semantic_type_conflict_requires_review(self):
-        en = snapshot("FORM_EN", "en")
-        id_form = snapshot(
-            "FORM_ID", "id", choice_type=CanonicalQuestionType.MULTI_CHOICE
+        self.assertEqual(family.status, QuestionnaireFamilyStatus.READY)
+        warning = next(
+            item for item in family.diagnostics
+            if item.code == "core_question_missing_in_variant"
         )
+        self.assertEqual(warning.severity, FamilyDiagnosticSeverity.WARNING)
+        self.assertFalse(warning.blocking)
+        self.assertEqual(warning.language, "id")
+        self.assertEqual(warning.question_title, "原因")
+
+    def test_unrelated_same_type_questions_stay_in_separate_columns(self):
+        en = snapshot("FORM_EN", "en")
+        id_form = snapshot("FORM_ID", "id", omit_open=True, include_registration=True)
         declared = [("en", "FORM_EN", en), ("id", "FORM_ID", id_form)]
+
         family = build_questionnaire_family(
             owner_ref=OWNER,
             title=TITLE,
@@ -468,10 +484,170 @@ class QuestionnaireFamilyMappingTests(unittest.TestCase):
             semantic_questions=semantics(declared),
             now=NOW,
         )
+
+        self.assertEqual(family.status, QuestionnaireFamilyStatus.READY)
+        registration = next(
+            item for item in family.canonical_questions if item.title == REGISTRATION_TITLE
+        )
+        self.assertEqual(registration.role, FamilyQuestionRole.CORE)
+        self.assertEqual(
+            [mapping.provider_question_id for mapping in registration.variant_mappings],
+            ["id-provider-registration"],
+        )
+        warning = next(
+            item for item in family.diagnostics if item.code == "variant_only_question_merged"
+        )
+        self.assertEqual(warning.severity, FamilyDiagnosticSeverity.WARNING)
+        self.assertFalse(warning.blocking)
+        self.assertEqual(warning.variant_id, family.variants[1].variant_id)
+        self.assertEqual(warning.language, "id")
+        self.assertEqual(warning.question_title, REGISTRATION_TITLE)
+        self.assertEqual(warning.canonical_question_key, registration.canonical_question_key)
+        self.assertIn("（en 留空）", warning.message)
+        self.assertEqual(
+            {
+                (item.language, item.question_title) for item in family.diagnostics
+                if item.code == "core_question_missing_in_variant"
+            },
+            {("id", "原因")},
+        )
+        self.assertEqual(family_summary(family).warning_count, 2)
+
+    def test_later_language_reuses_column_added_by_second_language(self):
+        en = snapshot("FORM_EN", "en")
+        id_form = snapshot("FORM_ID", "id", include_registration=True)
+        pt_form = snapshot("FORM_PT", "pt", include_registration=True)
+        pt_form = pt_form.model_copy(update={
+            "canonical_questions": pt_form.canonical_questions[:1],
+            "question_count": 1,
+        })
+        declared = [
+            ("en", "FORM_EN", en), ("id", "FORM_ID", id_form), ("pt", "FORM_PT", pt_form),
+            ("vi", "FORM_VI", snapshot("FORM_VI", "vi")),
+        ]
+
+        family = build_questionnaire_family(
+            owner_ref=OWNER,
+            title=TITLE,
+            variants=[
+                FamilyVariantSnapshot(language=language, snapshot=source)
+                for language, _, source in declared
+            ],
+            semantic_questions=semantics(declared),
+            now=NOW,
+        )
+
+        self.assertEqual(family.status, QuestionnaireFamilyStatus.READY)
+        self.assertEqual(len(family.canonical_questions), 4)
+        registration = next(
+            item for item in family.canonical_questions if item.title == REGISTRATION_TITLE
+        )
+        self.assertEqual(
+            [item.provider_question_id for item in registration.variant_mappings],
+            ["id-provider-registration", "pt-provider-registration"],
+        )
+        registration_diagnostics = [
+            item for item in family.diagnostics
+            if item.canonical_question_key == registration.canonical_question_key
+        ]
+        self.assertEqual(
+            [item.code for item in registration_diagnostics],
+            ["variant_only_question_merged"],
+        )
+        self.assertIn("（en、vi 留空）", registration_diagnostics[0].message)
+        self.assertEqual(
+            {
+                (item.language, item.question_title) for item in family.diagnostics
+                if item.code == "core_question_missing_in_variant"
+            },
+            {("pt", "偏好模式"), ("pt", "原因"), ("pt", "功能评价")},
+        )
+
+    def test_zero_core_matches_blocks_even_with_a_unique_structural_candidate(self):
+        en = snapshot("FORM_EN", "en")
+        en = en.model_copy(update={
+            "canonical_questions": [en.canonical_questions[1]], "question_count": 1,
+        })
+        id_form = snapshot("FORM_ID", "id", include_registration=True)
+        id_form = id_form.model_copy(update={
+            "canonical_questions": id_form.canonical_questions[:1], "question_count": 1,
+        })
+        declared = [("en", "FORM_EN", en), ("id", "FORM_ID", id_form)]
+
+        family = build_questionnaire_family(
+            owner_ref=OWNER,
+            title=TITLE,
+            variants=[
+                FamilyVariantSnapshot(language=language, snapshot=source)
+                for language, _, source in declared
+            ],
+            semantic_questions=semantics(declared),
+            now=NOW,
+        )
+
+        self.assertEqual(family.status, QuestionnaireFamilyStatus.NEEDS_REVIEW)
+        self.assertEqual(len(family.canonical_questions), 1)
+        self.assertEqual(
+            [(item.code, item.blocking, item.question_title) for item in family.diagnostics],
+            [("core_question_ambiguous", True, REGISTRATION_TITLE)],
+        )
+
+    def test_semantic_type_conflict_requires_review(self):
+        en = snapshot("FORM_EN", "en")
+        en_multi = _question(
+            "en-other-choice", "en-provider-other-choice", "Other activities",
+            CanonicalQuestionType.MULTI_CHOICE, options=("Ranked", "Classic"),
+        )
+        en = en.model_copy(update={
+            "canonical_questions": [*en.canonical_questions, en_multi],
+            "question_count": en.question_count + 1,
+        })
+        id_form = snapshot(
+            "FORM_ID", "id", choice_type=CanonicalQuestionType.MULTI_CHOICE
+        )
+        declared = [("en", "FORM_EN", en), ("id", "FORM_ID", id_form)]
+        translated = semantics(declared)
+        family_id = questionnaire_family_id(OWNER, TITLE, ["FORM_EN", "FORM_ID"])
+        en_variant = questionnaire_family_variant_id(family_id, "en", "FORM_EN")
+        translated[(en_variant, en_multi.question_id)] = SemanticQuestionText(
+            title="其他活动", options=("排位", "经典"),
+        )
+        family = build_questionnaire_family(
+            owner_ref=OWNER,
+            title=TITLE,
+            variants=[
+                FamilyVariantSnapshot(language=language, snapshot=source)
+                for language, _, source in declared
+            ],
+            semantic_questions=translated,
+            now=NOW,
+        )
         self.assertEqual(family.status, QuestionnaireFamilyStatus.NEEDS_REVIEW)
         self.assertIn("core_question_type_conflict", {
             item.code for item in family.diagnostics if item.blocking
         })
+
+    def test_same_title_with_incompatible_options_is_not_a_one_sided_question(self):
+        en = snapshot("FORM_EN", "en")
+        id_form = snapshot("FORM_ID", "id", include_other=True)
+        declared = [("en", "FORM_EN", en), ("id", "FORM_ID", id_form)]
+
+        family = build_questionnaire_family(
+            owner_ref=OWNER,
+            title=TITLE,
+            variants=[
+                FamilyVariantSnapshot(language=language, snapshot=source)
+                for language, _, source in declared
+            ],
+            semantic_questions=semantics(declared),
+            now=NOW,
+        )
+
+        self.assertEqual(family.status, QuestionnaireFamilyStatus.NEEDS_REVIEW)
+        self.assertEqual(
+            [(item.code, item.blocking, item.question_title) for item in family.diagnostics],
+            [("core_question_ambiguous", True, "偏好模式")],
+        )
 
     def test_ambiguous_questions_are_counted_once_instead_of_three_times(self):
         en_questions = [

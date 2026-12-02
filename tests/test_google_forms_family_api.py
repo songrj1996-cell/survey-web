@@ -148,7 +148,14 @@ class _Client:
 
 def _family(*, needs_review: bool = False):
     en = snapshot("FORM_EN", "en", include_discord=True)
-    id_form = snapshot("FORM_ID", "id", omit_open=needs_review, reorder=not needs_review)
+    id_form = snapshot(
+        "FORM_ID", "id",
+        choice_type=(
+            CanonicalQuestionType.MULTI_CHOICE if needs_review
+            else CanonicalQuestionType.SINGLE_CHOICE
+        ),
+        reorder=not needs_review,
+    )
     declared = [("en", "FORM_EN", en), ("id", "FORM_ID", id_form)]
     return build_questionnaire_family(
         owner_ref=OWNER,
