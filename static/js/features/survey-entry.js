@@ -202,10 +202,42 @@ $('qe-unlock-statistics').addEventListener('click', () => {
   document.querySelector('[data-entry-focus="' + surveyEntry.focus + '"]').focus();
 });
 $('qe-copy-account').addEventListener('click', async () => {
+  const account = $('qe-service-account');
+  const text = account.textContent.trim();
+  let copied = false;
   try {
-    await navigator.clipboard.writeText($('qe-service-account').textContent);
+    const clipboard = navigator.clipboard;
+    if (typeof clipboard?.writeText === 'function') {
+      await clipboard.writeText(text);
+      copied = true;
+    }
+  } catch {
+    // The Clipboard API may be blocked even when it is available.
+  }
+
+  if (!copied) {
+    const textarea = document.createElement('textarea');
+    textarea.readOnly = true;
+    textarea.value = text;
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    textarea.style.top = '0';
+    try {
+      document.body.appendChild(textarea);
+      textarea.select();
+      textarea.setSelectionRange(0, textarea.value.length);
+      copied = document.execCommand('copy');
+    } catch {
+      // Some browsers also block the fallback copy command.
+    } finally {
+      textarea.remove();
+    }
+  }
+
+  if (copied) {
     showToast('服务账号已复制', 'success');
-  } catch (_) {
+  } else {
+    document.getSelection()?.selectAllChildren(account);
     showToast('无法自动复制，请选中邮箱手动复制', 'info');
   }
 });
