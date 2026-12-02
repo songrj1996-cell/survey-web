@@ -176,7 +176,7 @@ from app.services.report_modes import (
 )
 from app.core.column_roles import question_type
 from app.services.session_access import require_session_access
-from app.services.settings_service import get_app_settings, is_quick_report_enabled
+from app.services.settings_service import get_app_settings
 from app.services.report_render import _inject_disclaimer, _inject_research_background
 from app.services.stats_presentation import (
     inject_qualitative_stats,
@@ -1133,8 +1133,6 @@ def set_survey_analysis_settings(session_id: str, report_focus: str | None = Non
     if external and chosen_mode != "statistics":
         raise HTTPException(status_code=409, detail="已上传专业统计表，报告重心固定为统计解读优先；请返回上传页移除统计表")
     previous = resolve_report_mode(sess)
-    if chosen_mode == "quick" and not is_quick_report_enabled():
-        raise HTTPException(status_code=409, detail="管理员已关闭快速总结，请选择其他报告方式")
     if previous != chosen_mode and (
         sess.get("plan_approved_at") or sess.get("report_md") or sess.get("stats_md")
         or sess.get("report_versions") or _report_generation_lock(session_id).locked()
@@ -1320,8 +1318,7 @@ def report_style_options(session_id: str) -> dict:
     if is_retired_quick_report(sess):
         raise HTTPException(status_code=409, detail="旧版逐题快速报告已停用，请使用原始数据重新生成")
     external = sess.get("stats_source") == "external_crosstab" or sess.get("mode") == "crosstab"
-    allowed = (not external and sess.get("mode") in {None, "", "qualitative", "standard", "survey", "quantitative"}
-               and is_quick_report_enabled())
+    allowed = not external and sess.get("mode") in {None, "", "qualitative", "standard", "survey", "quantitative"}
     return {"quick_enabled": allowed, "report_style": "full",
             "report_mode": resolve_report_mode(sess), "fixed_mode": "statistics" if external else None,
             "postwrite_opening_sections": list(postwrite_config.POSTWRITE_OPENING_SECTIONS)
@@ -1347,8 +1344,6 @@ def confirm_survey_plan(
     _validate_report_style(report_style)
     fields = mode_fields(chosen)
     sess.update(fields)
-    if chosen == "quick" and not is_quick_report_enabled():
-        raise HTTPException(status_code=409, detail="管理员暂未开放快速总结")
     if plan is not None:
         try:
             sess["plan"] = survey_plan.validate_manual_plan(plan, analysis_columns(sess), len((sess.get("rows") or [[]])[0]))
@@ -2204,8 +2199,6 @@ def prepare_report_history_session(history_id: str, login, base_version=None, *,
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     mode = resolve_report_mode(base)
-    if not resume_audit and mode == "quick" and not is_quick_report_enabled():
-        raise HTTPException(status_code=409, detail="管理员暂未开放快速总结；仍可查看、导出及继续核验")
     sess = deepcopy(entry)
     sess.update(mode_fields(mode))
     sess.update({"mode": "standard", "analysis_mode": "qualitative", "postwrite_history_rerun": True,
@@ -2383,8 +2376,6 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
             raise ValueError("已有版本必须沿用其原始引擎")
         product_mode = resolve_report_mode(base if base else sess)
         quick = product_mode == "quick"
-        if quick and not resume_audit and not is_quick_report_enabled():
-            raise ValueError("管理员暂未开放快速总结")
         if base:
             frozen = deepcopy(base["input_snapshot"])
         else:
@@ -4614,8 +4605,6 @@ def validate_plan_ready(session_id: str) -> str:
     sess = get_session(session_id)
     if not sess.get("rows"):
         raise HTTPException(status_code=400, detail="会话中没有数据，请先上传文件")
-    if resolve_report_mode(sess) == "quick" and not is_quick_report_enabled():
-        raise HTTPException(status_code=409, detail="管理员暂未开放快速总结")
     return sess.get("mode", "")
 
 
@@ -4624,8 +4613,6 @@ def validate_plan_confirm_ready(session_id: str) -> None:
     sess = get_session(session_id)
     if not sess.get("plan") or not sess.get("rows"):
         raise HTTPException(status_code=400, detail="会话状态丢失，请重新上传文件")
-    if resolve_report_mode(sess) == "quick" and not is_quick_report_enabled():
-        raise HTTPException(status_code=409, detail="管理员暂未开放快速总结")
 
 
 def validate_report_ready(session_id: str) -> bool:
@@ -4634,8 +4621,6 @@ def validate_report_ready(session_id: str) -> bool:
     if is_retired_quick_report(sess):
         raise HTTPException(status_code=409, detail="旧版逐题快速报告已停用，请使用原始数据重新生成")
     if resolve_report_mode(sess) == "quick":
-        if not is_quick_report_enabled():
-            raise HTTPException(status_code=409, detail="管理员暂未开放快速总结")
         if not sess.get("rows") or not sess.get("confirmed_columns"):
             raise HTTPException(status_code=400, detail="请先确认数据和题目")
         if not selected_question_keys(sess["confirmed_columns"], sess.get("selected_question_keys")):

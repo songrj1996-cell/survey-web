@@ -234,7 +234,6 @@ class AcceptanceCase(unittest.IsolatedAsyncioTestCase):
         fixture = {**session(), "report_mode": "quick", "owner_key": "email:" + LOGIN["email"]}
         sid = self.session(**fixture)
         self.stack.enter_context(patch.object(service, "_current_login", AsyncMock(return_value=LOGIN)))
-        self.stack.enter_context(patch.object(service, "is_quick_report_enabled", return_value=True))
         self.stack.enter_context(patch.object(service, "PostwriteRunStore", side_effect=lambda: RunStore(self.folder / "runs")))
         self.answers["insight.writer"] = REPORT
 

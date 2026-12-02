@@ -38,7 +38,7 @@ class ReportRerunStyleTests(TemporaryDuplicateRuntimeMixin, unittest.IsolatedAsy
         entry = report_history.save_to_history(history_id, source)
         return history_id, entry
 
-    def _prepare(self, history_id, *, base_version=None, stale_style=None, stale_mode=None, enabled=True):
+    def _prepare(self, history_id, *, base_version=None, stale_style=None, stale_mode=None):
         fresh = _fingerprint_session()
         if stale_style is not None:
             fresh["pending_report_style"] = stale_style
@@ -47,16 +47,15 @@ class ReportRerunStyleTests(TemporaryDuplicateRuntimeMixin, unittest.IsolatedAsy
             fresh["analysis_mode"] = "quantitative" if stale_mode == "statistics" else "qualitative"
             fresh["mode"] = "quantitative" if stale_mode == "statistics" else "standard"
         session_id = self._new_session(fresh)
-        with patch.object(survey_service, "is_quick_report_enabled", return_value=enabled):
-            prepared = survey_service.prepare_duplicate_report_rerun(
-                session_id, LOGIN, history_id=history_id, base_version=base_version,
-            )
+        prepared = survey_service.prepare_duplicate_report_rerun(
+            session_id, LOGIN, history_id=history_id, base_version=base_version,
+        )
         return session_id, prepared
 
     def _entry(self, history_id):
         return next(entry for entry in history_storage._load_history() if entry["id"] == history_id)
 
-    async def _generate(self, session_id, *, expected_style, enabled=True, stale_style=None, stale_mode=None,
+    async def _generate(self, session_id, *, expected_style, stale_style=None, stale_mode=None,
                         generation_kind="initial", base_version=None):
         ready = session_storage.get_session(session_id)
         ready["stats_md"] = "有效样本(总计):总体=1"
@@ -73,7 +72,6 @@ class ReportRerunStyleTests(TemporaryDuplicateRuntimeMixin, unittest.IsolatedAsy
             # session persistence and the atomic append to the same history card.
             stack.enter_context(patch.object(survey_service, "get_session", session_storage.get_session))
             stack.enter_context(patch.object(survey_service, "save_session", session_storage.save_session))
-            stack.enter_context(patch.object(survey_service, "is_quick_report_enabled", return_value=enabled))
             stack.enter_context(patch.object(survey_service, "_get_prompt_text", side_effect=lambda key: DEFAULT_PROMPTS[key]["current"]))
             events = _event_payloads([
                 event async for event in survey_service.report_stream(session_id, None,
@@ -106,9 +104,9 @@ class ReportRerunStyleTests(TemporaryDuplicateRuntimeMixin, unittest.IsolatedAsy
 
         history_storage.mutate_history(make_legacy)
         original = report_versions.resolve_report_version(self._entry(history_id), 1)
-        session_id, _ = self._prepare(history_id, stale_style="quick", enabled=False)
+        session_id, _ = self._prepare(history_id, stale_style="quick")
         self.assertEqual(session_storage.get_session(session_id)["pending_report_style"], "full")
-        events, _ = await self._generate(session_id, expected_style="full", enabled=False)
+        events, _ = await self._generate(session_id, expected_style="full")
         self.assertFalse([event for event in events if event["type"] == "error"], events)
         after = self._entry(history_id)
         self.assertEqual(report_versions.resolve_report_version(after, 1), original)

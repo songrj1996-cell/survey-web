@@ -290,9 +290,6 @@ def main():
                    "APP_SETTINGS_FILE"}}
     if any(not Path(p).resolve().is_relative_to(root) for p in paths.values()):
         raise ValueError("发现隔离目录之外的数据路径")
-    from app.schemas.requests import AppSettingsPatch
-    from app.services.settings_service import update_app_settings
-    update_app_settings(AppSettingsPatch(report_quick_mode_enabled=True))
     limits = {"calls": 4, "tokens": 400000, "seconds": 1200} if resume_state else {"calls": 18, "tokens": 3000000, "seconds": 3600}
     allowed = None
     if resume_state:

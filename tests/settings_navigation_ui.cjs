@@ -8,7 +8,9 @@ const {chromium} = require('playwright');
 
 (async () => {
   const project = path.resolve(__dirname, '..');
-  const artifact = path.join(project, '.test-artifacts', 'settings-navigation');
+  const artifact = process.env.QUICK_VERIFICATION_ROOT
+    ? path.resolve(process.env.QUICK_VERIFICATION_ROOT)
+    : path.join(project, '.test-artifacts', 'settings-navigation');
   assert(fs.statSync(artifact).isDirectory(), 'Use the approved acceptance directory');
   const data = fs.mkdtempSync(path.join(artifact, 'browser-'));
   const socket = net.createServer();
@@ -39,8 +41,9 @@ sys.addaudithook(guard)
 import uvicorn
 from tests.test_settings_navigation import make_settings_navigation_ui_app
 uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_level='error')`;
-  const server = spawn('python', ['-B', '-c', code], {cwd: project, windowsHide: true,
-    env: {...process.env, DATA_DIR: data, TMP: data, TEMP: data, LLM_MODEL_SETTINGS_FILE: path.join(data, 'models.json'),
+  const server = spawn('python', ['-B', '-c', code], {cwd: data, windowsHide: true,
+    env: {...process.env, PYTHONPATH: project, DATA_DIR: data, TMP: data, TEMP: data,
+      LLM_MODEL_SETTINGS_FILE: path.join(data, 'models.json'),
       LLM_API_BASE: 'https://offline.invalid/v1', LLM_API_KEY: 'offline-fixture', PYTHONDONTWRITEBYTECODE: '1',
       PYTHON_DOTENV_DISABLED: '1', PYTHONIOENCODING: 'utf-8'}, stdio: ['ignore', 'pipe', 'pipe']});
   let serverOutput = '', browser;
@@ -84,11 +87,15 @@ uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_
     assert.equal(await page.locator('[data-stab="texts"],#stab-content-texts').count(), 0);
     report.checks.push('两大分组、七菜单、完整图标、默认有效页面、文案编辑入口已移除');
 
-    await select('functions', '#setting-report-quick-mode');
+    const functionToggle = '#setting-google-forms-entry';
+    await select('functions', functionToggle);
     assert.equal(await page.locator('#stab-content-functions #setting-group-only-self').count(), 0);
+    assert.equal(await page.locator('#setting-report-quick-mode').count(), 0);
+    assert.equal(await page.getByText('开放快速总结', {exact: true}).count(), 0);
     const initial = await settings();
+    assert.equal(Object.hasOwn(initial, 'report_quick_mode_enabled'), false);
     const fields = {'setting-survey-duplicate':'survey_duplicate_reminder_enabled','setting-comment-duplicate':'comment_duplicate_reminder_enabled',
-      'setting-google-forms-entry':'google_forms_entry_enabled','setting-report-quick-mode':'report_quick_mode_enabled'};
+      'setting-google-forms-entry':'google_forms_entry_enabled'};
     for (const [id,key] of Object.entries(fields)) {
       const changed = page.waitForResponse(r => r.url()===base+'/api/app-settings' && r.request().method()==='PATCH');
       await page.locator('#'+id).setChecked(!initial[key]);
@@ -102,31 +109,31 @@ uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_
     assert.equal(updated.unrelated_fixture, 'preserved');
     await page.evaluate(()=>fetch('/fixture/fail-settings/true',{method:'POST'}));
     const failing = page.waitForResponse(r => r.url()===base+'/api/app-settings' && r.request().method()==='PATCH');
-    await page.locator('#setting-report-quick-mode').setChecked(initial.report_quick_mode_enabled);
+    await page.locator(functionToggle).setChecked(initial.google_forms_entry_enabled);
     assert.equal((await failing).status(), 503);
-    await page.waitForFunction(()=>!document.getElementById('setting-report-quick-mode').disabled);
-    assert.equal(await page.locator('#setting-report-quick-mode').isChecked(), updated.report_quick_mode_enabled);
+    await page.waitForFunction(selector=>!document.querySelector(selector).disabled, functionToggle);
+    assert.equal(await page.locator(functionToggle).isChecked(), updated.google_forms_entry_enabled);
     await page.evaluate(()=>fetch('/fixture/fail-settings/false',{method:'POST'}));
-    report.checks.push('五个功能开关逐项保存、仅提交目标字段、其他字段保留、503 失败回退');
+    report.checks.push('三个现有功能开关逐项保存、仅提交目标字段、其他字段保留、503 失败回退，快速总结开关已移除');
 
     await select('system', '#setting-group-only-self');
-    assert.equal(await page.locator('#stab-content-system #setting-report-quick-mode').count(), 0);
+    assert.equal(await page.locator('#stab-content-system '+functionToggle).count(), 0);
     const scoped = page.waitForResponse(r=>r.url()===base+'/api/group-management/preferences' && r.request().method()==='PATCH');
     await page.locator('#setting-group-only-self').check();
     assert.equal((await scoped).status(), 200);
-    assert.equal((await settings()).report_quick_mode_enabled, updated.report_quick_mode_enabled);
+    assert.equal((await settings()).google_forms_entry_enabled, updated.google_forms_entry_enabled);
     await page.evaluate(()=>applyFixtureRole('admin_b'));
     assert.equal((await settings()).group_management_preferences.only_self, false);
     await page.evaluate(()=>applyFixtureRole('admin'));
     assert.equal((await settings()).group_management_preferences.only_self, true);
     report.checks.push('个人偏好与业务开关分离，两个管理员的查看范围互不影响');
 
-    await select('functions', '#setting-report-quick-mode');
+    await select('functions', functionToggle);
     await page.locator('#settings-drawer .drawer__close').click();
     await page.locator('#nav-settings').click();
     assert.equal(await nav.locator('[aria-current="page"]').getAttribute('data-stab'), 'functions');
     await page.reload();
-    await page.locator('#setting-report-quick-mode').waitFor();
+    await page.locator(functionToggle).waitFor();
     await page.evaluate(()=>localStorage.setItem('settings-last-tab','texts'));
     await page.reload();
     await page.locator('#model-settings-root .model-settings').waitFor();
@@ -136,7 +143,7 @@ uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_
     await page.getByRole('tab',{name:'模型目录',exact:true}).click();
     await page.locator('[data-ms="new-model"]').click();
     await page.getByRole('textbox',{name:'模型标识',exact:true}).fill('unsaved-offline-model');
-    await select('functions', '#setting-report-quick-mode');
+    await select('functions', functionToggle);
     await select('models', '#ms-model-form');
     assert.equal(await page.getByRole('textbox',{name:'模型标识',exact:true}).inputValue(), 'unsaved-offline-model');
     await page.locator('#settings-drawer .drawer__close').click();
@@ -147,7 +154,7 @@ uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_
     const area = page.locator('#stab-content-prompts textarea[data-content]').first();
     const key = await area.getAttribute('data-content'), original = await area.inputValue();
     await area.fill(original+'\n离线草稿保留检查');
-    await select('functions', '#setting-report-quick-mode');
+    await select('functions', functionToggle);
     await select('prompts', `textarea[data-content="${key}"]`);
     assert.equal(await page.locator(`#stab-content-prompts textarea[data-content="${key}"]`).inputValue(), original+'\n离线草稿保留检查');
     await page.locator(`#stab-content-prompts textarea[data-content="${key}"]`).fill(original);
@@ -176,10 +183,10 @@ uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_
     await page.evaluate(async()=>{await applyFixtureRole('member');await loadActiveSettingsTab();});
     assert.deepEqual(await visible(), ['prompts','glossary','functions','audit']);
     await page.evaluate(async()=>{await applyFixtureRole('readonly');await loadActiveSettingsTab();});
-    await select('functions', '#setting-report-quick-mode');
-    assert.equal(await page.locator('#setting-report-quick-mode').isDisabled(), true);
+    await select('functions', functionToggle);
+    assert.equal(await page.locator(functionToggle).isDisabled(), true);
     assert.equal(await page.evaluate(()=>switchSettingsTab('models')), false);
-    const refused = await page.evaluate(async()=>(await fetch('/api/app-settings',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({report_quick_mode_enabled:false})})).status);
+    const refused = await page.evaluate(async()=>(await fetch('/api/app-settings',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({google_forms_entry_enabled:false})})).status);
     assert.equal(refused,403);
     assert.equal(await page.locator('#nav-settings').isVisible(),true);
     for (const role of ['none','retired','anonymous']) {
@@ -192,7 +199,7 @@ uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_
     report.checks.push('普通、只读、无权限、旧文案权限及未登录身份均按原权限显示与拒绝写入');
 
     await page.evaluate(async()=>{await applyFixtureRole('admin');await loadActiveSettingsTab();});
-    await select('functions', '#setting-report-quick-mode');
+    await select('functions', functionToggle);
     await page.locator('#btn-settings-nav-toggle').focus();
     await page.keyboard.press('Enter');
     await nav.locator('[data-stab="functions"]').focus();
@@ -202,7 +209,7 @@ uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_
     await page.locator('#btn-settings-nav-toggle').click();
     for (const width of [1440,1280,1100,1024,820,768,390,320]) {
       await page.setViewportSize({width,height:1000});
-      const readiness={functions:'#setting-report-quick-mode',system:'#setting-group-only-self',models:'.model-settings',
+      const readiness={functions:functionToggle,system:'#setting-group-only-self',models:'.model-settings',
         glossary:'[data-glossary-edit]',perms:'#member-list',audit:'#audit-filter-apply',prompts:'#stab-content-prompts textarea[data-content]'};
       for (const key of ['functions','system','models','glossary','perms','audit','prompts']) {
         await select(key,readiness[key]);
@@ -217,7 +224,7 @@ uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_
         assert(await nav.locator(`[data-stab="${key}"] svg`).evaluate(el=>{const r=el.getBoundingClientRect();return r.width>=15&&r.height>=15;}));
       }
     }
-    await select('functions', '#setting-report-quick-mode');
+    await select('functions', functionToggle);
     await page.setViewportSize({width:1440,height:1000});
     await page.screenshot({path:path.join(artifact,'settings-desktop.png'),fullPage:true,animations:'disabled'});
     await page.setViewportSize({width:390,height:1000});

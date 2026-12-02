@@ -7,7 +7,7 @@ function lockReportStyleSelection(locked) { state.reportStyleSelection.locked = 
 async function loadReportStyleOptions() {
   const sessionId=state.sessionId, serial=++reportStyleRequestSerial;
   if(!sessionId)return;
-  if(state.reportStyleSelection.sessionId!==sessionId) state.reportStyleSelection={sessionId,value:'full',enabled:false,locked:false};
+  if(state.reportStyleSelection.sessionId!==sessionId) state.reportStyleSelection={sessionId,value:'full',enabled:true,locked:false};
   let currentOptions = null;
   try {
     const response=await fetch(`/api/report/${sessionId}/options`);
@@ -17,9 +17,9 @@ async function loadReportStyleOptions() {
     state.reportStyleSelection.enabled=options.quick_enabled===true;
     state.reportStyleSelection.value=selectedReportStyle();
     currentOptions = options;
-  } catch(error) {
+  } catch {
+    // Keep this session's default or last successful availability.
     if(serial!==reportStyleRequestSerial||sessionId!==state.sessionId)return;
-    state.reportStyleSelection.enabled=false;
   }
   if(typeof renderSurveyFocus==='function')renderSurveyFocus();
   return currentOptions;
@@ -315,7 +315,6 @@ function renderSurveyFocus() {
       locked ? (active ? '已自动选择' : '暂不可选') : (active ? '当前选择' : '可选择');
   });
   $('qe-focus-stats').textContent = locked ? '统计来源：已上传的专业统计表' : (surveyEntry.focus === 'quick' ? '先确认分析重点和大纲，再整份写作并自动运行 Python 量表比较校验。阅读时可按需发起 AI 核验。' : (surveyEntry.focus === 'insight' ? '围绕研究目标解释观点、原因与关键差异，突出影响决策的发现。' : '围绕客观题分布、量表结果与人群差异组织报告，开放题辅助解释数字。'));
-  $('qe-quick-availability').textContent = state.reportStyleSelection.enabled ? '' : '管理员暂未开放快速总结';
   $('qe-focus-outline').innerHTML = ENTRY_FOCUS[surveyEntry.focus].outline
     .map(([title, text]) => '<div class="qe-outline-row"><strong>' + esc(title) + '</strong><p>' + esc(text) + '</p></div>').join('');
   $('qe-return-upload').disabled = busy || readonly;
@@ -370,7 +369,7 @@ async function submitSurveyEntry() {
     return;
   }
   entrySyncFocus();
-  if (surveyEntry.focus === 'quick' && !state.reportStyleSelection.enabled) { showToast('管理员暂未开放快速总结，请选择其他报告方式或稍后再试', 'info'); return; }
+  if (surveyEntry.focus === 'quick' && !state.reportStyleSelection.enabled) { showToast('当前会话暂不支持快速总结，请选择其他报告方式', 'info'); return; }
   if (state.mode !== 'crosstab' && !selectedColumnsForSave(state.columns, state.selectedQuestionKeys).length) { showToast('请至少选择一道题目', 'info'); return; }
   entrySetBusy(true);
   renderSurveyFocus();

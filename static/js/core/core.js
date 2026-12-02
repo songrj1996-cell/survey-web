@@ -29,7 +29,7 @@ const state = {
   reportGenerationSerial: 0,
   viewMode: 'session', // 'session' | 'history'
   historyId: null,     // 当前查看/续聊的历史 id
-  reportStyleSelection: { sessionId: null, value: 'full', enabled: false, locked: false },
+  reportStyleSelection: { sessionId: null, value: 'full', enabled: true, locked: false },
   sessionReport: {
     reportStyle: 'full',
     id: null,

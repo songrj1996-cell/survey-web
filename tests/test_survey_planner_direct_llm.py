@@ -929,7 +929,6 @@ class DirectSurveyPlannerTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(survey_service, "save_session"),
                     patch.object(survey_service, "save_analysis_preset", return_value=None),
                     patch.object(survey_service, "audit_log", new=AsyncMock()),
-                    patch.object(survey_service, "is_quick_report_enabled", return_value=True),
                     patch.object(survey_service, "has_task_model", return_value=True),
                     patch.object(survey_service, "collect_chat_completion", new=collect),
                     patch.object(survey_service, "_get_survey_planner_system_prompt", return_value="planner system"),

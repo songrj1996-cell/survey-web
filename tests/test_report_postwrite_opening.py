@@ -40,24 +40,22 @@ class OpeningContractTests(unittest.TestCase):
             self.assertIn(text, config.POSTWRITE_OPENING_REQUIREMENTS)
 
     def test_opening_metadata_follows_the_fresh_quick_mode(self):
-        for enabled in (False, True):
-            for changes, quick_opening in (({}, False), ({"report_mode": "quick"}, True),
-                                   ({"report_mode": "statistics"}, False), ({"mode": "crosstab"}, False),
-                                   ({"mode": "quantitative"}, False), ({"mode": "comment"}, False),
-                                   ({"mode": "interview"}, False), ({"report_md": REPORT}, False)):
-                with self.subTest(enabled=enabled, changes=changes):
-                    sess = {**session(), **changes}
-                    before = deepcopy(sess)
-                    with patch.object(survey_service, "get_session", return_value=sess), \
-                         patch.object(survey_service, "is_quick_report_enabled", return_value=enabled):
-                        options = survey_service.report_style_options("synthetic")
-                    expected = list(config.POSTWRITE_OPENING_SECTIONS) if quick_opening else []
-                    if quick_opening:
-                        self.assertEqual(options["quick_enabled"], enabled)
-                    self.assertEqual(options["postwrite_opening_sections"], expected)
-                    self.assertEqual(sess, before)
-                    self.assertEqual(options["report_mode"], survey_service.resolve_report_mode(sess))
-                    self.assertEqual(options["fixed_mode"], "statistics" if changes.get("mode") == "crosstab" else None)
+        for changes, quick_opening in (({}, False), ({"report_mode": "quick"}, True),
+                                       ({"report_mode": "statistics"}, False), ({"mode": "crosstab"}, False),
+                                       ({"mode": "quantitative"}, False), ({"mode": "comment"}, False),
+                                       ({"mode": "interview"}, False), ({"report_md": REPORT}, False)):
+            with self.subTest(changes=changes):
+                sess = {**session(), **changes}
+                before = deepcopy(sess)
+                with patch.object(survey_service, "get_session", return_value=sess):
+                    options = survey_service.report_style_options("synthetic")
+                expected = list(config.POSTWRITE_OPENING_SECTIONS) if quick_opening else []
+                if quick_opening:
+                    self.assertTrue(options["quick_enabled"])
+                self.assertEqual(options["postwrite_opening_sections"], expected)
+                self.assertEqual(sess, before)
+                self.assertEqual(options["report_mode"], survey_service.resolve_report_mode(sess))
+                self.assertEqual(options["fixed_mode"], "statistics" if changes.get("mode") == "crosstab" else None)
 
     def test_options_route_uses_existing_owner_guard_and_never_plans(self):
         app = FastAPI()
@@ -67,7 +65,6 @@ class OpeningContractTests(unittest.TestCase):
              patch.object(survey_router, "require_session_request_access", new=AsyncMock()) as access, \
              patch("app.storage.sessions.get_session", return_value=sess), \
              patch.object(survey_service, "get_session", return_value=sess), \
-             patch.object(survey_service, "is_quick_report_enabled", return_value=True), \
              patch.object(survey_service, "collect_chat_completion", new=AsyncMock()) as model, \
              patch.object(survey_service, "save_session") as save:
             response = client.get("/api/report/synthetic/options")

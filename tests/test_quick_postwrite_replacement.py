@@ -134,16 +134,15 @@ class QuickPostwriteTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(current.get("report_versions"))
         self.assertTrue(current.get("postwrite_run_id"))
 
-    async def test_closed_quick_rejects_fresh_calls_and_retired_body_cannot_be_regenerated(self):
-        for change in ({}, {"report_md": "# 旧逐题报告", "report_style": "quick"}):
-            current = {**session(), "report_mode": "quick", **change}
-            with runtime(current), patch.object(survey_service, "is_quick_report_enabled", return_value=False), patch.object(
-                survey_service, "_full_report_stream"
-            ) as full:
-                result = events([e async for e in survey_service.report_stream("closed", None)])
-            self.assertEqual(result[-1]["type"], "error")
-            full.assert_not_called()
-            self.assertFalse(current.get("postwrite_run_id"))
+    async def test_retired_quick_body_cannot_be_regenerated(self):
+        current = {**session(), "report_md": "# 旧逐题报告", "report_style": "quick"}
+        with runtime(current), patch.object(survey_service, "_full_report_stream") as full:
+            result = events([e async for e in survey_service.report_stream(
+                "retired", None, generation_kind="regenerate", base_version=1)])
+        self.assertEqual(result[-1]["type"], "error")
+        self.assertIn("旧版逐题快速报告已停用", result[-1]["message"])
+        full.assert_not_called()
+        self.assertFalse(current.get("postwrite_run_id"))
 
     def test_selected_open_answers_choice_other_and_branches_keep_original_positions(self):
         source = {
@@ -171,9 +170,7 @@ class QuickPostwriteTest(unittest.IsolatedAsyncioTestCase):
 
     def test_professional_statistical_upload_stays_fixed(self):
         source = {"mode": "crosstab", "stats_source": "external_crosstab", "report_mode": "statistics"}
-        with patch.object(survey_service, "get_session", return_value=source), patch.object(
-            survey_service, "is_quick_report_enabled", return_value=True
-        ):
+        with patch.object(survey_service, "get_session", return_value=source):
             options = survey_service.report_style_options("external")
         self.assertFalse(options["quick_enabled"])
         self.assertEqual(options["fixed_mode"], "statistics")
@@ -309,40 +306,39 @@ class QuickManualAuditTests(unittest.IsolatedAsyncioTestCase):
             if not legacy_started:
                 scope.update(candidate_ids=[claim_id], selected_text=first)
             scope = ReportVersionRequest(audit_scope=scope).audit_scope.model_dump()
-            with patch.object(survey_service, "is_quick_report_enabled", return_value=False):
-                local = await invoke(resume_audit=True, base_version=1, audit_scope=scope)
-                self.assertEqual(local["report_audit"]["audit_state"], "scoped_partial")
-                self.assertEqual(local["report_audit"]["checked_claims"], 1)
-                self.assertEqual(local["report_audit"]["selection_blocks"], index)
-                self.assertEqual(local["report_audit"]["checkpoint"]["selection_blocks"], index)
-                self.assertEqual(local["report_audit"]["completed_claim_ids"], [claim_id])
-                self.assertEqual([t["original"] for t in calls[2]["targets"]], [first])
-                self.assertEqual(calls[2]["report"], first)
-                self.assertNotIn("案例专用文字", json.dumps(calls[1], ensure_ascii=False))
-                count = local["report_audit"]["counts"][0]
-                self.assertTrue(count["reviewed"])
+            local = await invoke(resume_audit=True, base_version=1, audit_scope=scope)
+            self.assertEqual(local["report_audit"]["audit_state"], "scoped_partial")
+            self.assertEqual(local["report_audit"]["checked_claims"], 1)
+            self.assertEqual(local["report_audit"]["selection_blocks"], index)
+            self.assertEqual(local["report_audit"]["checkpoint"]["selection_blocks"], index)
+            self.assertEqual(local["report_audit"]["completed_claim_ids"], [claim_id])
+            self.assertEqual([t["original"] for t in calls[2]["targets"]], [first])
+            self.assertEqual(calls[2]["report"], first)
+            self.assertNotIn("案例专用文字", json.dumps(calls[1], ensure_ascii=False))
+            count = local["report_audit"]["counts"][0]
+            self.assertTrue(count["reviewed"])
 
-                interrupted = deepcopy(local["report_audit"])
-                for state in (interrupted, interrupted["checkpoint"]):
-                    state.update(audit_state="partial", stop_reason="cancelled", last_scope={"mode": "full"})
-                report_versions.update_report_version(current, 1, report_audit=interrupted)
-                before = deepcopy(current)
-                with (
-                    patch.object(survey_service, "PostwriteRunStore") as store,
-                    patch.object(survey_service, "save_session") as save,
-                    patch.object(survey_service, "_get_prompt_text") as prompts,
-                ):
-                    unchanged = await invoke(resume_audit=True, base_version=1, audit_scope=scope)
-                store.assert_not_called()
-                save.assert_not_called()
-                prompts.assert_not_called()
-                self.assertTrue(unchanged["audit_unchanged"])
-                self.assertNotIn("audit_updated", unchanged)
-                self.assertEqual(unchanged["report_audit"], interrupted)
-                self.assertEqual(current, before)
-                self.assertEqual(len(calls), 4)
+            interrupted = deepcopy(local["report_audit"])
+            for state in (interrupted, interrupted["checkpoint"]):
+                state.update(audit_state="partial", stop_reason="cancelled", last_scope={"mode": "full"})
+            report_versions.update_report_version(current, 1, report_audit=interrupted)
+            before = deepcopy(current)
+            with (
+                patch.object(survey_service, "PostwriteRunStore") as store,
+                patch.object(survey_service, "save_session") as save,
+                patch.object(survey_service, "_get_prompt_text") as prompts,
+            ):
+                unchanged = await invoke(resume_audit=True, base_version=1, audit_scope=scope)
+            store.assert_not_called()
+            save.assert_not_called()
+            prompts.assert_not_called()
+            self.assertTrue(unchanged["audit_unchanged"])
+            self.assertNotIn("audit_updated", unchanged)
+            self.assertEqual(unchanged["report_audit"], interrupted)
+            self.assertEqual(current, before)
+            self.assertEqual(len(calls), 4)
 
-                full = await invoke(resume_audit=True, base_version=1)
+            full = await invoke(resume_audit=True, base_version=1)
         self.assertEqual(len(calls), 6)
         self.assertEqual([c["original"] for c in calls[4]["candidates"]],
                          ([c["original"] for c in legacy_examples] if legacy_started else []) + [third])

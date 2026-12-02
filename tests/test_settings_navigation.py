@@ -60,7 +60,8 @@ def make_settings_navigation_ui_app(data_root=None):
     stack.enter_context(patch.object(auth, "_current_login", AsyncMock(side_effect=lambda _: roles.get(state["role"]))))
     stack.enter_context(patch.object(auth, "_load_whitelist", lambda: list(roles.values())))
     audit = stack.enter_context(patch.object(settings_api, "audit_log", AsyncMock()))
-    settings._save_app_settings({**settings.DEFAULT_APP_SETTINGS, "report_postwrite_enabled": False, "unrelated_fixture": "preserved"})
+    settings._save_app_settings({**settings.DEFAULT_APP_SETTINGS, "report_postwrite_enabled": False,
+                                 "report_quick_mode_enabled": False, "unrelated_fixture": "preserved"})
     document = glossary.empty_glossary()
     document["items"] = [{"id": f"term-{i}", "category": "合成术语", "ch": f"合成词{i:03}",
                           "terms_by_lang": {"en": [f"synthetic-{i}"]}, "enabled": True,
@@ -201,13 +202,13 @@ class SettingsNavigationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_each_function_patch_preserves_other_fields_and_records_exact_change(self):
         path = self.folder / "app_settings.json"
-        keys = ["survey_duplicate_reminder_enabled", "comment_duplicate_reminder_enabled", "google_forms_entry_enabled",
-                "report_quick_mode_enabled"]
+        keys = ["survey_duplicate_reminder_enabled", "comment_duplicate_reminder_enabled", "google_forms_entry_enabled"]
         for key in keys:
             before = json.loads(path.read_text(encoding="utf-8"))
             requested = not before[key]
             response = await self.client.patch("/api/app-settings", json={key: requested})
             self.assertEqual(response.status_code, 200)
+            self.assertNotIn("report_quick_mode_enabled", response.json())
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {**before, key: requested})
             self.assertEqual(self.app.state.fixture_audit.await_args.args[1:3], ("settings", "修改功能设置"))
 
@@ -216,7 +217,7 @@ class SettingsNavigationTests(unittest.IsolatedAsyncioTestCase):
         for role, expected in (("member", 200), ("readonly", 403), ("none", 403), ("retired", 403), ("anonymous", 403)):
             self.app.state.fixture["role"] = role
             before = path.read_bytes()
-            response = await self.client.patch("/api/app-settings", json={"report_quick_mode_enabled": True})
+            response = await self.client.patch("/api/app-settings", json={"google_forms_entry_enabled": True})
             self.assertEqual(response.status_code, expected)
             if expected == 403:
                 self.assertEqual(path.read_bytes(), before)
@@ -245,7 +246,7 @@ class SettingsNavigationTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_setting_request_never_overwrites_saved_settings(self):
         path = self.folder / "app_settings.json"
         before = path.read_bytes()
-        response = await self.client.patch("/api/app-settings", json={"report_quick_mode_enabled": {"invalid": True}})
+        response = await self.client.patch("/api/app-settings", json={"google_forms_entry_enabled": {"invalid": True}})
         self.assertEqual(response.status_code, 422)
         self.assertEqual(path.read_bytes(), before)
 

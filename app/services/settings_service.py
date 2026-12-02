@@ -80,10 +80,14 @@ def get_app_settings() -> dict:
     return _load_app_settings()
 
 
+def _public_app_settings(settings: dict) -> dict:
+    retired = {"report_postwrite_enabled", "report_quick_mode_enabled"}
+    return {key: value for key, value in settings.items() if key not in retired}
+
+
 def get_app_settings_for_display(login=None) -> dict:
     """Expose current functionality and the viewer’s platform preferences."""
-    settings = get_app_settings()
-    result = {key: value for key, value in settings.items() if key != "report_postwrite_enabled"}
+    result = _public_app_settings(get_app_settings())
     preferences = admin_preferences(login)
     if preferences is not None:
         result["group_management_preferences"] = preferences
@@ -94,11 +98,6 @@ def update_group_management_preferences(login, request):
     result = save_admin_preferences(login, request)
     detail = "群组管理查看范围：" + ("仅看自己" if result["only_self"] else "查看全部")
     return result, detail
-
-
-def is_quick_report_enabled() -> bool:
-    """每次读取管理员开关；不依赖进程启动时的环境变量或缓存。"""
-    return get_app_settings().get("report_quick_mode_enabled") is True
 
 
 def update_app_settings(patch: AppSettingsPatch) -> tuple[dict, str]:
@@ -120,11 +119,6 @@ def update_app_settings(patch: AppSettingsPatch) -> tuple[dict, str]:
         details.append(
             f"Google Link 入口：{'开启' if settings['google_forms_entry_enabled'] else '关闭'}"
         )
-    if patch.report_quick_mode_enabled is not None:
-        settings["report_quick_mode_enabled"] = bool(patch.report_quick_mode_enabled)
-        details.append(
-            f"快速报告模式：{'开启' if settings['report_quick_mode_enabled'] else '关闭'}"
-        )
     _save_app_settings(settings)
     detail = "；".join(details) or "平台设置未变更"
-    return {key: value for key, value in settings.items() if key != "report_postwrite_enabled"}, detail
+    return _public_app_settings(settings), detail

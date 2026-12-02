@@ -10,7 +10,7 @@
 - `POST /api/report/{session_id}/audit/resume` 接受 `base_version`、可选 `history_id` 和 `audit_scope`。省略 `audit_scope` 等同于 `{"mode":"full"}`。局部传 `{"mode":"selection","block_ids":[...],"selected_text":"..."}`。由冻结的报告分段重新定位并验证选区，标题、调研背景、样本说明、Python 统计表、案例和引语不作为核验目标。混合段只有命中的有效结论及关联人数任务进入核验。
 - `report_audit.audit_state` 区分 `not_started`、`scoped_partial`、`partial`、`complete`。首次写作保存时 `report_audit.status=partial`、`registration_status=not_started`，停止原因为空。局部登记、核验结果、计数、用量和断点累计保存在原版本。全篇复用已完成的核验项。中断时可继续上轮范围。切换版本只显示所选版本的结果。
 - 在报告阅读页展示核验进度和停止按钮。段落角标、划选操作、清单及问题卡片均为独立交互。正文和追问材料不写入这些提示或 AI 核验结果。四种导出均可选择「正文」或「正文 + 证据」，取所选版本的正文及对应冻结原文。
-- `report_quick_mode_enabled` 控制快速总结的新建与整份重写。关闭后，已有快速报告仍可查看、导出、追问和核验。观点洞察、统计解读和历史非快速报告的既有引擎继续按原契约执行。
+- 快速总结默认向问卷分析开放，支持新建与整份重写。保存的快速总结仍可查看、导出、追问和核验。观点洞察、统计解读和历史非快速报告的既有引擎继续按原契约执行。
 - 旧逐题报告生成、失败补题及读取已退役。意外残留的旧报告需从原始材料重新生成。
 
 ## 历史变更记录

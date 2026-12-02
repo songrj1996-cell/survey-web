@@ -558,7 +558,6 @@ class DuplicatePrepareAndGenerationTests(
                     return await fake_collect(messages, **kwargs)
 
                 with (
-                    patch.object(survey_service, "is_quick_report_enabled", return_value=True),
                     patch.object(survey_service, "has_task_model", return_value=True),
                     patch.object(survey_service, "_current_login", new=AsyncMock(return_value=LOGIN)),
                     patch.object(survey_service, "collect_chat_completion", new=collect),

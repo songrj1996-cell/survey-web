@@ -8,7 +8,6 @@ DEFAULT_APP_SETTINGS = {
     "comment_duplicate_reminder_enabled": True,
     "survey_duplicate_reminder_enabled": True,
     "google_forms_entry_enabled": False,
-    "report_quick_mode_enabled": False,
 }
 
 
