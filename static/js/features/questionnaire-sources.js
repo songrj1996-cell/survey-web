@@ -203,6 +203,11 @@
     const host = document.getElementById('qsrc-summary');
     if (!host) return;
     host.replaceChildren();
+    const continueActions = document.getElementById('qe-link-continue');
+    if (continueActions) {
+      continueActions.replaceChildren();
+      continueActions.hidden = true;
+    }
     const summary = state.summary;
     host.hidden = !summary;
     if (!summary) return;
@@ -275,7 +280,12 @@
     start.type = 'button';
     start.disabled = hasBlocking || isBusy;
     start.addEventListener('click', () => startAnalysis(summary.family_id));
-    actions.appendChild(start);
+    if (continueActions && !hasBlocking) {
+      continueActions.appendChild(start);
+      continueActions.hidden = false;
+    } else {
+      actions.appendChild(start);
+    }
     footer.append(
       el('p', 'qsrc-note', '点击继续后将读取最新回答并进入「数据确认」。'),
       actions,
@@ -516,17 +526,19 @@
         || capabilities?.google_forms_unified_analysis !== true
       ) {
         document.getElementById('qe-link-status').textContent = 'Google Form Link 仍在适配中，当前环境未开放连接。请使用上传本地文件。';
+        window.surveySessionIngress?.setGoogleLinkAvailable(false);
         return;
       }
       panel.hidden = false;
-      document.getElementById('qe-link-badge').textContent = '可连接';
-      document.getElementById('qe-link-status').hidden = true;
+      document.getElementById('qe-link-status').textContent = '系统会检查问卷和回答的读取权限。读取失败时可改用上传本地文件。';
+      window.surveySessionIngress?.setGoogleLinkAvailable(true);
       await loadCatalog();
     } catch (error) {
       panel.hidden = true;
       document.getElementById('qe-link-status').textContent = error.status === 404
         ? 'Google Form Link 仍在适配中，当前环境未开放连接。请使用上传本地文件。'
         : '暂时无法检查连接权限：' + errorText(error) + '。请先登录并确认权限，或改用上传本地文件。';
+      window.surveySessionIngress?.setGoogleLinkAvailable(false);
     }
   }
 

@@ -82,7 +82,23 @@ const input = {
 };
 const summary = {version: 1, kind: 'initial', report_mode: 'quick', report_status: 'partial'};
 const events = [], steps = [], errors = [];
-let failed = false, translations = 0;
+let failed = false, translations = 0, googleAvailable = false;
+const familiesPath = '/api/questionnaire-sources/google-forms/families';
+const localEntryId = 'synthetic-local-entry';
+const externalEntryId = 'synthetic-crosstab-entry';
+const googleEntryId = 'synthetic-google-entry';
+const columnFixtures = [
+  {role:'open_text', column_indexes:[0], name:'Any feedback?', name_zh:'体验建议', response_count:2, low_confidence:true, options:['禁止展示的开放题原文']},
+  {role:'single_choice', column_indexes:[1], name:'模式偏好', response_count:2, options:['甲', '乙']},
+  {role:'matrix_scale', column_indexes:[2, 3], name:'维度评价', response_count:2, rows:['画面', '音效'], options:['不展示量表数值']},
+  {role:'scale', column_indexes:[4], name:'整体满意度', options:['不展示量表数值']},
+];
+let releaseColumns;
+const columnsGate = new Promise(resolve => { releaseColumns = resolve; });
+const entryData = (session_id, filename, extra = {}) => ({
+  session_id, filename, headers: ['体验建议', '模式偏好', '画面', '音效', '整体满意度'],
+  total_rows: 2, mode: 'standard', stats_source:'python', ...extra,
+});
 const mime = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css'};
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -101,6 +117,218 @@ function json(route, value) {
 }
 function sse(route, values) {
   return route.fulfill({contentType: 'text/event-stream', body: values.map(value => 'data: ' + JSON.stringify(value) + '\n\n').join('')});
+}
+
+function trackBrowserErrors(page, origin) {
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => {
+    if (message.type() === 'error' && message.location().url.startsWith(origin + '/static/')) {
+      errors.push(message.text());
+    }
+  });
+}
+
+async function verifySurveyEntry(context, origin) {
+  const fresh = async () => {
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    trackBrowserErrors(page, origin);
+    await page.setViewportSize({width:1440, height:950});
+    await page.goto(origin);
+    return page;
+  };
+  const file = name => ({name, mimeType:'application/octet-stream', buffer: Buffer.from('synthetic')});
+  const setFile = (page, field, name) => page.locator('#qe-' + field).setInputFiles(file(name));
+  const local = await fresh();
+  const picker = local.locator('#qe-entry-picker');
+  const title = local.locator('#qe-entry-title');
+  const blocked = local.locator('#qe-link-tab');
+  const statistics = local.locator('[data-entry-focus="statistics"]');
+  const quick = local.locator('[data-entry-focus="quick"]');
+  const optionalFiles = local.locator('#qe-optional-files');
+  const upload = local.locator('#qe-upload');
+  await local.waitForFunction(() => document.getElementById('qe-link-status').textContent.includes('仍在适配中'));
+  const titleOffset = () => title.evaluate(heading =>
+    heading.getBoundingClientRect().top - heading.closest('#panel-1').getBoundingClientRect().top);
+  const pickerTitleY = await titleOffset();
+  await local.screenshot({animations:'disabled', path:path.join(run, 'entry-picker-light.png')});
+  assert.equal(await blocked.getAttribute('aria-disabled'), 'true');
+  // ARIA-disabled prevents Playwright's default click, so send real pointer input.
+  const disabledBox = await blocked.boundingBox();
+  await local.mouse.click(disabledBox.x + disabledBox.width / 2, disabledBox.y + 32);
+  assert(await picker.isVisible());
+  assert.match(await local.locator('#qe-upload-status').innerText(), /仍在适配中/);
+  await local.locator('#qe-local-tab').click();
+  assert(Math.abs(await titleOffset() - pickerTitleY) < 1, 'Subview heading starts at the same height');
+  assert.equal(await optionalFiles.getAttribute('open'), null);
+  assert.equal(await local.locator('.required-dropzone').count(), 1);
+  assert(await upload.isDisabled());
+  await local.locator('#qe-focus-preview > summary').click();
+  assert(await local.locator('#qe-focus-outline').isVisible());
+  await local.evaluate(() => document.querySelector('.main').scrollTop = 0);
+  await local.screenshot({animations:'disabled', path:path.join(run, 'entry-local-light.png')});
+  await local.setViewportSize({width:390, height:880});
+  await local.evaluate(() => applyTheme('dark'));
+  assert(await local.locator('#qe-focus-panel').evaluate(el =>
+    el.scrollWidth === el.clientWidth && getComputedStyle(el.querySelector('.qe-focus-options')).gridTemplateColumns.split(' ').length === 1));
+  await local.screenshot({animations:'disabled', path:path.join(run, 'entry-local-dark-mobile.png')});
+  await local.setViewportSize({width:1440, height:950});
+  await local.evaluate(() => applyTheme('light'));
+  await setFile(local, 'responses', 'synthetic.xlsx');
+  assert(await upload.isEnabled(), 'responses alone are enough');
+  await local.locator('#qe-platform').selectOption('bested');
+  assert.notEqual(await optionalFiles.getAttribute('open'), null);
+  await quick.click();
+  await setFile(local, 'statistics', 'crosstab.xlsx');
+  assert(await upload.isDisabled());
+  assert(await local.locator('#qe-upload-rule').isVisible());
+  assert.equal(await statistics.getAttribute('aria-checked'), 'true');
+  assert(await quick.isDisabled());
+  await setFile(local, 'questionnaire', 'questionnaire.xlsx');
+  assert(await upload.isEnabled());
+  assert(await local.locator('#qe-platform').isDisabled());
+  await local.locator('#qe-unlock-statistics').click();
+  assert.equal(await quick.getAttribute('aria-checked'), 'true', 'restores the previous report preference');
+  await local.locator('#qe-back-picker').click();
+  assert(await picker.isVisible());
+  await local.locator('#qe-local-tab').click();
+  assert.equal(await local.locator('[data-entry-name="questionnaire"]').innerText(), 'questionnaire.xlsx');
+  await upload.click();
+  const loader = local.locator('#qe-columns-status');
+  await loader.waitFor();
+  assert(await local.locator('#qe-columns-panel').isHidden());
+  const fields = local.locator('#context-form-wrap textarea');
+  for (let index = 0; index < 4; index++) await fields.nth(index).fill('识别期间输入 ' + index);
+  assert.equal(await local.locator('#qe-confirm-focus').innerText(), '快速总结');
+  await local.locator('#qe-change-focus').click();
+  await statistics.click();
+  assert.equal(await local.locator('#qe-confirm-focus').innerText(), '统计解读');
+  await local.locator('#qe-change-focus').click();
+  await fields.last().focus();
+  releaseColumns();
+  await loader.waitFor({state:'hidden'});
+  assert(await fields.last().evaluate(field => field === document.activeElement));
+  for (let index = 0; index < 4; index++) assert.equal(await fields.nth(index).inputValue(), '识别期间输入 ' + index);
+  const row = local.locator('.col-row--pending');
+  assert.match(await row.innerText(), /原表头：Any feedback\?/);
+  assert.equal(await row.locator('.qe-question-preview').count(), 0);
+  assert.equal(await row.locator('[data-question-type] option').count(), 10);
+  assert(await row.locator('.qe-response-count').evaluate(count =>
+    count.matches('.qe-question-controls > :first-child') && count.nextElementSibling.matches('.qe-type-toggle')));
+  assert.match(await local.locator('.col-row--role-single_choice .qe-question-preview').innerText(), /甲/);
+  assert.match(await local.locator('.col-row--role-matrix_scale .qe-question-preview').innerText(), /画面/);
+  assert.equal(await local.locator('.col-row--role-scale .qe-question-preview').count(), 0);
+  await local.evaluate(() => document.querySelector('.main').scrollTop = 0);
+  await local.screenshot({animations:'disabled', path:path.join(run, 'entry-confirmation-light.png')});
+  await row.getByRole('button', {name:'编辑'}).click();
+  await local.locator('#qe-editor-discard').click();
+  await row.getByRole('button', {name:'编辑'}).click();
+  await local.locator('#qe-editor-save').click();
+  await local.locator('#qe-column-editor').waitFor({state:'hidden'});
+  await local.locator('#step-bar-2 [data-survey-step="1"]').click();
+  assert(await local.locator('#qe-entry-content').evaluate(el => el.inert));
+  const reached = local.locator('#step-bar-1 .step-bar__item--reached');
+  assert.equal(await reached.locator('.step-bar__num').innerText(), '2');
+  await reached.click();
+  assert.equal(await local.locator('#step-bar-2 .step-bar__item--done .step-bar__num').innerText(), '✓');
+  await local.close();
+
+  const external = await fresh();
+  await external.locator('#qe-local-tab').click();
+  await setFile(external, 'responses', 'synthetic.xlsx');
+  await setFile(external, 'questionnaire', 'questionnaire.xlsx');
+  await setFile(external, 'statistics', 'crosstab.xlsx');
+  await external.locator('#qe-upload').click();
+  const unlock = external.locator('#qe-return-upload');
+  await unlock.waitFor();
+  assert.equal(await external.locator('#qe-confirm-focus').innerText(), '统计解读');
+  assert(await external.locator('#qe-change-focus').isHidden());
+  assert(await external.locator('#qe-columns-status').isHidden());
+  await external.locator('#ctx-problem').fill('跑数表背景草稿');
+  await unlock.click();
+  assert(await external.locator('#qe-local-panel').isVisible());
+  await external.locator('#qe-unlock-statistics').click();
+  assert.equal(await external.locator('[data-entry-name="responses"]').innerText(), 'synthetic.xlsx');
+  assert.equal(await external.locator('[data-entry-name="questionnaire"]').innerText(), 'questionnaire.xlsx');
+  await external.locator('#qe-upload').click();
+  await external.locator('#btn-start-plan').waitFor();
+  assert.equal(await external.locator('#ctx-problem').inputValue(), '跑数表背景草稿');
+  await external.close();
+
+  googleAvailable = true;
+  const google = await fresh();
+  await google.waitForFunction(() => document.getElementById('qe-link-badge').textContent === '可连接');
+  await google.locator('#qe-link-tab').click();
+  assert.equal(await google.locator('#qe-link-panel #qe-focus-panel').count(), 1);
+  await google.evaluate(() => Object.defineProperty(navigator.clipboard, 'writeText', {
+    configurable:true, value: async text => { window.copiedServiceAccount = text; },
+  }));
+  await google.locator('#qe-copy-account').click();
+  assert.equal(await google.evaluate(() => window.copiedServiceAccount), await google.locator('#qe-service-account').innerText());
+  await google.locator('#qsrc-title').fill('合成多语言调研');
+  await google.locator('#qsrc-add-variant').click();
+  await google.locator('[data-qsrc-field="source_label"]').first().fill('英文核心群');
+  for (const [index, formId] of ['synthetic-core', 'synthetic-social'].entries()) {
+    await google.locator('[data-qsrc-field="form_url"]').nth(index).fill('https://docs.google.com/forms/d/' + formId + '/edit');
+  }
+  await google.locator('#qsrc-save-family').click();
+  await google.getByText('已通过', {exact:true}).waitFor();
+  await google.locator('[data-entry-focus="quick"]').click();
+  await google.locator('#qe-link-continue').getByRole('button', {name:'读取回答并进入数据确认'}).click();
+  await google.waitForFunction(() => !document.getElementById('btn-start-plan').disabled);
+  assert.equal(await google.locator('#qe-confirm-source').innerText(), 'Google Form Link');
+  assert.equal(await google.locator('#qe-confirm-focus').innerText(), '快速总结');
+  await google.close();
+  steps.push('Import picker, both sources, report preferences, external lock, column loading and background recovery');
+}
+
+async function verifyReportResizer(page) {
+  await page.setViewportSize({width:1440, height:900});
+  const divider = page.locator('#report-resizer');
+  const qa = page.locator('#qa-side');
+  const report = page.locator('#panel-5 .report-document');
+  const pill = divider.locator('.report-resizer__pill');
+  await divider.waitFor();
+  const initialWidth = (await qa.boundingBox()).width;
+  const target = await divider.boundingBox();
+  const y = target.y + target.height / 2;
+  await page.mouse.move(target.x + target.width / 2, y);
+  await page.mouse.down();
+  await page.mouse.move(8, y, {steps:8});
+  assert.match(await pill.innerText(), /报告 \d+% ｜ 追问 \d+%/);
+  assert(Math.abs((await report.boundingBox()).width - 360) <= 1);
+  await page.mouse.move(1420, y, {steps:8});
+  assert(Math.abs((await qa.boundingBox()).width - 260) <= 1);
+  await page.mouse.up();
+  assert(await pill.isHidden());
+  await divider.dblclick();
+  await page.waitForFunction(width => Math.abs(document.getElementById('qa-side').getBoundingClientRect().width - width) < 1, initialWidth);
+  assert.equal(await qa.evaluate(el => el.style.width), '');
+  await page.screenshot({animations:'disabled', path:path.join(run, 'report-divider-desktop.png')});
+  await divider.press('Home');
+  await page.waitForFunction(() => document.getElementById('qa-side').getBoundingClientRect().width > 500);
+  await page.setViewportSize({width:1080, height:900});
+  await page.waitForFunction(() => document.querySelector('#panel-5 .report-document').getBoundingClientRect().width >= 359.5);
+  await page.locator('#btn-qa-wide').click();
+  await divider.waitFor({state:'hidden'});
+  await page.waitForFunction(() => {
+    const side = document.getElementById('qa-side');
+    return Math.abs(side.getBoundingClientRect().width - side.parentElement.clientWidth) < 1;
+  });
+  await page.locator('#btn-qa-wide').click();
+  await divider.waitFor();
+  await page.locator('#btn-qa-collapse').click();
+  await divider.waitFor({state:'hidden'});
+  await page.locator('#btn-qa-collapse').click();
+  await divider.waitFor();
+  await page.setViewportSize({width:900, height:900});
+  await divider.waitFor({state:'hidden'});
+  await page.waitForFunction(() => document.getElementById('qa-side').style.width === '');
+  await page.waitForFunction(() => {
+    const side = document.getElementById('qa-side');
+    return Math.abs(side.getBoundingClientRect().width - side.parentElement.clientWidth) < 1;
+  });
+  steps.push('Pointer capture, split minimum widths, double-click, resize, full-width and collapsed follow-up');
 }
 
 async function main() {
@@ -122,6 +350,29 @@ async function main() {
       if (url.origin !== origin) return route.abort('blockedbyclient');
       if (!url.pathname.startsWith('/api/')) return route.continue();
       events.push({method: req.method(), path: url.pathname, query: url.search, body: req.postData()});
+      if (url.pathname === '/api/questionnaire-sources/capabilities') {
+        return json(route, {google_forms_connection: true, google_forms_unified_analysis: googleAvailable});
+      }
+      if (url.pathname === familiesPath) {
+        if (req.method() === 'GET') return json(route, {items:[]});
+        return json(route, {family_id:'synthetic-family', status:'ready', variant_count:2, languages:[], source_labels:['英文核心群','合成社媒问卷'],
+          canonical_question_count:5, diagnostics:[]});
+      }
+      if (url.pathname === familiesPath + '/synthetic-family/analysis-sessions') {
+        return json(route, entryData(googleEntryId, '合成多语言调研', {questionnaire_family_id:'synthetic-family', languages:[]}));
+      }
+      if (url.pathname === '/api/upload/crosstab') {
+        return json(route, entryData(externalEntryId, 'synthetic.xlsx', {mode:'crosstab', source_type:'bested',
+          stats_source:'external_crosstab', crosstab_questions:5, crosstab_segments:['总体']}));
+      }
+      if (url.pathname === '/api/upload') return json(route, entryData(localEntryId, 'synthetic.xlsx'));
+      for (const session of [localEntryId, externalEntryId, googleEntryId]) {
+        if (url.pathname === '/api/report/' + session + '/options') return json(route, {quick_enabled:true});
+        if (url.pathname === '/api/columns/' + session) {
+          if (session === localEntryId) await columnsGate;
+          return sse(route, [{type:'columns_ready', columns:columnFixtures}]);
+        }
+      }
       const duplicateReport = '/api/report/' + duplicateId;
       if (url.pathname === '/api/analysis-settings/' + duplicateId) {
         return json(route, {mode:'standard', report_mode:'quick', stats_source:'python'});
@@ -169,6 +420,7 @@ async function main() {
       const report = '/api/report/' + id;
       const done = {type: 'report_done', report_md: reportMd, input_snapshot: {...input, plan:revisedPlan}, ...summary,
         versions: [summary], active_version: 1, selected_version: 1,
+        report_llm_usage: {phases:{writing:{models_used:['合成写作模型'], total_tokens:150, call_count:1}}},
         report_audit: {status: 'partial', audit_state: 'not_started', registration_status: 'not_started',
           selection_blocks: auditIndex, usage:{requests:1, tokens:150},
           checkpoint: {calls:[writerCall]}}};
@@ -238,8 +490,9 @@ async function main() {
       if (url.pathname === '/api/app-settings') return json(route, {report_quick_mode_enabled: true});
       return json(route, {});
     });
+    await verifySurveyEntry(context, origin);
     const page = await context.newPage();
-    page.on('pageerror', err => errors.push(err.message));
+    trackBrowserErrors(page, origin);
     page.setDefaultTimeout(10000);
     await page.goto(origin);
     await page.evaluate(({id}) => {
@@ -253,6 +506,7 @@ async function main() {
       goStep(2);
       renderSurveyFocus();
     }, {id});
+    await page.locator('#qe-change-focus').click();
     const quick = page.getByRole('radio', {name: /快速总结/});
     await quick.focus();
     await page.keyboard.press('Space');
@@ -347,6 +601,19 @@ async function main() {
     const stats = resultsPane.locator('.postwrite-review-result-stats');
     const auditTrigger = page.locator('#btn-report-postwrite-review');
     await page.setViewportSize({width:1440, height:880});
+    const usageButton = page.locator('#btn-report-llm-usage');
+    await usageButton.click();
+    await page.locator('#report-toolbar-llm').getByText(/合成写作模型/).waitFor();
+    await usageButton.click();
+    await page.locator('#btn-export-dropdown').click();
+    for (const format of ['pdf', 'word', 'md', 'feishu']) {
+      await page.locator('[data-export-format-trigger="' + format + '"]').hover();
+      const submenu = page.locator('#report-export-' + format + '-options');
+      await submenu.getByRole('menuitem', {name:'正文', exact:true}).waitFor();
+      await submenu.getByRole('menuitem', {name:'正文 + 证据', exact:true}).waitFor();
+    }
+    await page.locator('#btn-export-dropdown').click();
+    steps.push('Model name in usage popover and two export scopes for all formats');
     await auditTrigger.click();
     const drawerWidth = () => drawerPanel.evaluate(el => el.getBoundingClientRect().width);
     assert(Math.abs(await drawerWidth() - (1440 * .72 - 16)) < 1);
@@ -576,7 +843,7 @@ async function main() {
     await page.evaluate(() => applyTheme('dark'));
     await page.screenshot({animations: 'disabled', path: path.join(run, 'report-dark.png')});
     const repeat = await context.newPage();
-    repeat.on('pageerror', error => errors.push(error.message));
+    trackBrowserErrors(repeat, origin);
     repeat.setDefaultTimeout(10000);
     await repeat.goto(origin);
     await repeat.evaluate(({duplicateId}) => {
@@ -605,7 +872,7 @@ async function main() {
     steps.push('Exact duplicate preserves its base version, confirms a reused quick plan and writes V2');
 
     const insightPage = await context.newPage();
-    insightPage.on('pageerror', error => errors.push(error.message));
+    trackBrowserErrors(insightPage, origin);
     insightPage.setDefaultTimeout(10000);
     await insightPage.goto(origin);
     await insightPage.evaluate(({insightId, insightPlan}) => {
@@ -647,8 +914,10 @@ async function main() {
       ['GET', '/api/report/' + insightId],
     ]);
     steps.push('Insight confirmation, standard streamed progress and report completion with one generation request');
+    await verifyReportResizer(insightPage);
     assert.deepEqual(errors, []);
   } finally {
+    releaseColumns();
     await browser.close();
   }
 }

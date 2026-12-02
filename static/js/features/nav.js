@@ -213,6 +213,7 @@ function updateQAPanelButtons() {
   if (collapseBtn) {
     collapseBtn.title = side.classList.contains('qa-side--collapsed') ? '展开追问面板' : '收起追问面板';
   }
+  syncReportResizer();
 }
 
 const btnQaWide = $('btn-qa-wide');
@@ -236,4 +237,116 @@ if (btnQaCollapse) {
     updateQAPanelButtons();
   });
 }
+function initializeReportResizer() {
+  const divider = $('report-resizer');
+  const side = $('qa-side');
+  if (!divider || !side) return () => {};
+  const layout = divider.parentElement;
+  const pill = divider.querySelector('.report-resizer__pill');
+  const stacked = window.matchMedia('(max-width: 900px)');
+  const minQa = 260;
+  const minReport = 360;
+  const dividerWidth = 12;
+  let preferredWidth = null;
+  let drag = null;
+
+  function maxQa() {
+    return Math.max(minQa, layout.clientWidth - minReport - dividerWidth);
+  }
+
+  function applyPreferredWidth() {
+    const hidden = divider.classList.contains('report-resizer--hidden');
+    const width = preferredWidth === null || hidden
+      ? '' : Math.min(maxQa(), Math.max(minQa, preferredWidth)) + 'px';
+    side.classList.toggle('qa-side--resized', !!width);
+    side.style.width = width;
+    side.style.flexBasis = width;
+  }
+
+  function updateRatio(width = side.getBoundingClientRect().width) {
+    const available = layout.clientWidth - dividerWidth;
+    if (available <= 0) return;
+    const qa = Math.round(width / available * 100);
+    divider.setAttribute('aria-valuemin', String(Math.round(minQa / available * 100)));
+    divider.setAttribute('aria-valuemax', String(Math.round(maxQa() / available * 100)));
+    divider.setAttribute('aria-valuenow', String(qa));
+    pill.textContent = '报告 ' + (100 - qa) + '% ｜ 追问 ' + qa + '%';
+    divider.setAttribute('aria-valuetext', pill.textContent);
+  }
+
+  function endDrag() {
+    if (!drag) return;
+    const pointerId = drag.id;
+    drag = null;
+    if (divider.hasPointerCapture(pointerId)) divider.releasePointerCapture(pointerId);
+    layout.classList.remove('report-layout--resizing');
+    side.classList.remove('qa-side--resizing');
+    pill.hidden = true;
+  }
+
+  function sync() {
+    const hidden = stacked.matches
+      || side.classList.contains('qa-side--wide')
+      || side.classList.contains('qa-side--collapsed')
+      || layout.clientWidth < minReport + minQa + dividerWidth;
+    if (hidden) endDrag();
+    divider.classList.toggle('report-resizer--hidden', hidden);
+    applyPreferredWidth();
+    if (!hidden) updateRatio();
+  }
+
+  function setWidth(width) {
+    preferredWidth = Math.min(maxQa(), Math.max(minQa, width));
+    applyPreferredWidth();
+    updateRatio(preferredWidth);
+  }
+
+  divider.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary || drag || divider.classList.contains('report-resizer--hidden')) return;
+    event.preventDefault();
+    divider.focus({ preventScroll: true });
+    drag = { id: event.pointerId, x: event.clientX, width: side.getBoundingClientRect().width };
+    divider.setPointerCapture(event.pointerId);
+    layout.classList.add('report-layout--resizing');
+    side.classList.add('qa-side--resizing');
+    updateRatio(drag.width);
+    pill.hidden = false;
+  });
+  divider.addEventListener('pointermove', event => {
+    if (event.pointerId === drag?.id) setWidth(drag.width + drag.x - event.clientX);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    divider.addEventListener(type, event => {
+      if (event.pointerId === drag?.id) endDrag();
+    });
+  }
+
+  function resetWidth() {
+    preferredWidth = null;
+    sync();
+  }
+
+  divider.addEventListener('dblclick', resetWidth);
+  divider.addEventListener('keydown', event => {
+    if (divider.classList.contains('report-resizer--hidden')) return;
+    const width = side.getBoundingClientRect().width;
+    switch (event.key) {
+      case 'ArrowLeft': setWidth(width + 24); break;
+      case 'ArrowRight': setWidth(width - 24); break;
+      case 'Home': setWidth(maxQa()); break;
+      case 'End': setWidth(minQa); break;
+      case 'Enter': resetWidth(); break;
+      default: return;
+    }
+    event.preventDefault();
+  });
+  side.addEventListener('transitionend', () => {
+    if (!divider.classList.contains('report-resizer--hidden')) updateRatio();
+  });
+  stacked.addEventListener('change', sync);
+  new ResizeObserver(sync).observe(layout);
+  return sync;
+}
+
+const syncReportResizer = initializeReportResizer();
 updateQAPanelButtons();

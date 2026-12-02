@@ -26,9 +26,15 @@ async function loadReportStyleOptions() {
 }
 
 const surveyEntry = {
+  step1View: 'picker', googleLinkAvailable: false, inlineFocusOpen: false,
   method: 'local', files: { responses: null, questionnaire: null, statistics: null },
   busy: false, sourceBusy: false, columnsLoading: false, preferredFocus: 'insight', focus: 'insight',
   statsSource: 'python', importSignature: '', familyId: '', platform: 'auto',
+};
+const ENTRY_VIEWS = {
+  picker: ['选择问卷数据导入方式', '选择本次数据的来源，导入后即可确认分析题目与调研背景。'],
+  local: ['上传本地文件并选择报告方式', '只需一份问卷回答数据，下一步可核对题型与补充调研背景。'],
+  link: ['连接 Google Forms 并选择报告方式', '先授予谷歌服务账号问卷编辑权限，再粘贴编辑链接。公开填写链接无法授权读取。'],
 };
 const ENTRY_FILE_RULES = {
   responses: { label: '问卷回答数据', extension: /\.(csv|xlsx)$/i },
@@ -69,19 +75,39 @@ function entrySyncFocus() {
 }
 function entrySetBusy(busy) { surveyEntry.busy = busy; renderSurveyEntry(); }
 
+function mountSurveyFocus() {
+  const inConfirm = state.viewStep === 2 && surveyEntry.inlineFocusOpen;
+  const local = surveyEntry.method === 'local';
+  const mount = $(inConfirm ? 'qe-inline-focus' : (local ? 'qe-local-focus' : 'qe-link-focus'));
+  const panel = $('qe-focus-panel');
+  if (panel.parentElement !== mount) mount.appendChild(panel);
+  $('qe-inline-focus').hidden = !inConfirm;
+  $('qe-change-focus').setAttribute('aria-expanded', String(inConfirm));
+  $('qe-change-focus').textContent = inConfirm ? '收起报告方式' : '更改报告方式';
+  panel.querySelector('.qe-section-number').hidden = inConfirm;
+}
+
 function renderSurveyEntry() {
   const locked = surveyUploadIsLocked();
-  // Include keyboard focus, not only pointer styling, when the source is read-only.
+  $('qe-entry-content').toggleAttribute('inert', locked);
   document.getElementById('qsrc-google-family')?.toggleAttribute('inert', locked);
   const files = surveyEntry.files;
-  document.querySelectorAll('[data-entry-method]').forEach(button => {
-    const active = button.dataset.entryMethod === surveyEntry.method;
-    button.classList.toggle('is-selected', active);
-    button.setAttribute('aria-selected', String(active));
-    button.disabled = locked;
-  });
-  $('qe-local-panel').hidden = surveyEntry.method !== 'local';
-  $('qe-link-panel').hidden = surveyEntry.method !== 'link';
+  const view = surveyEntry.step1View;
+  const [title, description] = ENTRY_VIEWS[view];
+  $('qe-entry-title').textContent = title;
+  $('qe-entry-description').textContent = description;
+  $('qe-entry-picker').hidden = view !== 'picker';
+  $('qe-local-panel').hidden = view !== 'local';
+  $('qe-link-panel').hidden = view !== 'link';
+  $('qe-entry-actions').hidden = view === 'picker';
+  $('qe-entry-badge').textContent = view === 'link' ? 'Google Form Link · 可连接' : '当前方式：上传本地文件';
+
+  const available = surveyEntry.googleLinkAvailable;
+  $('qe-link-tab').classList.toggle('entry-card--disabled', !available);
+  $('qe-link-tab').setAttribute('aria-disabled', String(!available));
+  $('qe-link-badge').textContent = available ? '可连接' : '适配中';
+  $('qe-link-cta').textContent = available ? '进入 Google Form Link 连接' : '适配中 · 暂未开放';
+  $('qe-link-arrow').hidden = !available;
   $('qe-platform').disabled = locked || !!files.questionnaire;
   $('qe-platform').value = files.questionnaire ? 'bested' : surveyEntry.platform;
   Object.keys(ENTRY_FILE_RULES).forEach(key => {
@@ -97,10 +123,7 @@ function renderSurveyEntry() {
   $('qe-platform-hint').textContent = files.questionnaire
     ? '已选择倍市得问卷源文件，调研平台固定为倍市得。未上传统计表时，回答数据需为倍市得 XLSX。'
     : '自动识别会参考配套问卷；仅有回答表时按通用表格读取，请在下一步核对题型。';
-  $('qe-upload-rule').hidden = !files.statistics;
-  $('qe-upload-rule').textContent = files.questionnaire
-    ? '已上传专业统计表：后续将固定采用“统计解读”。移除统计表后，三种方式重新开放。'
-    : '已选择专业统计表：请补充配套的倍市得问卷源文件后继续；后续报告重心固定为“统计解读”。';
+  $('qe-upload-rule').hidden = !files.statistics || !!files.questionnaire;
   $('qe-upload').disabled = locked || !files.responses || (!!files.statistics && !files.questionnaire);
   $('qe-upload').textContent = surveyEntry.busy ? '正在读取数据…' : (state.sessionId ? '数据已上传' : '上传文件并继续');
   renderSurveyFocus();
@@ -114,6 +137,7 @@ function entryFileChanged(key, file) {
     return;
   }
   surveyEntry.files[key] = file;
+  if (file && key !== 'responses') $('qe-optional-files').open = true;
   surveyEntry.importSignature = '';
   entrySyncFocus();
   entryStatus(key === 'statistics' && !file ? '已移除统计表，其他文件已保留；三种报告方式重新开放。' : '');
@@ -146,15 +170,36 @@ Object.keys(ENTRY_FILE_RULES).forEach(key => {
 document.querySelectorAll('[data-entry-method]').forEach(button => {
   button.addEventListener('click', () => {
     if (surveyUploadIsLocked()) return;
-    surveyEntry.method = button.dataset.entryMethod;
+    const method = button.dataset.entryMethod;
+    if (method === 'link' && !surveyEntry.googleLinkAvailable) {
+      entryStatus($('qe-link-status').textContent);
+      return;
+    }
+    surveyEntry.method = method;
+    surveyEntry.step1View = method;
     entryStatus('');
-    entrySyncFocus();
     renderSurveyEntry();
+    $('qe-back-picker').focus({ preventScroll: true });
   });
 });
+$('qe-back-picker').addEventListener('click', () => {
+  if (surveyUploadIsLocked()) return;
+  surveyEntry.step1View = 'picker';
+  entryStatus('');
+  renderSurveyEntry();
+  $(surveyEntry.method === 'local' ? 'qe-local-tab' : 'qe-link-tab').focus({ preventScroll: true });
+});
 $('qe-platform').addEventListener('change', () => {
+  if (surveyUploadIsLocked()) return;
   surveyEntry.platform = $('qe-platform').value;
   surveyEntry.importSignature = '';
+  if (surveyEntry.platform === 'bested') $('qe-optional-files').open = true;
+});
+$('qe-unlock-statistics').addEventListener('click', () => {
+  if (surveyUploadIsLocked()) return;
+  $('qe-statistics').value = '';
+  entryFileChanged('statistics', null);
+  document.querySelector('[data-entry-focus="' + surveyEntry.focus + '"]').focus();
 });
 $('qe-copy-account').addEventListener('click', async () => {
   try {
@@ -192,7 +237,14 @@ function entryInitializeSession(data) {
     feishuLinkHtml: '', running: false, stream: '', pendingVersionRequest: null,
     generatingVersion: null, lastVersionInstruction: '', comparisonValidation: {},
   };
-  surveyEntry.statsSource = data.stats_source || 'python';
+  surveyEntry.statsSource = external ? 'external_crosstab' : (data.stats_source || 'python');
+  surveyEntry.inlineFocusOpen = false;
+  entrySyncFocus();
+  $('qe-confirm-source').textContent = surveyEntry.method === 'link' ? 'Google Form Link'
+    : (state.surveySource === 'bested' ? '本地文件（倍市得）' : '本地文件');
+  $('qe-question-toolbar').hidden = true;
+  $('qe-system-columns').hidden = true;
+  $('qe-selection-hint').textContent = '';
   state.uploadedFilename = data.filename;
   $('qe-focus-preview').open = false;
   $('context-form-details').open = true;
@@ -266,12 +318,12 @@ async function acceptGoogleFormsFamilySession(data) {
   if (!data?.questionnaire_family_id || !Array.isArray(data.languages) || !data.session_id) throw new Error('Google Forms 统一会话返回结果无效');
   if (state.sessionId && state.currentStep > 1) throw new Error('当前分析已经开始，不能替换回答来源');
   surveyEntry.method = 'link';
+  surveyEntry.step1View = 'link';
   surveyEntry.familyId = data.questionnaire_family_id;
   currentContextFileSignature = '';
   clearContextDraft();
   clearContextForm();
   entryInitializeSession(data);
-  entrySyncFocus();
   entryStatus('已连接多语言 Google Forms 回答');
   const count = Number(data.file_upload_answer_count) || 0;
   if (count) showToast(count + ' 个文件上传回答仅保留 Drive 元数据，文件内容未进入分析', 'info', 8000);
@@ -291,30 +343,40 @@ Object.defineProperty(window, 'surveySessionIngress', {
   value: Object.freeze({
     acceptGoogleFormsFamilySession,
     isLocked: surveyUploadIsLocked,
+    setGoogleLinkAvailable(available) {
+      surveyEntry.googleLinkAvailable = available === true;
+      renderSurveyEntry();
+    },
     setSourceBusy(value) { surveyEntry.sourceBusy = value; renderSurveyEntry(); },
   }), configurable: true, enumerable: false, writable: false,
 });
 
 function renderSurveyFocus() {
   entrySyncFocus();
-  const locked = entryHasStatistics() || surveyEntry.statsSource === 'external_crosstab';
+  const external = surveyEntry.statsSource === 'external_crosstab';
+  const locked = entryHasStatistics() || external;
   const busy = surveyEntryBusy();
   const readonly = state.currentStep > 2;
   const inputLocked = surveyConfirmationIsLocked();
+  const loading = surveyEntry.columnsLoading && !external;
+  if (locked || inputLocked) surveyEntry.inlineFocusOpen = false;
+  mountSurveyFocus();
   $('qe-data-confirm').toggleAttribute('inert', inputLocked);
-  $('qe-columns-status').hidden = !surveyEntry.columnsLoading;
+  $('qe-columns-status').hidden = !loading;
+  $('qe-columns-panel').hidden = loading;
   $('qe-focus-lock').hidden = !locked;
-  $('qe-insight-disabled').hidden = !locked;
+  $('qe-confirm-focus').textContent = ENTRY_FOCUS[surveyEntry.focus].label;
+  $('qe-confirm-focus-lock').hidden = !locked;
+  $('qe-change-focus').hidden = locked;
+  $('qe-return-upload').hidden = !external;
   document.querySelectorAll('[data-entry-focus]').forEach(button => {
     const key = button.dataset.entryFocus;
     const active = key === surveyEntry.focus;
-    button.disabled = inputLocked || (locked && key !== 'statistics') || (key === 'quick' && !state.reportStyleSelection.enabled);
+    button.disabled = inputLocked || (locked && key !== 'statistics')
+      || (key === 'quick' && !!state.sessionId && !state.reportStyleSelection.enabled);
     button.classList.toggle('is-selected', active);
     button.setAttribute('aria-checked', String(active));
-    document.querySelector('[data-entry-focus-badge="' + key + '"]').textContent =
-      locked ? (active ? '已自动选择' : '暂不可选') : (active ? '当前选择' : '可选择');
   });
-  $('qe-focus-stats').textContent = locked ? '统计来源：已上传的专业统计表' : (surveyEntry.focus === 'quick' ? '先确认分析重点和大纲，再整份写作并自动运行 Python 量表比较校验。阅读时可按需发起 AI 核验。' : (surveyEntry.focus === 'insight' ? '围绕研究目标解释观点、原因与关键差异，突出影响决策的发现。' : '围绕客观题分布、量表结果与人群差异组织报告，开放题辅助解释数字。'));
   $('qe-focus-outline').innerHTML = ENTRY_FOCUS[surveyEntry.focus].outline
     .map(([title, text]) => '<div class="qe-outline-row"><strong>' + esc(title) + '</strong><p>' + esc(text) + '</p></div>').join('');
   $('qe-return-upload').disabled = busy || readonly;
@@ -324,11 +386,16 @@ function renderSurveyFocus() {
     : (busy ? '正在处理…' : (state.sessionId && state.mode !== 'crosstab' && !state.columns
       ? '请先完成题型识别' : '确认并生成分析方案'));
   if (state.columns && state.mode !== 'crosstab') renderQuestionList();
-  applyStepBarForMode();
 }
+document.addEventListener('survey-step-rendered', mountSurveyFocus);
+$('qe-change-focus').addEventListener('click', () => {
+  if (surveyConfirmationIsLocked() || surveyEntry.statsSource === 'external_crosstab') return;
+  surveyEntry.inlineFocusOpen = !surveyEntry.inlineFocusOpen;
+  mountSurveyFocus();
+});
 document.querySelectorAll('[data-entry-focus]').forEach(button => {
   button.addEventListener('click', () => {
-    if (surveyConfirmationIsLocked() || entryHasStatistics() || surveyEntry.statsSource === 'external_crosstab' || (button.dataset.entryFocus === 'quick' && !state.reportStyleSelection.enabled)) return;
+    if (surveyConfirmationIsLocked() || entryHasStatistics() || surveyEntry.statsSource === 'external_crosstab' || button.disabled) return;
     surveyEntry.preferredFocus = button.dataset.entryFocus;
     renderSurveyFocus();
   });
@@ -343,6 +410,10 @@ $('qe-return-upload').addEventListener('click', () => {
   state.columns = null;
   state.planData = null;
   surveyEntry.importSignature = '';
+  surveyEntry.statsSource = 'python';
+  surveyEntry.method = 'local';
+  surveyEntry.step1View = 'local';
+  $('qe-optional-files').open = true;
   goStep(1);
   renderSurveyEntry();
   entryStatus('请移除统计结果表后继续；回答数据、问卷源文件和调研背景会保留。');
@@ -404,12 +475,15 @@ function returnToSurveyFocus() {
   goStep(2);
   $('qe-focus-status').textContent = '';
   renderSurveyFocus();
-  document.querySelector('[data-entry-focus="' + surveyEntry.focus + '"]').focus();
+  $(surveyEntry.statsSource === 'external_crosstab' ? 'qe-return-upload' : 'qe-change-focus').focus();
   document.querySelector('.main').scrollTo({ top: 0, behavior: 'auto' });
 }
 $('qe-retry-plan').addEventListener('click', returnToSurveyFocus);
 
 function resetUploadZone() {
+  surveyEntry.step1View = 'picker';
+  surveyEntry.inlineFocusOpen = false;
+  $('qe-optional-files').open = false;
   surveyEntry.method = 'local';
   surveyEntry.files = { responses: null, questionnaire: null, statistics: null };
   surveyEntry.preferredFocus = 'insight';

@@ -11,10 +11,10 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=88" />
+  <link rel="stylesheet" href="/static/style.css?v=89" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
   <link rel="stylesheet" href="/static/report-sources.css?v=1" />
-  <link rel="stylesheet" href="/static/survey-entry.css?v=8" />
+  <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
 </head>
 
 <body>
@@ -174,119 +174,203 @@
 
       <!-- STEP 1: Upload -->
       <section class="panel" id="panel-1">
-        <div class="step-bar" id="step-bar-1">
+        <nav class="step-bar survey-step-bar" id="step-bar-1" aria-label="问卷分析步骤">
           <button class="step-bar__item step-bar__item--active" data-survey-step="1"><span
               class="step-bar__num">1</span><span class="step-bar__label">上传数据</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="2"><span class="step-bar__num">2</span><span
               class="step-bar__label">数据确认</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="3"><span class="step-bar__num">3</span><span
               class="step-bar__label">方案确认</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="4"><span class="step-bar__num">4</span><span
               class="step-bar__label">生成报告</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="5"><span class="step-bar__num">5</span><span
               class="step-bar__label">报告 &amp; 追问</span></button>
-        </div>
-        <div class="panel__header">
-          <h1 class="panel__title">选择数据导入方式</h1>
-          <p class="panel__desc">两种方式都会进入同一套数据确认、报告重心选择和报告生成流程。</p>
-        </div>
-        <div class="qe-tabs" role="tablist" aria-label="数据导入方式">
-          <button class="qe-tab is-selected" type="button" id="qe-local-tab" role="tab" aria-selected="true" aria-controls="qe-local-panel" data-entry-method="local">
-            <span class="qe-icon" aria-hidden="true">↑</span><span><strong>上传本地文件</strong><small>上传问卷回答数据及可选辅助资料</small></span><span class="qe-badge">默认入口</span>
-          </button>
-          <button class="qe-tab" type="button" id="qe-link-tab" role="tab" aria-selected="false" aria-controls="qe-link-panel" data-entry-method="link">
-            <span class="qe-icon" aria-hidden="true">↗</span><span><strong>粘贴 Google Form Link</strong><small>需要为谷歌服务账号添加问卷编辑权限</small></span><span class="qe-badge" id="qe-link-badge">适配中</span>
-          </button>
-        </div>
-        <section class="qe-surface" id="qe-local-panel" role="tabpanel" aria-labelledby="qe-local-tab">
-          <div class="qe-file-heading"><div><h2>必填文件</h2><p>上传包含每位受访者逐题回答的数据表。</p></div>
-            <label class="qe-platform" for="qe-platform">调研平台<select id="qe-platform"><option value="auto">自动识别</option><option value="google">Google Forms</option><option value="bested">倍市得</option></select></label>
-          </div>
-          <div class="qe-file" data-entry-drop="responses">
-            <input id="qe-responses" type="file" accept=".csv,.xlsx" hidden>
-            <button class="qe-file-pick" type="button" data-entry-pick="responses"><span class="qe-icon" aria-hidden="true">▤</span><span><strong>问卷回答数据</strong><small>CSV / XLSX · 每份文件最大 50MB</small><span class="qe-filename" data-entry-name="responses">未选择文件</span></span><span class="qe-file-action">选择文件</span></button>
-            <button class="qe-remove" type="button" data-entry-remove="responses" hidden aria-label="移除问卷回答数据">移除</button>
-          </div>
-          <div class="qe-optional">
-            <h2>可选文件</h2><p>有则上传，可提高结构识别准确度或复用已有统计口径。</p>
-            <div class="qe-file-grid">
-              <div class="qe-file" data-entry-drop="questionnaire">
-                <input id="qe-questionnaire" type="file" accept=".xls,.xlsx" hidden>
-                <button class="qe-file-pick" type="button" data-entry-pick="questionnaire"><span class="qe-icon" aria-hidden="true">▥</span><span><strong>调研问卷源文件</strong><small>仅支持倍市得导出的 XLS / XLSX；用于读取题型、选项和矩阵结构</small><span class="qe-filename" data-entry-name="questionnaire">未选择文件</span></span><span class="qe-file-action">选择文件</span></button>
-                <button class="qe-remove" type="button" data-entry-remove="questionnaire" hidden aria-label="移除调研问卷源文件">移除</button>
-              </div>
-              <div class="qe-file" data-entry-drop="statistics">
-                <input id="qe-statistics" type="file" accept=".xlsx" hidden>
-                <button class="qe-file-pick" type="button" data-entry-pick="statistics"><span class="qe-icon" aria-hidden="true">▦</span><span><strong>统计结果表</strong><small>仅适配倍市得专业统计表 XLSX，需配套问卷源文件；上传后固定采用“统计解读”</small><span class="qe-filename" data-entry-name="statistics">未选择文件</span></span><span class="qe-file-action">选择文件</span></button>
-                <button class="qe-remove" type="button" data-entry-remove="statistics" hidden aria-label="移除统计结果表">移除</button>
-              </div>
+        </nav>
+        <div class="qe-entry-content" id="qe-entry-content">
+          <div class="panel__header panel__header--row">
+            <div>
+              <h1 class="panel__title" id="qe-entry-title">选择问卷数据导入方式</h1>
+              <p class="panel__desc" id="qe-entry-description">选择本次数据的来源，导入后即可确认分析题目与调研背景。</p>
+            </div>
+            <div class="qe-header-actions" id="qe-entry-actions" hidden>
+              <span class="qe-badge" id="qe-entry-badge"></span>
+              <button class="btn btn--ghost btn--sm" type="button" id="qe-back-picker">← 更换导入方式</button>
             </div>
           </div>
-          <p class="qe-hint" id="qe-platform-hint">自动识别会参考配套问卷；仅有回答表时按通用表格读取，请在下一步核对题型。</p>
-          <div class="qe-notice" id="qe-upload-rule" hidden role="status"></div>
-          <div class="qe-actions"><button class="btn btn--primary" type="button" id="qe-upload" disabled>上传文件并继续</button></div>
-        </section>
-        <section class="qe-surface" id="qe-link-panel" role="tabpanel" aria-labelledby="qe-link-tab" hidden>
-          <p class="qe-hint">请先将谷歌服务账号添加为问卷编辑者，再粘贴编辑链接；公开填写链接不会授予服务账号读取权限。</p>
-          <div class="qe-account"><strong>谷歌服务账号</strong><code id="qe-service-account">nancysong@research-and-analysis-platform.iam.gserviceaccount.com</code><button type="button" class="btn btn--ghost" id="qe-copy-account">复制账号</button></div>
-          <div class="qe-notice" id="qe-link-status" role="status">正在检查 Google Forms 入口是否可用…</div>
-          <div id="survey-google-upload"></div>
-        </section>
+          <div id="qe-entry-picker" class="entry-picker-grid" aria-label="数据导入方式">
+            <button class="entry-card" type="button" id="qe-local-tab" aria-controls="qe-local-panel" data-entry-method="local">
+              <span class="entry-card__top"><span class="qe-icon entry-card__icon" aria-hidden="true">↑</span><span class="qe-badge">支持 CSV / XLSX</span></span>
+              <span><strong class="entry-card__title">上传本地文件</strong><span class="entry-card__desc">从电脑上传已导出的问卷回答表格。适用于 Google Forms、倍市得及通用表格。</span></span>
+              <span class="entry-card__checklist">
+                <span>只需一份问卷回答数据即可开始分析</span>
+                <span>可选填倍市得问卷源文件或专业统计结果表</span>
+                <span>每份文件最大支持 50MB</span>
+              </span>
+              <span class="entry-card__footer">进入本地文件上传 <span aria-hidden="true">→</span></span>
+            </button>
+            <button class="entry-card entry-card--disabled" type="button" id="qe-link-tab" aria-controls="qe-link-panel" aria-disabled="true" data-entry-method="link">
+              <span class="entry-card__top"><span class="qe-icon entry-card__icon" aria-hidden="true">↗</span><span class="qe-badge" id="qe-link-badge">适配中</span></span>
+              <span><strong class="entry-card__title">粘贴 Google Form Link</strong><span class="entry-card__desc">直接连接 Google Forms 并读取最新回答，可合并多语言数据。</span></span>
+              <span class="entry-card__checklist">
+                <span>支持合并 1–10 个问卷编辑链接</span>
+                <span>需要为谷歌服务账号添加问卷编辑权限</span>
+                <span>可保存调研项目，后续刷新回收数据</span>
+              </span>
+              <span class="entry-card__footer"><span id="qe-link-cta">适配中 · 暂未开放</span><span id="qe-link-arrow" aria-hidden="true" hidden>→</span></span>
+            </button>
+          </div>
+          <div class="qe-entry-view" id="qe-local-panel" hidden aria-labelledby="qe-entry-title">
+            <section class="qe-surface" aria-label="上传问卷文件">
+              <div class="qe-file-heading">
+                <div><h2 class="qe-section-title"><span class="qe-section-number" aria-hidden="true">1</span>上传问卷文件</h2><p>上传包含每位受访者逐题回答的数据表。</p></div>
+                <label class="platform-inline" for="qe-platform">调研平台<select id="qe-platform"><option value="auto">自动识别</option><option value="google">Google Forms</option><option value="bested">倍市得</option></select></label>
+              </div>
+              <div class="qe-file required-dropzone" data-entry-drop="responses">
+                <input id="qe-responses" type="file" accept=".csv,.xlsx" hidden>
+                <button class="qe-file-pick" type="button" data-entry-pick="responses">
+                  <span class="qe-icon" aria-hidden="true">▤</span>
+                  <span><span class="qe-required-title"><strong>问卷回答数据</strong><span class="qe-badge qe-badge--required">必填</span></span><small>CSV / XLSX · 每份文件最大 50MB · 可拖入文件</small><span class="qe-filename" data-entry-name="responses">未选择文件</span></span>
+                  <span class="qe-file-action">选择文件</span>
+                </button>
+                <button class="qe-remove" type="button" data-entry-remove="responses" hidden aria-label="移除问卷回答数据">移除</button>
+              </div>
+              <details class="optional-disclosure" id="qe-optional-files">
+                <summary><span>倍市得辅助文件</span><span class="qe-badge">选填</span></summary>
+                <div class="optional-disclosure__body">
+                  <p>可补充问卷结构，或沿用专业统计表的统计口径。</p>
+                  <div class="optional-slots">
+                    <div class="qe-file" data-entry-drop="questionnaire">
+                      <input id="qe-questionnaire" type="file" accept=".xls,.xlsx" hidden>
+                      <button class="qe-file-pick" type="button" data-entry-pick="questionnaire"><span class="qe-icon" aria-hidden="true">▥</span><span><strong>调研问卷源文件</strong><small>仅支持倍市得导出的 XLS / XLSX；用于读取题型、选项和矩阵结构</small><span class="qe-filename" data-entry-name="questionnaire">未选择文件</span></span><span class="qe-file-action">选择文件</span></button>
+                      <button class="qe-remove" type="button" data-entry-remove="questionnaire" hidden aria-label="移除调研问卷源文件">移除</button>
+                    </div>
+                    <div class="qe-file" data-entry-drop="statistics">
+                      <input id="qe-statistics" type="file" accept=".xlsx" hidden>
+                      <button class="qe-file-pick" type="button" data-entry-pick="statistics"><span class="qe-icon" aria-hidden="true">▦</span><span><strong>统计结果表</strong><small>仅适配倍市得专业统计表 XLSX，需配套问卷源文件；上传后固定采用“统计解读”</small><span class="qe-filename" data-entry-name="statistics">未选择文件</span></span><span class="qe-file-action">选择文件</span></button>
+                      <button class="qe-remove" type="button" data-entry-remove="statistics" hidden aria-label="移除统计结果表">移除</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+              <p class="qe-hint" id="qe-platform-hint">自动识别会参考配套问卷；仅有回答表时按通用表格读取，请在下一步核对题型。</p>
+              <div class="qe-notice" id="qe-upload-rule" hidden role="status">请补充配套的倍市得问卷源文件，再上传专业统计表。</div>
+            </section>
+            <div id="qe-local-focus">
+              <section class="qe-surface" id="qe-focus-panel" aria-label="选择报告方式">
+                <h2 class="qe-section-title"><span class="qe-section-number" aria-hidden="true">2</span>选择报告方式</h2>
+                <div class="qe-notice" id="qe-focus-lock" hidden role="status">
+                  <strong>已选择专业统计表，报告方式固定为统计解读</strong>
+                  <p>分析将直接沿用专业统计表的口径。</p>
+                  <button class="btn btn--ghost" type="button" id="qe-unlock-statistics">移除统计结果表并解锁</button>
+                </div>
+                <div class="qe-focus-options" role="radiogroup" aria-label="报告方式">
+                  <button class="qe-focus-choice" type="button" role="radio" aria-checked="false" data-entry-focus="quick">
+                    <span class="qe-choice-title"><strong>快速总结</strong><span class="qe-badge">省时省量</span></span>
+                    <span class="qe-choice-summary">结合统计与原文快速输出整份初稿，阅读时可划选关键句子按需发起 AI 核验。</span>
+                    <span class="qe-choice-metrics">
+                      <span><span>耗时</span><strong>初稿约 2～5 分钟（最快）</strong></span>
+                      <span><span>Token</span><strong>低（约 7 万～24 万；核验另计）</strong></span>
+                    </span>
+                    <span class="qe-choice-fit"><strong>适合场景</strong> 刚回收数据想快速摸底、会前同步结论，或无需对主观题做逐条精确计数。</span>
+                    <span class="qe-choice-boundary">不做前置开放题逐条精确计数；不支持单章局部重做。</span>
+                  </button>
+                  <button class="qe-focus-choice" type="button" role="radio" aria-checked="true" data-entry-focus="insight">
+                    <span class="qe-choice-title"><strong>观点洞察</strong><span class="qe-badge">默认推荐 · 深度定性</span></span>
+                    <span class="qe-choice-summary">逐条分类去重统计玩家观点人数并跨题归纳，深挖原因、场景与分歧，聚焦决策发现。</span>
+                    <span class="qe-choice-metrics">
+                      <span><span>耗时</span><strong>约 20～35 分钟（多题 50 分钟+）</strong></span>
+                      <span><span>Token</span><strong>高（约 50 万～130 万+）</strong></span>
+                    </span>
+                    <span class="qe-choice-fit"><strong>适合场景</strong> 主观开放题较多、需交付正式洞察报告、必须给出各观点精确提及人数。</span>
+                    <span class="qe-choice-boundary">支持按单章局部重做；自动校验并修补量表均值比较误差。</span>
+                  </button>
+                  <button class="qe-focus-choice" type="button" role="radio" aria-checked="false" data-entry-focus="statistics">
+                    <span class="qe-choice-title"><strong>统计解读</strong><span class="qe-badge">定量指标 · 跑数表</span></span>
+                    <span class="qe-choice-summary">聚焦客观题分布、量表得分与画像人群交叉差异，用开放题解释数字，文末附完整统计表。</span>
+                    <span class="qe-choice-metrics">
+                      <span><span>耗时</span><strong>常规约 5～15 分钟（大样本 15～40 分钟+）</strong></span>
+                      <span><span>Token</span><strong>中（约 20 万～60 万；大样本另增）</strong></span>
+                    </span>
+                    <span class="qe-choice-fit"><strong>适合场景</strong> 以打分或选择题为主、重点看人群对比，或已上传倍市得专业统计表。</span>
+                    <span class="qe-choice-boundary">上传专业统计表后自动锁定此方式，直接沿用原表统计口径。</span>
+                  </button>
+                </div>
+                <p class="qe-focus-footnote">参考口径：上述耗时与 Token 基于约 50～170 份样本常规问卷的报告生成阶段实测/折算，实际随样本量、开放题数及模型排队波动；前置题型识别与方案确认另需约 1～2 分钟。</p>
+                <details class="qe-focus-preview" id="qe-focus-preview">
+                  <summary>查看报告结构示例</summary>
+                  <p class="qe-hint">快速总结按原题顺序呈现；观点洞察与统计解读在下一步确认分析结构。</p>
+                  <div id="qe-focus-outline"></div>
+                </details>
+              </section>
+            </div>
+            <div class="qe-actions"><button class="btn btn--primary" type="button" id="qe-upload" disabled>上传文件并继续</button></div>
+          </div>
+          <div class="qe-entry-view" id="qe-link-panel" hidden aria-labelledby="qe-entry-title">
+            <section class="qe-surface" aria-label="连接问卷">
+              <h2 class="qe-section-title"><span class="qe-section-number" aria-hidden="true">1</span>连接问卷</h2>
+              <div class="qe-account"><strong>谷歌服务账号</strong><code id="qe-service-account">nancysong@research-and-analysis-platform.iam.gserviceaccount.com</code><button type="button" class="btn btn--ghost" id="qe-copy-account">复制账号</button></div>
+              <div class="qe-notice" id="qe-link-status" role="status">正在检查 Google Forms 入口是否可用…</div>
+              <div id="survey-google-upload"></div>
+            </section>
+            <div id="qe-link-focus"></div>
+            <div class="qe-actions" id="qe-link-continue" hidden></div>
+          </div>
+        </div>
         <p class="qe-status" id="qe-upload-status" role="status" aria-live="polite"></p>
       </section>
 
       <!-- STEP 2: Data confirm (column types) -->
       <section class="panel panel--hidden" id="panel-2">
-        <div class="step-bar" id="step-bar-2">
+        <nav class="step-bar survey-step-bar" id="step-bar-2" aria-label="问卷分析步骤">
           <button class="step-bar__item" data-survey-step="1"><span class="step-bar__num">1</span><span
               class="step-bar__label">上传数据</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item step-bar__item--active" data-survey-step="2"><span
               class="step-bar__num">2</span><span class="step-bar__label">数据确认</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="3"><span class="step-bar__num">3</span><span
               class="step-bar__label">方案确认</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="4"><span class="step-bar__num">4</span><span
               class="step-bar__label">生成报告</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="5"><span class="step-bar__num">5</span><span
               class="step-bar__label">报告 &amp; 追问</span></button>
-        </div>
+        </nav>
         <div class="panel__header">
-          <h1 class="panel__title">数据确认</h1>
-          <p class="panel__desc" id="preview-meta">已读取文件</p>
+          <h1 class="panel__title">确认分析题目与调研背景</h1>
+          <p class="panel__desc">核对题型并勾选要分析的题目。题型会直接影响统计口径。</p>
         </div>
 
         <div id="qe-data-confirm">
-        <section class="qe-confirm-section qe-surface" id="qe-focus-panel" aria-label="选择报告方式">
-          <div><h2 class="qe-section-title"><span class="qe-section-number" aria-hidden="true">1</span>选择报告方式</h2><p class="panel__desc">按阅读目的选择；三种方式都保留题型、选项与原始数据的对应关系。</p></div>
-          <div class="qe-notice" id="qe-focus-lock" hidden role="status"><strong>已上传专业统计表，报告重心已固定</strong><p>将以该表为正式统计口径，自动采用“统计解读”。如需观点洞察，请返回上传页移除统计表，其他文件会保留。</p><button class="btn btn--ghost" type="button" id="qe-return-upload">返回上传页移除统计表</button></div>
-            <div class="qe-focus-options" role="radiogroup" aria-label="报告方式">
-              <button class="qe-focus-choice" type="button" role="radio" aria-checked="false" data-entry-focus="quick">
-                <span class="qe-choice-title"><strong>快速总结</strong><span class="qe-badge" data-entry-focus-badge="quick">可选择</span></span>
-                <p>基于已选题目的统计与回答写作，再核对来源、原意与人数范围。</p>
-              </button>
-              <button class="qe-focus-choice" type="button" role="radio" aria-checked="true" data-entry-focus="insight" aria-describedby="qe-insight-disabled">
-                <span class="qe-choice-title"><strong>观点洞察</strong><span class="qe-badge" data-entry-focus-badge="insight">当前选择</span></span>
-                <p>围绕研究目标分析玩家想法、原因与关键差异，只展开影响决策的重要发现。</p>
-                <span id="qe-insight-disabled" hidden>当前不可选：请先移除已上传的统计结果表。</span>
-              </button>
-              <button class="qe-focus-choice" type="button" role="radio" aria-checked="false" data-entry-focus="statistics">
-                <span class="qe-choice-title"><strong>统计解读</strong><span class="qe-badge" data-entry-focus-badge="statistics">可选择</span></span>
-                <p>回答总体结果怎样、不同人群有何差异、哪些指标值得关注，以及开放题如何解释数字。</p>
-              </button>
-            </div>
-          <p class="qe-hint" id="qe-focus-stats"></p>
-          <details class="qe-focus-preview" id="qe-focus-preview">
-            <summary>查看报告结构示例</summary>
-            <p class="qe-hint">快速总结按原题顺序呈现；观点洞察与统计解读在下一步确认分析结构。</p>
-            <div id="qe-focus-outline"></div>
-          </details>
+        <section class="qe-summary-bar" aria-label="本次数据与报告方式">
+          <div class="qe-summary-items">
+            <span>数据源 <strong id="qe-confirm-source"></strong></span>
+            <span id="preview-meta"></span>
+            <span>报告方式 <strong id="qe-confirm-focus"></strong><span class="qe-badge" id="qe-confirm-focus-lock" hidden>已锁定</span></span>
+          </div>
+          <button class="btn btn--ghost btn--sm" type="button" id="qe-change-focus" aria-expanded="false" aria-controls="qe-inline-focus">更改报告方式</button>
+          <button class="btn btn--ghost btn--sm" type="button" id="qe-return-upload" hidden>返回上传页移除统计表</button>
         </section>
+        <div id="qe-inline-focus" hidden></div>
+        <div class="qe-loading" id="qe-columns-status" role="status" hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <div>
+            <strong id="qe-columns-loading-title">正在识别题型与中文题名…</strong>
+            <p>识别期间可以先填写下方的调研背景。</p>
+            <div class="thinking-block__stream" id="col-stream-text"></div>
+          </div>
+        </div>
         <section class="qe-confirm-section qe-surface" id="qe-columns-panel" aria-labelledby="qe-confirm-title">
           <div class="col-confirm-header">
-            <h2 class="qe-section-title"><span class="qe-section-number" aria-hidden="true">2</span><span id="qe-confirm-title">确认题型</span></h2>
+            <h2 class="qe-section-title"><span class="qe-section-number" aria-hidden="true">1</span><span id="qe-confirm-title">确认题型</span></h2>
             <span class="col-confirm-count" id="col-confirm-count"></span>
           </div>
           <p class="panel__desc" id="qe-confirm-description">请逐一核对题型与中文题名。题型直接影响后续统计口径。</p>
-          <p class="qe-hint" id="qe-columns-status" role="status" hidden>正在准备题型，可先选择报告方式、补充调研背景。</p>
           <div class="qe-question-toolbar" id="qe-question-toolbar" hidden>
             <div class="qe-question-tabs" role="tablist" aria-label="题目筛选">
               <button type="button" role="tab" aria-selected="true" data-question-filter="all">全部题目</button>
@@ -302,7 +386,7 @@
         <div class="context-form-wrap" id="context-form-wrap">
           <details class="context-form__details" id="context-form-details" open>
             <summary class="context-form__summary">
-              <span class="context-form__summary-title"><span class="qe-section-number" aria-hidden="true">3</span>补充调研背景（选填）</span>
+              <span class="context-form__summary-title"><span class="qe-section-number" aria-hidden="true">2</span>补充调研背景（选填）</span>
               <span class="context-form__summary-hint">补充业务问题和目标用户，让报告更贴近产品决策；不填也可继续</span>
             </summary>
             <div class="context-form__body">
@@ -341,18 +425,22 @@
       </dialog>
       <!-- STEP 3: Plan -->
       <section class="panel panel--hidden" id="panel-3">
-        <div class="step-bar" id="step-bar-3">
+        <nav class="step-bar survey-step-bar" id="step-bar-3" aria-label="问卷分析步骤">
           <button class="step-bar__item" data-survey-step="1"><span class="step-bar__num">1</span><span
               class="step-bar__label">上传数据</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="2"><span class="step-bar__num">2</span><span
               class="step-bar__label">数据确认</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item step-bar__item--active" data-survey-step="3"><span
               class="step-bar__num">3</span><span class="step-bar__label">方案确认</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="4"><span class="step-bar__num">4</span><span
               class="step-bar__label">生成报告</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="5"><span class="step-bar__num">5</span><span
               class="step-bar__label">报告 &amp; 追问</span></button>
-        </div>
+        </nav>
         <div class="panel__header">
           <h1 class="panel__title">AI 分析方案</h1>
           <p class="panel__desc" data-uitext="panel_plan_desc">AI 已规划以下分析方案，请确认或提出修改意见</p>
@@ -402,18 +490,22 @@
 
       <!-- STEP 4: Generating -->
       <section class="panel panel--hidden" id="panel-4">
-        <div class="step-bar" id="step-bar-4">
+        <nav class="step-bar survey-step-bar" id="step-bar-4" aria-label="问卷分析步骤">
           <button class="step-bar__item" data-survey-step="1"><span class="step-bar__num">1</span><span
               class="step-bar__label">上传数据</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="2"><span class="step-bar__num">2</span><span
               class="step-bar__label">数据确认</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="3"><span class="step-bar__num">3</span><span
               class="step-bar__label">方案确认</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item step-bar__item--active" data-survey-step="4"><span
               class="step-bar__num">4</span><span class="step-bar__label">生成报告</span></button>
+          <span class="step-bar__chevron" aria-hidden="true">›</span>
           <button class="step-bar__item" data-survey-step="5"><span class="step-bar__num">5</span><span
               class="step-bar__label">报告 &amp; 追问</span></button>
-        </div>
+        </nav>
         <div class="panel__header">
           <h1 class="panel__title" id="report-generation-title">生成分析报告</h1>
           <p class="panel__desc" id="report-generation-description" data-uitext="panel_report_desc">AI 正在基于确定性统计结果与开放题反馈逐章撰写报告，章节完成并校验后将自动展示。</p>
@@ -664,6 +756,11 @@
                 <section id="report-evidence-tools" aria-label="报告来源"></section>
                 <div class="report-content markdown-body" id="report-content"></div>
               </div>
+            </div>
+            <div class="report-resizer" id="report-resizer" role="separator" aria-label="调整报告与追问宽度"
+                 aria-orientation="vertical" aria-controls="qa-side" tabindex="0">
+              <span class="report-resizer__grip" aria-hidden="true"></span>
+              <span class="report-resizer__pill" aria-hidden="true" hidden></span>
             </div>
             <aside class="qa-side" id="qa-side">
               <div class="qa-side__header">
@@ -2154,12 +2251,12 @@
 <dialog class="qe-editor" id="report-regenerate-dialog" aria-labelledby="report-regenerate-title"><div class="qe-editor-head"><h2 id="report-regenerate-title">生成新版本</h2><button class="btn btn--ghost" type="button" id="report-regenerate-close">关闭</button></div><div class="qe-editor-body"><p id="report-regenerate-base"></p><label class="qe-editor-field">补充要求（选填）<textarea id="report-regenerate-instruction" rows="4"></textarea></label></div><div class="qe-editor-actions"><button class="btn btn--primary" type="button" id="report-regenerate-start">重新生成</button></div></dialog>
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.0/marked.min.js"></script>
   <!-- app.js 已按业务线拆分;顺序固定:core 最先,各 feature 居中(均含原顺序的初始化代码) -->
-  <script src="/static/js/core/core.js?v=41"></script>
+  <script src="/static/js/core/core.js?v=42"></script>
   <script src="/static/js/core/feature-permissions.js?v=5"></script>
   <script src="/static/js/features/report-sources.js?v=1"></script>
-  <script src="/static/js/features/survey.js?v=46"></script>
-  <script src="/static/js/features/survey-entry.js?v=9"></script>
-  <script src="/static/js/features/questionnaire-sources.js?v=5"></script>
+  <script src="/static/js/features/survey.js?v=47"></script>
+  <script src="/static/js/features/survey-entry.js?v=10"></script>
+  <script src="/static/js/features/questionnaire-sources.js?v=6"></script>
   <script src="/static/js/features/report-postwrite-review.js?v=11"></script>
   <script src="/static/js/features/report.js?v=68"></script>
   <script src="/static/js/features/profile.js?v=2"></script>
@@ -2172,7 +2269,7 @@
   <script src="/static/js/features/group-tasks.js?v=23"></script>
   <script src="/static/js/features/roster-sources.js?v=7"></script>
   <script src="/static/js/features/reward-batches.js?v=10"></script>
-  <script src="/static/js/features/nav.js?v=45"></script>
+  <script src="/static/js/features/nav.js?v=46"></script>
   <script src="/static/js/features/comment.js?v=29"></script>
 <script src="/static/js/features/annotate.js?v=46"></script>
 <script src="/static/js/features/annotate_review.js?v=3"></script>

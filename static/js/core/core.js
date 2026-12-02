@@ -139,32 +139,20 @@ function renderSideNav() {
 }
 
 function renderStepBars() {
-  // 更新所有问卷分析 step-bar 按钮状态
-  document.querySelectorAll('[data-survey-step]').forEach(btn => {
-    const n = +btn.dataset.surveyStep;
-    btn.classList.remove('step-bar__item--active', 'step-bar__item--done');
-    if (n === state.viewStep) {
-      btn.classList.add('step-bar__item--active');
-    } else if (n <= state.currentStep) {
-      // currentStep 本身在回看其他步骤时也显示为 --done（可点击）
-      btn.classList.add('step-bar__item--done');
-    }
-    btn.disabled = n > state.currentStep;
+  document.querySelectorAll('[data-survey-step]').forEach(button => {
+    const step = Number(button.dataset.surveyStep);
+    const active = step === state.viewStep;
+    const done = step < state.viewStep;
+    const reached = !active && !done && step <= state.currentStep;
+    button.classList.toggle('step-bar__item--active', active);
+    button.classList.toggle('step-bar__item--done', done);
+    button.classList.toggle('step-bar__item--reached', reached);
+    if (active) button.setAttribute('aria-current', 'step');
+    else button.removeAttribute('aria-current');
+    button.disabled = step > state.currentStep;
+    button.querySelector('.step-bar__num').textContent = done ? '✓' : String(step);
   });
-  applyStepBarForMode();
-}
-
-// All questionnaire imports share five steps, including external statistics.
-function applyStepBarForMode() {
-  const seq = [1, 2, 3, 4, 5];
-  document.querySelectorAll('.step-bar').forEach(bar => {
-    bar.querySelectorAll('[data-survey-step]').forEach(btn => {
-      const step = Number(btn.dataset.surveyStep);
-      btn.hidden = !seq.includes(step);
-      const num = btn.querySelector('.step-bar__num');
-      if (num) num.textContent = String(seq.indexOf(step) + 1);
-    });
-  });
+  document.dispatchEvent(new Event('survey-step-rendered'));
 }
 
 function clearTransientSelection() {
