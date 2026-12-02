@@ -231,6 +231,7 @@ function entryInitializeSession(data) {
   state.reportVersionLoading = false;
   clearPlanInput();
   state.sessionReport = {
+    sampleCount: Number(data.total_rows) || 0,
     id: null, reportMd: null, title: '', reportNo: '', version: null, versions: [],
     activeVersion: null, selectedVersion: null, nextVersion: null, maxVersions: 5,
     canGenerateVersion: true, versionInstructions: {}, qaHtml: '', qaMessages: [],

@@ -6,36 +6,6 @@ function reportModeLabel(mode) {return {quick:'快速总结',insight:'观点洞�
 // STEP 4: Stats + Report
 // ============================================================
 
-function resetReportFailureUi() {
-  state.sessionReport.error = '';
-  state.sessionReport.reportLlmUsage = null;
-  const box = $('report-error');
-  if (box) box.hidden = true;
-  $('ps-stats')?.classList.remove('progress-step--failed');
-  $('ps-writing')?.classList.remove('progress-step--failed');
-  const indicator = $('report-stream-container')?.querySelector('.stream-indicator');
-  indicator?.classList.remove('stream-indicator--failed');
-  const title = $('report-stream-status-title');
-  const meta = $('report-stream-status-meta');
-  const count = $('report-stream-count');
-  const progress = $('report-generation-progress');
-  const progressBar = $('report-generation-progress-bar');
-  if (title) title.textContent = '正在准备报告内容';
-  if (meta) meta.textContent = '每个章节完成并校验后会自动显示';
-  if (count) count.textContent = '正在准备生成步骤';
-  if (progress) progress.setAttribute('aria-valuenow', '0');
-  if (progressBar) progressBar.style.width = '0%';
-  document.querySelectorAll('[data-report-phase]').forEach(element => {
-    element.className = 'report-phase report-phase--pending';
-  });
-  const remaining = $('report-progress-remaining');
-  if (remaining) remaining.textContent = '正在计算后续处理步骤';
-  renderReportLlmUsage({
-    progressState: { phases: Object.fromEntries(REPORT_PHASE_ORDER.map(phase => [phase, 'pending'])) },
-    running: state.sessionReport.running,
-  });
-}
-
 function showReportFailureUi(message) {
   const rawMessage = String(message || '服务暂时不可用，请稍后重试');
   let cleanMessage = rawMessage;
@@ -44,28 +14,13 @@ function showReportFailureUi(message) {
   } else if (/Dify\s+(?:502|504)/i.test(rawMessage)) {
     cleanMessage = 'Dify 网关暂时无法完成请求，自动重试后仍未恢复，请稍后重新生成。';
   } else if (cleanMessage.length > 300) {
-    cleanMessage = `${cleanMessage.slice(0, 300)}…`;
+    cleanMessage = rawMessage.slice(0, 300) + '…';
   }
   state.sessionReport.error = cleanMessage;
-  const writing = $('ps-stats');
-  const failedStep = state.sessionReport.reportMode === 'quick' && writing?.classList.contains('progress-step--active')
-    ? writing : $('ps-writing');
-  failedStep?.classList.remove('progress-step--active', 'progress-step--done');
-  failedStep?.classList.add('progress-step--failed');
-
-  const box = $('report-error');
-  const messageEl = $('report-error-message');
-  if (messageEl) messageEl.textContent = cleanMessage;
-  if (box) box.hidden = false;
-
-  const stream = $('report-stream-container');
-  if (stream) stream.style.display = 'block';
-  const indicator = stream?.querySelector('.stream-indicator');
-  indicator?.classList.add('stream-indicator--failed');
-  const title = $('report-stream-status-title');
-  const meta = $('report-stream-status-meta');
-  if (title) title.textContent = '报告生成已中断';
-  if (meta) meta.textContent = '已完成的章节保留在下方，重新生成将从第一章开始';
+  const progress = state.sessionReport.generationProgress;
+  progress.endedAt = Date.now();
+  renderReportGeneration(progress);
+  _renderReportGenerationPreview();
 }
 
 function _formatReportWaitTime(ms) {
@@ -110,17 +65,6 @@ const REPORT_PHASE_LABELS = {
 const REPORT_PHASE_ORDER = Object.keys(REPORT_PHASE_LABELS);
 const REPORT_USAGE_PHASE_LABELS = {...REPORT_PHASE_LABELS, audit: 'AI 结论与统计核验'};
 const REPORT_LLM_LEGACY_TEXT = '该版本未记录模型/token用量';
-
-const REPORT_STATUS_LABELS = {
-  active: '处理中',
-  retrying: '自动修正',
-  recovered: '已恢复',
-  completed: '已完成',
-  degraded: '已降级',
-  skipped: '已跳过',
-  failed: '未完成',
-  cancelled: '已停止',
-};
 
 function _normalizeReportUsageNumber(value) {
   const parsed = Number(value);
@@ -327,27 +271,6 @@ function renderReportLlmUsage({ progressState = null, running = false } = {}) {
   const hasReport = Boolean(ctx?.reportMd);
   const summary = _reportUsageSummaryTexts(usageState, { running, hasReport });
 
-  document.querySelectorAll('[data-report-phase-meta]').forEach(element => {
-    const phase = element.dataset.reportPhaseMeta;
-    element.textContent = _reportUsagePhaseMeta(
-      phase,
-      progressState,
-      usageState,
-      { running, hasReport },
-    );
-    element.title = element.textContent;
-  });
-
-  const summaryBox = $('report-llm-summary');
-  const summaryTotal = $('report-llm-total');
-  const summaryNote = $('report-llm-summary-note');
-  if (summaryBox && summaryTotal && summaryNote) {
-    const visible = running || hasReport || Boolean(usageState);
-    summaryBox.hidden = !visible;
-    summaryTotal.textContent = summary.total || (running ? '模型 / Token 将在调用后显示' : REPORT_LLM_LEGACY_TEXT);
-    summaryNote.textContent = summary.note;
-  }
-
   const toolbar = $('report-toolbar-llm');
   const popover = $('report-llm-popover');
   const toolbarTotal = $('report-toolbar-llm-total');
@@ -404,59 +327,46 @@ function renderReportLlmUsage({ progressState = null, running = false } = {}) {
   }).join('');
 }
 
-function _renderWriterCapacity(notice = null) {
-  const summary = $('report-llm-summary');
-  if (!summary) return;
-  let box = $('report-writer-capacity');
-  if (!box && !notice) return;
-  if (!box) {
-    box = document.createElement('div');
-    box.id = 'report-writer-capacity';
-    box.className = 'report-progress-remaining';
-    box.setAttribute('role', 'status');
-    box.setAttribute('aria-live', 'polite');
-    summary.insertAdjacentElement('afterend', box);
-  }
-  box.replaceChildren();
-  box.hidden = !notice;
-  if (!notice) return;
-  const line = document.createElement('p');
-  line.style.margin = '0';
-  line.style.overflowWrap = 'anywhere';
-  line.style.color = ({
-    checking: 'var(--accent)',
-    sufficient: 'color-mix(in srgb, var(--green) 55%, var(--text))',
-    near_limit: 'color-mix(in srgb, var(--amber) 50%, var(--text))',
-    over_limit: 'color-mix(in srgb, var(--amber) 50%, var(--text))',
-  })[notice.status] || 'var(--text-2)';
-  line.textContent = '● ' + String(notice.message || '容量检查：暂时无法估算容量占用');
-  box.appendChild(line);
-  if (notice.impact) {
-    const impact = document.createElement('p');
-    impact.style.margin = '0';
-    impact.style.color = 'var(--text-2)';
-    impact.style.overflowWrap = 'anywhere';
-    impact.textContent = String(notice.impact);
-    box.appendChild(impact);
-  }
-}
+const REPORT_GENERATION_SAMPLE_THRESHOLD = 500;
+const REPORT_GENERATION_DONE = new Set(['completed', 'degraded', 'skipped']);
+const REPORT_GENERATION_PHASES = {
+  stats: ['计算统计数据', '计算频数、占比与交叉表'],
+  quickWriter: ['整份写作', '结合已选题目、统计与原始回答'],
+  comparison: ['Python 自动量表校验', '核对量表均值高低与排序'],
+  shortWriter: ['AI 逐章撰写报告', '每章完成并校验后陆续展示'],
+  themes: [REPORT_PHASE_LABELS.themes, '提炼各道开放题的回答主题'],
+  synthesis: [REPORT_PHASE_LABELS.synthesis, '归纳跨题的共同观点'],
+  writing: [REPORT_PHASE_LABELS.writing, '按已确认的大纲撰写报告'],
+  finalize: [REPORT_PHASE_LABELS.finalize, '核对统计引用并保存'],
+  audit: ['继续核验', '沿用原版本的正文与已保存进度'],
+  saveAudit: ['保存核验结果', '将结果更新到原报告版本'],
+};
 
-function _createReportTaskProgress() {
+function _createReportTaskProgress({mode, sampleCount, statsPending, auditResume, options, returnToReport}) {
   return {
-    structured: false,
-    phase: '',
+    mode,
+    sampleCount,
+    large: sampleCount > REPORT_GENERATION_SAMPLE_THRESHOLD,
+    statsPending,
+    auditResume,
+    options,
+    returnToReport,
+    startedAt: Date.now(),
+    endedAt: null,
+    streamOpened: false,
+    stopRequested: false,
     phases: {},
     items: new Map(),
+    notices: new Map(),
     current: null,
-    details: [],
+    chapter: null,
+    capacity: null,
+    message: '',
+    percent: 0,
+    completed: false,
+    hasPreview: false,
+    previewFrame: null,
   };
-}
-
-function _appendReportProgressDetail(progressState, message) {
-  const text = String(message || '').trim();
-  if (!text || progressState.details.at(-1) === text) return;
-  progressState.details.push(text);
-  if (progressState.details.length > 80) progressState.details.shift();
 }
 
 function _reportQuestionLabel(item) {
@@ -466,195 +376,206 @@ function _reportQuestionLabel(item) {
   return `${part} · ${item.question_name || '开放题'}`;
 }
 
-function _applyAnalysisProgress(progressState, event) {
-  progressState.structured = true;
-  progressState.phase = event.phase || progressState.phase;
-  progressState.phases[event.phase] = event.status || 'active';
-  progressState.current = event;
-  _appendReportProgressDetail(progressState, event.message);
-
-  if (event.scope_key != null) {
-    const key = String(event.scope_key);
-    progressState.items.set(key, {
-      ...(progressState.items.get(key) || {}),
-      ...event,
-    });
-  }
-
-  if (event.phase === 'postwrite') return;
-  const phaseIndex = Number(event.phase_index) || 1;
-  for (const [phase, index] of Object.keys(REPORT_PHASE_LABELS).map((phase, index) => [phase, index + 1])) {
-    if (index < phaseIndex && !progressState.phases[phase]) {
-      progressState.phases[phase] = 'completed';
-    }
-  }
-}
-
-function _reportProgressPercent(progressState) {
-  const current = progressState.current || {};
-  if (current.phase === 'postwrite') return ({writer_capacity:5, writer:10, comparison:90, registry:35, meaning:60, quantity:85})[current.stage] || 5;
-  const phaseIndex = Math.max(1, Number(current.phase_index) || 1);
-  const phaseTotal = Math.max(1, Number(current.phase_total) || 4);
-  let withinPhase = ['completed', 'degraded', 'skipped'].includes(current.status) ? 1 : 0.08;
-  if (current.phase === 'themes' && Number(current.item_total)) {
-    const itemTotal = Number(current.item_total);
-    const completedItems = [...progressState.items.values()].filter(item =>
-      ['completed', 'degraded', 'skipped'].includes(item.status)
-    ).length;
-    withinPhase = Math.min(1, completedItems / itemTotal);
-  } else if (Number(current.item_total)) {
-    withinPhase = Math.min(
-      1,
-      Math.max(0, (Number(current.item_index) - 1) / Number(current.item_total)),
-    );
-  }
-  return Math.min(100, Math.round(((phaseIndex - 1 + withinPhase) / phaseTotal) * 100));
-}
-
-function _renderReportPhaseTrack(progressState) {
-  if (progressState.current?.phase === 'postwrite' && $('report-phase-track')) $('report-phase-track').hidden = true;
-  document.querySelectorAll('[data-report-phase]').forEach(element => {
-    const phase = element.dataset.reportPhase;
-    const status = progressState.phases[phase] || 'pending';
-    element.className = `report-phase report-phase--${status}`;
-  });
-  renderReportLlmUsage({
-    progressState: state.viewMode === 'session' ? progressState : null,
-    running: state.viewMode === 'session' && state.sessionReport.running,
-  });
-}
-
-function _reportRemainingText(progressState) {
-  const current = progressState.current || {};
-  if (current.phase === 'postwrite' && progressState.quickWriting) {
-    return current.stage === 'comparison' ? '量表比较由 Python 自动处理，正文保存后可阅读。'
-      : '写作完成后自动核对量表均值和排序。';
-  }
-  if (current.phase === 'postwrite') return ({writer_capacity:'容量检查仅作提示，随后自动开始写作。', writer:'初稿完成后，整理核对清单并核对原意与人数。', registry:'核对清单整理完成后，检查原意与人数；提示将单独保存。', meaning:'正在逐批核对原意；随后汇总人数并保存人工复核提示。', quantity:'正在核对人数范围；完成后保存正文和提示。'})[current.stage] || '正在保存核验进度';
-  if (current.phase === 'themes') {
-    const total = Number(current.item_total) || 0;
-    const completed = [...progressState.items.values()].filter(item =>
-      ['completed', 'degraded', 'skipped'].includes(item.status)
-    ).length;
-    const remaining = Math.max(0, total - completed);
-    return `后续还需：${remaining} 道题 → 跨题观点归纳 → 报告撰写 → 校验并保存`;
-  }
-  if (current.phase === 'synthesis') return '后续还需：报告撰写 → 校验并保存';
-  if (current.phase === 'writing') return '后续还需：校验并保存';
-  if (current.phase === 'finalize') return current.status === 'completed' ? '全部处理步骤已完成' : '这是最后一个处理阶段';
-  return '正在计算后续处理步骤';
-}
-
-function _renderReportPreparationSteps(element, progressState) {
-  if (!element) return;
-  element.textContent = '';
-  element.classList.add('report-stream-content--waiting');
-
-  _renderReportPhaseTrack(progressState);
-  const remaining = $('report-progress-remaining');
-  if (remaining) remaining.textContent = _reportRemainingText(progressState);
-
-  const current = progressState.current;
-  if (current?.phase === 'postwrite') {
-    const message = document.createElement('p');
-    message.textContent = current.message || '正在处理报告';
-    element.append(message);
+function _applyAnalysisProgress(progress, event) {
+  if (event.phase === 'postwrite' && event.stage === 'writer_capacity') {
+    progress.capacity = event.writer_capacity || progress.capacity;
     return;
   }
-  if (current?.scope_key != null && !['completed', 'skipped'].includes(current.status)) {
-    const currentCard = document.createElement('section');
-    currentCard.className = `report-current-task report-current-task--${current.status || 'active'}`;
-    const eyebrow = document.createElement('span');
-    eyebrow.className = 'report-current-task__eyebrow';
-    eyebrow.textContent = '当前处理';
-    const title = document.createElement('strong');
-    title.className = 'report-current-task__title';
-    title.textContent = _reportQuestionLabel(current);
-    const sample = document.createElement('span');
-    sample.className = 'report-current-task__sample';
-    const unit = current.count_unit === 'players' ? '名玩家' : '条回答';
-    sample.textContent = `${Number(current.respondent_count) || 0} ${unit}`;
-    const message = document.createElement('p');
-    message.textContent = current.message || '正在处理';
-    currentCard.append(eyebrow, title, sample, message);
-    if (current.audience) {
-      const audience = document.createElement('small');
-      audience.textContent = current.audience;
-      currentCard.append(audience);
-    }
-    if (Array.isArray(current.next_steps) && current.next_steps.length) {
-      const next = document.createElement('small');
-      next.textContent = `本题之后还需：${current.next_steps.join(' → ')}`;
-      currentCard.append(next);
-    }
-    if (current.impact && current.impact !== 'none') {
-      const impact = document.createElement('div');
-      impact.className = 'report-quality-impact';
-      impact.textContent = `对报告的影响：${current.impact}`;
-      currentCard.append(impact);
-    }
-    element.append(currentCard);
+  if (!progress.sampleCount && !progress.large && ['themes', 'synthesis'].includes(event.phase) && event.status === 'active') {
+    progress.large = true;
+    progress.percent = 0;
   }
 
-  const items = [...progressState.items.values()].sort((a, b) =>
-    (Number(a.item_index) || 0) - (Number(b.item_index) || 0)
-  );
-  if (items.length) {
-    const intro = document.createElement('div');
-    intro.className = 'report-preparation__intro';
-    intro.textContent = `逐题进度（${items.filter(item => ['completed', 'degraded', 'skipped'].includes(item.status)).length}/${Number(items[0]?.item_total) || items.length}）`;
-    element.append(intro);
+  progress.current = event;
+  const phase = event.phase === 'postwrite'
+    ? (event.stage === 'comparison' ? 'comparison' : 'writing')
+    : event.phase;
+  const status = event.status || 'active';
+  if (event.scope_key != null) {
+    const key = String(event.scope_key);
+    progress.items.set(key, {...progress.items.get(key), ...event});
   }
-
-  const list = document.createElement('ol');
-  list.className = 'report-preparation';
-  for (const step of items) {
-    const item = document.createElement('li');
-    item.className = `report-preparation__item report-preparation__item--${step.status}`;
-
-    const marker = document.createElement('span');
-    marker.className = 'report-preparation__marker';
-    marker.setAttribute('aria-hidden', 'true');
-
-    const copy = document.createElement('span');
-    copy.className = 'report-preparation__copy';
-    const label = document.createElement('strong');
-    label.textContent = _reportQuestionLabel(step);
-    const unit = step.count_unit === 'players' ? '名玩家' : '条回答';
-    const summary = document.createElement('small');
-    summary.textContent = `${Number(step.respondent_count) || 0} ${unit} · ${step.message || '等待处理'}`;
-    copy.append(label, summary);
-    if (step.impact && step.impact !== 'none') {
-      const impact = document.createElement('small');
-      impact.className = 'report-preparation__impact';
-      impact.textContent = `影响：${step.impact}`;
-      copy.append(impact);
+  // A completed question does not mean the entire phase is complete.
+  progress.phases[phase] = event.scope_key == null ? status : 'active';
+  if (event.impact && event.impact !== 'none') {
+    progress.notices.set(event.scope_key ?? phase, {
+      label: event.scope_key != null ? _reportQuestionLabel(progress.items.get(String(event.scope_key))) : REPORT_PHASE_LABELS[phase],
+      text: event.impact,
+    });
+  }
+  const standardPhaseIndex = REPORT_PHASE_ORDER.indexOf(event.phase);
+  if (standardPhaseIndex > 0) {
+    for (const previous of REPORT_PHASE_ORDER.slice(0, standardPhaseIndex)) {
+      if (!REPORT_GENERATION_DONE.has(progress.phases[previous])) progress.phases[previous] = 'completed';
     }
-
-    const status = document.createElement('span');
-    status.className = 'report-preparation__status';
-    status.textContent = REPORT_STATUS_LABELS[step.status] || '等待中';
-
-    item.append(marker, copy, status);
-    list.append(item);
   }
-  if (items.length) element.append(list);
+  progress.message = event.message || '';
+}
 
-  if (progressState.details.length) {
-    const details = document.createElement('details');
-    details.className = 'report-progress-details';
-    const summary = document.createElement('summary');
-    summary.textContent = `查看处理详情（${progressState.details.length}）`;
-    const detailList = document.createElement('ol');
-    for (const text of progressState.details) {
-      const row = document.createElement('li');
-      row.textContent = text;
-      detailList.append(row);
-    }
-    details.append(summary, detailList);
-    element.append(details);
+function _reportGenerationTrack(progress) {
+  const {current, phases} = progress;
+  if (progress.auditResume) {
+    return {keys: ['audit', 'saveAudit'], index: Number(current?.stage === 'saving')};
   }
-  element.scrollTop = element.scrollHeight;
+  if (progress.mode === 'quick') {
+    return {keys: ['quickWriter', 'comparison'], index: Number(current?.stage === 'comparison')};
+  }
+  if (progress.large) {
+    return {keys: REPORT_PHASE_ORDER, index: Math.max(0, REPORT_PHASE_ORDER.indexOf(current?.phase))};
+  }
+  return {keys: ['stats', 'shortWriter'], index: Number(!progress.statsPending),
+    states: {stats: progress.statsPending ? 'active' : 'completed', shortWriter: phases.writing}};
+}
+
+function _reportProgressPercent(progress, track) {
+  if (progress.completed) return 100;
+  const {current, chapter} = progress;
+  let withinStep = 0.08;
+  if (current?.phase === 'themes' && Number(current.item_total) > 0) {
+    const done = [...progress.items.values()].filter(item => REPORT_GENERATION_DONE.has(item.status)).length;
+    withinStep = done / Number(current.item_total);
+  } else if (track.keys[track.index] === 'finalize' && current?.status === 'completed') {
+    withinStep = 1;
+  } else if (current?.phase === 'writing' && chapter?.total > 0) {
+    withinStep = Math.max(0.08, (chapter.current - 1) / chapter.total);
+  } else if (progress.mode === 'quick' && progress.hasPreview && track.index === 0) {
+    withinStep = 0.75;
+  } else if (current?.status === 'completed' && current.scope_key == null && (progress.large || current.stage === 'comparison')) {
+    withinStep = 1;
+  }
+  return Math.min(99, Math.round(((track.index + Math.min(1, withinStep)) / track.keys.length) * 100));
+}
+
+function _renderReportPhaseTrack(progress, {keys, index, states = progress.phases}, interrupted) {
+  const list = $('report-phase-track');
+  list.dataset.length = String(keys.length);
+  list.innerHTML = keys.map((key, step) => {
+    const [label, caption] = REPORT_GENERATION_PHASES[key];
+    let status = 'pending';
+    if (progress.completed) status = states[key] === 'skipped' || states[key] === 'degraded' ? states[key] : 'completed';
+    else if (step === index) status = interrupted ? 'failed' : REPORT_GENERATION_DONE.has(states[key]) ? states[key] : 'active';
+    else if (step < index) status = REPORT_GENERATION_DONE.has(states[key]) ? states[key] : 'completed';
+    const mark = {completed: '✓', failed: '!', skipped: '–', degraded: '!' }[status] || step + 1;
+    const detail = {completed: '已完成', skipped: '已跳过', degraded: '已使用备用方式',
+      failed: '本阶段已中断'}[status] || caption;
+    return `<li class="report-phase report-phase--${status}" data-report-phase="${key}"${status === 'active' ? ' aria-current="step"' : ''}>
+      <span class="report-phase__marker" aria-hidden="true">${mark}</span>
+      <div class="report-phase__body"><strong>${label}</strong><small class="report-phase__meta">${detail}</small></div>
+    </li>`;
+  }).join('');
+}
+
+function _renderWriterCapacity(notice) {
+  const chip = $('report-writer-capacity');
+  chip.hidden = !notice;
+  chip.dataset.status = notice?.status || '';
+  if (!notice) {
+    chip.textContent = '';
+    return;
+  }
+  const label = {
+    checking: '正在估算容量',
+    sufficient: '容量余量充足',
+    near_limit: '容量接近上限',
+    over_limit: '容量已达到或超出上限',
+  }[notice.status] || '容量暂时无法估算';
+  const percent = notice.occupancy_percent;
+  chip.textContent = Number.isFinite(percent) ? `${label} · ${percent}%` : label;
+}
+
+function _renderReportGenerationDetails(progress) {
+  const usage = state.sessionReport.reportLlmUsage;
+  const running = state.sessionReport.running && !progress.endedAt;
+  const summary = _reportUsageSummaryTexts(usage, {running});
+  _renderWriterCapacity(progress.capacity);
+  $('report-llm-total').textContent = usage?.hasAnySignal
+    ? [summary.note, summary.total].filter(Boolean).join(' · ')
+    : running ? '模型 / Token 将在调用后显示' : '本轮用量尚未返回';
+  const body = $('report-generation-detail-body');
+  const phases = progress.mode === 'quick' || progress.auditResume
+    ? [progress.auditResume ? 'audit' : 'writing']
+    : REPORT_PHASE_ORDER.filter(phase => progress.large || phase === 'writing' || usage?.phases?.[phase]?.call_count);
+  const rows = phases.map(phase => ({
+    label: REPORT_USAGE_PHASE_LABELS[phase],
+    lines: _reportUsagePhaseDetailLines(usage?.phases?.[phase], _reportUsagePhaseMeta(phase, progress, usage, {running})),
+  }));
+  if (progress.capacity) rows.unshift({
+    label: '容量预估',
+    lines: [progress.capacity.message, progress.capacity.impact].filter(Boolean),
+  });
+  for (const notice of progress.notices.values()) {
+    rows.push({label: notice.label || '处理提示', lines: [notice.text]});
+  }
+  body.innerHTML = rows.map(({label, lines}) =>
+    `<div><strong>${esc(label)}</strong>${lines.map(line => `<div>${esc(line)}</div>`).join('')}</div>`
+  ).join('');
+}
+
+function _renderReportGenerationClock(progress) {
+  const elapsed = _formatReportWaitTime((progress.endedAt ?? Date.now()) - progress.startedAt);
+  const label = state.sessionReport.error ? '中断于' : (progress.hasPreview || progress.completed ? '已耗时' : '已等待');
+  $('report-generation-elapsed').textContent = `${label} ${elapsed}`;
+}
+
+function renderReportGeneration(progress) {
+  const error = state.sessionReport.error;
+  const track = _reportGenerationTrack(progress);
+  const {keys, index} = track;
+  const card = $('report-generation-card');
+  card.dataset.state = error ? 'interrupted' : progress.completed ? 'completed' : progress.hasPreview ? 'streaming' : 'running';
+
+  let title = progress.message || REPORT_GENERATION_PHASES[keys[index]][0];
+  if (progress.statsPending) title = '正在计算统计数据';
+  else if (progress.mode === 'quick' && !progress.auditResume && index === 0) {
+    title = progress.hasPreview ? '正在流式输出报告正文' : 'AI 正在整份撰写报告初稿';
+  } else if (!progress.message && keys[index] === 'shortWriter') {
+    title = '正在逐章撰写报告';
+  }
+  $('report-stream-status-title').textContent = error ? `报告生成中断：${error}`
+    : progress.completed ? '报告已生成并保存' : title;
+  $('report-stream-status-meta').textContent = error
+    ? '点击右上角「重新生成报告」可重新开始。'
+    : progress.completed ? '' : progress.mode === 'quick' && index === 0
+      ? '写作完成后将自动进行量表校验。'
+      : '已生成的正文会显示在下方。';
+  _renderReportGenerationClock(progress);
+  $('report-stream-count').textContent = error ? '已中断'
+    : `第 ${index + 1} / ${keys.length} ${keys.length === 4 ? '阶段' : '步'}`;
+  progress.percent = Math.max(progress.percent, _reportProgressPercent(progress, track));
+  $('report-generation-progress').setAttribute('aria-valuenow', String(progress.percent));
+  $('report-generation-progress-bar').style.width = `${progress.percent}%`;
+
+  const cancel = $('btn-report-cancel');
+  cancel.hidden = Boolean(error) || progress.completed;
+  cancel.disabled = progress.stopRequested;
+  cancel.textContent = progress.stopRequested ? '正在停止…' : progress.auditResume ? '停止核验' : '停止生成';
+  $('btn-report-retry').hidden = !error || progress.auditResume;
+  _renderReportPhaseTrack(progress, track, Boolean(error));
+  _renderReportGenerationDetails(progress);
+}
+
+function _renderReportGenerationPreview() {
+  const {generationProgress: progress, stream, error} = state.sessionReport;
+  const content = $('report-stream-content');
+  $('report-preview-skeleton').hidden = Boolean(error) || progress.hasPreview || progress.completed;
+  $('report-preview-status').textContent = error
+    ? (progress.hasPreview ? '保留中断前已生成内容' : '中断前尚未生成正文')
+    : progress.completed ? '已保存'
+      : progress.hasPreview ? (progress.mode === 'quick' ? '实时流式输出中' : '已展示的报告正文') : '等待首段内容输出…';
+  if (!progress.hasPreview) {
+    content.replaceChildren();
+    return;
+  }
+  // Preview-only Markdown: render external links, image URLs, and raw HTML as text.
+  const renderer = new marked.Renderer();
+  renderer.html = (value) => esc(value.text ?? value);
+  renderer.link = (value, _title, text) => esc(value.text ?? text ?? '');
+  renderer.image = renderer.link;
+  try {
+    content.innerHTML = marked.parse(stream, {renderer});
+  } catch {
+    content.textContent = stream;
+  }
 }
 
 const EMPTY_RERUN_INSTRUCTION = '未填写补充要求，本次为重新生成';
@@ -1021,16 +942,18 @@ function restorePostwriteAuditReport(saved, event = null) {
   renderReportWorkspace(target.reportMd, {preserveQa: true});
 }
 
-async function runStats(options = {}) {
+async function runStats(options = {}, retry = null) {
   if (state.sessionReport.running) return;
   const viewedReport = activeReportCtx();
   const auditResume = !!options.resumeAudit && !!viewedReport.reportAudit;
   if (auditResume && viewedReport.reportMode === 'quick') return runQuickAudit(options.auditScope);
-  if (options.regenerate && viewedReport.reportMode === 'quick' && !await ensureQuickRegenerationAllowed()) return false;
-  const returnToReport = (options.regenerate || options.resumeAudit) && (viewedReport.reportMode === 'quick' || viewedReport.reportAudit)
-    ? {viewMode:state.viewMode, historyId:state.historyId, sessionId:state.sessionId, reportMode:state.reportMode,
-       sessionReport:JSON.parse(JSON.stringify(state.sessionReport)), historyReport:state.historyReport} : null;
-  const generationMode = (options.regenerate || options.resumeAudit) ? viewedReport.reportMode : state.reportMode;
+  if (!retry && options.regenerate && viewedReport.reportMode === 'quick' && !await ensureQuickRegenerationAllowed()) return false;
+  const returnToReport = retry ? retry.returnToReport
+    : (options.regenerate || options.resumeAudit) && (viewedReport.reportMode === 'quick' || viewedReport.reportAudit)
+      ? {viewMode:state.viewMode, historyId:state.historyId, sessionId:state.sessionId, reportMode:state.reportMode,
+         sessionReport:JSON.parse(JSON.stringify({...state.sessionReport, generationProgress:null})), historyReport:state.historyReport}
+      : null;
+  const generationMode = retry?.mode || ((options.regenerate || options.resumeAudit) ? viewedReport.reportMode : state.reportMode) || 'insight';
   let generationSessionId = options.historyId && (options.resumeAudit || options.regenerate) ? options.historyId : state.sessionId;
   if (options.historyId && (options.resumeAudit || options.regenerate)) state.sessionId = generationSessionId;
   if (!generationSessionId) {
@@ -1065,232 +988,116 @@ async function runStats(options = {}) {
       instruction: generationInstruction,
     };
   }
+  const quickRun = generationMode === 'quick';
+  const progress = _createReportTaskProgress({
+    mode: generationMode,
+    sampleCount: retry?.sampleCount ?? viewedReport.sampleCount,
+    statsPending: !quickRun && !options.resumeAudit && !options.regenerate,
+    auditResume,
+    options,
+    returnToReport,
+  });
   state.viewMode = 'session';
   state.historyId = null;
-  state.reportMode = generationMode || 'insight';
-  state.sessionReport.reportMode = state.reportMode;
-  state.sessionReport.reportStyle = 'full';
-  state.sessionReport.running = true;
-  state.sessionReport.stream = '';
-  state.sessionReport.reportMd = null;
-  state.sessionReport.title = '';
-  state.sessionReport.reportDurationSeconds = null;
-  state.sessionReport.reportCompletedAt = '';
-  state.sessionReport.reportLlmUsage = null;
+  state.reportMode = generationMode;
+  Object.assign(state.sessionReport, {
+    reportMode: generationMode, reportStyle: 'full', running: true, stream: '',
+    reportMd: null, title: '', reportDurationSeconds: null, reportCompletedAt: '',
+    reportLlmUsage: null, error: '', generationProgress: progress,
+  });
+  $('report-generation-title').textContent = auditResume ? '继续核验报告' : `生成${reportModeLabel(generationMode)}`;
+  $('report-generation-description').textContent = auditResume
+    ? '复用已有正文和已完成核验，结果保存在原版本中。'
+    : quickRun ? '按已确认的分析重点和大纲整份写作，完成后自动运行 Python 量表校验。'
+      : '基于统计结果与开放题反馈组织分析，章节完成后陆续展示。';
+  $('report-generation-details').open = false;
+  renderReportGeneration(progress);
+  _renderReportGenerationPreview();
   goStep(4);
-  const quickRun = generationMode === 'quick';
-  $('report-generation-title').textContent = quickRun ? '生成快速总结' : (generationMode === 'statistics' ? '生成统计解读' : '生成观点洞察');
-  $('report-generation-description').textContent = quickRun
-    ? (options.regenerate
-      ? '沿用所选版本的资料整份重写，随后由 Python 自动核对量表比较。'
-      : '按已确认的分析重点和大纲整份写作，随后由 Python 自动核对量表比较。')
-    : (generationMode === 'statistics'
-      ? '正在基于统计结果与开放题反馈生成解读，章节完成并校验后会自动展示。'
-      : '正在围绕研究目标分析已选题目，整理影响决策的重要发现，完成后会自动展示。');
-  if (auditResume) {
-    $('report-generation-title').textContent = '继续核验报告';
-    $('report-generation-description').textContent = '复用已有正文和已完成核验，只继续剩余检查；结果保存在原版本中。';
-  }
-  $('btn-report-cancel').disabled = false;
-  $('btn-report-cancel').textContent = '停止生成';
-  if (auditResume) $('btn-report-cancel').textContent = '停止核验';
-  $('ps-stats').querySelector('.progress-step__label').textContent = quickRun ? '写作' : '计算统计数据';
-  $('ps-stats').querySelector('.progress-step__sub').textContent = quickRun ? '结合已选题目、统计和原始回答撰写整份报告' : '频数 / 占比 / 交叉表（由 Python 精确计算）';
-  $('ps-writing').querySelector('.progress-step__label').textContent = quickRun ? 'Python 自动量表比较校验' : '生成报告';
-  $('ps-writing').querySelector('.progress-step__sub').textContent = quickRun ? '核对量表均值高低与排序' : '逐章生成并校验，完成后展示';
-  $('report-phase-track').hidden = quickRun;
-  resetReportFailureUi();
-  $('ps-stats').classList.remove('progress-step--done', 'progress-step--failed');
-  $('ps-stats').classList.add('progress-step--active');
-  $('ps-writing').classList.remove('progress-step--active', 'progress-step--done', 'progress-step--failed');
-  $('report-stream-container').style.display = 'none';
-  $('report-stream-content').textContent = '';
-  _renderWriterCapacity(null);
   updateReportVersionUi();
   applyQAAvailability();
 
-  let generationStatusTimer = null;
-  let generationCompleted = false;
   let generationCancelled = false;
+  const statusTimer = window.setInterval(() => {
+    if (isCurrentGeneration()) _renderReportGenerationClock(progress);
+  }, 1000);
+  const showingGeneration = () => state.viewMode === 'session' && state.viewStep === 4;
+  const stop = (message = '已停止生成') => {
+    generationCancelled = true;
+    showReportFailureUi(message);
+    if (!showingGeneration()) showToast('本次生成已停止，可返回当前分析查看', 'info');
+  };
 
   try {
-    if (!quickRun && !options.resumeAudit && !options.regenerate) {
+    if (progress.statsPending) {
       const statsResp = await fetch(`/api/stats/${generationSessionId}`, { method: 'POST' });
       if (!isCurrentGeneration()) return;
+      if (progress.stopRequested) {
+        stop();
+        return false;
+      }
       if (!statsResp.ok) {
-        const d = await statsResp.json();
-        throw new Error(d.detail || '统计计算失败');
+        const data = await statsResp.json();
+        throw new Error(data.detail || '统计计算失败');
       }
+      progress.statsPending = false;
+      renderReportGeneration(progress);
     }
-    if (!quickRun) {
-      $('ps-stats').classList.remove('progress-step--active');
-      $('ps-stats').classList.add('progress-step--done');
-      $('ps-writing').classList.add('progress-step--active');
-    }
-    $('report-stream-container').style.display = 'block';
     if (isLinkedRerun && targetVersion) showToast(`开始生成 V${targetVersion}`, 'info', 3000);
-    let fullReport = '';
-    let currentStep = 0;
-    let totalSteps = 0;
-    let currentTask = '正在准备报告内容';
-    let completedSteps = 0;
-    const taskProgress = _createReportTaskProgress();
-    let stepStartedAt = Date.now();
-    let lastSignalAt = Date.now();
-
-    const renderGenerationStatus = () => {
-      if (!isCurrentGeneration()) return;
-      const now = Date.now();
-      const waitedMs = now - stepStartedAt;
-      const connectionText = now - lastSignalAt < 45000 ? '连接正常' : '正在等待服务响应';
-      const waitingText = quickRun ? '正在处理本步骤，报告保存后可阅读'
-        : waitedMs >= 60000 ? '本步骤内容较多，AI 仍在生成和校验'
-          : '本步骤完成并校验后会一次性显示';
-      const title = $('report-stream-status-title');
-      const meta = $('report-stream-status-meta');
-      const count = $('report-stream-count');
-      const progress = $('report-generation-progress');
-      const progressBar = $('report-generation-progress-bar');
-      const structuredCurrent = taskProgress.structured ? taskProgress.current : null;
-      const titleText = structuredCurrent?.scope_key != null
-        ? _reportQuestionLabel(structuredCurrent)
-        : (structuredCurrent?.message || (
-          currentStep && totalSteps
-            ? `正在生成 ${currentStep}/${totalSteps}：${currentTask}`
-            : currentTask
-        ));
-      const percent = generationCompleted ? 100 : taskProgress.structured
-        ? _reportProgressPercent(taskProgress)
-        : (totalSteps ? Math.round((completedSteps / totalSteps) * 100) : 0);
-
-      if (title) title.textContent = titleText;
-      if (meta) {
-        const statusText = structuredCurrent?.message || waitingText;
-        meta.textContent = `${statusText} · ${connectionText} · 已等待 ${_formatReportWaitTime(waitedMs)}`;
-      }
-      if (count) {
-        if (structuredCurrent?.phase === 'themes' && Number(structuredCurrent.item_total)) {
-          const done = [...taskProgress.items.values()].filter(item =>
-            ['completed', 'degraded', 'skipped'].includes(item.status)
-          ).length;
-          count.textContent = `已处理 ${done}/${structuredCurrent.item_total} 道题`;
-        } else if (structuredCurrent?.phase_index) {
-          count.textContent = `第 ${structuredCurrent.phase_index}/${structuredCurrent.phase_total || 4} 阶段`;
-        } else {
-          count.textContent = totalSteps
-            ? `已完成 ${completedSteps}/${totalSteps} 个生成步骤`
-            : '正在准备生成步骤';
-        }
-      }
-      if (progress) progress.setAttribute('aria-valuenow', String(percent));
-      if (progressBar) progressBar.style.width = `${percent}%`;
-    };
-
-    renderGenerationStatus();
-    generationStatusTimer = window.setInterval(renderGenerationStatus, 1000);
 
     const onReportEvent = ev => {
       if (!isCurrentGeneration()) return;
-      if (ev.type === 'session_ready' && ev.session_id) {generationSessionId = ev.session_id; state.sessionId = ev.session_id;}
+      if (ev.type === 'session_ready' && ev.session_id) {
+        generationSessionId = ev.session_id;
+        state.sessionId = ev.session_id;
+      }
       if (ev.type === 'cancelled') {
-        generationCancelled = true;
-        state.sessionReport.running = false;
-        showReportFailureUi(ev.message || '本次生成已停止');
-        showToast('本次生成已停止', 'info');
+        stop(ev.message);
         return;
       }
-      lastSignalAt = Date.now();
+      if (!progress.streamOpened && ev.type !== 'error') {
+        progress.streamOpened = true;
+        if (progress.stopRequested && ev.type !== 'report_done') requestReportStop(progress);
+      }
       if (ev.type === 'analysis_progress') {
-        if (quickRun && ev.phase === 'postwrite') {
-          taskProgress.quickWriting = true;
-          taskProgress.structured = true;
-          taskProgress.current = ev;
-          if (ev.stage === 'comparison') {
-            $('ps-stats').classList.remove('progress-step--active');
-            $('ps-stats').classList.add('progress-step--done');
-            $('ps-writing').classList.toggle('progress-step--active', ev.status !== 'completed');
-            $('ps-writing').classList.toggle('progress-step--done', ev.status === 'completed');
-          }
-        } else {
-          _applyAnalysisProgress(taskProgress, ev);
-        }
-        if (ev.phase === 'postwrite' && ev.stage === 'writer_capacity') {
-          _renderWriterCapacity(ev.writer_capacity);
-        }
-        _renderReportPhaseTrack(taskProgress);
-        const remaining = $('report-progress-remaining');
-        if (remaining) remaining.textContent = _reportRemainingText(taskProgress);
-        currentTask = ev.message || currentTask;
-        stepStartedAt = Date.now();
-        renderGenerationStatus();
-        const el = $('report-stream-content');
-        if (el && !fullReport) _renderReportPreparationSteps(el, taskProgress);
+        _applyAnalysisProgress(progress, ev);
+        renderReportGeneration(progress);
       }
       if (ev.type === 'report_llm_status') {
         state.sessionReport.reportLlmUsage = normalizeReportLlmUsage(ev.report_llm_usage);
-        if (state.viewMode === 'session') {
-          renderReportLlmUsage({ progressState: taskProgress, running: true });
-        }
+        _renderReportGenerationDetails(progress);
       }
       if (ev.type === 'progress') {
-        // 服务端按完整章节输出；状态区持续说明当前步骤，避免等待期间像卡死。
-        const parsed = _parseReportProgress(ev.message);
-        if (parsed) {
-          currentStep = parsed.current;
-          totalSteps = parsed.total;
-          completedSteps = Math.max(0, currentStep - 1);
-          currentTask = parsed.task;
-          if (taskProgress.structured && taskProgress.current?.phase === 'writing') {
-            taskProgress.current = {
-              ...taskProgress.current,
-              message: `正在生成 ${parsed.current}/${parsed.total}：${parsed.task}`,
-              item_index: parsed.current,
-              item_total: parsed.total,
-            };
-          }
-        } else {
-          currentTask = ev.message || currentTask;
-          if (taskProgress.structured && taskProgress.current?.phase === 'writing') {
-            taskProgress.current = {
-              ...taskProgress.current,
-              message: ev.message || taskProgress.current.message,
-            };
-          }
-        }
-        stepStartedAt = Date.now();
-        renderGenerationStatus();
-        const el = $('report-stream-content');
-        if (el && !fullReport) {
-          _appendReportProgressDetail(taskProgress, ev.message);
-          _renderReportPreparationSteps(el, taskProgress);
-        }
+        const chapter = _parseReportProgress(ev.message);
+        if (chapter) progress.chapter = chapter;
+        progress.message = chapter
+          ? `正在撰写报告（${chapter.current} / ${chapter.total} 步）：${chapter.task}`
+          : ev.message || progress.message;
+        renderReportGeneration(progress);
       }
-      if (ev.type === 'heartbeat') renderGenerationStatus();
-      if (ev.type === 'chunk') {
-        const chunk = ev.content || '';
-        const isFirstChunk = !fullReport;
-        fullReport += chunk;
-        state.sessionReport.stream = fullReport;
-        if (state.viewMode === 'session') {
-          const el = $('report-stream-content');
-          if (el) {
-            // 流式阶段只追加新文本，避免每个分片都重新解析整份 Markdown。
-            if (isFirstChunk) {
-              el.textContent = '';
-              el.classList.remove('report-stream-content--waiting');
-            }
-            el.append(document.createTextNode(chunk));
-            el.scrollTop = el.scrollHeight;
-          }
+      if (ev.type === 'chunk' && ev.content) {
+        state.sessionReport.stream += ev.content;
+        if (!progress.hasPreview && ev.content.trim()) {
+          progress.hasPreview = true;
+          renderReportGeneration(progress);
+        }
+        if (progress.hasPreview && progress.previewFrame === null) {
+          progress.previewFrame = window.requestAnimationFrame(() => {
+            progress.previewFrame = null;
+            if (isCurrentGeneration() && state.sessionReport.generationProgress === progress) _renderReportGenerationPreview();
+          });
         }
       }
       if (ev.type === 'report_done') {
-        const completedLlmUsage = ev.report_llm_usage ?? state.sessionReport.reportLlmUsage;
-        generationCompleted = true;
-        completedSteps = totalSteps || completedSteps;
-        renderGenerationStatus();
+        progress.completed = true;
+        progress.endedAt = Date.now();
         state.sessionReport.running = false;
-        resetReportFailureUi();
+        state.sessionReport.reportLlmUsage = normalizeReportLlmUsage(ev.report_llm_usage ?? state.sessionReport.reportLlmUsage);
+        state.sessionReport.stream = ev.report_md || state.sessionReport.stream;
+        progress.hasPreview = Boolean(state.sessionReport.stream.trim());
+        renderReportGeneration(progress);
+        _renderReportGenerationPreview();
+        state.sessionReport.generationProgress = null;
         if (auditResume && ev.audit_updated && returnToReport) {
           restorePostwriteAuditReport(returnToReport, ev);
           const pending = ev.report_status === 'partial';
@@ -1308,9 +1115,6 @@ async function runStats(options = {}) {
         state.sessionReport.qaMessages = [];
         state.sessionReport.qaHtml = '';
         state.sessionReport.feishuLinkHtml = '';
-        state.sessionReport.reportLlmUsage = normalizeReportLlmUsage(
-          completedLlmUsage,
-        );
         const doneVersion = toFiniteVersion(ev.version) || (isLinkedRerun ? targetVersion : null);
         syncReportVersionMeta(state.sessionReport, {
           ...ev,
@@ -1346,9 +1150,13 @@ async function runStats(options = {}) {
     if (options.resumeAudit || options.regenerate) {
       await consumeSSEPost(`/api/report/${generationSessionId}/${options.resumeAudit ? 'audit/resume' : 'versions'}`, {base_version: generationBaseVersion || options.baseVersion, instruction:generationInstruction, ...(options.historyId ? {history_id:options.historyId} : {})}, onReportEvent);
     } else await consumeSSE(`/api/report/${generationSessionId}`, onReportEvent);
-    if (!generationCompleted && !generationCancelled) throw new Error('连接结束，尚未收到报告保存确认，请重试');
+    if (!progress.completed && !generationCancelled) throw new Error('连接结束，尚未收到报告保存确认，请重试');
   } catch (e) {
     if (!isCurrentGeneration()) return;
+    if (progress.stopRequested && progress.statsPending) {
+      stop();
+      return false;
+    }
     state.sessionReport.running = false;
     if (auditResume && returnToReport) {
       showToast(`核验未能确认保存成功，报告正文已保留。请刷新查看已保存进度。${e.message || ''}`, 'error', 7000);
@@ -1360,41 +1168,30 @@ async function runStats(options = {}) {
       showToast(`${e.message}，当前报告已保留。`, 'info', 7000);
       return false;
     }
-    if (isLinkedRerun) {
-      showReportFailureUi(e.message);
-      showToast(`新版本生成失败：${e.message}`, 'error', 7000);
-    } else {
-      showReportFailureUi(e.message);
-      showToast(`报告生成失败：${state.sessionReport.error}`, 'error', 7000);
+    showReportFailureUi(e.message);
+    if (!showingGeneration()) {
+      const label = isLinkedRerun ? '新版本生成中断' : '报告生成中断';
+      showToast(`${label}，可返回当前分析查看`, 'error', 7000);
     }
   } finally {
-    if (generationStatusTimer) window.clearInterval(generationStatusTimer);
-    if (auditResume && !generationCompleted && returnToReport) restorePostwriteAuditReport(returnToReport);
+    window.clearInterval(statusTimer);
+    if (progress.previewFrame !== null) window.cancelAnimationFrame(progress.previewFrame);
+    if (auditResume && !progress.completed && returnToReport) restorePostwriteAuditReport(returnToReport);
     if (isCurrentGeneration()) {
-      if (isLinkedRerun && generationCompleted) state.sessionReport.pendingVersionRequest = null;
+      state.sessionReport.running = false;
+      if (isLinkedRerun && progress.completed) state.sessionReport.pendingVersionRequest = null;
       state.sessionReport.generatingVersion = null;
-      $('btn-report-cancel').disabled = true;
       updateReportVersionUi();
       applyQAAvailability();
     }
   }
-  return generationCompleted;
+  return progress.completed;
 }
 
 $('btn-report-retry')?.addEventListener('click', () => {
-  if (state.sessionReport.running) return;
-  const pending = state.sessionReport.pendingVersionRequest;
-  if (pending?.linkedHistoryId) {
-    runStats({
-      linkedRerun: true,
-      historyId: pending.linkedHistoryId,
-      baseVersion: pending.baseVersion,
-      targetVersion: pending.targetVersion,
-      instruction: pending.instruction,
-    });
-    return;
-  }
-  runStats();
+  const progress = state.sessionReport.generationProgress;
+  if (state.sessionReport.running || !state.sessionReport.error || !progress) return;
+  runStats(progress.options, progress);
 });
 
 function applyCoreHighlight() {
@@ -2666,20 +2463,10 @@ function switchReportContext(mode) {
   state.historyId = null;
   if (state.sessionReport.reportMd) {
     renderReportWorkspace(state.sessionReport.reportMd, { preserveQa: true });
-  } else if (state.sessionReport.running) {
+  } else if (state.sessionReport.generationProgress) {
     goStep(4);
-    $('report-stream-container').style.display = 'block';
-    $('report-stream-content').textContent = state.sessionReport.stream || '';
-    if (state.sessionReport.reportMode !== 'quick') {
-      $('ps-stats').classList.remove('progress-step--active');
-      $('ps-stats').classList.add('progress-step--done');
-      $('ps-writing').classList.add('progress-step--active');
-    }
-    renderReportLlmUsage({ running: true });
-  } else if (state.sessionReport.error) {
-    goStep(4);
-    $('report-stream-content').textContent = state.sessionReport.stream || '';
-    showReportFailureUi(state.sessionReport.error);
+    renderReportGeneration(state.sessionReport.generationProgress);
+    _renderReportGenerationPreview();
   } else {
     setViewStep(Math.min(state.currentStep, 4));
   }
@@ -3547,14 +3334,26 @@ function appendQABubble(role, text, isTyping = false) {
   return bubble;
 }
 
-$('btn-report-cancel').addEventListener('click',async()=>{
-  if(!state.sessionReport.running)return;
-  const button=$('btn-report-cancel');button.disabled=true;button.textContent='正在停止…';
+async function requestReportStop(progress) {
   try {
-    const response=await fetch(`/api/report/${state.sessionId}/cancel`,{method:'POST'});const data=await response.json();
-    if(!response.ok)throw new Error(data.detail||'停止失败');
-    showToast('已请求停止，正在等待本轮结果','info');
-  } catch(error){showToast(error.message,'error');button.disabled=false;button.textContent='停止生成';}
+    const response = await fetch(`/api/report/${state.sessionId}/cancel`, {method: 'POST'});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || '停止失败');
+    if (data.cancelled === false) throw new Error('服务端未找到正在运行的生成任务，请等待本轮结果');
+  } catch (error) {
+    if (state.sessionReport.generationProgress !== progress || progress.endedAt) return;
+    progress.stopRequested = false;
+    renderReportGeneration(progress);
+    showToast(error.message, 'error');
+  }
+}
+
+$('btn-report-cancel').addEventListener('click', () => {
+  const progress = state.sessionReport.generationProgress;
+  if (!state.sessionReport.running || progress.stopRequested) return;
+  progress.stopRequested = true;
+  renderReportGeneration(progress);
+  if (progress.streamOpened) requestReportStop(progress);
 });
 
 $('btn-report-regenerate').addEventListener('click',async()=>{

@@ -11,9 +11,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=89" />
+  <link rel="stylesheet" href="/static/style.css?v=90" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
-  <link rel="stylesheet" href="/static/report-sources.css?v=1" />
+  <link rel="stylesheet" href="/static/report-sources.css?v=2" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
 </head>
 
@@ -506,96 +506,59 @@
           <button class="step-bar__item" data-survey-step="5"><span class="step-bar__num">5</span><span
               class="step-bar__label">报告 &amp; 追问</span></button>
         </nav>
-        <div class="panel__header">
-          <h1 class="panel__title" id="report-generation-title">生成分析报告</h1>
-          <p class="panel__desc" id="report-generation-description" data-uitext="panel_report_desc">AI 正在基于确定性统计结果与开放题反馈逐章撰写报告，章节完成并校验后将自动展示。</p>
-        </div>
-
-        <div class="report-progress report-progress--compact" id="report-progress">
-          <div class="progress-steps">
-            <div class="progress-step progress-step--active" id="ps-stats">
-              <div class="progress-step__dot"></div>
-              <div class="progress-step__info">
-                <div class="progress-step__label">计算统计数据</div>
-                <div class="progress-step__sub">频数 / 占比 / 交叉表（由 Python 精确计算）</div>
-              </div>
-            </div>
-            <div class="progress-connector"></div>
-            <div class="progress-step" id="ps-writing">
-              <div class="progress-step__dot"></div>
-              <div class="progress-step__info">
-                <div class="progress-step__label">AI 逐章撰写报告</div>
-                <div class="progress-step__sub">逐章生成并校验，完成一个章节或模块后展示</div>
-              </div>
-            </div>
+        <div class="report-generation-heading">
+          <div class="panel__header">
+            <h1 class="panel__title" id="report-generation-title">生成分析报告</h1>
+            <p class="panel__desc" id="report-generation-description" data-uitext="panel_report_desc">章节完成并校验后将自动展示。</p>
           </div>
           <button class="btn btn--ghost" type="button" id="btn-report-cancel">停止生成</button>
+          <button class="btn btn--primary" type="button" id="btn-report-retry" hidden>重新生成报告</button>
         </div>
 
-        <div class="report-error" id="report-error" role="alert" hidden>
-          <div class="report-error__content">
-            <strong>报告生成中断</strong>
-            <span id="report-error-message">服务暂时不可用，请稍后重试。</span>
-            <small>已完成的章节保留在下方供临时查看；重新生成将从第一章开始。</small>
-          </div>
-          <button class="btn btn--primary" id="btn-report-retry" type="button">重新生成报告</button>
-        </div>
-
-
-        <div class="report-stream-container" id="report-stream-container" style="display:none">
-          <div class="report-stream-header">
-            <div class="report-stream-summary">
-              <div class="stream-indicator">
-                <div class="stream-dot"></div>
-                <div class="stream-indicator__copy">
+        <section class="report-generation-card" id="report-generation-card" aria-label="生成状态">
+          <div class="report-generation-banner">
+            <div class="report-generation-status">
+              <div class="report-generation-status__copy">
+                <span class="stream-dot" aria-hidden="true"></span>
+                <div role="status">
                   <strong id="report-stream-status-title">正在准备报告内容</strong>
-                  <span id="report-stream-status-meta">每个章节完成并校验后会自动显示</span>
+                  <p id="report-stream-status-meta"></p>
                 </div>
               </div>
-              <span class="report-stream-count" id="report-stream-count">正在准备生成步骤</span>
+              <div class="report-generation-pills">
+                <span id="report-generation-elapsed"></span>
+                <span id="report-stream-count"></span>
+              </div>
             </div>
             <div class="report-generation-progress" id="report-generation-progress" role="progressbar"
               aria-label="报告生成进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
               <div class="report-generation-progress__bar" id="report-generation-progress-bar"></div>
             </div>
-            <div class="report-phase-track" id="report-phase-track" aria-label="报告处理阶段">
-              <div class="report-phase" data-report-phase="themes">
-                <span class="report-phase__marker">1</span>
-                <div class="report-phase__body">
-                  <strong>逐题主题分析</strong>
-                  <small class="report-phase__meta" data-report-phase-meta="themes">等待开始</small>
-                </div>
-              </div>
-              <div class="report-phase" data-report-phase="synthesis">
-                <span class="report-phase__marker">2</span>
-                <div class="report-phase__body">
-                  <strong>跨题观点归纳</strong>
-                  <small class="report-phase__meta" data-report-phase-meta="synthesis">等待开始</small>
-                </div>
-              </div>
-              <div class="report-phase" data-report-phase="writing">
-                <span class="report-phase__marker">3</span>
-                <div class="report-phase__body">
-                  <strong>报告撰写</strong>
-                  <small class="report-phase__meta" data-report-phase-meta="writing">等待开始</small>
-                </div>
-              </div>
-              <div class="report-phase" data-report-phase="finalize">
-                <span class="report-phase__marker">4</span>
-                <div class="report-phase__body">
-                  <strong>校验并保存</strong>
-                  <small class="report-phase__meta" data-report-phase-meta="finalize">等待开始</small>
-                </div>
-              </div>
-            </div>
-            <div class="report-llm-summary" id="report-llm-summary" hidden>
-              <strong id="report-llm-total">模型 / Token 将在调用后显示</strong>
-              <span id="report-llm-summary-note"></span>
-            </div>
-            <div class="report-progress-remaining" id="report-progress-remaining">正在计算后续处理步骤</div>
+            <ol class="report-phase-track" id="report-phase-track" aria-label="报告处理阶段"></ol>
+          </div>
+          <details class="report-generation-details" id="report-generation-details">
+            <summary>
+              <span class="report-generation-metrics">
+                <span id="report-writer-capacity" hidden></span>
+                <span id="report-llm-total">模型 / Token 将在调用后显示</span>
+              </span>
+              <span class="report-generation-details__toggle">运行明细</span>
+            </summary>
+            <div class="report-generation-details__body" id="report-generation-detail-body"></div>
+          </details>
+        </section>
+
+        <section class="report-stream-container" id="report-stream-container" aria-label="报告实时预览">
+          <div class="report-stream-header">
+            <strong>报告实时预览</strong>
+            <span id="report-preview-status">等待首段内容输出…</span>
+          </div>
+          <div class="report-preview-skeleton" id="report-preview-skeleton" aria-hidden="true">
+            <span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span>
           </div>
           <div class="report-stream-content" id="report-stream-content"></div>
-        </div>
+        </section>
       </section>
 
       <!-- STEP 5: Report + QA -->
@@ -2255,10 +2218,10 @@
   <script src="/static/js/core/feature-permissions.js?v=5"></script>
   <script src="/static/js/features/report-sources.js?v=1"></script>
   <script src="/static/js/features/survey.js?v=47"></script>
-  <script src="/static/js/features/survey-entry.js?v=10"></script>
+  <script src="/static/js/features/survey-entry.js?v=11"></script>
   <script src="/static/js/features/questionnaire-sources.js?v=6"></script>
   <script src="/static/js/features/report-postwrite-review.js?v=11"></script>
-  <script src="/static/js/features/report.js?v=68"></script>
+  <script src="/static/js/features/report.js?v=69"></script>
   <script src="/static/js/features/profile.js?v=2"></script>
   <script src="/static/js/features/model-settings.js?v=4"></script>
   <script src="/static/js/features/settings.js?v=46"></script>

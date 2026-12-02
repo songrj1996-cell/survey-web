@@ -1,4 +1,4 @@
-/* Shared report sources, export and progress controls. */
+/* Shared report sources and export controls. */
 .report-export-scope {display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-2);white-space:nowrap;}
 .report-export-scope select {font:inherit;color:var(--text);border:1px solid var(--border);background:var(--surface);border-radius:7px;padding:8px;}
 .report-source-search {display:flex;gap:10px;padding:16px 28px;border-bottom:1px solid var(--border);flex-shrink:0;}
@@ -12,7 +12,6 @@
 .report-source-translation[data-status=failed] p {font-size:12px;color:var(--red);}
 .report-source-original {padding:12px 14px 0;}
 .report-source-retry {margin-top:8px;font-size:12px;padding:6px 10px;}
-#report-phase-track[hidden] {display:none!important;}
 
 /* Source controls live outside the Markdown container and survive body rendering. */
 #report-evidence-tools {min-width:0;}
@@ -25,17 +24,6 @@
 .report-export-submenu[hidden] {display:none!important;}
 .report-export-submenu button {display:block;width:100%;border:0;padding:11px 14px;text-align:left;font:inherit;font-size:13px;color:var(--text);background:transparent;border-radius:6px;cursor:pointer;white-space:nowrap;}
 .report-export-submenu button:hover,.report-export-submenu button:focus-visible {background:var(--accent-soft);color:var(--accent);}
-#panel-4 .report-progress--compact {display:flex;align-items:center;justify-content:space-between;gap:18px;padding:16px 20px;max-width:860px;width:100%;box-sizing:border-box;margin-bottom:12px;}
-#panel-4 .report-progress--compact .progress-steps {display:flex;flex:1;min-width:0;align-items:center;gap:14px;margin:0;}
-#panel-4 .report-progress--compact .progress-step {min-width:0;flex:1;gap:9px;}
-#panel-4 .report-progress--compact .progress-connector {width:24px;flex:0 0 24px;margin:0;}
-#panel-4 .report-progress--compact .progress-step__label {font-size:13px;}
-#panel-4 .report-progress--compact .progress-step__sub {font-size:11px;line-height:1.5;margin-top:3px;}
-#panel-4 .report-progress--compact #btn-report-cancel {flex-shrink:0;align-self:center;margin:0;}
-#panel-4 {row-gap:12px;}
-#panel-4 .report-progress--compact {margin-bottom:0;}
-#panel-4 #report-stream-container {margin-top:0;}
-#panel-4 .report-preparation__item--failed .report-preparation__status {color:var(--red);}
 @media(max-width:640px){
   /* Stack toolbar sections before allowing their controls to wrap. */
   #report-toolbar {flex-direction:column;align-items:stretch;gap:10px;min-height:0;}
@@ -56,10 +44,6 @@
   #report-toolbar .report-toolbar__actions > * {flex:0 0 auto;max-width:100%;}
   #report-toolbar .report-toolbar__actions .btn {white-space:nowrap;}
   .report-export-submenu {position:static;box-shadow:none;min-width:0;margin:0 6px 6px;border-color:var(--border);background:var(--surface-2);}
-  #panel-4 .report-progress--compact {padding:13px;gap:10px;align-items:flex-start;}
-  #panel-4 .report-progress--compact .progress-steps {display:grid;grid-template-columns:1fr;gap:10px;}
-  #panel-4 .report-progress--compact .progress-connector {display:none;}
-  #panel-4 .report-progress--compact #btn-report-cancel {padding:8px 10px;font-size:12px;align-self:flex-start;}
 }
 
 .report-source-item {padding:16px;margin:0 0 16px;border:1px solid var(--border);border-radius:12px;background:var(--surface);}
