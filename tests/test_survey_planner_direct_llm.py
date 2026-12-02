@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import survey_plan
+from app.core.config import DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT
 from app.schemas.requests import QualitativeContextRequest
 from app.services import report_engine, survey_service
 
@@ -775,6 +776,85 @@ class DirectSurveyPlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(repair_messages[2]["content"], "not-json")
         self.assertIn("无法通过校验", repair_messages[3]["content"])
         self.assertTrue(any('"type": "columns_ready"' in event for event in events))
+
+    async def test_initial_plan_requires_analysis_focus_without_explicit_approach(self):
+        business_context = {
+            "problem": "界面是否需要调整",
+            "target_users": "新玩家",
+            "report_usage": "确定迭代优先级",
+        }
+        plan_json = _plan_json()
+        for mode, context in (("insight", business_context), ("quick", {})):
+            with self.subTest(mode=mode, has_context=bool(context)):
+                sess = {
+                    "mode": "standard",
+                    "report_mode": mode,
+                    "rows": [["段位", "主玩位置", "界面满意度"], ["金", "中", "4"]],
+                    "confirmed_columns": json.loads(plan_json)["columns"],
+                    "qualitative_context": context,
+                }
+                collect = AsyncMock(return_value=(plan_json, "model-a"))
+                with (
+                    patch.object(survey_service, "get_session", return_value=sess),
+                    patch.object(survey_service, "save_session"),
+                    patch.object(survey_service, "audit_log", new=AsyncMock()),
+                    patch.object(survey_service, "collect_chat_completion", new=collect),
+                    patch.object(survey_service, "_get_planner_extra", return_value=""),
+                    patch.object(
+                        survey_service, "_get_survey_planner_system_prompt",
+                        return_value=DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT,
+                    ),
+                ):
+                    events = [event async for event in survey_service.plan_stream("sid", object())]
+
+                self.assertTrue(any('"type": "plan_ready"' in event for event in events))
+                collect.assert_awaited_once()
+                messages = collect.await_args.args[0]
+                system, query = messages[0]["content"], messages[1]["content"]
+                self.assertIn("初次生成方案时必须输出 analysis_focus", system)
+                self.assertIn("<confirmed_column_types>", query)
+                self.assertIn("<analysis_focus_mode>enabled</analysis_focus_mode>", query)
+                self.assertIn("本轮必须输出完整六字段 analysis_focus", query)
+                self.assertIn("根据本次问卷题目和已提供的调研背景", query)
+                self.assertNotIn("<analysis_approach>\n", query)
+                self.assertNotIn("<reused_analysis_preset>\n", query)
+                self.assertEqual("<business_context>\n" in query, bool(context))
+                for value in context.values():
+                    self.assertIn(value, query)
+                self.assertEqual(sess["plan"]["analysis_focus"], _analysis_focus())
+
+    async def test_initial_plan_repairs_missing_default_analysis_focus_once(self):
+        missing = _plan_json(include_analysis_focus=False)
+        for repaired in (True, False):
+            with self.subTest(repaired=repaired):
+                sess = {"rows": [["段位", "主玩位置", "界面满意度"], ["金", "中", "4"]]}
+                collect = AsyncMock(side_effect=[
+                    (missing, "model-a"),
+                    (_plan_json() if repaired else missing, "model-a"),
+                ])
+                with (
+                    patch.object(survey_service, "get_session", return_value=sess),
+                    patch.object(survey_service, "save_session") as save,
+                    patch.object(survey_service, "audit_log", new=AsyncMock()),
+                    patch.object(survey_service, "collect_chat_completion", new=collect),
+                    patch.object(survey_service, "_get_planner_extra", return_value=""),
+                    patch.object(survey_service, "_get_survey_planner_system_prompt", return_value="planner system"),
+                ):
+                    events = [event async for event in survey_service.plan_stream("sid", object())]
+
+                self.assertEqual(collect.await_count, 2)
+                repair_messages = collect.await_args_list[1].args[0]
+                self.assertTrue(any(
+                    message["role"] == "user" and "analysis_focus missing" in message["content"]
+                    for message in repair_messages
+                ))
+                if repaired:
+                    self.assertTrue(any('"type": "plan_ready"' in event for event in events))
+                    self.assertEqual(sess["plan"]["analysis_focus"], _analysis_focus())
+                else:
+                    self.assertIn('"type": "error"', events[-1])
+                    self.assertNotIn("plan", sess)
+                    save.assert_not_called()
 
     async def test_standard_plan_and_revision_receive_analysis_approach(self):
         rows = [
