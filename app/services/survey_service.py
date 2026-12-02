@@ -1716,15 +1716,10 @@ async def plan_stream(session_id: str, request: Request):
         for event in _content_events(full_answer):
             yield event
         headers = rows[0]
-        require_analysis_focus = analysis_focus_enabled and bool(
-            str((planning_context or {}).get("analysis_approach") or "").strip()
-            or reused_analysis_focus
-            or reused_revision_texts
-        )
         plan, err = survey_plan.parse_plan_from_llm(
             full_answer,
             len(headers),
-            require_analysis_focus=require_analysis_focus,
+            require_analysis_focus=analysis_focus_enabled,
             ignore_analysis_focus=not analysis_focus_enabled,
         )
 
@@ -1753,7 +1748,7 @@ async def plan_stream(session_id: str, request: Request):
             plan, err = survey_plan.parse_plan_from_llm(
                 retry_answer,
                 len(headers),
-                require_analysis_focus=require_analysis_focus,
+                require_analysis_focus=analysis_focus_enabled,
                 ignore_analysis_focus=not analysis_focus_enabled,
             )
 

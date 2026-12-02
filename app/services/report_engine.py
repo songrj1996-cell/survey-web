@@ -247,13 +247,15 @@ def _build_report_generation_instruction_block(instruction: str = "") -> str:
 
 
 def _build_analysis_focus_mode_block(enabled: bool) -> str:
-    """声明当前规划分支是否允许生成 analysis_focus。"""
+    """声明当前规划分支必须输出还是省略 analysis_focus。"""
     if enabled:
         return (
             "\n\n<analysis_focus_mode>enabled</analysis_focus_mode>\n"
-            "本轮允许使用 analysis_focus；仅在用户提供 <analysis_approach>、"
-            "<reused_analysis_preset> 或修订规则明确要求时，"
-            "按完整六字段 schema 输出。"
+            "本轮必须输出完整六字段 analysis_focus。初次生成方案时，即使未填写 <analysis_approach> "
+            "且没有 <reused_analysis_preset>，也必须根据本次问卷题目和已提供的调研背景制定分析重点；"
+            "背景为空时只从问卷可支持的问题推导，不得虚构业务目标或数据。"
+            "如有本次 <analysis_approach>，优先遵循；其次参考 <reused_analysis_preset> 中已确认且适用于本次问卷的要求。"
+            "修订时按本轮修订规则保留或重建分析重点。"
         )
     return (
         "\n\n<analysis_focus_mode>disabled</analysis_focus_mode>\n"

@@ -852,13 +852,15 @@ DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT = """\
   业务题目列，且不得指向任何 use_as_profile=true 的列，禁止生成“画像 × 画像”；不要用矩阵题子项做 cross_tabs。
 - 只有用户消息包含 `<analysis_focus_mode>enabled</analysis_focus_mode>` 时才允许输出 analysis_focus；
   若标记为 disabled，必须忽略 analysis_approach，并从输出 JSON 中省略 analysis_focus。
-- 在 analysis_focus 已启用的前提下，用户消息包含 `<analysis_approach>` 时必须输出，并完整包含
+- 在 analysis_focus 已启用的前提下，初次生成方案时必须输出 analysis_focus。未填写分析方式也未使用预设时，
+  根据本次问卷题目和已提供的调研背景制定分析重点；没有背景时仅从问卷可支持的问题推导，不得编造业务目标。
+  analysis_focus 必须完整包含
   core_question、report_organization、supporting_analyses、evidence_role、expected_deliverables、
   avoid_structures 六个字段。core_question、report_organization、evidence_role 使用字符串，
   supporting_analyses、expected_deliverables、avoid_structures 使用字符串数组。六个键必须恰好齐全，不得新增其它键；
   三个字符串和 expected_deliverables 必须非空，只有不适用的 supporting_analyses 或 avoid_structures 可写 []。
-- 当 analysis_focus 已启用时，`<analysis_approach>` 是用户明确指定的分析方式，优先级高于 `<business_context>` 和根据问卷结构推断出的
-  默认报告套路。必须先把它转译为 analysis_focus，再据此组织 parts、cross_tabs 和 open_questions；
+- 当 analysis_focus 已启用时，当前 `<analysis_approach>` 优先，其次参考 `<reused_analysis_preset>` 中已确认且适用于本次问卷的要求，
+  再结合 `<business_context>` 和问卷题目。先明确 analysis_focus，再据此组织 parts、cross_tabs 和 open_questions；
   但不得因此改变用户已确认的 columns、伪造问卷没有的数据或突破证据边界。
 - 输出必须是完整 plan，不是 diff。
 
