@@ -29,7 +29,56 @@ def _numeric_identity_xlsx(raw_numbers):
     return output.getvalue()
 
 
+def _xlsx_with_dimension_override(rows, dimension_ref):
+    workbook = openpyxl.Workbook()
+    for row in rows:
+        workbook.active.append(row)
+    original = io.BytesIO()
+    workbook.save(original)
+    workbook.close()
+    output = io.BytesIO()
+    with zipfile.ZipFile(original) as source, zipfile.ZipFile(output, "w") as target:
+        for name in source.namelist():
+            content = source.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                text = content.decode("utf-8")
+                start = text.index('<dimension ref="')
+                end = text.index('"/>', start) + 3
+                text = text[:start] + f'<dimension ref="{dimension_ref}"/>' + text[end:]
+                content = text.encode("utf-8")
+            target.writestr(name, content)
+    return output.getvalue()
+
+
 class UploadFormatTests(unittest.TestCase):
+    def test_xlsx_ignores_truncated_dimension_metadata_and_pads_row_width(self):
+        content = _xlsx_with_dimension_override(
+            [
+                ["Timestamp", "User", "Score"],
+                ["2026-11-26", "alice", None],
+                ["2026-11-27", "bob", 5],
+            ],
+            "A1:C1",
+        )
+        rows = _parse_file("responses.xlsx", content)
+        self.assertEqual(rows, [
+            ["Timestamp", "User", "Score"],
+            ["2026-11-26", "alice", ""],
+            ["2026-11-27", "bob", "5"],
+        ])
+
+    def test_xlsx_cell_metadata_ignores_truncated_dimension_metadata(self):
+        content = _xlsx_with_dimension_override(
+            [
+                ["WhatsApp", "Answer"],
+                ['="12345678901"', "sample"],
+            ],
+            "A1",
+        )
+        rows, issues = parse_file_with_cell_metadata("responses.xlsx", content)
+        self.assertEqual(len(rows), 2)
+        self.assertIn("公式", issues["1:0"])
+
     def test_annotation_numbers_drop_float_suffix_and_expand_scientific_notation(self):
         content = _numeric_identity_xlsx(["12345678901.0", "1.2345678902E+10", "1E+20"])
         rows = _parse_file("responses.xlsx", content, normalize_integer_numbers=True)

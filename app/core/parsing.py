@@ -34,6 +34,7 @@ def _parse_excel(content: bytes, *, normalize_integer_numbers: bool = False) -> 
         wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
         try:
             ws = wb.active
+            ws.reset_dimensions()
             rows = []
             for row in ws.iter_rows(values_only=True):
                 rows.append([
@@ -52,6 +53,11 @@ def _parse_excel(content: bytes, *, normalize_integer_numbers: bool = False) -> 
         raise ValueError("无法解析 .xlsx 文件，请确认文件未损坏且格式正确") from exc
     while rows and all(not c.strip() for c in rows[-1]):
         rows.pop()
+    max_cols = max((len(row) for row in rows), default=0)
+    if max_cols:
+        for row in rows:
+            if len(row) < max_cols:
+                row.extend([""] * (max_cols - len(row)))
     return rows
 
 
@@ -73,7 +79,9 @@ def parse_file_with_cell_metadata(filename: str, content: bytes) -> tuple[list[l
     if filename.lower().endswith(".xlsx"):
         workbook = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=False)
         try:
-            for row_index, cells in enumerate(workbook.active.iter_rows()):
+            ws = workbook.active
+            ws.reset_dimensions()
+            for row_index, cells in enumerate(ws.iter_rows()):
                 for column_index, cell in enumerate(cells):
                     value = cell.value
                     issue = ""
