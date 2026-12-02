@@ -2292,8 +2292,6 @@ body {
 /* ── Step 4 · Report generation ─────────────────────── */
 #panel-4 {
   width: 100%;
-  max-width: 896px;
-  align-self: center;
   gap: 20px;
   container-type: inline-size;
 }
