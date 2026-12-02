@@ -142,7 +142,7 @@ class QuestionnaireSourceFrontendContractTests(unittest.TestCase):
             1,
         )
         self.assertEqual(
-            INDEX.count('/static/js/features/questionnaire-sources.js?v=4'),
+            len(re.findall(r'/static/js/features/questionnaire-sources\.js\?v=\d+', INDEX)),
             1,
         )
         self.assertLess(

@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1] / "static"
 HTML = (ROOT / "index.html").read_text(encoding="utf-8")
 ENTRY = (ROOT / "js/features/survey-entry.js").read_text(encoding="utf-8")
 SURVEY = (ROOT / "js/features/survey.js").read_text(encoding="utf-8")
+SOURCES = (ROOT / "js/features/questionnaire-sources.js").read_text(encoding="utf-8")
+NAV = (ROOT / "js/features/nav.js").read_text(encoding="utf-8")
 
 
 class Elements(HTMLParser):
@@ -41,7 +43,7 @@ class SurveyEntryFrontendContractTests(unittest.TestCase):
     def test_both_focus_choices_and_recovery_controls_remain_visible_in_dom(self):
         for value in ("quick", "insight", "statistics"):
             self.assertIn(f'data-entry-focus="{value}"', HTML)
-        for node_id in ("qe-focus-lock", "qe-return-upload", "qe-plan-settings", "qe-retry-plan"):
+        for node_id in ("qe-focus-lock", "qe-unlock-statistics", "qe-return-upload", "qe-plan-settings", "qe-retry-plan"):
             self.assertIn(node_id, Elements().ids)
 
     def test_settings_persist_before_planning_and_external_lock_is_source_scoped(self):
@@ -53,18 +55,47 @@ class SurveyEntryFrontendContractTests(unittest.TestCase):
         self.assertIn("toggleAttribute('inert', locked)", ENTRY)
         self.assertIn("state.currentStep > 1", ENTRY)
 
-    def test_confirmation_is_one_page_in_focus_columns_background_order(self):
+    def test_entry_picker_and_views_keep_one_shared_report_mode_selector(self):
+        elements = Elements()
+        for node_id in ("qe-local-panel", "qe-link-panel", "qe-inline-focus"):
+            self.assertIn("hidden", elements.nodes[node_id][1])
+        self.assertNotIn("hidden", elements.nodes["qe-entry-picker"][1])
+        self.assertEqual(elements.nodes["qe-link-tab"][1]["aria-disabled"], "true")
+        self.assertIn("entry-card--disabled", elements.nodes["qe-link-tab"][1]["class"])
+        self.assertIn("!surveyEntry.googleLinkAvailable", ENTRY)
+        self.assertIn("setGoogleLinkAvailable(true)", SOURCES)
+        self.assertIn("setGoogleLinkAvailable(false)", SOURCES)
+        self.assertEqual(elements.nodes["qe-optional-files"][0], "details")
+        self.assertNotIn("open", elements.nodes["qe-optional-files"][1])
+        self.assertEqual(HTML.count("required-dropzone"), 1)
+        self.assertIn("if (surveyEntry.platform === 'bested') $('qe-optional-files').open = true", ENTRY)
+        self.assertEqual(elements.ids.count("qe-focus-panel"), 1)
+        self.assertIn("mount.appendChild(panel)", ENTRY)
+
+    def test_confirmation_summary_loading_and_background_order(self):
         nodes = Elements().nodes
-        self.assertLess(HTML.index('id="qe-focus-panel"'), HTML.index('id="col-list"'))
+        self.assertEqual(nodes["qe-change-focus"][1]["aria-controls"], "qe-inline-focus")
+        self.assertEqual(nodes["qe-change-focus"][1]["aria-expanded"], "false")
+        self.assertLess(HTML.index('id="qe-columns-status"'), HTML.index('id="col-list"'))
         self.assertLess(HTML.index('id="col-list"'), HTML.index('id="context-form-wrap"'))
         self.assertLess(HTML.index('id="context-form-wrap"'), HTML.index('id="btn-start-plan"'))
-        for node_id in ("qe-data-confirm", "qe-focus-panel"):
-            self.assertNotIn("hidden", nodes[node_id][1])
-            self.assertNotIn(f"$('{node_id}').hidden", ENTRY)
+        self.assertNotIn("hidden", nodes["qe-data-confirm"][1])
+        self.assertIn("$('qe-columns-panel').hidden = loading", ENTRY)
         for old_control in ("qe-back-confirm", "qe-save-focus", "showSurveyFocus"):
             self.assertNotIn(old_control, HTML + ENTRY + SURVEY)
         self.assertIn("确认并生成分析方案", HTML)
         self.assertEqual(SURVEY.count("addEventListener('click', () => submitSurveyEntry())"), 1)
+
+    def test_report_separator_keeps_pointer_capture_and_minimum_widths(self):
+        attrs = Elements().nodes["report-resizer"][1]
+        self.assertEqual(attrs["role"], "separator")
+        self.assertEqual(attrs["aria-orientation"], "vertical")
+        self.assertEqual(attrs["aria-controls"], "qa-side")
+        self.assertLess(HTML.index('class="report-document"'), HTML.index('id="report-resizer"'))
+        self.assertLess(HTML.index('id="report-resizer"'), HTML.index('id="qa-side"'))
+        for guard in ("minQa = 260", "minReport = 360", "setPointerCapture", "pointercancel",
+                      "lostpointercapture", "'dblclick'", "max-width: 900px"):
+            self.assertIn(guard, NAV)
 
     def test_background_defaults_open_while_preview_and_settings_stay_collapsed(self):
         nodes = Elements().nodes

@@ -16,12 +16,11 @@ function renderPreview(data) {
 async function loadColumns() {
   const list = $('col-list');
   $('col-confirm-count').textContent = '';
-  const loadingTitle = state.questionnaireUsed
+  $('qe-columns-loading-title').textContent = state.questionnaireUsed
     ? '正在从调研问卷读取题型、选项和矩阵结构…'
     : 'AI 正在识别题型与中文题名（较慢，请稍候）…';
-  list.innerHTML = `<div class="thinking-block"><div class="thinking-block__icon"><div class="spinner"></div></div>
-    <div class="thinking-block__content"><div class="thinking-block__title">${loadingTitle}</div>
-    <div class="thinking-block__stream" id="col-stream-text"></div></div></div>`;
+  $('col-stream-text').textContent = '';
+  list.replaceChildren();
   $('btn-start-plan').disabled = true;
 
   try {
@@ -361,13 +360,24 @@ function columnRowHTML(c, i) {
   const selected = isSelectableColumn(c) && (state.selectedQuestionKeys || []).includes(key);
   const name = c.name_zh || c.name || '未命名题目';
   const options = ROLE_OPTIONS.map(([value,label]) => `<option value="${value}" ${c.role===value?'selected':''}>${label}</option>`).join('');
-  const preview = (MATRIX_ROLES.includes(c.role) ? c.rows : c.options) || [];
+  const originalName = c.name_original || c.name;
+  const preview = (MATRIX_ROLES.includes(c.role) ? c.rows : (CHOICE_ROLES.includes(c.role) ? c.options : [])) || [];
+  const previewHTML = preview.length
+    ? `<div class="qe-question-preview">${preview.slice(0, 3).map(value => `<span>${esc(value)}</span>`).join('')}${preview.length > 3 ? `<span>+${preview.length - 3}</span>` : ''}</div>`
+    : '';
   const responseCount = c.response_count ?? c.valid_response_count;
   const roleClass = ROLE_OPTIONS.some(([value]) => value === c.role) ? ` col-row--role-${c.role}` : '';
-  return `<article class="col-row qe-question-row${roleClass}" data-question-row="${i}">
+  return `<article class="col-row qe-question-row${roleClass}${c.low_confidence ? ' col-row--pending' : ''}" data-question-row="${i}">
     <label class="qe-question-select"><input type="checkbox" data-question-select="${i}" ${selected?'checked':''} ${isSelectableColumn(c)?'':'disabled'} aria-label="选择 ${esc(name)}" /></label>
     <span class="col-row__num qe-question-number">${esc(columnSourceLabel(c,i,state.columns))}</span>
-    <div class="qe-question-main"><strong>${esc(name)}</strong><div class="qe-question-preview">${preview.slice(0,3).map(v=>`<span>${esc(v)}</span>`).join('')}${preview.length>3?`<span>+${preview.length-3}</span>`:''}</div>${c.low_confidence?'<small class="qe-pending">待确认题型</small>':''}${isIdentityColumn(c)?'<small>身份字段 · 保留用于对应回答，不计入分析题数</small>':''}${isSubjectiveColumn(c)&&c.role!=='open_text'?'<small>包含已启用的其他填空</small>':''}${c.use_as_profile&&c.role==='open_text'?'<small class="qe-profile-notice">该题型不支持进入画像分析，已按仅标注处理</small>':''}</div>
+    <div class="qe-question-main">
+      <div class="qe-question-title"><strong>${esc(name)}</strong>${c.low_confidence ? '<span class="qe-pending">待确认</span>' : ''}</div>
+      ${originalName && originalName !== name ? `<small>原表头：${esc(originalName)}</small>` : ''}
+      ${previewHTML}
+      ${isIdentityColumn(c) ? '<small>身份字段 · 保留用于对应回答，不计入分析题数</small>' : ''}
+      ${isSubjectiveColumn(c) && c.role !== 'open_text' ? '<small>包含已启用的其他填空</small>' : ''}
+      ${c.use_as_profile && c.role === 'open_text' ? '<small class="qe-profile-notice">该题型不支持进入画像分析，已按仅标注处理</small>' : ''}
+    </div>
     <div class="qe-question-controls">
     <span class="qe-response-count">${Number.isFinite(Number(responseCount))&&responseCount!=null?`${Number(responseCount)} 份回复`:''}</span>
     <label class="qe-type-toggle"><span>题型</span><select class="type-select" data-question-type="${i}" aria-label="${esc(name)}的题型">${options}</select></label>
