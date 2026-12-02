@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
+const {EventEmitter, once} = require('node:events');
 const path = require('node:path');
 
 const project = path.resolve(__dirname, '..');
@@ -100,8 +101,46 @@ const entryData = (session_id, filename, extra = {}) => ({
   total_rows: 2, mode: 'standard', stats_source:'python', ...extra,
 });
 const mime = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css'};
+const generationFixtures = new Map();
+function generationFixture(id) {
+  const signals = new EventEmitter();
+  const fixture = {
+    reportStreams: [],
+    stopRequests: 0,
+    async connection(index) {
+      while (!this.reportStreams[index]) await once(signals, 'report', {signal: AbortSignal.timeout(10000)});
+      return this.reportStreams[index];
+    },
+    async statsConnection() {
+      if (!this.stats) await once(signals, 'stats', {signal: AbortSignal.timeout(10000)});
+      return this.stats;
+    },
+    serve(res, action) {
+      if (action === 'stats') {
+        this.stats = res;
+        signals.emit('stats');
+      } else if (action === 'cancel') {
+        this.stopRequests++;
+        res.writeHead(200, {'Content-Type': 'application/json'}).end('{"ok":true,"cancelled":true}');
+      } else {
+        res.writeHead(200, {'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache'});
+        const send = event => res.write('data: ' + JSON.stringify(event) + '\n\n');
+        send({type:'session_ready', session_id:id});
+        this.reportStreams.push({send, close: () => res.end()});
+        signals.emit('report');
+      }
+    },
+  };
+  generationFixtures.set(id, fixture);
+  return fixture;
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
+  const match = url.pathname.match(/^\/api\/(stats|report)\/(synthetic-step4-[a-z0-9-]+)(\/cancel)?$/);
+  if (match && generationFixtures.has(match[2])) {
+    return generationFixtures.get(match[2]).serve(res, match[3] ? 'cancel' : match[1]);
+  }
   const base = path.join(project, 'static');
   const file = url.pathname === '/' ? path.join(base, 'index.html') : path.resolve(base, '.' + url.pathname.slice('/static'.length));
   if (!file.startsWith(base + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
@@ -331,6 +370,182 @@ async function verifyReportResizer(page) {
   steps.push('Pointer capture, split minimum widths, double-click, resize, full-width and collapsed follow-up');
 }
 
+async function verifyReportGeneration(context, origin) {
+  const names = page => page.locator('#report-phase-track strong').allTextContents();
+  const previewText = page => page.locator('#report-stream-content').innerText();
+  const stateIs = (page, state) => page.locator(`#report-generation-card[data-state="${state}"]`).waitFor();
+  const start = async (width, mode, sampleCount, suffix = mode) => {
+    const id = `synthetic-step4-${width}-${suffix}`;
+    const fixture = generationFixture(id);
+    const page = await context.newPage();
+    trackBrowserErrors(page, origin);
+    page.setDefaultTimeout(10000);
+    await page.setViewportSize({width, height:900});
+    await page.goto(origin);
+    await page.evaluate(({id, mode, sampleCount}) => {
+      state.sessionId = id;
+      state.mode = 'standard';
+      state.reportMode = mode;
+      state.sessionReport.sampleCount = sampleCount;
+      void runStats();
+    }, {id, mode, sampleCount});
+    await stateIs(page, 'running');
+    return {page, fixture, id};
+  };
+
+  const checkLayout = async (page, count, width) => {
+    const layout = await page.locator('#panel-4').evaluate(panel => {
+      const box = id => document.getElementById(id).getBoundingClientRect();
+      const headings = box('report-generation-title');
+      const action = box(document.getElementById('btn-report-retry').hidden ? 'btn-report-cancel' : 'btn-report-retry');
+      const card = box('report-generation-card');
+      const preview = box('report-stream-container');
+      const phases = [...panel.querySelectorAll('.report-phase')];
+      const phaseColumns = new Set(phases.map(node => Math.round(node.getBoundingClientRect().left))).size;
+      return {
+        aligned: Math.abs(card.left - preview.left) < 1 && Math.abs(card.width - preview.width) < 1,
+        buttonAligned: Math.abs(headings.top - action.top) < 4 && Math.abs(action.right - card.right) < 1,
+        fits: panel.scrollWidth <= panel.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1,
+        phaseColumns,
+      };
+    });
+    assert.deepEqual(layout, {aligned:true, buttonAligned:true, fits:true, phaseColumns:width < 600 ? 1 : count});
+  };
+  const standard = (phase, message, extra = {}) => ({type:'analysis_progress', phase, message, status:'active', ...extra});
+  const reportDone = {type:'report_done', report_md:insightMd, ...insightVersion, versions:[insightVersion]};
+
+  for (const width of [1440, 390]) {
+    const {page, fixture} = await start(width, 'quick', 149);
+    const stream = await fixture.connection(0);
+    const skeleton = page.locator('#report-preview-skeleton');
+    assert.equal(await skeleton.isVisible(), true);
+    assert.equal(await previewText(page), '');
+    assert.equal(await page.locator('#report-preview-status').innerText(), '等待首段内容输出…');
+    assert.match(await page.locator('#report-generation-elapsed').innerText(), /^已等待 \d+:\d{2}$/);
+    assert.deepEqual(await names(page), ['整份写作', 'Python 自动量表校验']);
+    stream.send(standard('postwrite', '容量预估已结束，报告继续生成', {
+      stage:'writer_capacity', writer_capacity:{status:'sufficient', occupancy_percent:39.7,
+        message:'容量预估：39.7%（含输出预留）', impact:'预估值仅供参考。'},
+    }));
+    stream.send(standard('postwrite', '正在写作的运行日志', {stage:'writer'}));
+    const writingUsage = {models_used:['合成写作模型'], call_count:1, total_tokens:150, usage_reported_call_count:1};
+    stream.send({type:'report_llm_status', report_llm_usage:{totals:writingUsage, phases:{writing:writingUsage}}});
+    await page.locator('#report-writer-capacity').getByText('容量余量充足 · 39.7%').waitFor();
+    await page.locator('#report-llm-total').getByText(/合成写作模型.*150/).waitFor();
+    await page.locator('#report-generation-details summary').click();
+    await page.locator('#report-generation-detail-body').getByText('预估值仅供参考。').waitFor();
+    assert.match(await page.locator('#report-generation-detail-body').innerText(), /合成写作模型[\s\S]*150/);
+    assert.equal(await previewText(page), '');
+    await page.locator('#report-generation-details summary').click();
+    await checkLayout(page, 2, width);
+    await page.screenshot({animations:'disabled', path:path.join(run, `step4-${width}-quick-waiting.png`)});
+
+    await page.locator('#step-bar-4 [data-survey-step="3"]').click();
+    await page.locator('#panel-3').waitFor();
+    await page.locator('#step-bar-3 [data-survey-step="4"]').click();
+    await stateIs(page, 'running');
+    assert.equal(await skeleton.isVisible(), true);
+
+    stream.send({type:'chunk', content:'\n\n'});
+    assert.equal(await skeleton.isVisible(), true);
+    stream.send({type:'chunk', content:'## 合成核心结论\n\n首段正文。'});
+    await page.locator('#report-stream-content h2').getByText('合成核心结论').waitFor();
+    await stateIs(page, 'streaming');
+    assert.match(await page.locator('#report-generation-elapsed').innerText(), /^已耗时 /);
+    assert.equal(await skeleton.isVisible(), false);
+    await page.screenshot({animations:'disabled', path:path.join(run, `step4-${width}-quick-streaming.png`)});
+
+    await page.evaluate(() => openHistoryEntry('synthetic-step4-history'));
+    await page.locator('#report-content').getByText('合成标准报告正文。').waitFor();
+    stream.send({type:'chunk', content:'\n\n切页期间生成的正文。'});
+    await page.locator('#btn-report-back-session').click();
+    await stateIs(page, 'streaming');
+    await page.locator('#report-stream-content').getByText('切页期间生成的正文。').waitFor();
+    assert.match(await previewText(page), /首段正文/);
+    assert.doesNotMatch(await previewText(page), /容量预估|写作的运行日志/);
+
+    stream.send(standard('postwrite', '正在运行 Python 校验', {stage:'comparison'}));
+    await page.locator('#report-stream-count').getByText('第 2 / 2 步').waitFor();
+    stream.send({type:'error', message:'模型响应超时'});
+    stream.close();
+    await stateIs(page, 'interrupted');
+    assert.match(await page.locator('#report-stream-status-title').innerText(), /模型响应超时/);
+    assert.equal(await page.locator('#toast-container').getByText(/模型响应超时/).count(), 0);
+    assert.match(await page.locator('#report-generation-elapsed').innerText(), /^中断于 /);
+    assert.match(await previewText(page), /首段正文/);
+    assert.equal(await page.locator('#btn-report-cancel').isVisible(), false);
+    assert.equal(await page.locator('#report-generation-details summary').evaluate(summary => {
+      const toggle = summary.querySelector('.report-generation-details__toggle').getBoundingClientRect();
+      return Math.abs(toggle.right - summary.getBoundingClientRect().right) < 1;
+    }), true);
+    await checkLayout(page, 2, width);
+    await page.screenshot({animations:'disabled', path:path.join(run, `step4-${width}-interrupted.png`)});
+    await page.locator('#btn-report-retry').click();
+    const retry = await fixture.connection(1);
+    await stateIs(page, 'running');
+    assert.equal(await page.locator('#report-writer-capacity').isVisible(), false);
+    assert.equal(await previewText(page), '');
+    retry.send({type:'chunk', content:'重试后生成的合成正文。'});
+    await page.locator('#report-stream-content').getByText('重试后生成的合成正文。').waitFor();
+    const cancelResult = page.waitForResponse(response => response.url().endsWith('/cancel'));
+    await page.locator('#btn-report-cancel').click();
+    await cancelResult;
+    assert.equal(fixture.stopRequests, 1);
+    assert.equal(await page.locator('#btn-report-cancel').isDisabled(), true);
+    retry.send({type:'cancelled', message:'已停止生成'});
+    retry.close();
+    await stateIs(page, 'interrupted');
+    assert.match(await page.locator('#report-stream-status-title').innerText(), /已停止生成/);
+    assert.match(await previewText(page), /重试后生成/);
+    await page.close();
+
+    for (const [mode, sampleCount] of [['insight', 500], ['statistics', 501]]) {
+      const large = sampleCount > 500;
+      const {page, fixture} = await start(width, mode, sampleCount);
+      const stats = await fixture.statsConnection();
+      assert.deepEqual(await names(page), large
+        ? ['逐题主题分析', '跨题观点归纳', '报告撰写', '校验并保存']
+        : ['计算统计数据', 'AI 逐章撰写报告']);
+      assert.equal(await page.locator('#report-stream-status-title').innerText(), '正在计算统计数据');
+      await checkLayout(page, large ? 4 : 2, width);
+      stats.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+      const stream = await fixture.connection(0);
+      stream.send(standard('themes', '逐题提炼正在运行', {status:large ? 'active' : 'skipped'}));
+      if (large) {
+        await page.locator('#report-stream-count').getByText('第 1 / 4 阶段').waitFor();
+        stream.send(standard('synthesis', '正在归纳共同观点'));
+        await page.locator('#report-stream-count').getByText('第 2 / 4 阶段').waitFor();
+      }
+      stream.send(standard('writing', '准备分章写作'));
+      stream.send({type:'progress', message:'分章生成 2/4：合成体验章节'});
+      stream.send({type:'chunk', content:insightMd});
+      await page.locator('#report-stream-content').getByText('合成标准报告正文。').waitFor();
+      await page.locator('#report-stream-count').getByText(large ? '第 3 / 4 阶段' : '第 2 / 2 步').waitFor();
+      assert.equal(await page.locator('.report-phase--completed').count(), large ? 2 : 1);
+      assert.doesNotMatch(await previewText(page), /准备分章写作|正在撰写报告|正在归纳共同观点/);
+      await page.screenshot({animations:'disabled', path:path.join(run, `step4-${width}-${large ? 'large' : 'standard'}.png`)});
+      stream.send(standard('finalize', '核对引用并保存'));
+      await page.locator('#report-stream-count').getByText(large ? '第 4 / 4 阶段' : '第 2 / 2 步').waitFor();
+      stream.send({...reportDone, report_mode:mode});
+      stream.close();
+      await page.locator('#panel-5 #report-content').getByText('合成标准报告正文。').waitFor();
+      await page.close();
+    }
+  }
+
+  const {page, fixture} = await start(390, 'statistics', 500, 'cancel-stats');
+  const stats = await fixture.statsConnection();
+  await page.locator('#btn-report-cancel').click();
+  assert.equal(await page.locator('#btn-report-cancel').innerText(), '正在停止…');
+  stats.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+  await stateIs(page, 'interrupted');
+  assert.equal(fixture.reportStreams.length, 0);
+  assert.equal(fixture.stopRequests, 0);
+  assert.equal(await page.locator('#report-preview-status').innerText(), '中断前尚未生成正文');
+  await page.close();
+  steps.push('Step 4 desktop and narrow: waiting, streaming, capacity and model usage, history and step restoration, timeout retry, active cancellation, 500/501 sample layouts, and stop before writing');
+}
+
 async function main() {
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -348,6 +563,10 @@ async function main() {
         return route.fulfill({body: vendor, contentType: 'text/javascript'});
       }
       if (url.origin !== origin) return route.abort('blockedbyclient');
+      if (url.pathname === '/api/history/synthetic-step4-history') {
+        return json(route, {mode:'survey', report_md:insightMd, report_mode:'insight', version:1});
+      }
+      if (/^\/api\/(stats|report)\/synthetic-step4-/.test(url.pathname)) return route.continue();
       if (!url.pathname.startsWith('/api/')) return route.continue();
       events.push({method: req.method(), path: url.pathname, query: url.search, body: req.postData()});
       if (url.pathname === '/api/questionnaire-sources/capabilities') {
@@ -491,6 +710,7 @@ async function main() {
       return json(route, {});
     });
     await verifySurveyEntry(context, origin);
+    await verifyReportGeneration(context, origin);
     const page = await context.newPage();
     trackBrowserErrors(page, origin);
     page.setDefaultTimeout(10000);
@@ -544,9 +764,9 @@ async function main() {
     await page.screenshot({animations:'disabled', path:path.join(run, 'quick-plan-revised.png')});
     await page.locator('#btn-plan-ok').click();
     await page.getByText('合成初稿失败，请重试', {exact: false}).first().waitFor();
-    assert.equal(await page.locator('#ps-stats .progress-step__label').innerText(), '写作');
-    assert.equal(await page.locator('#ps-writing .progress-step__label').innerText(), 'Python 自动量表比较校验');
-    assert.match(await page.locator('#ps-stats').getAttribute('class'), /progress-step--failed/);
+    assert.equal(await page.locator('[data-report-phase=quickWriter] strong').innerText(), '整份写作');
+    assert.equal(await page.locator('[data-report-phase=comparison] strong').innerText(), 'Python 自动量表校验');
+    assert.match(await page.locator('[data-report-phase=quickWriter]').getAttribute('class'), /report-phase--failed/);
     await page.locator('#btn-report-retry').click();
     await page.locator('#report-content').getByText('本次验证使用合成原文。').waitFor();
     assert.equal(await page.locator('#panel-5').isVisible(), true);
@@ -882,19 +1102,6 @@ async function main() {
       state.planData = insightPlan;
       goStep(3);
       showPlanCard(insightPlan, []);
-      // The completion handler resets the progress track when it opens the report.
-      const completedPhases = new Set();
-      window.completedInsightPhases = completedPhases;
-      const observer = new MutationObserver(records => {
-        for (const {target, oldValue} of records) {
-          const phase = target.dataset.reportPhase;
-          if (phase && (target.classList.contains('report-phase--completed')
-              || oldValue?.split(' ').includes('report-phase--completed'))) completedPhases.add(phase);
-        }
-      });
-      observer.observe(document.getElementById('report-phase-track'), {
-        subtree: true, attributes: true, attributeFilter: ['class'], attributeOldValue: true,
-      });
     }, {insightId, insightPlan});
     await insightPage.locator('#btn-plan-ok').click();
     const insightContent = insightPage.locator('#report-content');
@@ -902,9 +1109,8 @@ async function main() {
     assert.equal(await insightPage.evaluate(() => state.reportMd), insightMd);
     assert.equal(await insightPage.evaluate(() => state.sessionReport.reportMode), 'insight');
     assert.equal(await insightPage.locator('#panel-5').isVisible(), true);
-    assert.deepEqual(await insightPage.evaluate(() => [...window.completedInsightPhases].sort()),
-      ['finalize', 'synthesis', 'themes', 'writing']);
-    assert.equal(await insightPage.locator('#report-error').isVisible(), false);
+    assert.equal(await insightPage.locator('#report-generation-card').getAttribute('data-state'), 'completed');
+    assert.equal(await insightPage.locator('#report-generation-progress').getAttribute('aria-valuenow'), '100');
     assert.deepEqual(events.filter(event => [
       '/api/stats/' + insightId, '/api/report/' + insightId,
     ].includes(event.path) || (event.path === '/api/plan/confirm' && JSON.parse(event.body).session_id === insightId))

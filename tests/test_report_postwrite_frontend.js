@@ -20,81 +20,66 @@ class Element {
   text() { return this.textContent + this.children.map(c => c.text()).join('\n'); }
 }
 function descendants(node) { return node.children.flatMap(child => [child, ...descendants(child)]); }
-function capacityFixture() {
-  const summary = new Element('div');
-  const nodes = {'report-llm-summary':summary};
-  const parent = {children:[summary]};
-  summary.insertAdjacentElement = (position, node) => {
-    assert.equal(position, 'afterend');
-    nodes[node.id] = node;
-    parent.children.splice(1, 0, node);
-  };
-  const sandbox = vm.createContext({$:id=>nodes[id], document:{createElement:tag=>{
-    const node = new Element(tag); node.style = {}; return node;
-  }}});
-  vm.runInContext(section('function _renderWriterCapacity(', 'function _createReportTaskProgress('), sandbox);
-  return {nodes, parent, render:notice=>sandbox._renderWriterCapacity(notice)};
+function generationFixture(options = {}) {
+  const chip = new Element('span');
+  const details = new Element('div');
+  const tokens = new Element('span');
+  const nodes = {'report-writer-capacity':chip, 'report-generation-detail-body':details, 'report-llm-total':tokens};
+  const sandbox = vm.createContext({
+    $:id=>nodes[id], state:{sessionReport:{running:true}},
+    esc:value=>String(value ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'),
+  });
+  vm.runInContext(section('const REPORT_PHASE_LABELS', 'function renderReportLlmUsage('), sandbox);
+  vm.runInContext(section('const REPORT_GENERATION_SAMPLE_THRESHOLD', 'const EMPTY_RERUN_INSTRUCTION'), sandbox);
+  const start = overrides => sandbox._createReportTaskProgress({mode:'quick', sampleCount:149, ...options, ...overrides});
+  const progress = start();
+  return {chip, details, tokens, sandbox, start, progress,
+    render:(next = progress)=>sandbox._renderReportGenerationDetails(next),
+    apply:event=>sandbox._applyAnalysisProgress(progress, event)};
 }
 
-test('capacity advice stays directly under token usage, with one or two plain text lines', () => {
-  const f = capacityFixture();
-  f.render({status:'checking', message:'容量检查：正在估算本次输入及输出预留…'});
-  const box = f.nodes['report-writer-capacity'];
-  assert.equal(f.parent.children[1], box);
-  assert.equal(box.children.length, 1);
-  assert.equal(box.attrs.role, 'status');
-  assert.equal(box.attrs['aria-live'], 'polite');
-  f.render({status:'sufficient', message:'容量预估：80%（含输出预留） · 容量充足',
-    impact:'预计可一次完成写作；预估值仅供参考。'});
-  assert.equal(f.parent.children[1], box);
-  assert.equal(f.parent.children.length, 2);
-  assert.equal(box.children.length, 2);
-  assert.match(box.text(), /80%/);
-  assert.match(box.className, /report-progress-remaining/);
-  assert.ok(descendants(box).every(node=>node.tagName === 'p'));
+test('capacity estimate and model usage share the bottom row, and explanation stays in details', () => {
+  const f = generationFixture();
+  f.apply({phase:'postwrite', stage:'writer_capacity', writer_capacity:{status:'checking'}});
+  f.render();
+  assert.equal(f.chip.textContent, '正在估算容量');
+  f.apply({phase:'postwrite', stage:'writer_capacity', writer_capacity:{
+    status:'sufficient', occupancy_percent:39.7, message:'容量预估：39.7%（含输出预留）',
+    impact:'预计可一次完成写作；预估值仅供参考。'}});
+  f.render();
+  assert.equal(f.chip.textContent, '容量余量充足 · 39.7%');
+  assert.match(f.tokens.textContent, /模型 \/ Token/);
+  assert.match(f.details.innerHTML, /含输出预留.*预估值仅供参考/);
 });
 
-test('over-limit and unknown advice have no actions and never invent zero percent', () => {
-  const f = capacityFixture();
-  for (const notice of [{status:'over_limit', message:'容量预估：108%（含输出预留） · 已达到或超出上限',
+test('over-limit and unknown advice never invent zero percent or add controls', () => {
+  const f = generationFixture();
+  for (const notice of [{status:'over_limit', occupancy_percent:108, message:'容量预估：108%',
     impact:'可能发生截断或生成失败，报告仍继续生成。'},
-    {status:'unknown', message:'容量检查：暂时无法估算容量占用', impact:'容量风险尚不明确，报告继续生成。'}]) {
-    f.render(notice);
-    const box = f.nodes['report-writer-capacity'];
-    assert.match(box.text(), /继续生成/);
-    assert.doesNotMatch(box.text(), /占用.*0%|确认|暂停/);
-    assert.ok(descendants(box).every(node=>node.tagName !== 'button'));
-    assert.equal(box.children.length, 2);
+    {status:'unknown', occupancy_percent:null, message:'容量检查：暂时无法估算容量占用', impact:'报告继续生成。'}]) {
+    f.apply({phase:'postwrite', stage:'writer_capacity', writer_capacity:notice});
+    f.render();
+    assert.match(f.details.innerHTML, /继续生成/);
+    assert.doesNotMatch(f.chip.textContent, /(?:^|\D)0%|确认|暂停/);
+    assert.doesNotMatch(f.details.innerHTML, /<button/);
   }
+  assert.equal(f.chip.textContent, '容量暂时无法估算');
 });
 
-test('capacity notice escapes source text and clears between generations', () => {
-  const f = capacityFixture();
-  f.render({status:'unknown', message:'<img src=x onerror=alert(1)>', impact:'<script>bad()</script>'});
-  const box = f.nodes['report-writer-capacity'];
-  assert.match(box.text(), /<img/);
-  assert.equal(descendants(box).length, 2);
-  f.render(null);
-  assert.equal(box.hidden, true);
-  assert.equal(box.children.length, 0);
-  assert.match(section('async function runStats(', 'function prepareReportMarkdownForPreview('), /_renderWriterCapacity\(null\)/);
-});
-
-test('later writer and audit progress cannot replace the capacity notice', () => {
-  const handler = section("if (ev.type === 'analysis_progress')", "if (ev.type === 'report_llm_status')");
-  assert.match(handler, /ev\.phase === 'postwrite' && ev\.stage === 'writer_capacity'/);
-  assert.match(handler, /_renderWriterCapacity\(ev\.writer_capacity\)/);
-  const f = capacityFixture();
-  f.render({status:'over_limit', message:'容量预估：108%', impact:'报告继续生成。'});
-  const before = f.nodes['report-writer-capacity'].text();
-  const sandbox = vm.createContext({REPORT_PHASE_LABELS:{themes:'主题', writing:'写作'}});
-  vm.runInContext(section('function _createReportTaskProgress(', 'function _reportProgressPercent('), sandbox);
-  for (const stage of ['writer', 'registry', 'meaning', 'quantity']) {
-    sandbox.progress = sandbox._createReportTaskProgress();
-    sandbox.event = {phase:'postwrite', stage, status:'running', message:'正在处理'};
-    vm.runInContext('_applyAnalysisProgress(progress, event)', sandbox);
-    assert.equal(f.nodes['report-writer-capacity'].text(), before);
+test('capacity stays advisory during later events and resets on every new run', () => {
+  const f = generationFixture();
+  f.apply({phase:'postwrite', stage:'writer_capacity', writer_capacity:{
+    status:'unknown', message:'<img src=x onerror=alert(1)>', impact:'<script>bad()</script>'}});
+  for (const stage of ['writer', 'comparison', 'meaning']) {
+    f.apply({phase:'postwrite', stage, status:'active', message:'正在处理'});
+    f.render();
+    assert.match(f.details.innerHTML, /&lt;img/);
+    assert.doesNotMatch(f.details.innerHTML, /<img|<script/);
   }
+  f.render(f.start());
+  assert.equal(f.chip.hidden, true);
+  assert.equal(f.chip.textContent, '');
+  assert.doesNotMatch(f.details.innerHTML, /容量预估/);
 });
 
 function fixture(audit, canEdit = true) {
@@ -120,38 +105,30 @@ function fixture(audit, canEdit = true) {
     open:claimIds=>sandbox.setPostwriteReviewOpen(true, {claimIds}),
     key:event=>sandbox.handlePostwriteReviewKeydown(event)};
 }
-test('standard analysis progress records question details and fills in skipped intermediate phases', () => {
-  const sandbox = vm.createContext({REPORT_PHASE_LABELS:{themes:'主题', synthesis:'归纳', writing:'写作', finalize:'校验'}});
-  vm.runInContext(section('function _createReportTaskProgress(', 'function _renderReportPhaseTrack('), sandbox);
-  const progress = sandbox._createReportTaskProgress();
-  const first = {phase:'themes', phase_index:1, phase_total:4, scope_key:'q1',
-    question_name:'合成体验题', item_total:2, status:'active', message:'正在提炼主题'};
-  sandbox._applyAnalysisProgress(progress, first);
-  assert.equal(progress.structured, true);
-  assert.equal(progress.current, first);
-  assert.equal(progress.phase, 'themes');
+test('large-sample progress counts each finished question without completing the whole phase', () => {
+  const {progress, sandbox, apply} = generationFixture({mode:'insight', sampleCount:501});
+  const event = {phase:'themes', scope_key:'q1', question_name:'合成体验题', item_total:2,
+    status:'active', message:'正在提炼主题'};
+  apply(event);
+  apply({phase:'themes', scope_key:'q1', item_total:2, status:'completed', message:'主题已提炼'});
+  assert.equal(progress.current.message, '主题已提炼');
   assert.equal(progress.phases.themes, 'active');
-  assert.equal(progress.items.get('q1').question_name, '合成体验题');
-  sandbox._applyAnalysisProgress(progress, {phase:'themes', phase_index:1, phase_total:4,
-    scope_key:'q1', item_total:2, status:'completed', message:'主题已提炼'});
   assert.equal(progress.items.get('q1').status, 'completed');
   assert.equal(progress.items.get('q1').question_name, '合成体验题');
-  assert.equal(sandbox._reportProgressPercent(progress), 13);
-  sandbox._applyAnalysisProgress(progress, {phase:'writing', phase_index:3, phase_total:4, message:'正在写作'});
+  assert.equal(sandbox._reportProgressPercent(progress, sandbox._reportGenerationTrack(progress)), 13);
+  apply({phase:'writing', status:'active', message:'正在写作'});
   assert.deepEqual({...progress.phases}, {themes:'completed', synthesis:'completed', writing:'active'});
-  assert.deepEqual([...progress.details], ['正在提炼主题', '主题已提炼', '正在写作']);
 });
-test('non-quick postwrite events still update progress without applying standard phase ordering', () => {
-  const sandbox = vm.createContext({REPORT_PHASE_LABELS:{themes:'主题', writing:'写作'}});
-  vm.runInContext(section('function _createReportTaskProgress(', 'function _renderReportPhaseTrack('), sandbox);
-  const progress = sandbox._createReportTaskProgress();
-  const event = {phase:'postwrite', phase_index:3, stage:'meaning', status:'active', message:'核对原意'};
-  sandbox._applyAnalysisProgress(progress, event);
-  assert.equal(progress.structured, true);
-  assert.equal(progress.current, event);
-  assert.deepEqual({...progress.phases}, {postwrite:'active'});
-  assert.deepEqual([...progress.details], ['核对原意']);
-  assert.equal(sandbox._reportProgressPercent(progress), 60);
+
+test('ordinary samples retain the two-step track when the server emits standard phase events', () => {
+  const {progress, sandbox, apply} = generationFixture({mode:'statistics', sampleCount:500, statsPending:true});
+  assert.equal(sandbox._reportGenerationTrack(progress).index, 0);
+  progress.statsPending = false;
+  apply({phase:'themes', status:'skipped'});
+  apply({phase:'writing', status:'active', message:'正在写作'});
+  const track = sandbox._reportGenerationTrack(progress);
+  assert.deepEqual([...track.keys], ['stats', 'shortWriter']);
+  assert.equal(track.index, 1);
 });
 
 test('review lives outside report layout, with a closed dialog and print exclusion', () => {
@@ -234,7 +211,7 @@ test('passed cards fold below issues and specific details expand and focus their
   assert.equal(descendants(f.panel).find(el=>el.className === 'postwrite-review-passed').open, true);
 });
 test('resume binds history and selected version and is not a full regeneration', () => {
-  assert.match(source, /async function runStats\(options = \{\}\)/);
+  assert.match(source, /async function runStats\(/);
   assert.doesNotMatch(section('function renderPostwriteAudit(', 'function renderReportWorkspace('), /startReport\(/);
   const {panel, calls} = fixture({status:'partial', checks:[]});
   const button = descendants(panel).find(c=>c.dataset.postwriteAction === 'resume');
@@ -263,13 +240,14 @@ test('metadata binding clears audit when version changes', () => {
   vm.runInContext('syncReportVersionMeta(target, {selected_version:2})', sandbox);
   assert.equal(target.reportAudit, null);
 });
-test('postwrite progress describes remaining audit instead of old analysis steps', () => {
-  const sandbox = vm.createContext({});
-  vm.runInContext(section('function _reportRemainingText(', 'function _renderReportPreparationSteps('), sandbox);
-  const text = vm.runInContext('_reportRemainingText({current:{phase:"postwrite",stage:"meaning"}})', sandbox);
-  assert.match(text, /核对原意/);
-  assert.match(text, /保存/);
-  assert.doesNotMatch(text, /跨题观点归纳/);
+test('legacy audit resume uses its own verification and save stages', () => {
+  const {sandbox, progress, apply} = generationFixture({mode:'insight', auditResume:true, sampleCount:900});
+  apply({phase:'postwrite', stage:'meaning', message:'正在核对原意'});
+  assert.equal(progress.message, '正在核对原意');
+  assert.deepEqual([...sandbox._reportGenerationTrack(progress).keys], ['audit', 'saveAudit']);
+  assert.equal(sandbox._reportGenerationTrack(progress).index, 0);
+  apply({phase:'postwrite', stage:'saving', message:'正在保存核验结果'});
+  assert.equal(sandbox._reportGenerationTrack(progress).index, 1);
 });
 
 test('registered pending notes do not look like completed verification or missing registration', () => {
@@ -345,7 +323,7 @@ test('review uses the wider responsive right-side layout and has a local-only mo
   assert.match(css, /max-width: 900px/);
   assert.match(html, /\/static\/style\.css\?v=\d+"/);
   assert.match(html, /report-postwrite-review\.js\?v=11"/);
-  assert.match(html, /features\/report\.js\?v=68/);
+  assert.match(html, /features\/report\.js\?v=69/);
   assert.ok(html.indexOf('report-postwrite-review.js') < html.indexOf('features/report.js'));
 });
 
