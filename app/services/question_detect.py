@@ -43,8 +43,22 @@ _OPINION_HEADER = re.compile(
     r"ratings?|comments?|why|how|thoughts?|complaints?|what do you think)\b",
     re.IGNORECASE,
 )
+_HEADER_ASIDE = re.compile(r"\([^()]*\)|（[^（）]*）")
+_FEEDBACK_REFERENCE = re.compile(
+    r"(?:与|和|跟)(?:您|你)?的?反馈(?:相)?关"
+    r"|\b(?:related to|relevant to|associated with) (?:your|the) feedback\b",
+    re.IGNORECASE,
+)
+_IDENTIFIER_LABEL = r"(?:account\s*id|player\s*id|server(?:\s*id)?|id|uid|账号(?:\s*id)?|服务器(?:\s*id)?|区服(?:号)?)"
+_IDENTIFIER_SEGMENT = r"(?=[A-Za-z0-9_.:#-]*[0-9])[A-Za-z0-9]+(?:[_.:#-]+[A-Za-z0-9]+)*"
+_LABELED_IDENTIFIER = rf"(?:{_IDENTIFIER_LABEL}[ \t]*[:：][ \t]*)?(?:{_IDENTIFIER_SEGMENT}|\({_IDENTIFIER_SEGMENT}\))"
 _IDENTIFIER_VALUE = re.compile(
-    r"(?:[A-Za-z0-9][A-Za-z0-9_./:#-]*)(?:\s*\([A-Za-z0-9_-]+\))?"
+    rf"{_LABELED_IDENTIFIER}(?:(?:[ \t]*[/,，、;；|][ \t]*|[ \t]+|(?=\()){_LABELED_IDENTIFIER})*",
+    re.IGNORECASE,
+)
+_IDENTIFIER_PLACEHOLDER = re.compile(
+    r"(?:无|暂无|不适用|n\s*/?\s*a|none|null|not applicable|[-–—]+)",
+    re.IGNORECASE,
 )
 _CONTACT_VALUE = re.compile(
     r"(?:[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?://[^\s<>]+|"
@@ -58,20 +72,22 @@ def has_identifier_column_evidence(
 ) -> bool:
     """要求表头和实际值同时支持标识用途，反馈题始终放行。"""
     title = str(header or "").replace("_", " ").strip()
-    if _OPINION_HEADER.search(title) or not _IDENTIFIER_HEADER.search(title):
+    # 只移除括号中限定目标 ID 的定语，保留括号内另行征求反馈的文字。
+    opinion_title = _HEADER_ASIDE.sub(lambda match: _FEEDBACK_REFERENCE.sub("", match[0]), title)
+    if _OPINION_HEADER.search(opinion_title) or not _IDENTIFIER_HEADER.search(title):
         return False
-    non_empty = [
-        text for value in values
-        if value is not None and (text := str(value).strip().replace("（", "(").replace("）", ")"))
-    ]
+    substantive = []
+    for value in values:
+        text = "" if value is None else str(value).strip()
+        if text and not _IDENTIFIER_PLACEHOLDER.fullmatch(text):
+            substantive.append(text.replace("（", "(").replace("）", ")"))
     matches = sum(
         len(text) <= 60 and bool(
-            _CONTACT_VALUE.fullmatch(text)
-            or (_IDENTIFIER_VALUE.fullmatch(text) and re.search(r"[0-9]", text))
+            _CONTACT_VALUE.fullmatch(text) or _IDENTIFIER_VALUE.fullmatch(text)
         )
-        for text in non_empty
+        for text in substantive
     )
-    return bool(non_empty) and matches / len(non_empty) >= minimum_ratio
+    return bool(substantive) and matches / len(substantive) >= minimum_ratio
 
 
 def _choice_key(value: str) -> str:

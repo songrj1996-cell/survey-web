@@ -56,14 +56,17 @@ class LargeSampleDirectLLMTests(unittest.IsolatedAsyncioTestCase):
     async def test_pipeline_skips_only_identifier_columns_without_model_calls(self):
         headers = [
             "您在 ADV Server 上的账号 ID 和服务器是什么？",
-            "请提供您所组织赛事的 ID",
+            "请提供您所组织赛事的 ID。（如果您组织了多场赛事，请提供与您的反馈相关的赛事 ID。）",
             "请详细说明您的反馈",
-            "请说明您在 ADV Server 遇到的账号问题及原因",
+            "请说明账号相关问题及原因",
             "Room ID",
         ]
         values = [
-            ["12345678 (3021)", "12345679 (3022)"],
-            ["T-88291", "T-88292"],
+            [
+                "98765432 57014", "11223344 / 57001", "102938, 102939",
+                "ID: 12345678 Server: 3021", "无", "N/A", "none",
+            ],
+            ["T-88291", "T-88292、T-88293", "N/A"],
             ["我提供了账号 ID，但登录时仍然报错。"],
             ["12345678 (3021)"],
             ["R-101", "R-102", "R-103", "R-104", "赛事页面打不开，无法看到编号。"],

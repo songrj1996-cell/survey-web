@@ -11,6 +11,7 @@ from app.services.question_detect import (
     _reconcile_matrix_ranking_questions,
     _reconcile_question_roles,
     _sanitize_choice_options,
+    has_identifier_column_evidence,
 )
 from app.core.ranking import diagnose_matrix_ranking, parse_rank_value
 
@@ -36,6 +37,32 @@ class QuestionDetectTests(unittest.TestCase):
                 self.assertEqual(question["role"], "id" if expected == "id" else "open_text")
                 if expected == "id":
                     self.assertTrue(question["low_confidence"])
+
+    def test_identifier_details_and_compound_values_are_supported_safely(self):
+        account = "您在 ADV Server 上的账号 ID 和服务器是什么？"
+        event = "请提供您所组织赛事的 ID。（如果您组织了多场赛事，请提供与您的反馈相关的赛事 ID。）"
+        english_event = "Tournament ID (enter the tournament ID related to your feedback)"
+        mixed_ids = [
+            "98765432 57014", "11223344 / 57001", "102938, 102939",
+            "102938、102939", "ID: 12345678 Server: 3021", "12345678（3021）",
+            "无", "N/A", "none", None, "",
+        ]
+        for header in (account, event, english_event):
+            with self.subTest(header=header):
+                self.assertTrue(has_identifier_column_evidence(header, mixed_ids, minimum_ratio=0.85))
+                self.assertEqual(_heuristic_type(header, [v for v in mixed_ids if v is not None]), "id")
+        for header in (
+            "请详细说明您的反馈",
+            "请说明账号相关问题及原因",
+            "赛事 ID（也请详细说明您的反馈）",
+            "Account ID (also describe any issues)",
+        ):
+            with self.subTest(header=header):
+                self.assertFalse(has_identifier_column_evidence(header, mixed_ids))
+        self.assertFalse(has_identifier_column_evidence(account, ["无", "N/A", "none", None]))
+        self.assertFalse(has_identifier_column_evidence(account, [
+            "lag 1234", "Login crashed in version 1234.", "2026 is worse than 2025", "1" * 61,
+        ]))
 
     def test_enrichment_normalizes_profile_scope_without_rejecting_stale_combinations(self):
         questions = [
