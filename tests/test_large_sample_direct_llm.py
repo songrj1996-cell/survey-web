@@ -336,6 +336,86 @@ class LargeSampleDirectLLMTests(unittest.IsolatedAsyncioTestCase):
             [{"theme_id": "other", "sentiment": "neutral"}],
         )
 
+    def test_classification_normalizes_only_unambiguous_edits(self):
+        from collections import Counter
+
+        relevant = {"theme_id": "t01", "sentiment": "positive"}
+        conflicting = {"theme_id": "t01", "sentiment": "negative"}
+        other = {"theme_id": "other", "sentiment": "negative"}
+        data = {"classifications": [
+            {"response_id": " [3] ", "assignments": [relevant, other, relevant]},
+            {"response_id": "3", "assignments": [relevant]},
+            {"response_id": "4", "assignments": [other]},
+            {"response_id": "5", "assignments": [relevant]},
+            {"response_id": "5", "assignments": [conflicting]},
+            {"response_id": "6", "assignments": [relevant, conflicting]},
+        ]}
+        stats = Counter()
+        result = report_engine._normalize_classifications(
+            data, ["3", "4", "5", "6"], {"t01", "other"}, stats=stats,
+        )
+        self.assertEqual(result, {
+            "3": [relevant],
+            "4": [{"theme_id": "other", "sentiment": "neutral"}],
+        })
+        self.assertEqual(stats, {
+            "normalized_response_id_count": 1,
+            "normalized_duplicate_assignment_count": 1,
+            "normalized_duplicate_response_count": 1,
+            "normalized_redundant_other_count": 1,
+            "normalized_other_sentiment_count": 1,
+        })
+
+    async def test_classification_recovers_after_repair_error_or_stops_at_limit(self):
+        final_themes = [{"id": "t01", "name": "界面", "description": "界面体验"}]
+        for size in (8, 13):
+            with self.subTest(size=size):
+                batch = [{"text": f"回答-{i}"} for i in range(size)]
+
+                async def classify(_prompt, query, **options):
+                    if options.get("preferred_model") == "alternate":
+                        response_id = query.split("<responses>\n[", 1)[1].split("]", 1)[0]
+                        return {"data": {"classifications": [{
+                            "response_id": response_id,
+                            "assignments": [{"theme_id": "t01", "sentiment": "negative"}],
+                        }]}}
+                    if "上次返回遗漏" in query:
+                        return {"error": "synthetic batch transport error"}
+                    return {"model": "primary", "data": {"classifications": []}}
+
+                with (
+                    patch.object(report_engine, "LLM_CLASSIFY_MODEL", "primary"),
+                    patch.object(report_engine, "LLM_CLASSIFY_FALLBACK_MODELS", ("alternate",)),
+                    patch.object(report_engine, "_direct_json_call", side_effect=classify) as call,
+                ):
+                    result = await report_engine._classify_batch_direct(
+                        "反馈", final_themes, batch, scope_recovery=True,
+                    )
+
+                self.assertIn("请为每个 ID 恰好输出一条分类", call.await_args_list[1].args[1])
+                if size == 8:
+                    self.assertEqual(call.await_count, 10)
+                    self.assertEqual(result["fallback_count"], 0)
+                    self.assertEqual(result["repaired_count"], 8)
+                    for single in call.await_args_list[2:]:
+                        self.assertEqual(single.kwargs["models"], ("alternate", "primary"))
+                else:
+                    self.assertEqual(call.await_count, 3)
+                    self.assertEqual(result["fallback_count"], 13)
+                    self.assertEqual(result["stop_reason"], "singleton_retry_limit")
+
+    async def test_classification_does_not_start_requests_after_scope_deadline(self):
+        final_themes = [{"id": "t01", "name": "界面", "description": "界面体验"}]
+        with patch.object(report_engine, "collect_chat_completion", new_callable=AsyncMock) as call:
+            result = await report_engine._classify_batch_direct(
+                "反馈", final_themes, [{"text": "界面卡顿"}],
+                scope_recovery=True, deadline=0,
+            )
+        call.assert_not_awaited()
+        self.assertEqual(result["fallback_response_ids"], ["0"])
+        self.assertEqual(result["stop_reason"], "scope_deadline")
+        self.assertEqual(result["completed_calls"], 0)
+
     def test_classification_normalizer_accepts_more_than_three_explicit_themes(self):
         assignments = [
             {"theme_id": f"t{i:02d}", "sentiment": "neutral"}

@@ -7,6 +7,7 @@ import json
 import re
 import time
 from contextlib import suppress
+from collections import Counter
 from copy import deepcopy
 from inspect import isawaitable
 
@@ -34,7 +35,7 @@ from app.core.config import (
     LLM_THEME_MERGE_REASONING,
 )
 from app.core.llm_context import current_llm_attempt_observer
-from app.services.llm_model_settings import model_attempt_budget, call_model
+from app.services.llm_model_settings import call_model, model_attempt_budget, task_model_chain
 from app.integrations.llm_client import collect_chat_completion
 from app.services.branch_logic import branch_rule_for_column, branch_rule_label
 from app.services.glossary_service import (
@@ -778,6 +779,8 @@ async def _direct_json_call(
     on_repair=None,
     on_attempt_event=None,
     model_task_key="insight.extract",
+    preferred_model: str | None = None,
+    deadline: float | None = None,
 ) -> dict:
     """调用直连 LLM 并做一次针对 JSON/业务 schema 的纠错重试。"""
     with model_attempt_budget(model_task_key):
@@ -802,7 +805,12 @@ async def _direct_json_call(
                 if isawaitable(observed):
                     await observed
 
-        def _call_diagnostics(stop_reason=""):
+        def _request_timeout():
+            if deadline is None:
+                return LLM_QUALITATIVE_CALL_TIMEOUT_SECONDS
+            return min(LLM_QUALITATIVE_CALL_TIMEOUT_SECONDS, deadline - time.monotonic())
+
+        def _call_diagnostics(stop_reason="", *, completed_calls=1):
             return {
                 "input_chars": len(query),
                 "finish_reason": finish_reason,
@@ -810,20 +818,30 @@ async def _direct_json_call(
                 "truncated": truncated,
                 "timed_out": timed_out,
                 "planned_calls": 1,
-                "completed_calls": 1,
+                "completed_calls": completed_calls,
                 "stop_reason": stop_reason,
+            }
+
+        initial_timeout = _request_timeout()
+        if initial_timeout <= 0:
+            timed_out = True
+            return {
+                **_call_diagnostics("scope_deadline", completed_calls=0),
+                "data": None,
+                "error": "TimeoutError",
             }
 
         try:
             answer, model = await asyncio.wait_for(
                 call_model(collect_chat_completion, model_task_key,
                     prepare_glossary_messages(_llm_json_messages(system_prompt, query)),
+                    preferred_model=preferred_model,
                     models=models,
                     max_tokens=max_tokens,
                     reasoning_effort=reasoning_effort,
                     on_attempt_event=_observe_attempt,
                 ),
-                timeout=LLM_QUALITATIVE_CALL_TIMEOUT_SECONDS,
+                timeout=initial_timeout,
             )
         except Exception as exc:
             timed_out |= isinstance(exc, TimeoutError)
@@ -858,6 +876,18 @@ async def _direct_json_call(
                 "repair_duration_seconds": 0.0,
             }
 
+        repair_timeout = _request_timeout()
+        if repair_timeout <= 0:
+            timed_out = True
+            return {
+                **_call_diagnostics("scope_deadline"),
+                "data": None,
+                "model": model,
+                "raw_len": len(answer),
+                "error": "TimeoutError",
+                "duration_seconds": round(time.monotonic() - call_started, 3),
+                "initial_duration_seconds": round(initial_duration, 3),
+            }
         if on_repair:
             on_repair(validation_error)
 
@@ -884,7 +914,7 @@ async def _direct_json_call(
                     reasoning_effort=reasoning_effort,
                     on_attempt_event=_observe_attempt,
                 ),
-                timeout=LLM_QUALITATIVE_CALL_TIMEOUT_SECONDS,
+                timeout=repair_timeout,
             )
         except Exception as exc:
             timed_out |= isinstance(exc, TimeoutError)
@@ -1271,62 +1301,95 @@ def _recover_single_batch_themes(
 
 _VALID_SENTIMENTS = {"positive", "negative", "neutral", "mixed"}
 _CLASSIFY_REPAIR_BATCH_SIZE = 8
+_CLASSIFY_SINGLETON_RETRY_MAX = 12
 
 
 def _normalize_classifications(
     data: dict | None,
     expected_ids: list[str],
     valid_theme_ids: set[str],
+    *,
+    stats: Counter | None = None,
+    safe_cleanup: bool = True,
 ) -> dict[str, list[dict]]:
-    """只保留完全合法且不重复的分类；其余 ID 交给 miss 修复。"""
+    """只在含义明确时清洗，冲突或非法分类交给补修。"""
     if not isinstance(data, dict) or not isinstance(data.get("classifications"), list):
         return {}
     expected = set(expected_ids)
-    normalized: dict[str, list[dict]] = {}
-    duplicate_ids: set[str] = set()
+    by_response: dict[str, dict[str, str]] = {}
+    changes: dict[str, Counter] = {}
+    invalid_ids: set[str] = set()
     for item in data["classifications"]:
         if not isinstance(item, dict):
             continue
-        raw_response_id = item.get("response_id")
-        response_id = "" if raw_response_id is None else str(raw_response_id)
-        if response_id not in expected:
+        raw_id = item.get("response_id")
+        response_id = "" if raw_id is None else str(raw_id)
+        row_changes = Counter()
+        if safe_cleanup:
+            original_id = response_id
+            response_id = response_id.strip()
+            if response_id.startswith("[") and response_id.endswith("]"):
+                response_id = response_id[1:-1].strip()
+            if response_id != original_id:
+                row_changes["normalized_response_id_count"] += 1
+        if response_id not in expected or response_id in invalid_ids:
             continue
-        if response_id in normalized:
-            duplicate_ids.add(response_id)
+        if response_id in by_response and not safe_cleanup:
+            invalid_ids.add(response_id)
             continue
+
         assignments = item.get("assignments")
-        if not isinstance(assignments, list) or not assignments:
+        clean: dict[str, str] = {}
+        if isinstance(assignments, list):
+            for assignment in assignments:
+                if not isinstance(assignment, dict):
+                    clean.clear()
+                    break
+                theme_id = str(assignment.get("theme_id") or "")
+                sentiment = str(assignment.get("sentiment") or "")
+                if (
+                    theme_id not in valid_theme_ids
+                    or (sentiment not in _VALID_SENTIMENTS and not (safe_cleanup and theme_id == "other"))
+                    or (theme_id in clean and (not safe_cleanup or clean[theme_id] != sentiment))
+                ):
+                    clean.clear()
+                    break
+                if theme_id in clean:
+                    row_changes["normalized_duplicate_assignment_count"] += 1
+                clean[theme_id] = sentiment
+        if not clean:
+            if safe_cleanup:
+                invalid_ids.add(response_id)
             continue
-        clean_assignments: list[dict] = []
-        seen_themes: set[str] = set()
-        valid = True
-        for assignment in assignments:
-            if not isinstance(assignment, dict):
-                valid = False
-                break
-            theme_id = str(assignment.get("theme_id") or "")
-            sentiment = str(assignment.get("sentiment") or "")
-            if (
-                theme_id not in valid_theme_ids
-                or sentiment not in _VALID_SENTIMENTS
-                or theme_id in seen_themes
-            ):
-                valid = False
-                break
-            seen_themes.add(theme_id)
-            clean_assignments.append(
-                {"theme_id": theme_id, "sentiment": sentiment}
-            )
-        if not valid:
-            continue
-        if "other" in seen_themes and (
-            len(clean_assignments) != 1
-            or clean_assignments[0]["sentiment"] != "neutral"
-        ):
-            continue
-        normalized[response_id] = clean_assignments
-    for response_id in duplicate_ids:
-        normalized.pop(response_id, None)
+
+        if "other" in clean:
+            if not safe_cleanup and (len(clean) != 1 or clean["other"] != "neutral"):
+                continue
+            if len(clean) > 1:
+                clean.pop("other")
+                row_changes["normalized_redundant_other_count"] += 1
+            elif clean["other"] != "neutral":
+                clean["other"] = "neutral"
+                row_changes["normalized_other_sentiment_count"] += 1
+
+        if response_id in by_response:
+            if by_response[response_id] != clean:
+                invalid_ids.add(response_id)
+                continue
+            row_changes["normalized_duplicate_response_count"] += 1
+        else:
+            by_response[response_id] = clean
+            changes[response_id] = Counter()
+        changes[response_id].update(row_changes)
+
+    normalized = {
+        response_id: [{"theme_id": theme, "sentiment": sentiment} for theme, sentiment in clean.items()]
+        for response_id, clean in by_response.items()
+        if response_id not in invalid_ids
+    }
+    if stats is not None:
+        for response_id in normalized:
+            stats.update(changes[response_id])
     return normalized
 
 
@@ -1398,6 +1461,8 @@ def _build_classify_query(
     final_themes: list[dict],
     batch: list[dict],
     response_ids: list[str] | None = None,
+    *,
+    repair_hint: bool = False,
 ) -> str:
     ids = response_ids or [str(index) for index in range(len(batch))]
     responses = "\n".join(
@@ -1412,10 +1477,17 @@ def _build_classify_query(
         }
         for theme in final_themes
     ]
+    hint = ""
+    if repair_hint:
+        hint = (
+            "\n上次返回遗漏了以下 response_id 或格式不合规。"
+            "请为每个 ID 恰好输出一条分类。有效主题不要与 other 同时出现。"
+            '无法归入具体主题时仅输出 [{"theme_id": "other", "sentiment": "neutral"}]。'
+        )
     return (
         f"<question>\n{question}\n</question>\n"
         f"<themes_json>\n{json.dumps(theme_list, ensure_ascii=False)}\n</themes_json>\n"
-        f"<responses>\n{responses}\n</responses>"
+        f"<responses>\n{responses}\n</responses>{hint}"
     )
 
 
@@ -1426,6 +1498,8 @@ async def _classify_batch_direct(
     *,
     on_attempt_event=None,
     model_task_key: str = "insight.classify",
+    scope_recovery: bool = False,
+    deadline: float | None = None,
 ) -> dict:
     expected_ids = [str(index) for index in range(len(batch))]
     valid_theme_ids = {theme["id"] for theme in final_themes} | {"other"}
@@ -1439,6 +1513,7 @@ async def _classify_batch_direct(
             return "classifications 必须是数组"
         return None
 
+    normalization_stats = Counter()
     first = await _direct_json_call(
         system_prompt,
         _build_classify_query(question, final_themes, batch),
@@ -1448,9 +1523,11 @@ async def _classify_batch_direct(
         validator=_root_validator,
         on_attempt_event=on_attempt_event,
         model_task_key=model_task_key,
+        deadline=deadline,
     )
     normalized = _normalize_classifications(
-        first.get("data"), expected_ids, valid_theme_ids
+        first.get("data"), expected_ids, valid_theme_ids,
+        stats=normalization_stats, safe_cleanup=scope_recovery,
     )
     missing_ids = [response_id for response_id in expected_ids if response_id not in normalized]
     initial_classified_count = len(normalized)
@@ -1460,7 +1537,7 @@ async def _classify_batch_direct(
     repair_errors: list[str] = []
     call_diagnostics = _theme_call_diagnostics(first)
 
-    async def _repair_ids(response_ids: list[str]) -> dict:
+    async def _repair_ids(response_ids: list[str], *, singleton_models=None) -> dict:
         nonlocal repair_model, duration_seconds, repair_attempt_count
         if not response_ids:
             return {}
@@ -1472,17 +1549,21 @@ async def _classify_batch_direct(
                 final_themes,
                 batch,
                 response_ids=response_ids,
+                repair_hint=scope_recovery,
             ),
-            models=models,
+            models=singleton_models or models,
+            preferred_model=singleton_models[0] if singleton_models else None,
             max_tokens=LLM_CLASSIFY_MAX_TOKENS,
             reasoning_effort=LLM_CLASSIFY_REASONING or None,
             validator=_root_validator,
             on_attempt_event=on_attempt_event,
             model_task_key=model_task_key,
+            deadline=deadline,
         )
         _add_theme_call_diagnostics(call_diagnostics, _theme_call_diagnostics(miss))
         repaired = _normalize_classifications(
-            miss.get("data"), response_ids, valid_theme_ids
+            miss.get("data"), response_ids, valid_theme_ids,
+            stats=normalization_stats, safe_cleanup=scope_recovery,
         )
         normalized.update(repaired)
         if miss.get("model"):
@@ -1492,22 +1573,39 @@ async def _classify_batch_direct(
         duration_seconds += float(miss.get("duration_seconds") or 0)
         return miss
 
+    def _budget_expired():
+        return deadline is not None and time.monotonic() >= deadline
+
     singleton_retry_ids: set[str] = set()
     for start in range(0, len(missing_ids), _CLASSIFY_REPAIR_BATCH_SIZE):
+        if _budget_expired():
+            break
         repair_batch = missing_ids[start:start + _CLASSIFY_REPAIR_BATCH_SIZE]
         repair_result = await _repair_ids(repair_batch)
-        if not repair_result.get("error"):
-            singleton_retry_ids.update(
-                response_id for response_id in repair_batch
-                if response_id not in normalized
-            )
+        if scope_recovery or not repair_result.get("error"):
+            singleton_retry_ids.update(repair_batch)
 
     still_missing = [
-        response_id for response_id in expected_ids if response_id not in normalized
+        response_id for response_id in missing_ids if response_id not in normalized
     ]
-    for response_id in still_missing:
-        if response_id in singleton_retry_ids:
-            await _repair_ids([response_id])
+    stop_reason = ""
+    if _budget_expired() and still_missing:
+        stop_reason = "scope_deadline"
+    elif scope_recovery and len(still_missing) > _CLASSIFY_SINGLETON_RETRY_MAX:
+        stop_reason = "singleton_retry_limit"
+    elif still_missing:
+        singleton_models = None
+        if scope_recovery:
+            chain = task_model_chain(model_task_key, models)
+            first_model = first.get("model") or (chain[0] if chain else "")
+            if first_model in chain:
+                singleton_models = (*(model for model in chain if model != first_model), first_model)
+        for response_id in still_missing:
+            if _budget_expired():
+                stop_reason = "scope_deadline"
+                break
+            if response_id in singleton_retry_ids:
+                await _repair_ids([response_id], singleton_models=singleton_models)
 
     fallback_ids = [
         response_id for response_id in expected_ids if response_id not in normalized
@@ -1518,6 +1616,9 @@ async def _classify_batch_direct(
 
     return {
         **call_diagnostics,
+        **normalization_stats,
+        "normalized_count": sum(normalization_stats.values()),
+        "stop_reason": stop_reason or ("unclassified_responses" if fallback_ids else ""),
         "classifications": [
             {
                 "response_id": response_id,
@@ -2127,6 +2228,7 @@ async def _batch_qualitative_analysis(
                     batch,
                     on_attempt_event=on_attempt_event,
                     model_task_key=f"{task_prefix}.classify",
+                    scope_recovery=task_prefix == "insight",
                 )
 
             classify_factories.append(_classify)
@@ -2149,6 +2251,8 @@ async def _batch_qualitative_analysis(
             classifications = result.get("classifications", [])
             phase_c = {
                 **_theme_call_diagnostics(result),
+                "normalized_redundant_other_count": result.get("normalized_redundant_other_count", 0),
+                "normalized_other_sentiment_count": result.get("normalized_other_sentiment_count", 0),
                 "batch": bi,
                 "raw_len": result.get("raw_len", 0),
                 "parsed": bool(classifications),
@@ -2210,9 +2314,11 @@ async def _batch_qualitative_analysis(
             _add_theme_call_diagnostics(diag, phase_c)
 
         # ── 统计汇总 ──────────────────────────────────────────────────────
-        classified_responses = sum(
-            item.get("classifications", 0) for item in diag["phase_c"]
-        )
+        fallback_count = sum(item["missing_fallback"] for item in diag["phase_c"])
+        diag["classification_fallback_count"] = fallback_count
+        classified_responses = diag["classifications"]
+        if task_prefix == "insight":
+            classified_responses -= fallback_count
         diag["classification_coverage"] = (
             round(classified_responses / total, 4) if total else 0.0
         )
@@ -2308,10 +2414,6 @@ async def _batch_qualitative_analysis(
         diag["status"] = "ok"
         diag["reason"] = ""
         failed_extract_batches = len(batches) - len(extracted_by_batch)
-        fallback_count = sum(
-            item.get("missing_fallback", 0) for item in diag["phase_c"]
-        )
-        diag["classification_fallback_count"] = fallback_count
         degraded_reasons = []
         if failed_extract_batches:
             degraded_reasons.append(
