@@ -263,6 +263,25 @@ class ExistingInsightLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_large_insight_uses_large_writer_requirements_and_full_structure(self):
         await self._assert_full_insight(large=True)
 
+    def test_large_insight_keeps_subjective_scope_notice_in_objective_only_part(self):
+        from tests.test_report_partial_rerun import _open_text, _plan, _theme
+
+        plan = _plan()
+        plan["parts"][1]["column_indexes"] = [1]
+        headers = ["玩家ID", "总体评分", "概念排名原因", "其他建议"]
+        part = report_engine._writer_parts_meta(plan, headers)[1]
+        query = report_engine._build_writer_part_context_query(
+            part,
+            part_stats_md="",
+            open_text=_open_text(),
+            plan=plan,
+            headers=headers,
+            clustered_themes={"2": _theme("2", 2, 1, "概念评价", "概念清晰度")},
+        )
+        self.assertIn("<open_text>（本 Part 没有开放题", query)
+        self.assertNotIn("本问卷没有开放题", query)
+        self.assertNotIn("概念一更清楚。", query)
+
     async def _assert_full_insight(self, *, large):
         from app.services import report_render, stats_presentation
         from tests.test_report_partial_rerun import _open_text, _plan, _stats_md, _theme
@@ -277,25 +296,40 @@ class ExistingInsightLifecycleTests(unittest.IsolatedAsyncioTestCase):
         )
         if large:
             sess["open_text"][2] *= service.LARGE_SAMPLE_THRESHOLD + 1
+        viewpoint_titles = ["合成大样本主题"]
+        if large:
+            viewpoint_titles.extend(f"测试观点 {index}" for index in range(2, 16))
 
         async def fake_themes(*_args, **_kwargs):
             clustered = _theme("2", 2, 1, "概念评价", "合成大样本主题")
             for item in clustered["themes"]:
                 item.update(positive_summary="", positive_count=0, negative_summary="", negative_count=0)
                 item["quote_evidence"] = [{"source": "玩家ID=A；地区=中国", "quote": "概念一更清楚。"}]
+            for index, name in enumerate(viewpoint_titles[1:], 2):
+                extra = {**clustered["themes"][0], "id": f"T{index + 2}", "name": name}
+                clustered["all_themes"].append(extra)
+                clustered["themes"].append(extra)
             yield ("result", {"2": clustered})
 
         async def fake_viewpoints(*_args, **_kwargs):
             yield ("result", [])
 
         title, _, core, review, action = _writer("洞察").side_effect
+        viewpoints = "\n\n".join(
+            f"**观点：{name}**\n\n"
+            "- **提及情况：** 1名玩家提及，占本题2名有效回答玩家的50.0%。\n"
+            "**相关具体信息引用：**\n\n"
+            "| 玩家ID | 画像信息 | 中文翻译 |\n|---|---|---|\n| A | 中国 | 概念一更清楚。 |"
+            for name in viewpoint_titles
+        )
         part = (
             "## Part 1 概念评价\n\n**本节总结：**\n\n1. **合成发现**：概念表达更清楚。\n\n"
-            "**观点：概念清晰度**\n\n**相关具体信息引用：**\n\n"
-            "| 玩家ID | 画像信息 | 中文翻译 |\n|---|---|---|\n| A | 中国 | 概念一更清楚。 |"
+            + viewpoints
         )
+        draft = "\n".join(line for line in part.splitlines() if not line.startswith("- **提及情况：**")) if large else part
         writer = AsyncMock(side_effect=[
-            title, (part, "writer-model"),
+            title, (draft, "writer-model"),
+            *([(part, "writer-model")] if large else []),
             ("## Part 2 补充反馈\n\n**本节总结：**\n\n教程反馈", "writer-model"),
             ("## Bug 或待确认问题\n\n合成问题", "writer-model"),
             core, review, ("格式待修复", "writer-model"), action,
@@ -310,8 +344,10 @@ class ExistingInsightLifecycleTests(unittest.IsolatedAsyncioTestCase):
         ):
             events = _event_payloads([event async for event in service.report_stream("full-insight", None)])
         self.assertFalse([event for event in events if event["type"] == "error"], events)
-        self.assertEqual([call.kwargs["step"] for call in callback.call_args_list],
-                         ["title", "part", "part", "bug_check", "core", "core_review", "action", "action_repair"])
+        expected_steps = ["title", "part", "part", "bug_check", "core", "core_review", "action", "action_repair"]
+        if large:
+            expected_steps.insert(2, "part_mention_repair")
+        self.assertEqual([call.kwargs["step"] for call in callback.call_args_list], expected_steps)
         part_query = writer.await_args_list[1].args[1]
         self.assertIn("<report_spec>", part_query)
         self.assertIn("**本节总结：**", part_query)
@@ -323,7 +359,11 @@ class ExistingInsightLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("确定性插入", part_query)
             self.assertIn("合成大样本主题", part_query)
             self.assertIn("玩家ID=A；地区=中国", part_query)
-            self.assertNotIn("合成大样本主题", writer.await_args_list[2].args[1])
+            self.assertIn("15 个观点块缺少独立的提及情况行", writer.await_args_list[2].args[1])
+            self.assertNotIn("合成大样本主题", writer.await_args_list[3].args[1])
+            streamed = "".join(event["content"] for event in events if event["type"] == "chunk")
+            self.assertEqual(streamed.count("## Part 1 概念评价"), 1)
+            self.assertIn(part, streamed)
 
         report = sess["report_md"]
         stats_block = service.render_qualitative_stats_by_part(_stats_md(), _plan())["Part 1 概念评价"]
@@ -331,6 +371,102 @@ class ExistingInsightLifecycleTests(unittest.IsolatedAsyncioTestCase):
         for expected in ("## 调研背景", "合成活动背景", "以下为详细信息", "## Bug 或待确认问题",
                          "## 行动建议", "相关具体信息引用", "| A | 中国 | 概念一更清楚。 |"):
             self.assertIn(expected, report)
+
+
+class PartMentionRepairLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_full_report_only_publishes_the_final_part(self):
+        from tests.test_report_partial_rerun import _open_text, _plan, _stats_md, _theme
+        from tests.test_survey_report_versions import _base_session, _isolated_report_runtime
+
+        original = (
+            "## Part 1 概念评价\n\n"
+            "**观点：名称清晰**\n- **提及情况：** 1名玩家提及，占本题有效回答玩家的50.0%\n\n"
+            "**观点：概念辨认**\n- **主要发现：** 1名玩家认为概念清楚。\n"
+            "**相关具体信息引用：**\n| 玩家ID | 画像信息 | 中文翻译 |\n| A | — | 概念清楚 |"
+        )
+        repaired = original.replace(
+            "**相关具体信息引用：**",
+            "- **提及情况：** 1名玩家提及，占本题有效回答玩家的50.0%\n**相关具体信息引用：**",
+        )
+        stats_block = service.render_qualitative_stats_by_part(_stats_md(), _plan())["Part 1 概念评价"]
+        scenarios = (
+            ("complete", repaired, None, True, 0, repaired),
+            ("accepted", original, repaired, True, 1, repaired),
+            ("unchanged", original, original, True, 1, original),
+            ("exception", original, RuntimeError(), True, 1, original),
+            ("timeout", original, "timeout", True, 1, original),
+            ("no_catalog", original, None, False, 0, original),
+            ("wrong_heading", original, repaired.replace("## Part 1", "## Part 3"), True, 1, original),
+            ("dropped_viewpoint", original, original.split("\n\n**观点：概念辨认", 1)[0], True, 1, original),
+            ("copied_stats", original, f"{repaired}\n\n{stats_block}", True, 1, original),
+        )
+
+        for name, draft, repair_result, catalog_available, calls, expected in scenarios:
+            with self.subTest(name=name):
+                sess = _base_session()
+                sess.update(
+                    rows=[["玩家ID", "总体评分", "概念排名原因", "其他建议"], ["A", 4, "概念清楚", "建议"]],
+                    plan=_plan(), stats_md=_stats_md(), open_text=_open_text() if catalog_available else {},
+                )
+                if not catalog_available:
+                    sess["plan"]["parts"][0]["column_indexes"] = [1]
+                repair_messages = []
+
+                async def batch(*_args, **_kwargs):
+                    yield ("result", {"2": _theme("2", 2, 1, "概念评价", "概念辨认")})
+
+                async def synthesize(*_args, **_kwargs):
+                    yield ("result", [])
+
+                async def write(messages, query, **_kwargs):
+                    if "个观点块缺少独立的提及情况行" in query:
+                        repair_messages.append(deepcopy(messages))
+                        if repair_result == "timeout":
+                            await asyncio.sleep(60)
+                        if isinstance(repair_result, Exception):
+                            raise repair_result
+                        return repair_result, "mock"
+                    if "现在**只**写 `## Part 1 概念评价`" in query:
+                        answer = draft
+                    elif "现在**只**写 `## Part 2 补充反馈`" in query:
+                        answer = "## Part 2 补充反馈\n合成反馈。"
+                    elif "只**输出报告的一级标题" in query:
+                        answer = "# 测试报告"
+                    elif "核心结论覆盖与表达复核" in query:
+                        answer = "PASS"
+                    elif "撰写 `## 行动建议` 模块" in query:
+                        answer = "## 行动建议\n\n1. **核实反馈**。"
+                    elif "<!--CORE_START-->" in query and "## 核心结论" in query:
+                        answer = "<!--CORE_START-->\n## 核心结论\n合成结论。\n<!--CORE_END-->"
+                    else:
+                        answer = "NONE"
+                    messages.extend([{"role": "user", "content": query}, {"role": "assistant", "content": answer}])
+                    return answer, "mock"
+
+                with (
+                    _isolated_report_runtime(sess, AsyncMock(side_effect=write)),
+                    patch.object(service, "_batch_qualitative_analysis", batch),
+                    patch.object(service, "build_report_viewpoint_stats", synthesize),
+                    patch.object(service, "_PART_MENTION_REPAIR_TIMEOUT_SECONDS", 0.03),
+                    patch.object(service, "runtime_log") as log,
+                ):
+                    events = _event_payloads([
+                        event async for event in service.report_stream("part-repair", None)
+                    ])
+                self.assertFalse([item for item in events if item["type"] == "error"])
+                self.assertTrue(any(item["type"] == "report_done" for item in events))
+                self.assertEqual(len(repair_messages), calls)
+                if repair_messages:
+                    self.assertIn("[QVIEW:2:T2]", repair_messages[0][-2]["content"])
+                    self.assertEqual(repair_messages[0][-1], {"role": "assistant", "content": draft})
+                streamed = "".join(item["content"] for item in events if item["type"] == "chunk")
+                self.assertEqual(streamed.count("## Part 1 概念评价"), 1)
+                self.assertIn(expected, streamed)
+                self.assertIn(expected, sess["report_md"])
+                self.assertEqual(
+                    [call.args[1] for call in log.call_args_list if call.kwargs.get("step") == "part_mention_repair"],
+                    ([] if not calls else ["info" if name == "accepted" else "warning"]),
+                )
 
 
 if __name__ == "__main__":

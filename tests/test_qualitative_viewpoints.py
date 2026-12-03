@@ -9,6 +9,7 @@ from app.services import qualitative_viewpoints, report_engine
 from app.services.qualitative_viewpoints import (
     build_viewpoint_diagnostics,
     build_report_viewpoint_stats,
+    count_missing_viewpoint_mentions,
     finalize_viewpoint_diagnostics,
     render_viewpoint_stats,
 )
@@ -64,6 +65,51 @@ class QualitativeViewpointTests(unittest.TestCase):
         self.assertIn("[RVIEW:t01]", rendered)
         self.assertIn("占相关题目4名有效回答玩家的50.0%", rendered)
         self.assertIn("目录外的综合判断必须标为“分析推断”", rendered)
+        cross_topic_note = rendered.split("## 跨题重组观点\n", 1)[1].splitlines()[0]
+        self.assertIn("只计 1 次", cross_topic_note)
+        self.assertIn("不得写成“同一玩家被重复计入”", cross_topic_note)
+        self.assertIn("仅不同观点之间不可直接相加", cross_topic_note)
+
+    def test_writer_context_distinguishes_one_part_from_the_whole_survey(self):
+        headers = ["评分", "开放反馈"]
+        plan = {
+            "columns": [{"index": 0, "role": "scale"}, {"index": 1, "role": "open_text"}],
+            "parts": [
+                {"name": "评分", "column_indexes": [0]},
+                {"name": "开放反馈", "column_indexes": [1]},
+            ],
+            "open_questions": [1],
+        }
+        open_text = {1: [{"text": "其他章节的原文"}]}
+        _, part_context, _ = report_engine._build_writer_context(
+            "", open_text, plan, headers, part_index=1,
+        )
+        self.assertIn("本 Part 没有开放题", part_context)
+        self.assertNotIn("本问卷没有开放题", part_context)
+        self.assertNotIn("其他章节的原文", part_context)
+        _, whole_context, _ = report_engine._build_writer_context("", {}, plan, headers)
+        self.assertEqual(whole_context, "<open_text>（本问卷没有开放题）</open_text>")
+
+    def test_writer_part_query_protects_format_and_score_bands(self):
+        part = {"i": 1, "name": "评分与反馈", "col_desc": "评分、开放反馈"}
+        query = report_engine._build_writer_part_query(part)
+        self.assertIn("禁止自行对多个选项或分档人数做加总心算", query)
+        self.assertIn("各档原始人数与占比", query)
+        self.assertIn("`**相关具体信息引用：**` 前保留独立一行 `- **提及情况：**", query)
+        self.assertIn("「主要发现」正文中已经提过人数，也不得省略此行", query)
+
+    def test_missing_mentions_are_counted_in_their_own_viewpoint_block(self):
+        mention = "- **提及情况：** 1名玩家提及"
+        markdown = (
+            f"{mention}\n"
+            f"**观点：完整**\n{mention}\n{mention}\n"
+            "**观点：正文内有数字**\n- **主要发现：** 1名玩家提及。\n"
+            f"**分析推断：结论**\n{mention}\n"
+            "**观点：引用前缺行**\n**相关具体信息引用：**\n"
+            f"{mention}\n"
+        )
+        self.assertEqual(count_missing_viewpoint_mentions(markdown), (3, 2))
+        self.assertEqual(count_missing_viewpoint_mentions("只有客观题"), (0, 0))
 
     def test_writer_catalog_can_be_scoped_to_one_part(self):
         clustered = {

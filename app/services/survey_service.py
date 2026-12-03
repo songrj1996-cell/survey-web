@@ -94,6 +94,7 @@ from app.services.google_forms_family_binding import QuestionnaireFamilySurveyBi
 from app.services.qualitative_viewpoints import (
     build_viewpoint_diagnostics,
     build_report_viewpoint_stats,
+    count_missing_viewpoint_mentions,
     finalize_viewpoint_diagnostics,
     render_viewpoint_stats,
 )
@@ -125,6 +126,7 @@ from app.services.report_engine import (
     _build_writer_first_query,
     _build_writer_part_query,
     _build_writer_part_context_query,
+    _build_writer_part_mention_repair_query,
     _normalize_action_section,
     _parse_comparison_repairs,
     _render_crosstab_plan_card,
@@ -2056,6 +2058,91 @@ def _content_events(text: str, chunk_size: int = 1200):
         yield sse_event({"type": "chunk", "content": text[start:start + chunk_size]})
 
 
+_PART_MENTION_REPAIR_TIMEOUT_SECONDS = 60
+
+
+async def _repair_part_mentions(
+    original: str,
+    *,
+    part_title: str,
+    part_index: int,
+    part_stats: str,
+    part_viewpoint_stats_md: str,
+    quantitative_first: bool,
+    messages: list[dict],
+    writer_round,
+    run_id: str,
+):
+    """只尝试一次补行；用原稿校验候选是否仅插入了缺失字段。"""
+    if quantitative_first or not (
+        "[QVIEW:" in part_viewpoint_stats_md or "[RVIEW:" in part_viewpoint_stats_md
+    ):
+        yield "result", original
+        return
+    viewpoint_count, missing_count = count_missing_viewpoint_mentions(original)
+    if not missing_count:
+        yield "result", original
+        return
+
+    started = time.monotonic()
+    query = _build_writer_part_mention_repair_query(part_title, missing_count)
+    input_chars = len(query) + sum(len(message["content"]) for message in messages)
+    candidate = ""
+    remaining_count = None
+    adopted = False
+    try:
+        async with aclosing(writer_round(
+            query,
+            messages=messages,
+            step="part_mention_repair",
+            part_index=part_index,
+        )) as events:
+            async for event in events:
+                yield "event", event
+        candidate = str(writer_round.out or "")
+        candidate = validate_single_part(candidate, part_title)
+        _, remaining_count = count_missing_viewpoint_mentions(candidate)
+        if part_stats and part_stats in candidate:
+            reason = "补修稿夹带系统统计块"
+        elif remaining_count >= missing_count:
+            reason = "提及情况漏项未减少"
+        else:
+            reason = "补修稿改动超出了缺失的提及情况行"
+            original_lines = iter(original.strip().splitlines())
+            expected_line = next(original_lines, None)
+            inserted_count = 0
+            for line in candidate.splitlines():
+                if line == expected_line:
+                    expected_line = next(original_lines, None)
+                elif line.strip().startswith("- **提及情况：** "):
+                    inserted_count += 1
+                else:
+                    break
+            else:
+                if expected_line is None and inserted_count == missing_count - remaining_count:
+                    adopted = True
+                    reason = "已补充独立提及情况行"
+    except TimeoutError:
+        reason = "补修等待超时"
+    except ValueError:
+        reason = "补修稿未通过章节结构校验，或模型调用未成功返回有效文本"
+    except Exception as exc:
+        reason = f"补修调用失败（{type(exc).__name__}）"
+
+    runtime_log(
+        "报告观点校验", "info" if adopted else "warning",
+        "已采用章节提及情况补修稿" if adopted else "章节提及情况补修未采用，已保留原稿继续生成",
+        run_id=run_id, part_index=part_index, step="part_mention_repair",
+        elapsed_seconds=round(time.monotonic() - started, 3),
+        timeout_seconds=_PART_MENTION_REPAIR_TIMEOUT_SECONDS, logical_calls=1,
+        input_chars=input_chars, output_chars=len(candidate),
+        viewpoint_blocks=viewpoint_count, missing_before=missing_count,
+        missing_after=remaining_count if adopted else missing_count,
+        candidate_missing=remaining_count, reason=reason,
+    )
+    yield "result", candidate if adopted else original
+
+
 async def _direct_writer_round(
     messages: list[dict],
     query: str,
@@ -2747,7 +2834,7 @@ async def _full_report_stream(
         ):
             """等待完整写作轮次时发送轻量心跳，避免 SSE 代理空闲超时。"""
             active_messages = messages if messages is not None else _new_writer_messages()
-            task = asyncio.create_task(_direct_writer_round(
+            call = _direct_writer_round(
                 active_messages,
                 query,
                 task_key=writer_task_key,
@@ -2755,7 +2842,10 @@ async def _full_report_stream(
                     report_llm_usage.callback(phase), session_id=session_id,
                     run_id=report_run_id, phase=phase, step=step, part_index=part_index,
                 ),
-            ))
+            )
+            if step == "part_mention_repair":
+                call = asyncio.wait_for(call, timeout=_PART_MENTION_REPAIR_TIMEOUT_SECONDS)
+            task = asyncio.create_task(call)
             changed = asyncio.create_task(report_llm_usage.wait_for_change())
             try:
                 while True:
@@ -3177,8 +3267,9 @@ async def _full_report_stream(
                     yield heartbeat
                 text, model = _writer_call.out
                 writer_models_used.append(model)
-                for event in _content_events(text):
-                    yield event
+                if step not in {"part", "part_mention_repair"}:
+                    for event in _content_events(text):
+                        yield event
                 _round.out = text
 
             total_rounds = len(parts_meta) + 4
@@ -3230,11 +3321,28 @@ async def _full_report_stream(
                 )
                 if viewpoint_stats_md and "<subjective_viewpoint_stats>" in part_viewpoint_stats_md:
                     writer_context_included = True
-                async for ev in _round(
-                    part_query, _new_writer_messages(), step="part", part_index=m["i"],
-                ):
+                part_messages = _new_writer_messages()
+                async for ev in _round(part_query, part_messages, step="part", part_index=m["i"]):
                     yield ev
                 sec = _round.out
+                async with aclosing(_repair_part_mentions(
+                    sec,
+                    part_title=part_title,
+                    part_index=m["i"],
+                    part_stats=part_stats_by_title.get(part_title, ""),
+                    part_viewpoint_stats_md=part_viewpoint_stats_md,
+                    quantitative_first=quantitative_first,
+                    messages=part_messages,
+                    writer_round=_round,
+                    run_id=report_run_id,
+                )) as events:
+                    async for kind, value in events:
+                        if kind == "event":
+                            yield value
+                        else:
+                            sec = value
+                for ev in _content_events(sec):
+                    yield ev
                 part_sections.append(sec.strip())
 
             yield sse_event({"type": "progress",
@@ -3685,6 +3793,7 @@ async def partial_report_rerun_stream(
         return
     await lock.acquire()
     started = time.monotonic()
+    report_run_id = uuid.uuid4().hex
     writer_models: list[str] = []
     writer_round_count = 0
 
@@ -3699,16 +3808,32 @@ async def partial_report_rerun_stream(
             **extra,
         })
 
-    async def writer_round(query: str, *, messages: list[dict] | None = None):
+    async def writer_round(
+        query: str,
+        *,
+        messages: list[dict] | None = None,
+        step: str = "",
+        part_index: int | None = None,
+    ):
         nonlocal writer_round_count
-        request_messages = messages or [
+        request_messages = list(messages) if messages else [
             {"role": "system", "content": _get_report_writer_system_prompt()},
-            {"role": "user", "content": query},
         ]
-        task = asyncio.create_task(
-            call_model(collect_chat_completion, business_model_key("report", report_source),
-                       prepare_glossary_messages(request_messages))
+        if query:
+            request_messages.append({"role": "user", "content": query})
+        options = {}
+        if step == "part_mention_repair":
+            options["on_attempt_event"] = _report_writer_attempt_callback(
+                lambda event: None, session_id=target_id, run_id=report_run_id,
+                phase="writing", step=step, part_index=part_index,
+            )
+        call = call_model(
+            collect_chat_completion, business_model_key("report", report_source),
+            prepare_glossary_messages(request_messages), **options,
         )
+        if step == "part_mention_repair":
+            call = asyncio.wait_for(call, timeout=_PART_MENTION_REPAIR_TIMEOUT_SECONDS)
+        task = asyncio.create_task(call)
         try:
             while True:
                 done, _ = await asyncio.wait(
@@ -3914,6 +4039,9 @@ async def partial_report_rerun_stream(
             source.get("stats_md") or "",
             plan,
         ).get(target["part_title"], "")
+        part_viewpoint_stats_md = render_viewpoint_stats(
+            clustered_themes, report_viewpoints, part_index=target["part_index"],
+        )
         supplement = str(instruction or "").strip()
         part_query = (
             "这是一次报告局部重做。只允许重写指定完整 Part；标题、其他 Part、Bug 模块不在本轮范围。\n\n"
@@ -3924,16 +4052,37 @@ async def partial_report_rerun_stream(
             f"<open_text>\n{_partial_scope_evidence(target_scopes)}\n</open_text>\n\n"
             f"<part_theme_catalog>\n{_partial_part_theme_evidence(clustered_themes, target['part_index'])}\n"
             "</part_theme_catalog>\n\n"
-            f"{viewpoint_stats_md}\n\n"
+            f"{part_viewpoint_stats_md}\n\n"
             "基础 Part 中不属于重做目标、且未被新证据影响的有效信息应保留；受新主题影响的总结、观点和引用必须更新。"
             "不要自行复制客观统计表，系统会在新 Part 校验后确定性注入一次。\n\n"
             + _build_writer_part_query(part_meta, quantitative_first=False)
         )
-        async for event in writer_round(part_query):
+        part_messages = [{"role": "system", "content": _get_report_writer_system_prompt()}]
+        async for event in writer_round(part_query, messages=part_messages):
             yield event
         new_part = validate_single_part(writer_round.out, target["part_title"])
         if part_stats and part_stats in new_part:
             raise ValueError("模型输出夹带了系统统计块，已拒绝重复插表")
+        part_messages.extend([
+            {"role": "user", "content": part_query},
+            {"role": "assistant", "content": writer_round.out},
+        ])
+        async with aclosing(_repair_part_mentions(
+            new_part,
+            part_title=target["part_title"],
+            part_index=target["part_index"],
+            part_stats=part_stats,
+            part_viewpoint_stats_md=part_viewpoint_stats_md,
+            quantitative_first=False,
+            messages=part_messages,
+            writer_round=writer_round,
+            run_id=report_run_id,
+        )) as events:
+            async for kind, value in events:
+                if kind == "event":
+                    yield value
+                else:
+                    new_part = value
         new_part = inject_qualitative_stats(
             new_part,
             source.get("stats_md") or "",

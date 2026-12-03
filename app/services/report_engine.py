@@ -3071,10 +3071,15 @@ def _build_writer_context(
             f"（列 {col_idx}, 共 {len(texts)} 条非空回答{scope_suffix}）\n{joined}"
         )
 
-    open_text_md = (
-        "<open_text>\n" + "\n\n".join(open_text_blocks) + "\n</open_text>"
-        if open_text_blocks else "<open_text>（本问卷没有开放题）</open_text>"
-    )
+    if open_text_blocks:
+        open_text_md = "<open_text>\n" + "\n\n".join(open_text_blocks) + "\n</open_text>"
+    elif part_index is not None:
+        open_text_md = (
+            "<open_text>（本 Part 没有开放题；问卷其他 Part 的开放题不在本轮范围，"
+            "不得写成「本次问卷没有开放题」）</open_text>"
+        )
+    else:
+        open_text_md = "<open_text>（本问卷没有开放题）</open_text>"
 
     requirements = _get_writer_requirements()
     if branch_logic_block:
@@ -3176,20 +3181,21 @@ def _build_writer_part_context_query(
     if clustered_themes is not None:
         scope_keys = {
             str(scope_key)
-            for scope_key, _, scope_part_index, _, _ in _open_text_scopes(open_text, plan)
-            if scope_part_index == part["i"]
+            for scope_key, _, scope_part_index, _, texts in _open_text_scopes(open_text, plan)
+            if scope_part_index == part["i"] and texts
         }
-        part_themes = {
-            key: value for key, value in clustered_themes.items()
-            if str(key) in scope_keys
-        }
-        open_text_md = "\n\n".join(filter(None, (
-            _render_large_sample_themes(part_themes, include_sources=True),
-            _build_open_text_fallback_md(
-                open_text, part_themes, plan, headers, part_index=part["i"],
-            ),
-            viewpoint_stats_md,
-        )))
+        if scope_keys:
+            part_themes = {
+                key: value for key, value in clustered_themes.items()
+                if str(key) in scope_keys
+            }
+            open_text_md = "\n\n".join(filter(None, (
+                _render_large_sample_themes(part_themes, include_sources=True),
+                _build_open_text_fallback_md(
+                    open_text, part_themes, plan, headers, part_index=part["i"],
+                ),
+                viewpoint_stats_md,
+            )))
         large_requirements = _get_large_sample_writer_requirements(
             has_business_context=_has_business_context(qualitative_context),
         )
@@ -3235,7 +3241,9 @@ def _build_writer_part_query(
     )
     viewpoint_rule = (
         "每个玩家直接表达的观点使用 `**观点：短标题**`，并将主要发现、原因与情境、分歧或例外、产品含义拆成 2–4 条简短项目，"
-        "再逐字使用 <subjective_viewpoint_stats> 写 `- **提及情况：** X名玩家提及，占相关有效回答玩家的Y%`。"
+        "如果 <subjective_viewpoint_stats> 提供了有效条目，每个观点块必须逐字使用对应统计，在"
+        "`**相关具体信息引用：**` 前保留独立一行 `- **提及情况：** X名玩家提及，占相关有效回答玩家的Y%`；"
+        "即使「主要发现」正文中已经提过人数，也不得省略此行。"
         "若某个判断由系统根据多题、客观统计或多类证据综合得出，而不是玩家直接说出的观点，必须改写为 `**分析推断：短标题**`，"
         "明确说明推断依据，禁止写成玩家的逻辑，也禁止套用“X名玩家提及”。"
         if not quantitative_first else
@@ -3246,6 +3254,9 @@ def _build_writer_part_query(
         "<subjective_viewpoint_stats>，禁止重算、拼接或编造。"
         if not quantitative_first else
         "④ 所有客观统计数字必须逐字取自 <stats>，禁止重算或编造。"
+    ) + (
+        "禁止自行对多个选项或分档人数做加总心算（例如手动相加 1–3 分的人数）；"
+        "需要表达多档分布时，直接分别引用 <stats> 中各档原始人数与占比。"
     )
     evidence_boundary_rule = (
         "\n**事实与证据边界（最高优先级）**：选择题没有提供某个选项、问卷没有询问某个原因、"
@@ -3280,6 +3291,19 @@ def _build_writer_part_query(
         "③ 不要重复前面已经写过的标题或章节；"
         + number_rule
         + evidence_boundary_rule
+    )
+
+
+def _build_writer_part_mention_repair_query(part_title: str, missing_count: int) -> str:
+    return (
+        f"上一轮的 {missing_count} 个观点块缺少独立的提及情况行。"
+        f"只输出修补后的完整章节，从独占一行的 `## {part_title}` 开始。\n"
+        "逐字保留上一轮 Part 的全部观点、正文、已有提及情况行与引用表。"
+        "只为缺行的观点从 <subjective_viewpoint_stats> 取对应的原始人数、分母口径和占比，"
+        "在该观点的 `**相关具体信息引用：**` 之前补一行 "
+        "`- **提及情况：** X名玩家提及，占相关有效回答玩家的Y%`，无需添加空行。"
+        "主要发现中已经写过人数也要补齐独立行；没有对应统计就保留原样。"
+        "不得改写数字、增删观点或夹带系统客观统计块；不要输出前言、其他章节或代码围栏。"
     )
 
 

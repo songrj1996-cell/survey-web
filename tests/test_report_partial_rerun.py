@@ -356,7 +356,12 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(reason=reason):
                 await self._assert_target_rerun(stop_reason=reason)
 
-    async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False):
+    async def test_stream_repairs_only_target_part_and_falls_back_on_repair_failure(self):
+        for repair in ("accepted", "exception"):
+            with self.subTest(repair=repair):
+                await self._assert_target_rerun(repair=repair, insight=True)
+
+    async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False, repair=""):
         entry = _entry()
         base = entry["report_versions"][0]
         if insight:
@@ -367,7 +372,16 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             })
         if missing_action:
             base["report_md"] = base["report_md"].split("## 行动建议", 1)[0] + "## Bug 或待确认问题\n\n旧问题。"
-        captured = {"rounds": []}
+        captured = {"rounds": [], "repair_messages": []}
+        draft = (
+            "## Part 1 概念评价\n\n"
+            "**本节总结：**\n\n"
+            "1. **新总结**：玩家的决策标准已更新。\n\n"
+            "**观点：清晰度标准**\n\n"
+            "- **主要发现：** 1名玩家提到清晰度。\n"
+            "**相关具体信息引用：**\n| 玩家ID | 画像信息 | 中文翻译 |\n| A | — | 概念一更清楚 |"
+        )
+        mention = "- **提及情况：** 1名玩家提及，占本题2名有效回答玩家的50.0%。"
 
         async def fake_batch(*args, **kwargs):
             scopes = kwargs.get("_scopes_override") or []
@@ -394,6 +408,11 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 for message in reversed(messages)
                 if message.get("role") == "user"
             )
+            if "个观点块缺少独立的提及情况行" in last:
+                captured["repair_messages"].append(deepcopy(messages))
+                if repair == "exception":
+                    raise RuntimeError("mock repair failure")
+                return draft.replace("**相关具体信息引用：**", f"{mention}\n**相关具体信息引用：**"), "writer-test"
             if "<part_theme_catalog>" in last:
                 captured["part_query"] = last
                 captured["rounds"].append("part")
@@ -422,11 +441,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                     "writer-test",
                 )
             return (
-                "## Part 1 概念评价\n\n"
-                "**本节总结：**\n\n"
-                "1. **新总结**：玩家的决策标准已更新。\n\n"
-                "**观点：清晰度标准**\n\n"
-                "- **提及情况：** 1名玩家提及。",
+                draft if repair else draft.replace("**相关具体信息引用：**", f"{mention}\n**相关具体信息引用：**"),
                 "writer-test",
             )
 
@@ -451,6 +466,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             patch.object(survey_service, "collect_chat_completion", fake_completion),
             patch.object(survey_service, "append_partial_rerun_to_history", fake_commit),
             patch.object(survey_service, "audit_log", AsyncMock()),
+            patch.object(survey_service, "runtime_log") as runtime_log,
         ):
             events = []
             async for raw in survey_service.partial_report_rerun_stream(
@@ -465,7 +481,21 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 events.append(json.loads(payload))
 
         self.assertEqual(captured["scope_keys"], ["2"])
+        self.assertEqual(len(captured["repair_messages"]), 1 if repair else 0)
+        self.assertNotIn("[QVIEW:3:", captured["part_query"])
+        if repair:
+            messages = [item for item in captured["repair_messages"][0] if item["role"] != "system"]
+            self.assertIn("[QVIEW:2:T2]", messages[-3]["content"])
+            self.assertEqual(messages[-2], {"role": "assistant", "content": draft})
+            self.assertEqual(
+                [call.args[1] for call in runtime_log.call_args_list if call.kwargs.get("step") == "part_mention_repair"],
+                ["info" if repair == "accepted" else "warning"],
+            )
         snapshot = captured["snapshot"]
+        if repair == "accepted":
+            self.assertIn(mention, snapshot["report_md"])
+        elif repair == "exception":
+            self.assertNotIn(mention, snapshot["report_md"])
         expected_scopes = {"3"} if stop_reason else {"2", "3"}
         self.assertEqual(captured["synthesis_scopes"], expected_scopes)
         self.assertEqual(set(snapshot["analysis_artifacts"]["clustered_themes"]), expected_scopes)
