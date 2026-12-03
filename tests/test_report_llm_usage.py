@@ -278,7 +278,7 @@ class ReportLLMUsageTrackerTests(unittest.IsolatedAsyncioTestCase):
         ])
         call_sequence = 0
 
-        async def fake_writer(_messages, _query, *, on_attempt_event=None):
+        async def fake_writer(_messages, _query, *, on_attempt_event=None, task_key=None):
             nonlocal call_sequence
             call_sequence += 1
             call_id = f"writer-{call_sequence}"
@@ -377,7 +377,7 @@ class ReportLLMUsageTrackerTests(unittest.IsolatedAsyncioTestCase):
             "open_text": {},
         }
 
-        async def broken_writer(_messages, _query, *, on_attempt_event=None):
+        async def broken_writer(_messages, _query, *, on_attempt_event=None, task_key=None):
             on_attempt_event({
                 "status": "started",
                 "call_id": "broken-writer",
