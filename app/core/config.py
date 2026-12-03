@@ -756,8 +756,10 @@ DEFAULT_COLUMN_DETECT_SYSTEM_PROMPT = """\
   options 使用中文标准值。无同义可并时可省略或给 {}。
 
 角色判断要点：
-- 玩家 ID、编号、邮箱 → id；明确是 MLBB 游戏内 ID → mlbbid；提交时间戳、序号等
-  无分析价值的字段 → ignore。
+- 玩家、账号、服务器、赛事、比赛、房间或订单的 ID、编号，以及联系方式、邮箱、Discord、纯链接，
+  若题目只索取标识或联络信息且样本符合该形态，判为 id；明确是 MLBB 游戏内 ID → mlbbid。
+  询问意见、原因、体验或问题的题目按真实回答结构判断；提到 ID 或联系方式不改变反馈题的题型。
+  提交时间戳、序号等无分析价值的字段 → ignore。
 - 年龄段、段位、地区、性别、游戏年限、每日游戏时长、付费层级、主玩位置、英雄类型、
   设备等用户背景字段可设置 use_as_profile=true，题型仍按真实回答结构判断，不因画像用途改变。
 - use_as_profile 必须是布尔值。为 true 时 profile_scope 必须是 analysis 或 label：适合稳定分群、

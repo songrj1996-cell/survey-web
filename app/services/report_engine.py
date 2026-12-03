@@ -41,7 +41,7 @@ from app.services.glossary_service import (
     normalize_glossary_data,
     prepare_glossary_messages,
 )
-from app.services.question_detect import ROLE_LABEL_MAP
+from app.services.question_detect import ROLE_LABEL_MAP, has_identifier_column_evidence
 from app.storage.prompts import (
     _get_large_sample_writer_requirements as _get_large_sample_writer_requirements_base,
     _get_planner_extra,
@@ -1538,6 +1538,14 @@ async def _classify_batch_direct(
     }
 
 
+def _is_non_opinion_identifier_scope(col_name: str, entries: list[dict]) -> bool:
+    if any(entry.get("source") == "choice_other_text" for entry in entries):
+        return False
+    return has_identifier_column_evidence(
+        col_name, (entry.get("text") for entry in entries), minimum_ratio=0.85,
+    )
+
+
 async def _batch_qualitative_analysis(
     open_text: dict,
     plan: dict,
@@ -1740,6 +1748,34 @@ async def _batch_qualitative_analysis(
                     "message": "没有符合条件的有效回答，本题已跳过",
                     "impact": "本题暂无有效开放回答，已自动跳过。",
                     "elapsed_seconds": empty_diag["elapsed_seconds"],
+                },
+            )
+            continue
+
+        original_header = headers[col_idx] if 0 <= col_idx < len(headers) else question_name
+        column_entries = open_text.get(col_idx, open_text.get(str(col_idx), entries))
+        if task_prefix == "insight" and _is_non_opinion_identifier_scope(original_header, column_entries):
+            reason = "标识/编号类字段，已跳过观点主题提炼"
+            skipped_diag = _cluster_diag_column(col_idx, col_name, total, 0)
+            skipped_diag.update(
+                status="skipped",
+                quality_status="ok",
+                reason=reason,
+                input_chars=sum(len(str(entry.get("text") or "")) for entry in entries),
+                stop_reason="identifier_column",
+                skipped_reason=reason,
+                elapsed_seconds=round(time.monotonic() - scope_started, 3),
+            )
+            diagnostics[str(scope_key)] = skipped_diag
+            yield (
+                "analysis_progress",
+                {
+                    **progress_base,
+                    "status": "skipped",
+                    "step": "completed",
+                    "message": reason,
+                    "impact": "none",
+                    "elapsed_seconds": skipped_diag["elapsed_seconds"],
                 },
             )
             continue

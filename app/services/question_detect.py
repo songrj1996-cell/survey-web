@@ -4,6 +4,7 @@
 """
 import re
 from collections import Counter
+from collections.abc import Iterable
 
 from app.core.column_roles import is_profile_grouping, normalize_profile_fields, question_type
 from app.core.ranking import diagnose_matrix_ranking
@@ -25,6 +26,52 @@ ROLE_LABEL_MAP = {
 LABEL_ROLE_MAP = {v: k for k, v in ROLE_LABEL_MAP.items()}
 
 _LIST_DELIMITERS = (",", "，", ";", "；", "、", "|")
+
+
+_IDENTIFIER_HEADER = re.compile(
+    r"^(?:id|uid|uuid|userid|playerid|编号|email|e-mail|discord|url|链接)$"
+    r"|(?:玩家|用户|账号|帐号|服务器|区服|赛事|比赛|房间|订单|游戏|mlbb)"
+    r"(?:\s|的|[_-]){0,4}(?:id(?![a-z0-9])|编号|号码|号(?!码))"
+    r"|联系方式|邮箱|电子邮件|(?:个人|邀请|纯)链接"
+    r"|\b(?:player|user|account|server|tournament|match|room|order|mlbb)[\s_-]*id\b"
+    r"|\b(?:discord|e-?mail|contact (?:details|information)|phone number|url|uid|uuid)\b",
+    re.IGNORECASE,
+)
+_OPINION_HEADER = re.compile(
+    r"反馈|建议|原因|体验|问题|意见|评价|看法|感受|故障|为什么|怎么|如何|用来|用于"
+    r"|\b(?:feedback|suggestions?|reasons?|experience|issues?|problems?|opinions?|"
+    r"ratings?|comments?|why|how|thoughts?|complaints?)\b",
+    re.IGNORECASE,
+)
+_IDENTIFIER_VALUE = re.compile(
+    r"(?:[A-Za-z0-9][A-Za-z0-9_./:#-]*)(?:\s*\([A-Za-z0-9_-]+\))?"
+)
+_CONTACT_VALUE = re.compile(
+    r"(?:[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?://[^\s<>]+|"
+    r"@[A-Za-z0-9_.-]+|\+?[0-9][0-9 ().-]{5,}[0-9])",
+    re.IGNORECASE,
+)
+
+
+def has_identifier_column_evidence(
+    header: str, values: Iterable[str], *, minimum_ratio: float = 0.8,
+) -> bool:
+    """要求表头和实际值同时支持标识用途，反馈题始终放行。"""
+    title = str(header or "").strip()
+    if _OPINION_HEADER.search(title) or not _IDENTIFIER_HEADER.search(title):
+        return False
+    non_empty = [
+        text for value in values
+        if value is not None and (text := str(value).strip().replace("（", "(").replace("）", ")"))
+    ]
+    matches = sum(
+        len(text) <= 60 and bool(
+            _CONTACT_VALUE.fullmatch(text)
+            or (_IDENTIFIER_VALUE.fullmatch(text) and re.search(r"[0-9]", text))
+        )
+        for text in non_empty
+    )
+    return bool(non_empty) and matches / len(non_empty) >= minimum_ratio
 
 
 def _choice_key(value: str) -> str:
@@ -121,7 +168,16 @@ def _reconcile_question_roles(rows: list[list], questions: list[dict]) -> list[d
         if len(indexes) != 1 or not isinstance(indexes[0], int):
             continue
         index = indexes[0]
-        values = [str(row[index]) if index < len(row) else "" for row in body]
+        if not rows or not 0 <= index < len(rows[0]):
+            continue
+        values = [
+            str(row[index]) if index < len(row) and row[index] is not None else ""
+            for row in body
+        ]
+        if has_identifier_column_evidence(rows[0][index], values):
+            question.update(role="id", low_confidence=True, use_as_profile=False)
+            question.pop("profile_scope", None)
+            continue
         structure = _choice_structure(values)
         if not structure:
             continue
@@ -164,9 +220,7 @@ def _heuristic_type(header: str, values: list[str]) -> str:
     h = header.lower().strip()
 
     # ── ID / 忽略 ──
-    if any(kw in h for kw in ["_id", "userid", "player", "玩家id", "用户id", "编号"]):
-        return "id"
-    if re.match(r"^(id|uid|uuid)$", h):
+    if has_identifier_column_evidence(header, values):
         return "id"
     if any(kw in h for kw in ["时间", "timestamp", "submit", "提交", "date", "日期"]):
         return "ignore"

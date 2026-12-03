@@ -16,6 +16,26 @@ from app.core.ranking import diagnose_matrix_ranking, parse_rank_value
 
 
 class QuestionDetectTests(unittest.TestCase):
+    def test_identifier_detection_requires_header_and_value_evidence(self):
+        cases = [
+            ("您在 ADV Server 上的账号 ID 和服务器是什么？", ["12345678 (3021)"] * 5, "id"),
+            ("请提供您所组织赛事的 ID", ["T-88291", "T-88292", "T-88293", "T-88294", ""], "id"),
+            ("联系方式", ["dev@example.test", "+86 123456789", "@player01"], "id"),
+            ("请详细说明您的反馈", ["账号 ID 在登录后突然消失，不能创建比赛，重新登录也没有帮助。"] * 3, "open_text"),
+            ("请说明您在 ADV Server 遇到的账号问题及原因", ["登录反馈：" + "始终无法加载服务器列表" * 3], "open_text"),
+            ("请评价账号 ID 的显示", ["T-88291"] * 5, "single_choice"),
+            ("Tournament ID", ["T-88291", "T-88292", "未找到，赛事页面上也没有显示入口"], "single_choice"),
+            ("Room ID", ["R-101", "R-102", "R-103", "R-104", "赛事页面打不开，无法看到编号。"], "id"),
+        ]
+        for header, values, expected in cases:
+            with self.subTest(header=header):
+                self.assertEqual(_heuristic_type(header, values), expected)
+                question = {"role": "open_text", "column_indexes": [0]}
+                _reconcile_question_roles([[header], *[[value] for value in values]], [question])
+                self.assertEqual(question["role"], "id" if expected == "id" else "open_text")
+                if expected == "id":
+                    self.assertTrue(question["low_confidence"])
+
     def test_enrichment_normalizes_profile_scope_without_rejecting_stale_combinations(self):
         questions = [
             {

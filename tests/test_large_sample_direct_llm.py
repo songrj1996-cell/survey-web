@@ -49,6 +49,44 @@ class LargeSampleDirectLLMTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["input_chars"], len("query"))
         self.assertEqual(forwarded.await_count, 2)
 
+    async def test_pipeline_skips_only_identifier_columns_without_model_calls(self):
+        headers = [
+            "您在 ADV Server 上的账号 ID 和服务器是什么？",
+            "请提供您所组织赛事的 ID",
+            "请详细说明您的反馈",
+            "请说明您在 ADV Server 遇到的账号问题及原因",
+            "Room ID",
+        ]
+        values = [
+            ["12345678 (3021)", "12345679 (3022)"],
+            ["T-88291", "T-88292"],
+            ["我提供了账号 ID，但登录时仍然报错。"],
+            ["12345678 (3021)"],
+            ["R-101", "R-102", "R-103", "R-104", "赛事页面打不开，无法看到编号。"],
+        ]
+        open_text = {i: [{"text": value} for value in col] for i, col in enumerate(values)}
+        plan = {
+            "columns": [{"index": i, "name": "重命名" + str(i)} for i in range(len(headers))],
+        }
+
+        with patch.object(report_engine, "_direct_json_call", new_callable=AsyncMock) as call:
+            call.return_value = {"data": None}
+            events = [
+                event async for event in report_engine._batch_qualitative_analysis(
+                    open_text, plan, headers, "sid",
+                )
+            ]
+
+        diagnostics = dict(events)["diagnostics"]
+        skipped = [item for item in diagnostics.values() if item["status"] == "skipped"]
+        self.assertEqual([item["col_index"] for item in skipped], [0, 1])
+        self.assertTrue(all(item["completed_calls"] == 0 for item in skipped))
+        self.assertTrue(all(item["quality_status"] == "ok" for item in skipped))
+        self.assertEqual(call.await_count, 3)
+        progress = [item for kind, item in events if kind == "analysis_progress"]
+        self.assertEqual([item["impact"] for item in progress if item["status"] == "skipped"], ["none", "none"])
+        self.assertEqual([[entry["text"] for entry in col] for col in open_text.values()], values)
+
     def test_theme_extract_uses_response_ids_and_hydrates_verbatim_quotes(self):
         batch = [
             {"text": "The interface is clean."},
