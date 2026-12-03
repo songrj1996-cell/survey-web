@@ -326,7 +326,8 @@ class LargeSampleDirectLLMTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(diag["phase_c"][0]["fallback_response_ids"], ["0", "1"])
         self.assertEqual(diag["classification_coverage"], 0.0)
         self.assertEqual(diag["completed_calls"], 3)
-        self.assertEqual(diag["planned_calls"], 4)
+        self.assertEqual(diag["planned_calls"], 3)
+        self.assertEqual(diag["phase_c"][0]["repair_attempt_count"], 0)
 
     async def test_variable_batches_use_contiguous_fallback_respondent_keys(self):
         entries = [{"text": "反馈" * length} for length in (4, 3, 5, 4, 3)]

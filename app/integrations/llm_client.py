@@ -9,12 +9,17 @@
 import asyncio
 import inspect
 import json
+import math
+import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import httpx
 
@@ -26,16 +31,34 @@ from app.core.config import (
     LLM_API_KEY,
     LLM_CONNECT_TIMEOUT,
     LLM_READ_TIMEOUT,
+    LLM_MODEL_MAX_CONCURRENCY,
+    LLM_RATE_LIMIT_BASE_DELAY_SECONDS,
+    LLM_RATE_LIMIT_MAX_DELAY_SECONDS,
+    LLM_RATE_LIMIT_SOLO_EXTRA_ATTEMPTS,
     LLM_REPORT_FALLBACK_MODELS,
     LLM_REPORT_MAX_ATTEMPTS,
     LLM_REPORT_MAX_TOKENS,
     LLM_REPORT_MODEL,
 )
 from app.core.llm_context import current_llm_api_key, current_llm_attempt_observer
+from app.core.llm_limits import llm_attempt_slot
 
 
 _Protocol = Literal["messages", "responses", "chat"]
 _AttemptEventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
+_model_cooldowns: dict[str, float] = {}
+# The server runs one event loop per worker. Keep independent loops' asyncio
+# primitives separate and retain a semaphore only while a caller is using it.
+_model_slots = WeakKeyDictionary()
+
+
+def _model_semaphore(model: str) -> asyncio.Semaphore:
+    slots = _model_slots.setdefault(asyncio.get_running_loop(), WeakValueDictionary())
+    slot = slots.get(model)
+    if slot is None:
+        slot = slots[model] = asyncio.Semaphore(LLM_MODEL_MAX_CONCURRENCY)
+    return slot
+
 
 
 @dataclass
@@ -46,6 +69,7 @@ class _LLMRequestError(RuntimeError):
     endpoint_incompatible: bool = False
     chat_usage_option_incompatible: bool = False
     error_category: str = "llm_error"
+    retry_after: float | None = None
 
     def __str__(self) -> str:
         return self.message
@@ -262,9 +286,44 @@ def _endpoint_incompatible(status: int, body: str) -> bool:
     return status in {404, 405} or any(marker in lowered for marker in markers)
 
 
-def _http_error(model: str, protocol: _Protocol, status: int, body: str) -> _LLMRequestError:
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            seconds = max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return min(seconds, LLM_RATE_LIMIT_MAX_DELAY_SECONDS)
+
+
+def _rate_limit_delay(attempt: int, retry_after: float | None) -> float:
+    cap = LLM_RATE_LIMIT_MAX_DELAY_SECONDS
+    base = min(cap, LLM_RATE_LIMIT_BASE_DELAY_SECONDS * 2 ** min(attempt - 1, 30))
+    return min(cap, max(retry_after or 0.0, base) + random.uniform(0.0, base * 0.25))
+
+
+def _http_error(
+    model: str, protocol: _Protocol, status: int, body: str,
+    retry_after: str | None = None,
+) -> _LLMRequestError:
+    if status == 429:
+        return _LLMRequestError(
+            f"LLM HTTP 429 model={model} protocol={protocol}",
+            retryable=True,
+            status_code=status,
+            error_category="rate_limited",
+            retry_after=_parse_retry_after(retry_after),
+        )
     incompatible = _endpoint_incompatible(status, body)
-    retryable = not incompatible and (status in {408, 409, 425, 429} or status >= 500)
+    retryable = not incompatible and (status in {408, 409, 425} or status >= 500)
     return _LLMRequestError(
         f"LLM HTTP {status} model={model} protocol={protocol}: {body or 'empty response'}",
         retryable=retryable,
@@ -346,6 +405,8 @@ async def _request_chat(
     ) as response:
         observation.http_status = response.status_code
         if response.status_code >= 400:
+            if response.status_code == 429:
+                raise _http_error(model, protocol, 429, "", response.headers.get("Retry-After"))
             body = _safe_error_text(await response.aread(), api_key)
             if include_usage and _chat_usage_option_incompatible(
                 response.status_code,
@@ -467,6 +528,8 @@ async def _request_messages(
     async with client.stream("POST", url, headers=headers, json=payload) as response:
         observation.http_status = response.status_code
         if response.status_code >= 400:
+            if response.status_code == 429:
+                raise _http_error(model, protocol, 429, "", response.headers.get("Retry-After"))
             body = _safe_error_text(await response.aread(), api_key)
             raise _http_error(model, protocol, response.status_code, body)
 
@@ -633,6 +696,8 @@ async def _request_responses(
     async with client.stream("POST", url, headers=headers, json=payload) as response:
         observation.http_status = response.status_code
         if response.status_code >= 400:
+            if response.status_code == 429:
+                raise _http_error(model, protocol, 429, "", response.headers.get("Retry-After"))
             body = _safe_error_text(await response.aread(), api_key)
             raise _http_error(model, protocol, response.status_code, body)
 
@@ -807,7 +872,7 @@ async def collect_chat_completion(
     和一条 ``completed``/``failed``；同一对事件共享 ``call_id``，``attempt``
     则在本次 collect 调用内按真实请求顺序递增。
     max_http_attempts 若给定，限制包括重试、协议兼容与模型回退在内的真实请求总数。
-    省略时保持既有每模型/协议重试行为。
+    单模型遭遇限流时可增加重试，所有尝试仍受调用方请求预算约束。
     需要拆分输入的调用方可选择在输出截断或请求超时后立即接管。
     """
     if max_http_attempts is not None and (type(max_http_attempts) is not int or max_http_attempts < 1):
@@ -877,6 +942,8 @@ async def collect_chat_completion(
             protocol: _Protocol,
             *,
             chat_include_usage: bool = True,
+            retry_index: int,
+            rate_limit_wait_seconds: float,
         ) -> _LLMResult:
             nonlocal attempt_number, previous_attempt
             if max_http_attempts is not None and attempt_number >= max_http_attempts:
@@ -914,6 +981,8 @@ async def collect_chat_completion(
                 "model_config_version": model_config_version,
                 "model_task_key": model_task_key,
             }
+            if rate_limit_wait_seconds:
+                event_base["rate_limit_wait_seconds"] = round(rate_limit_wait_seconds, 3)
             if candidate_capacity is not None:
                 event_base["capacity_estimate"] = dict(candidate_capacity)
             previous_attempt = {**event_base, "chat_include_usage": chat_include_usage}
@@ -945,13 +1014,19 @@ async def collect_chat_completion(
                 )
                 raise
             except Exception as exc:
-                await _emit_attempt_events(
-                    on_attempt_event,
-                    _terminal_event(
-                        "failed", event_base, observation,
-                        started_clock=started_clock, error=exc,
-                    ),
+                terminal = _terminal_event(
+                    "failed", event_base, observation, started_clock=started_clock, error=exc,
                 )
+                if isinstance(exc, _LLMRequestError) and exc.status_code == 429:
+                    delay = _rate_limit_delay(retry_index, exc.retry_after)
+                    now = time.monotonic()
+                    ready_at = max(_model_cooldowns.get(model, 0.0), now + delay)
+                    _model_cooldowns[model] = ready_at
+                    terminal["http_status"] = 429
+                    terminal["rate_limit_cooldown_seconds"] = round(ready_at - now, 3)
+                    if exc.retry_after is not None:
+                        terminal["retry_after_seconds"] = round(exc.retry_after, 3)
+                await _emit_attempt_events(on_attempt_event, terminal)
                 raise
 
             await _emit_attempt_events(
@@ -963,15 +1038,37 @@ async def collect_chat_completion(
             )
             return result
 
-        async def _run_http_attempt(*args, **kwargs):
-            from app.core.llm_limits import llm_attempt_slot
-            async with llm_attempt_slot():
-                return await _run_http_attempt_unlimited(*args, **kwargs)
+        async def _run_http_attempt(model, model_index, protocol, *, chat_include_usage, retry_index):
+            waited = 0.0
+            while True:
+                budget = current_llm_model_budget()
+                if budget and budget["key"] == model_task_key and budget["remaining"] == 0:
+                    raise RuntimeError("已达到本环节的真实请求上限，未继续重试或切换备用模型") from last_error
+                async with AsyncExitStack() as slots:
+                    if LLM_MODEL_MAX_CONCURRENCY:
+                        await slots.enter_async_context(_model_semaphore(model))
+                    delay = _model_cooldowns.get(model, 0.0) - time.monotonic()
+                    if delay <= 0:
+                        await slots.enter_async_context(llm_attempt_slot())
+                        # The other gate can queue, so recheck after obtaining both slots.
+                        delay = _model_cooldowns.get(model, 0.0) - time.monotonic()
+                        if delay <= 0:
+                            _model_cooldowns.pop(model, None)
+                            return await _run_http_attempt_unlimited(
+                                model, model_index, protocol,
+                                chat_include_usage=chat_include_usage,
+                                retry_index=retry_index,
+                                rate_limit_wait_seconds=waited,
+                            )
+                # Release both slots before waiting. Other models can continue.
+                await asyncio.sleep(delay)
+                waited += delay
 
         async def _request_with_chat_compatibility(
             model: str,
             model_index: int,
             protocol: _Protocol,
+            retry_index: int,
         ) -> _LLMResult:
             chat_include_usage = True
             while True:
@@ -981,6 +1078,7 @@ async def collect_chat_completion(
                         model_index,
                         protocol,
                         chat_include_usage=chat_include_usage,
+                        retry_index=retry_index,
                     )
                 except _LLMRequestError as exc:
                     if (
@@ -1013,12 +1111,15 @@ async def collect_chat_completion(
                         and not model.lower().startswith(("claude-sonnet-5", "claude-opus-5", "claude-fable-5"))):
                     continue
                 switch_protocol = False
-                for attempt in range(1, LLM_REPORT_MAX_ATTEMPTS + 1):
+                extra_attempts = LLM_RATE_LIMIT_SOLO_EXTRA_ATTEMPTS if len(configured_models) == 1 else 0
+                for attempt in range(1, LLM_REPORT_MAX_ATTEMPTS + extra_attempts + 1):
+                    rate_limited = False
                     try:
                         result = await _request_with_chat_compatibility(
                             model,
                             model_index,
                             protocol,
+                            attempt,
                         )
                         return result.answer, model
                     except _LLMRequestError as exc:
@@ -1030,6 +1131,7 @@ async def collect_chat_completion(
                             break
                         if not exc.retryable:
                             break
+                        rate_limited = exc.status_code == 429
                     except (httpx.TimeoutException, httpx.TransportError) as exc:
                         if stop_on_truncation_or_timeout and isinstance(exc, httpx.TimeoutException):
                             raise
@@ -1037,7 +1139,10 @@ async def collect_chat_completion(
 
                     if max_http_attempts is not None and attempt_number >= max_http_attempts:
                         raise RuntimeError("LLM actual HTTP attempt budget exhausted") from last_error
-                    if attempt < LLM_REPORT_MAX_ATTEMPTS:
+                    attempt_limit = LLM_REPORT_MAX_ATTEMPTS + (extra_attempts if rate_limited else 0)
+                    if attempt >= attempt_limit:
+                        break
+                    if not rate_limited:
                         await asyncio.sleep(min(8, 2 ** (attempt - 1)))
 
                 if not switch_protocol:

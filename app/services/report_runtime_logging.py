@@ -140,7 +140,8 @@ def log_model_attempt(event, *, reference_id="", state=None):
     capacity_signature = (*signature, capacity.get("status"), capacity.get("input_estimate"),
                           capacity.get("context_tokens"), capacity.get("output_reserved"))
     new_capacity_warning = capacity_warning and capacity_signature not in state.setdefault("capacity", set())
-    if status != "failed" and not first and not (status == "started" and retry) and not new_capacity_warning:
+    if (status != "failed" and not first and not (status == "started" and retry)
+            and not event.get("rate_limit_wait_seconds") and not new_capacity_warning):
         return
     stage = _MODEL_STAGES.get(details["model_task_key"], "模型请求")
     version = details["model_config_version"]
@@ -157,6 +158,17 @@ def log_model_attempt(event, *, reference_id="", state=None):
     elapsed = event.get("elapsed_seconds")
     if type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0:
         fields["elapsed_seconds"] = elapsed
+    rate_limit_wait = event.get("rate_limit_wait_seconds")
+    rate_limit_waited = type(rate_limit_wait) in (int, float) and 0 < rate_limit_wait < float("inf")
+    if rate_limit_waited:
+        fields["限流等待秒数"] = rate_limit_wait
+    for key, label in (
+        ("retry_after_seconds", "服务建议等待秒数"),
+        ("rate_limit_cooldown_seconds", "同模型暂停秒数"),
+    ):
+        value = event.get(key)
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            fields[label] = value
     if progress is not None:
         fields["run_id"] = progress.run_id
     if status == "started":
@@ -164,10 +176,14 @@ def log_model_attempt(event, *, reference_id="", state=None):
                    "正在尝试该模型的另一种接口协议" if attempt_kind == "protocol_fallback" else
                    "正在兼容接口的用量参数" if attempt_kind == "usage_compatibility" else
                    "正在重试模型请求" if attempt_kind == "retry" else "本环节开始请求模型")
+        if rate_limit_waited:
+            message = "限流等待已结束，" + message
         level = "warning" if details["fallback"] or retry else "progress"
     elif status == "failed":
         reason, advice = _failure_explanation(event.get("error_category"), http_status)
         message = f"本次模型请求未完成：{reason}。后续重试或备用切换以任务记录为准；若任务最终未完成，{advice}"
+        if http_status == 429:
+            message += "。同一模型会短暂停止发送新请求"
         level = "warning"
     else:
         message, level = "本次模型请求已返回；报告是否完成以保存结果为准", "success"

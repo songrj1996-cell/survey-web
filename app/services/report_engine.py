@@ -809,6 +809,7 @@ async def _direct_json_call(
         attempt_count = 0
         fallback_attempt_count = 0
         attempt_model = ""
+        error_category = ""
         truncated = False
         timed_out = False
         repaired = False
@@ -819,13 +820,15 @@ async def _direct_json_call(
 
         async def _observe_attempt(event):
             nonlocal finish_reason, attempt_count, fallback_attempt_count, attempt_model
-            nonlocal truncated, timed_out
+            nonlocal truncated, timed_out, error_category
             if event.get("status") == "started":
                 attempt_count += 1
                 fallback_attempt_count += int(bool(event.get("fallback")))
                 attempt_model = event.get("model") or ""
                 finish_reason = None
+                error_category = ""
             else:
+                error_category = event.get("error_category") or ""
                 finish_reason = event.get("finish_reason")
                 truncated |= finish_reason in {"length", "max_tokens", "max_output_tokens"}
                 timed_out |= str(event.get("error_category") or "").endswith("timeout")
@@ -894,6 +897,11 @@ async def _direct_json_call(
             stop = (
                 "scope_deadline" if _deadline_reached()
                 else "output_truncated" if truncated
+                else "rate_limited" if (
+                    error_category == "rate_limited"
+                    or getattr(exc, "status_code", None) == 429
+                    or getattr(exc.__cause__, "status_code", None) == 429
+                )
                 else "timeout" if timed_out else "call_failed"
             )
             return _finish(error=(str(exc).strip() or type(exc).__name__)[:300], stop_reason=stop)
@@ -1642,27 +1650,37 @@ async def _classify_batch_direct(
     def _budget_expired():
         return deadline is not None and time.monotonic() >= deadline
 
+    stop_reason = ""
+    if not initial_classified_count and first.get("error"):
+        first_stop = first.get("stop_reason")
+        stop_reason = (
+            first_stop if first_stop in {"rate_limited", "scope_deadline"} else "upstream_batch_failed"
+        )
+
     singleton_retry_ids: set[str] = set()
-    repair_starts = range(0, len(missing_ids), _CLASSIFY_REPAIR_BATCH_SIZE)
-    call_diagnostics["planned_calls"] += len(repair_starts)
-    for start in repair_starts:
-        if _budget_expired():
-            break
-        repair_batch = missing_ids[start:start + _CLASSIFY_REPAIR_BATCH_SIZE]
-        call_diagnostics["planned_calls"] -= 1
-        repair_result = await _repair_ids(repair_batch)
-        if scope_recovery or not repair_result.get("error"):
-            singleton_retry_ids.update(repair_batch)
+    if not stop_reason:
+        repair_starts = range(0, len(missing_ids), _CLASSIFY_REPAIR_BATCH_SIZE)
+        call_diagnostics["planned_calls"] += len(repair_starts)
+        for start in repair_starts:
+            if _budget_expired():
+                break
+            repair_batch = missing_ids[start:start + _CLASSIFY_REPAIR_BATCH_SIZE]
+            call_diagnostics["planned_calls"] -= 1
+            repair_result = await _repair_ids(repair_batch)
+            if repair_result.get("stop_reason") == "rate_limited":
+                stop_reason = "rate_limited"
+                break
+            if scope_recovery or not repair_result.get("error"):
+                singleton_retry_ids.update(repair_batch)
 
     still_missing = [
         response_id for response_id in missing_ids if response_id not in normalized
     ]
-    stop_reason = ""
-    if _budget_expired() and still_missing:
+    if not stop_reason and _budget_expired() and still_missing:
         stop_reason = "scope_deadline"
-    elif scope_recovery and len(still_missing) > LLM_CLASSIFY_SINGLETON_RETRY_MAX:
+    elif not stop_reason and scope_recovery and len(still_missing) > LLM_CLASSIFY_SINGLETON_RETRY_MAX:
         stop_reason = "singleton_retry_limit"
-    elif still_missing:
+    elif not stop_reason and still_missing:
         singleton_models = None
         if scope_recovery:
             chain = task_model_chain(model_task_key, models)
@@ -1676,7 +1694,10 @@ async def _classify_batch_direct(
                 stop_reason = "scope_deadline"
                 break
             call_diagnostics["planned_calls"] -= 1
-            await _repair_ids([response_id], singleton_models=singleton_models)
+            repair_result = await _repair_ids([response_id], singleton_models=singleton_models)
+            if repair_result.get("stop_reason") == "rate_limited":
+                stop_reason = "rate_limited"
+                break
 
     fallback_ids = [
         response_id for response_id in expected_ids if response_id not in normalized
@@ -1684,8 +1705,11 @@ async def _classify_batch_direct(
     repaired_count = len(normalized) - initial_classified_count
     if fallback_ids and _budget_expired():
         stop_reason = "scope_deadline"
-    for response_id in fallback_ids:
-        normalized[response_id] = [{"theme_id": "other", "sentiment": "neutral"}]
+    fallback_placeholder_count = 0
+    if stop_reason not in {"rate_limited", "upstream_batch_failed", "scope_deadline"}:
+        for response_id in fallback_ids:
+            normalized[response_id] = [{"theme_id": "other", "sentiment": "neutral"}]
+        fallback_placeholder_count = len(fallback_ids)
 
     return {
         **call_diagnostics,
@@ -1698,7 +1722,7 @@ async def _classify_batch_direct(
                 "response_id": response_id,
                 "assignments": normalized[response_id],
             }
-            for response_id in expected_ids
+            for response_id in expected_ids if response_id in normalized
         ],
         "model": first.get("model", ""),
         "repair_model": repair_model,
@@ -1708,6 +1732,7 @@ async def _classify_batch_direct(
         "repair_errors": repair_errors,
         "fallback_count": len(fallback_ids),
         "fallback_response_ids": fallback_ids,
+        "fallback_placeholder_count": fallback_placeholder_count,
         "error": first.get("error", ""),
         "duration_seconds": round(duration_seconds, 3),
     }
@@ -2466,6 +2491,9 @@ async def _batch_qualitative_analysis(
                 "repair_model": result.get("repair_model", ""),
                 "missing_repaired": result.get("repaired_count", 0),
                 "missing_fallback": result.get("fallback_count", 0),
+                "fallback_placeholder_count": result.get(
+                    "fallback_placeholder_count", result.get("fallback_count", 0),
+                ),
                 "repair_attempt_count": result.get("repair_attempt_count", 0),
                 "repair_errors": result.get("repair_errors", []),
                 "fallback_response_ids": result.get("fallback_response_ids", []),
@@ -2519,11 +2547,14 @@ async def _batch_qualitative_analysis(
             _add_theme_call_diagnostics(diag, phase_c)
 
         # ── 统计汇总 ──────────────────────────────────────────────────────
+        classification_limited = any(item["stop_reason"] == "rate_limited" for item in diag["phase_c"])
+        if classification_limited and diag["stop_reason"] != "scope_deadline":
+            diag["stop_reason"] = "rate_limited"
         fallback_count = sum(item["missing_fallback"] for item in diag["phase_c"])
         diag["classification_fallback_count"] = fallback_count
         classified_responses = diag["classifications"]
         if use_scope_recovery:
-            classified_responses -= fallback_count
+            classified_responses -= sum(item["fallback_placeholder_count"] for item in diag["phase_c"])
         diag["classification_coverage"] = (
             round(classified_responses / total, 4) if total else 0.0
         )
@@ -2533,7 +2564,10 @@ async def _batch_qualitative_analysis(
             if diag["stop_reason"] == "scope_deadline":
                 diag.update(timed_out=True, reason="逐题分析达到总时间预算")
             else:
-                diag["reason"] = "分类阶段未产生任何主题归属"
+                diag["reason"] = (
+                    "模型服务限流，未取得本题回答的归类结果"
+                    if classification_limited else "分类阶段未产生任何主题归属"
+                )
                 diag["stop_reason"] = diag["stop_reason"] or "no_classifications"
             diag["elapsed_seconds"] = round(time.monotonic() - scope_started, 3)
             yield (
@@ -2545,6 +2579,8 @@ async def _batch_qualitative_analysis(
                     "message": (
                         "本题达到分析时间上限，报告写作将使用原文兜底"
                         if diag["stop_reason"] == "scope_deadline"
+                        else "模型服务限流，本题未完成归类，报告将使用原文兜底"
+                        if classification_limited
                         else "回答归类未完成，报告写作将直接分析全部原文"
                     ),
                     "impact": (
@@ -2644,6 +2680,8 @@ async def _batch_qualitative_analysis(
             )
         if fallback_count:
             description = f"有 {fallback_count} 条回答未归入具体主题"
+            if classification_limited:
+                description += "，部分批次因模型服务限流停止补查"
             if any(item["stop_reason"] == "singleton_retry_limit" for item in diag["phase_c"]):
                 description += "，部分批次待补修条数超过逐条重试上限"
             degraded_reasons.append(description)

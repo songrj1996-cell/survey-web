@@ -2,6 +2,7 @@ import asyncio
 import json
 from copy import deepcopy
 from datetime import datetime
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -18,6 +19,7 @@ def _sse(data: dict) -> str:
 class _FakeResponse:
     def __init__(self, status_code=200, *, body=b"", lines=(), stream_error=None):
         self.status_code = status_code
+        self.headers = httpx.Headers()
         self.body = body
         self.lines = list(lines)
         self.stream_error = stream_error
@@ -55,6 +57,9 @@ class _FakeClient:
 
 
 class DirectLLMClientTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(llm_client, "_model_cooldowns", {}))
+
     async def test_managed_candidates_estimate_full_input_with_own_capacity_before_http(self):
         messages = [{"role": "user", "content": "合成证据材料" * 4000}]
         original, events, seen_before_send = deepcopy(messages), [], []
@@ -419,6 +424,12 @@ class DirectLLMClientTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(status=status):
                 events = []
+                now = 0.0
+
+                async def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
                 client = _FakeClient([
                     _FakeResponse(status, body=b'private body secret'),
                     _FakeResponse(lines=[_sse({"choices": [{
@@ -431,7 +442,10 @@ class DirectLLMClientTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(llm_client, "_protocol_order", return_value=protocols),
                     patch.object(llm_client, "LLM_REPORT_MAX_ATTEMPTS", 2),
                     patch.object(llm_client.httpx, "AsyncClient", return_value=client),
-                    patch.object(llm_client.asyncio, "sleep", new=AsyncMock()) as sleep,
+                    patch.object(llm_client, "time", SimpleNamespace(
+                        monotonic=lambda: now, perf_counter=lambda: now,
+                    )),
+                    patch.object(llm_client.asyncio, "sleep", new=AsyncMock(side_effect=advance)) as sleep,
                 ):
                     result = await llm_client.collect_chat_completion(
                         [{"role": "user", "content": "private prompt"}],
