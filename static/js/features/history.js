@@ -27,6 +27,10 @@ function openHistoryDrawer() {
 
 $('btn-open-history').addEventListener('click', openHistoryDrawer);
 
+function visibleHistoryItems(list) {
+  return Array.isArray(list) ? list.filter(item => item && item.mode !== 'annotate') : [];
+}
+
 async function loadHistory() {
   const body = $('history-body');
   body.innerHTML = `<div class="hist-empty"><div class="spinner" style="margin:0 auto"></div></div>`;
@@ -34,7 +38,7 @@ async function loadHistory() {
     const resp = await fetch('/api/history');
     const list = await resp.json();
     if (!resp.ok) throw new Error((list && list.detail) || '加载失败');
-    historyState.all = Array.isArray(list) ? list : [];
+    historyState.all = visibleHistoryItems(list);
     renderHistoryPanel();
   } catch (e) {
     body.innerHTML = `<div class="hist-empty">加载历史失败：${esc(e.message)}</div>`;
@@ -48,7 +52,7 @@ async function refreshHistoryEntryAfterGeneration(historyId) {
   const listResp = await fetch('/api/history');
   const list = await listResp.json().catch(() => []);
   if (!listResp.ok) throw new Error((list && list.detail) || '刷新历史记录失败');
-  historyState.all = Array.isArray(list) ? list : [];
+  historyState.all = visibleHistoryItems(list);
   const summary = historyState.all.find(item => String(item.id) === targetId) || null;
   if ($('history-drawer')?.classList.contains('drawer--open')) renderHistoryPanel();
 
@@ -90,7 +94,7 @@ async function refreshHistoryEntryAfterGeneration(historyId) {
 
 function renderHistoryPanel() {
   const body = $('history-body');
-  const list = historyState.all || [];
+  const list = visibleHistoryItems(historyState.all);
   if (!list.length) {
     body.innerHTML = `<div class="hist-empty">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
@@ -134,7 +138,6 @@ function renderHistoryFilters(count, total) {
           <button type="button" class="${f.type === 'survey' ? 'active' : ''}" data-hist-filter-type="survey">问卷分析</button>
           <button type="button" class="${f.type === 'interview' ? 'active' : ''}" data-hist-filter-type="interview">访谈报告</button>
           <button type="button" class="${f.type === 'comment' ? 'active' : ''}" data-hist-filter-type="comment">评论分析</button>
-          <button type="button" class="${f.type === 'annotate' ? 'active' : ''}" data-hist-filter-type="annotate">数据标注</button>
         </div>
       </div>
       <label class="hist-filter">
@@ -270,7 +273,6 @@ function historyDateKey(value) {
 function historyTypeKey(mode) {
   if (mode === 'interview') return 'interview';
   if (mode === 'comment') return 'comment';
-  if (mode === 'annotate') return 'annotate';
   return 'survey';
 }
 
@@ -351,33 +353,17 @@ function renderHistoryCard(h, sameGroupCount) {
   const isSurvey = source.key === 'survey' && h.display_report_mode !== '';
   const qa = historyQaMeta(h);
   const quantity = historyQuantityText(h);
-  const action = h.mode === 'annotate'
-    ? `<button class="hist-card__edit hist-card__download" type="button" data-hist-download title="下载标注结果" aria-label="下载标注结果">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="7 10 12 15 17 10"/>
-            <line x1="12" y1="15" x2="12" y2="3"/>
-          </svg>
-          <span>下载</span>
-        </button>`
-    : h.can_edit === false ? '' : `<button class="hist-card__edit" type="button" data-hist-edit title="修改报告名称" aria-label="修改报告名称">
+  const action = h.can_edit === false ? '' : `<button class="hist-card__edit" type="button" data-hist-edit title="修改报告名称" aria-label="修改报告名称">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M12 20h9"/>
             <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>
           </svg>
           <span>改名</span>
         </button>`;
-  const isAnnotate = h.mode === 'annotate';
-  const duration = formatReportDuration(
-    isAnnotate
-      ? h.annotate_quality_duration_seconds
-      : h.report_duration_seconds
-  );
-  const durationText = duration
-    ? `${isAnnotate ? '质量打标总耗时' : '总耗时'} ${duration}`
-    : '';
+  const duration = formatReportDuration(h.report_duration_seconds);
+  const durationText = duration ? `总耗时 ${duration}` : '';
   return `
-    <div class="hist-card hist-card--${esc(source.key)}${isActive ? ' hist-card--active' : ''}${isExpanded ? ' hist-card--expanded-source' : ''}" data-hist-id="${esc(h.id)}" data-hist-mode="${esc(h.mode || '')}">
+    <div class="hist-card hist-card--${esc(source.key)}${isActive ? ' hist-card--active' : ''}${isExpanded ? ' hist-card--expanded-source' : ''}" data-hist-id="${esc(h.id)}">
       <div class="hist-card__top">
         <span class="hist-card__no">${esc(historyReportNumber(h))}</span>
         ${isSurvey ? renderHistoryVersionBadge(h) : ''}
@@ -416,19 +402,13 @@ function renderHistoryCard(h, sameGroupCount) {
 function historySourceMeta(mode) {
   if (mode === 'interview') return { key: 'interview', label: '访谈报告' };
   if (mode === 'comment') return { key: 'comment', label: '评论分析' };
-  if (mode === 'annotate') return { key: 'annotate', label: '数据标注' };
   if (mode === 'crosstab') return { key: 'survey', label: '问卷分析' };
   return { key: 'survey', label: '问卷分析' };
 }
 
 function historyQaMeta(h) {
-  if (h.mode === "annotate" && h.annotate_completion) {
-    const c = h.annotate_completion;
-    return {key: c.partial ? "pending" : "done", label: c.partial ? (c.missing_count ? `部分完成 · ${c.missing_count} 位待补齐 · 可下载` : "待确认 · 可下载") : "标注已完成"};
-  }
   if (h.mode === 'interview') return { key: 'disabled', label: '证据型报告' };
   if (h.mode === 'comment') return { key: 'disabled', label: '无追问功能' };
-  if (h.mode === 'annotate') return { key: 'disabled', label: '无追问功能' };
   if (Array.isArray(h.qa_versions)) {
     if (!h.qa_versions.length) return { key: 'pending', label: '未追问' };
     const versions = [...h.qa_versions].sort((a, b) => a - b).map(version => `V${version}`);
@@ -451,7 +431,6 @@ function historyQuantityText(h) {
     return `有效 ${h.comment_valid_count || 0} 条`;
   }
   const rowCount = Number(h.row_count || h.total_rows || 0);
-  if (h.mode === 'annotate') return rowCount > 0 ? `标注 ${rowCount} 行样本` : '数量未记录';
   return rowCount > 0 ? `有效样本 ${rowCount} 份` : '有效样本未记录';
 }
 
@@ -559,15 +538,6 @@ $('history-body').addEventListener('click', async e => {
     renderHistoryPanel();
     return;
   }
-  const downloadBtn = e.target.closest('[data-hist-download]');
-  if (downloadBtn) {
-    e.stopPropagation();
-    const card = downloadBtn.closest('[data-hist-id]');
-    if (card?.dataset.histId) {
-      await annDownloadResults(card.dataset.histId);
-    }
-    return;
-  }
   const editBtn = e.target.closest('[data-hist-edit]');
   if (editBtn) {
     e.stopPropagation();
@@ -577,10 +547,6 @@ $('history-body').addEventListener('click', async e => {
   if (e.target.closest('.hist-card-title-edit, .hist-card-title-action')) return;
   const card = e.target.closest('[data-hist-id]');
   if (!card) return;
-  if (card.dataset.histMode === 'annotate') {
-    showToast('数据标注历史暂不支持恢复完整复核状态，请点击下载按钮获取 Excel', 'info');
-    return;
-  }
   const id = card.dataset.histId;
   await openHistoryEntry(id);
 });
