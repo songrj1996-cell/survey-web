@@ -20,6 +20,7 @@ from app.storage.prompts import _get_cross_question_viewpoint_system_prompt
 _VIEWPOINT_BLOCK_RE = re.compile(r"(?m)^[ \t]*\*\*观点：")
 _MENTION_BLOCK_RE = re.compile(r"(?m)^[ \t]*(?:-[ \t]+)?\*\*提及情况：")
 _INFERENCE_BLOCK_RE = re.compile(r"(?m)^[ \t]*\*\*分析推断：")
+_VIEWPOINT_BODY_END_RE = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+|\*\*相关具体信息引用：)")
 _VAGUE_VIEWPOINT_TERMS = ("多数玩家", "多位玩家", "部分玩家", "少数玩家")
 _CROSS_QUESTION_CONTRACT_VERSION = 1
 _CROSS_QUESTION_SYNTHESIS_STRATEGY = "single_pass_selective_grouping"
@@ -690,7 +691,12 @@ def render_viewpoint_stats(
         ):
             selected_report_viewpoints.append(item)
     if selected_report_viewpoints:
-        lines.extend(["", "## 跨题重组观点"])
+        lines.extend([
+            "",
+            "## 跨题重组观点",
+            "说明：每条跨题重组观点均已按玩家去重——同一玩家即使在多道题中提及同一观点，"
+            "也只计 1 次，不得写成“同一玩家被重复计入”；仅不同观点之间不可直接相加。",
+        ])
         for item in selected_report_viewpoints:
             sources = "；".join(item.get("source_questions") or [])
             lines.append(
@@ -700,6 +706,17 @@ def render_viewpoint_stats(
             )
     lines.append("</subjective_viewpoint_stats>")
     return "\n".join(lines)
+
+
+def count_missing_viewpoint_mentions(markdown: str) -> tuple[int, int]:
+    """逐观点检查独立提及行，避免重复或落在其他段落的提及行抵消漏项。"""
+    blocks = _VIEWPOINT_BLOCK_RE.split(markdown or "")[1:]
+    missing = 0
+    for block in blocks:
+        body = _VIEWPOINT_BODY_END_RE.split(block, maxsplit=1)[0]
+        body = _INFERENCE_BLOCK_RE.split(body, maxsplit=1)[0]
+        missing += not _MENTION_BLOCK_RE.search(body)
+    return len(blocks), missing
 
 
 def _diagnostic_number(value, default=0):
@@ -935,10 +952,9 @@ def finalize_viewpoint_diagnostics(
     catalog_count = int(
         _diagnostic_number(result.get("catalog", {}).get("entry_count"), 0)
     )
-    viewpoint_block_count = len(_VIEWPOINT_BLOCK_RE.findall(report_md or ""))
+    viewpoint_block_count, missing_mention_count = count_missing_viewpoint_mentions(report_md)
     mention_block_count = len(_MENTION_BLOCK_RE.findall(report_md or ""))
     inference_block_count = len(_INFERENCE_BLOCK_RE.findall(report_md or ""))
-    missing_mention_count = max(0, viewpoint_block_count - mention_block_count)
 
     if not catalog_count and viewpoint_block_count:
         status = "catalog_unavailable"

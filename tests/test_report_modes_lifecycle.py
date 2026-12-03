@@ -269,5 +269,101 @@ class ExistingInsightLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("## 行动建议", sess["report_md"])
 
 
+class PartMentionRepairLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_full_report_only_publishes_the_final_part(self):
+        from tests.test_report_partial_rerun import _open_text, _plan, _stats_md, _theme
+        from tests.test_survey_report_versions import _base_session, _isolated_report_runtime
+
+        original = (
+            "## Part 1 概念评价\n\n"
+            "**观点：名称清晰**\n- **提及情况：** 1名玩家提及，占本题有效回答玩家的50.0%\n\n"
+            "**观点：概念辨认**\n- **主要发现：** 1名玩家认为概念清楚。\n"
+            "**相关具体信息引用：**\n| 玩家ID | 画像信息 | 中文翻译 |\n| A | — | 概念清楚 |"
+        )
+        repaired = original.replace(
+            "**相关具体信息引用：**",
+            "- **提及情况：** 1名玩家提及，占本题有效回答玩家的50.0%\n**相关具体信息引用：**",
+        )
+        stats_block = service.render_qualitative_stats_by_part(_stats_md(), _plan())["Part 1 概念评价"]
+        scenarios = (
+            ("complete", repaired, None, True, 0, repaired),
+            ("accepted", original, repaired, True, 1, repaired),
+            ("unchanged", original, original, True, 1, original),
+            ("exception", original, RuntimeError(), True, 1, original),
+            ("timeout", original, "timeout", True, 1, original),
+            ("no_catalog", original, None, False, 0, original),
+            ("wrong_heading", original, repaired.replace("## Part 1", "## Part 3"), True, 1, original),
+            ("dropped_viewpoint", original, original.split("\n\n**观点：概念辨认", 1)[0], True, 1, original),
+            ("copied_stats", original, f"{repaired}\n\n{stats_block}", True, 1, original),
+        )
+
+        for name, draft, repair_result, catalog_available, calls, expected in scenarios:
+            with self.subTest(name=name):
+                sess = _base_session()
+                sess.update(
+                    rows=[["玩家ID", "总体评分", "概念排名原因", "其他建议"], ["A", 4, "概念清楚", "建议"]],
+                    plan=_plan(), stats_md=_stats_md(), open_text=_open_text() if catalog_available else {},
+                )
+                if not catalog_available:
+                    sess["plan"]["parts"][0]["column_indexes"] = [1]
+                repair_messages = []
+
+                async def batch(*_args, **_kwargs):
+                    yield ("result", {"2": _theme("2", 2, 1, "概念评价", "概念辨认")})
+
+                async def synthesize(*_args, **_kwargs):
+                    yield ("result", [])
+
+                async def write(messages, query, **_kwargs):
+                    if "个观点块缺少独立的提及情况行" in query:
+                        repair_messages.append(deepcopy(messages))
+                        if repair_result == "timeout":
+                            await asyncio.sleep(60)
+                        if isinstance(repair_result, Exception):
+                            raise repair_result
+                        return repair_result, "mock"
+                    if "现在**只**写 `## Part 1 概念评价`" in query:
+                        answer = draft
+                    elif "现在**只**写 `## Part 2 补充反馈`" in query:
+                        answer = "## Part 2 补充反馈\n合成反馈。"
+                    elif "只**输出报告的一级标题" in query:
+                        answer = "# 测试报告"
+                    elif "核心结论覆盖与表达复核" in query:
+                        answer = "PASS"
+                    elif "撰写 `## 行动建议` 模块" in query:
+                        answer = "## 行动建议\n\n1. **核实反馈**。"
+                    elif "<!--CORE_START-->" in query and "## 核心结论" in query:
+                        answer = "<!--CORE_START-->\n## 核心结论\n合成结论。\n<!--CORE_END-->"
+                    else:
+                        answer = "NONE"
+                    messages.extend([{"role": "user", "content": query}, {"role": "assistant", "content": answer}])
+                    return answer, "mock"
+
+                with (
+                    _isolated_report_runtime(sess, AsyncMock(side_effect=write)),
+                    patch.object(service, "_batch_qualitative_analysis", batch),
+                    patch.object(service, "build_report_viewpoint_stats", synthesize),
+                    patch.object(service, "_PART_MENTION_REPAIR_TIMEOUT_SECONDS", 0.03),
+                    patch.object(service, "runtime_log") as log,
+                ):
+                    events = _event_payloads([
+                        event async for event in service.report_stream("part-repair", None)
+                    ])
+                self.assertFalse([item for item in events if item["type"] == "error"])
+                self.assertTrue(any(item["type"] == "report_done" for item in events))
+                self.assertEqual(len(repair_messages), calls)
+                if repair_messages:
+                    self.assertIn("[QVIEW:2:T2]", repair_messages[0][-2]["content"])
+                    self.assertEqual(repair_messages[0][-1], {"role": "assistant", "content": draft})
+                streamed = "".join(item["content"] for item in events if item["type"] == "chunk")
+                self.assertEqual(streamed.count("## Part 1 概念评价"), 1)
+                self.assertIn(expected, streamed)
+                self.assertIn(expected, sess["report_md"])
+                self.assertEqual(
+                    [call.args[1] for call in log.call_args_list if call.kwargs.get("step") == "part_mention_repair"],
+                    ([] if not calls else ["info" if name == "accepted" else "warning"]),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
