@@ -2691,7 +2691,6 @@ async def _full_report_stream(
         theme_task_prefix = business_model_key("extract", sess).partition(".")[0]
         frozen_inputs = freeze_report_inputs(sess)
         run_input_session = deepcopy(sess)
-        concise_insight = sess.get("report_mode") == "insight" and not quantitative_first
         report_style = _validate_report_style(requested_report_style)
 
         if len(existing_versions) >= MAX_REPORT_VERSIONS:
@@ -2846,6 +2845,7 @@ async def _full_report_stream(
 
         yield _report_llm_status_event()
 
+        large_single_pass = use_large_mode and quantitative_first
         if use_large_mode:
             total_open_text = sum(len(v) for v in open_text.values())
             start_msg = (
@@ -2978,6 +2978,7 @@ async def _full_report_stream(
             )
             _persist_synthesis_failure_diagnostics()
 
+        if large_single_pass:
             yield _analysis_progress(
                 "writing",
                 "active",
@@ -2988,7 +2989,6 @@ async def _full_report_stream(
                 stats_md, clustered_themes, plan, rows[0], open_text,
                 qualitative_context=qualitative_context,
                 quantitative_first=quantitative_first,
-                concise_insight=concise_insight,
                 viewpoint_stats_md=viewpoint_stats_md,
             )
             writer_query = (
@@ -3025,7 +3025,7 @@ async def _full_report_stream(
             )
             for event in _content_events(full_report):
                 yield event
-        else:
+        elif not use_large_mode:
             clustered_themes: dict = {}
             cluster_diagnostics: dict = {}
             cluster_metrics: dict = {}
@@ -3148,6 +3148,7 @@ async def _full_report_stream(
             )
             _persist_synthesis_failure_diagnostics()
 
+        if not large_single_pass:
             yield _analysis_progress(
                 "writing",
                 "active",
@@ -3180,7 +3181,7 @@ async def _full_report_stream(
                     yield event
                 _round.out = text
 
-            total_rounds = len(parts_meta) + (2 if concise_insight else 4)
+            total_rounds = len(parts_meta) + 4
             yield sse_event({"type": "progress",
                              "message": f"分章生成 1/{total_rounds}：准备数据并生成标题…"})
             first_q = _build_writer_first_query(
@@ -3225,7 +3226,7 @@ async def _full_report_stream(
                     analysis_focus=analysis_focus,
                     viewpoint_stats_md=part_viewpoint_stats_md,
                     quantitative_first=quantitative_first,
-                    concise_insight=concise_insight,
+                    clustered_themes=clustered_themes if use_large_mode else None,
                 )
                 if viewpoint_stats_md and "<subjective_viewpoint_stats>" in part_viewpoint_stats_md:
                     writer_context_included = True
@@ -3236,25 +3237,24 @@ async def _full_report_stream(
                 sec = _round.out
                 part_sections.append(sec.strip())
 
-            bug_section = ""
-            if not concise_insight:
-                yield sse_event({"type": "progress",
-                                 "message": f"分章生成 {total_rounds - 2}/{total_rounds}：核查待确认问题…"})
-                bug_query = writer_instruction_block + _build_writer_bug_context_query(
-                    open_text,
-                    plan,
-                    rows[0],
-                    qualitative_context,
-                )
-                async for ev in _round(bug_query, _new_writer_messages(), step="bug_check"):
-                    yield ev
-                bug_text = _round.out
-                bug_clean = bug_text.strip()
-                has_bug = bool(bug_clean) and bug_clean.upper().strip(" .。`*") != "NONE" and "## Bug" in bug_clean
-                bug_section = bug_clean if has_bug else ""
+            yield sse_event({"type": "progress",
+                             "message": f"分章生成 {total_rounds - 2}/{total_rounds}：核查待确认问题…"})
+            bug_query = writer_instruction_block + _build_writer_bug_context_query(
+                open_text,
+                plan,
+                rows[0],
+                qualitative_context,
+                clustered_themes=clustered_themes if use_large_mode else None,
+            )
+            async for ev in _round(bug_query, _new_writer_messages(), step="bug_check"):
+                yield ev
+            bug_text = _round.out
+            bug_clean = bug_text.strip()
+            has_bug = bool(bug_clean) and bug_clean.upper().strip(" .。`*") != "NONE" and "## Bug" in bug_clean
+            bug_section = bug_clean if has_bug else ""
 
             yield sse_event({"type": "progress",
-                             "message": f"分章生成 {total_rounds if concise_insight else total_rounds - 1}/{total_rounds}：汇总核心结论…"})
+                             "message": f"分章生成 {total_rounds - 1}/{total_rounds}：汇总核心结论…"})
             yield sse_event({"type": "chunk", "content": "\n\n"})
             core_query = writer_instruction_block + _build_writer_core_context_query(
                 parts_meta,
@@ -3264,7 +3264,6 @@ async def _full_report_stream(
                 bug_section=bug_section,
                 qualitative_context=qualitative_context,
                 analysis_focus=analysis_focus,
-                concise_insight=concise_insight,
             )
             core_messages = _new_writer_messages()
             async for heartbeat in _writer_call(core_query, messages=core_messages, step="core"):
@@ -3273,88 +3272,82 @@ async def _full_report_stream(
             writer_models_used.append(core_model)
             core_block = core_text.strip()
 
-            if not concise_insight:
+            yield sse_event({
+                "type": "progress",
+                "message": "正在局部复核核心结论的证据边界、原因场景与分析交付覆盖…",
+            })
+            selected_core = core_block
+            try:
+                async for heartbeat in _writer_call(
+                    _build_writer_core_review_query(analysis_focus, has_bug),
+                    messages=core_messages,
+                    step="core_review",
+                ):
+                    yield heartbeat
+                review_text, review_model = _writer_call.out
+                writer_models_used.append(review_model)
+                selected_core = _resolve_core_coverage_review(core_block, review_text)
+            except Exception as review_error:
+                runtime_log(
+                    "问卷报告", "warning",
+                    "核心结论的附加证据复核未完成，已沿用原核心结论继续生成",
+                    error=type(review_error).__name__,
+                )
                 yield sse_event({
                     "type": "progress",
-                    "message": "正在局部复核核心结论的证据边界、原因场景与分析交付覆盖…",
+                    "message": "核心结论证据复核未完成，已沿用原核心结论继续生成报告。",
                 })
-                selected_core = core_block
-                try:
-                    async for heartbeat in _writer_call(
-                        _build_writer_core_review_query(analysis_focus, has_bug),
-                        messages=core_messages,
-                        step="core_review",
-                    ):
-                        yield heartbeat
-                    review_text, review_model = _writer_call.out
-                    writer_models_used.append(review_model)
-                    selected_core = _resolve_core_coverage_review(core_block, review_text)
-                except Exception as review_error:
-                    runtime_log(
-                        "问卷报告", "warning",
-                        "核心结论的附加证据复核未完成，已沿用原核心结论继续生成",
-                        error=type(review_error).__name__,
-                    )
-                    yield sse_event({
-                        "type": "progress",
-                        "message": "核心结论证据复核未完成，已沿用原核心结论继续生成报告。",
-                    })
-                finally:
-                    # 复核轮只用于选择核心结论；独立会话不会进入后续行动建议。
-                    pass
-                if selected_core != core_block:
-                    core_block = selected_core
+            if selected_core != core_block:
+                core_block = selected_core
 
             for event in _content_events(core_block):
                 yield event
 
-            action_section = ""
-            if not concise_insight:
-                yield sse_event({"type": "progress",
-                                 "message": f"分章生成 {total_rounds}/{total_rounds}：生成行动建议…"})
-                yield sse_event({"type": "chunk", "content": "\n\n"})
-                action_query = writer_instruction_block + _build_writer_action_context_query(
-                    parts_meta,
-                    part_sections,
-                    stats_md=summary_stats_md,
-                    viewpoint_stats_md=viewpoint_stats_md,
-                    bug_section=bug_section,
-                    qualitative_context=qualitative_context,
-                    analysis_focus=analysis_focus,
-                    selected_core=core_block,
-                )
-                action_messages = _new_writer_messages()
+            yield sse_event({"type": "progress",
+                             "message": f"分章生成 {total_rounds}/{total_rounds}：生成行动建议…"})
+            yield sse_event({"type": "chunk", "content": "\n\n"})
+            action_query = writer_instruction_block + _build_writer_action_context_query(
+                parts_meta,
+                part_sections,
+                stats_md=summary_stats_md,
+                viewpoint_stats_md=viewpoint_stats_md,
+                bug_section=bug_section,
+                qualitative_context=qualitative_context,
+                analysis_focus=analysis_focus,
+                selected_core=core_block,
+            )
+            action_messages = _new_writer_messages()
+            async for heartbeat in _writer_call(
+                action_query,
+                messages=action_messages,
+                step="action",
+            ):
+                yield heartbeat
+            action_text, action_model = _writer_call.out
+            writer_models_used.append(action_model)
+            action_section = _normalize_action_section(action_text)
+            if not action_section:
+                yield sse_event({
+                    "type": "progress",
+                    "message": "行动建议格式校验中，正在修正 Markdown 结构…",
+                })
                 async for heartbeat in _writer_call(
-                    action_query,
+                    _build_writer_action_repair_query(),
                     messages=action_messages,
-                    step="action",
+                    step="action_repair",
                 ):
                     yield heartbeat
-                action_text, action_model = _writer_call.out
-                writer_models_used.append(action_model)
-                action_section = _normalize_action_section(action_text)
+                repaired_text, repaired_model = _writer_call.out
+                writer_models_used.append(repaired_model)
+                action_section = _normalize_action_section(repaired_text)
                 if not action_section:
-                    yield sse_event({
-                        "type": "progress",
-                        "message": "行动建议格式校验中，正在修正 Markdown 结构…",
-                    })
-                    async for heartbeat in _writer_call(
-                        _build_writer_action_repair_query(),
-                        messages=action_messages,
-                        step="action_repair",
-                    ):
-                        yield heartbeat
-                    repaired_text, repaired_model = _writer_call.out
-                    writer_models_used.append(repaired_model)
-                    action_section = _normalize_action_section(repaired_text)
-                    if not action_section:
-                        fallback_body = repaired_text.strip() or action_text.strip()
-                        if not fallback_body:
-                            raise RuntimeError("行动建议生成结果为空")
-                        # 内容已经由行动建议专用轮生成；这里只补齐固定标题，不改任何分析内容。
-                        action_section = f"## 行动建议\n\n{fallback_body}"
-                for event in _content_events(action_section):
-                    yield event
+                    fallback_body = repaired_text.strip() or action_text.strip()
+                    if not fallback_body:
+                        raise RuntimeError("行动建议生成结果为空")
+                    # 内容已经由行动建议专用轮生成；这里只补齐固定标题，不改任何分析内容。
+                    action_section = f"## 行动建议\n\n{fallback_body}"
+            for event in _content_events(action_section):
+                yield event
 
             yield _analysis_progress(
                 "writing",
@@ -3362,7 +3355,7 @@ async def _full_report_stream(
                 f"报告正文 {total_rounds}/{total_rounds} 个生成步骤已完成",
             )
 
-            details_divider = "" if concise_insight else "---------------- 以下为详细信息，各位可以按需查看 ----------------"
+            details_divider = "---------------- 以下为详细信息，各位可以按需查看 ----------------"
             assembled = [title_block, core_block, details_divider, *part_sections]
             if bug_section:
                 assembled.append(bug_section)
@@ -3382,9 +3375,8 @@ async def _full_report_stream(
             )
             if appendix:
                 full_report = "\n\n".join((full_report.rstrip(), appendix))
-        elif not concise_insight:
+        else:
             full_report = inject_qualitative_stats(full_report, stats_md, plan)
-
 
         numeric_sources = "\n".join(
             source for source in (stats_md, viewpoint_stats_md) if source
@@ -3482,8 +3474,7 @@ async def _full_report_stream(
             )
 
         full_report = _inject_disclaimer(full_report, mode=sess.get("mode") or "")
-        if not concise_insight:
-            full_report = _inject_research_background(full_report, qualitative_context)
+        full_report = _inject_research_background(full_report, qualitative_context)
         full_report = normalize_glossary_terms(full_report)
         viewpoint_diagnostics = finalize_viewpoint_diagnostics(
             viewpoint_diagnostics,
@@ -3754,7 +3745,6 @@ async def partial_report_rerun_stream(
         frozen = base.get("input_snapshot") or {}
         plan = deepcopy(frozen.get("plan", entry.get("plan")) or {})
         source = deepcopy(frozen.get("partial_rerun_source", entry.get("partial_rerun_source")) or {})
-        concise_insight = bool(frozen) and resolve_report_mode(base) == "insight"
         artifacts = deepcopy(base.get("analysis_artifacts") or {})
         target = resolve_partial_rerun_target(
             plan,
@@ -3913,7 +3903,7 @@ async def partial_report_rerun_stream(
             "writing",
             4,
             "active",
-            f"正在重写 {target['part_title']}，随后同步总体判断" if concise_insight else f"正在重写 {target['part_title']}，随后同步核心结论和行动建议",
+            f"正在重写 {target['part_title']}，随后同步核心结论和行动建议",
         )
         headers = source.get("headers") or []
         parts_meta = _writer_parts_meta(plan, headers)
@@ -3936,23 +3926,22 @@ async def partial_report_rerun_stream(
             "</part_theme_catalog>\n\n"
             f"{viewpoint_stats_md}\n\n"
             "基础 Part 中不属于重做目标、且未被新证据影响的有效信息应保留；受新主题影响的总结、观点和引用必须更新。"
-            + ("仅保留支撑判断的必要数字，不展开完整统计表。\n\n" if concise_insight else "不要自行复制客观统计表，系统会在新 Part 校验后确定性注入一次。\n\n")
-            + ((_get_prompt_text("insight_writer_requirements") + f"\n只输出 ## {target['part_title']}；不要本节总结、独立行动清单或引用表，行动含义写在发现处。") if concise_insight else _build_writer_part_query(part_meta, quantitative_first=False))
+            "不要自行复制客观统计表，系统会在新 Part 校验后确定性注入一次。\n\n"
+            + _build_writer_part_query(part_meta, quantitative_first=False)
         )
         async for event in writer_round(part_query):
             yield event
         new_part = validate_single_part(writer_round.out, target["part_title"])
         if part_stats and part_stats in new_part:
             raise ValueError("模型输出夹带了系统统计块，已拒绝重复插表")
-        if not concise_insight:
-            new_part = inject_qualitative_stats(
-                new_part,
-                source.get("stats_md") or "",
-                plan,
-            )
-            validate_single_part(new_part, target["part_title"])
-            if part_stats and new_part.count(part_stats) != 1:
-                raise ValueError("新 Part 的客观统计未能安全地只注入一次")
+        new_part = inject_qualitative_stats(
+            new_part,
+            source.get("stats_md") or "",
+            plan,
+        )
+        validate_single_part(new_part, target["part_title"])
+        if part_stats and new_part.count(part_stats) != 1:
+            raise ValueError("新 Part 的客观统计未能安全地只注入一次")
         patched_report = replace_h2_section(
             base_report,
             target["part_title"],
@@ -3973,66 +3962,62 @@ async def partial_report_rerun_stream(
                 analysis_focus=analysis_focus,
             )
         )
-        if concise_insight:
-            core_query = _build_writer_core_context_query(parts_meta, [patched_report], stats_md=source.get("stats_md") or "", viewpoint_stats_md=viewpoint_stats_md, bug_section="", qualitative_context=source.get("qualitative_context"), concise_insight=True)
         async for event in writer_round(core_query):
             yield event
         core_block = writer_round.out.strip()
-        if not concise_insight:
-            review_messages = [
-                {"role": "system", "content": _get_report_writer_system_prompt()},
-                {"role": "user", "content": core_query},
-                {"role": "assistant", "content": core_block},
-                {"role": "user", "content": _build_writer_core_review_query(analysis_focus, has_bug)},
-            ]
-            try:
-                async for event in writer_round("", messages=review_messages):
-                    yield event
-                core_block = _resolve_core_coverage_review(core_block, writer_round.out)
-            except Exception as review_error:
-                runtime_log(
-                    "局部重跑", "warning",
-                    "核心结论附加复核未完成，已保留本轮生成内容",
-                    error=type(review_error).__name__,
-                )
+        review_messages = [
+            {"role": "system", "content": _get_report_writer_system_prompt()},
+            {"role": "user", "content": core_query},
+            {"role": "assistant", "content": core_block},
+            {"role": "user", "content": _build_writer_core_review_query(analysis_focus, has_bug)},
+        ]
+        try:
+            async for event in writer_round("", messages=review_messages):
+                yield event
+            core_block = _resolve_core_coverage_review(core_block, writer_round.out)
+        except Exception as review_error:
+            runtime_log(
+                "局部重跑", "warning",
+                "核心结论附加复核未完成，已保留本轮生成内容",
+                error=type(review_error).__name__,
+            )
         patched_report = replace_core_block(patched_report, core_block)
 
-        if not concise_insight:
-            action_query = (
-                "下面是目标 Part 与核心结论已经更新后的完整报告。只重新输出行动建议；"
-                "建议必须承接新结论，未受影响的有效动作保持稳定。\n\n"
-                f"<current_report>\n{patched_report}\n</current_report>\n\n"
-                f"{viewpoint_stats_md}\n\n"
-                + _build_writer_action_query(
-                    parts_meta,
-                    has_bug,
-                    source.get("qualitative_context") or {},
-                    analysis_focus=analysis_focus,
-                    selected_core=core_block,
-                )
+        action_query = (
+            "下面是目标 Part 与核心结论已经更新后的完整报告。只重新输出行动建议；"
+            "建议必须承接新结论，未受影响的有效动作保持稳定。\n\n"
+            f"<current_report>\n{patched_report}\n</current_report>\n\n"
+            f"{viewpoint_stats_md}\n\n"
+            + _build_writer_action_query(
+                parts_meta,
+                has_bug,
+                source.get("qualitative_context") or {},
+                analysis_focus=analysis_focus,
+                selected_core=core_block,
             )
-            async for event in writer_round(action_query):
+        )
+        async for event in writer_round(action_query):
+            yield event
+        action_raw = writer_round.out
+        action_section = _normalize_action_section(action_raw)
+        if not action_section:
+            repair_messages = [
+                {"role": "system", "content": _get_report_writer_system_prompt()},
+                {"role": "user", "content": action_query},
+                {"role": "assistant", "content": action_raw},
+                {"role": "user", "content": _build_writer_action_repair_query()},
+            ]
+            async for event in writer_round("", messages=repair_messages):
                 yield event
-            action_raw = writer_round.out
-            action_section = _normalize_action_section(action_raw)
-            if not action_section:
-                repair_messages = [
-                    {"role": "system", "content": _get_report_writer_system_prompt()},
-                    {"role": "user", "content": action_query},
-                    {"role": "assistant", "content": action_raw},
-                    {"role": "user", "content": _build_writer_action_repair_query()},
-                ]
-                async for event in writer_round("", messages=repair_messages):
-                    yield event
-                action_section = _normalize_action_section(writer_round.out)
-            if not action_section:
-                raise ValueError("新行动建议未通过结构校验")
-            patched_report = replace_action_section(patched_report, action_section)
+            action_section = _normalize_action_section(writer_round.out)
+        if not action_section:
+            raise ValueError("新行动建议未通过结构校验")
+        patched_report = replace_action_section(patched_report, action_section)
         yield progress(
             "writing",
             4,
             "completed",
-            "目标章节和总体判断已完成结构校验" if concise_insight else "目标 Part、核心结论和行动建议已完成严格结构校验",
+            "目标 Part、核心结论和行动建议已完成严格结构校验",
         )
 
         yield progress(
@@ -4079,7 +4064,7 @@ async def partial_report_rerun_stream(
             "target_label": target["target_label"],
             "target_part": target["part_title"],
             "scope_keys": scope_keys,
-            "changed_sections": [target["part_title"], "核心结论"] + ([] if concise_insight else ["行动建议"]),
+            "changed_sections": [target["part_title"], "核心结论", "行动建议"],
             "full_report_rerun": False,
             "elapsed_seconds": elapsed_seconds,
             "theme_elapsed_seconds": partial_cluster_metrics.get("elapsed_seconds", 0),

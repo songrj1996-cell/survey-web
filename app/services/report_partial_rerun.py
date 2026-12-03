@@ -363,4 +363,7 @@ def replace_core_block(report_md: str, replacement: str) -> str:
 
 
 def replace_action_section(report_md: str, replacement: str) -> str:
-    return replace_h2_section(report_md, "行动建议", replacement)
+    if any(line.strip() == "## 行动建议" for line in report_md.splitlines()):
+        return replace_h2_section(report_md, "行动建议", replacement)
+    action = validate_single_part(replacement, "行动建议")
+    return f"{report_md.rstrip()}\n\n{action}"

@@ -257,16 +257,80 @@ class FrozenModeTests(unittest.TestCase):
             modes.inherit_report_inputs(sess, frozen)
 
 class ExistingInsightLifecycleTests(unittest.IsolatedAsyncioTestCase):
-    async def test_concise_insight_keeps_analysis_but_skips_duplicate_writing_rounds(self):
-        from tests.test_survey_report_versions import _base_session, _isolated_report_runtime
+    async def test_standard_insight_uses_complete_writer_and_report_structure(self):
+        await self._assert_full_insight(large=False)
+
+    async def test_large_insight_uses_large_writer_requirements_and_full_structure(self):
+        await self._assert_full_insight(large=True)
+
+    async def _assert_full_insight(self, *, large):
+        from app.services import report_render, stats_presentation
+        from tests.test_report_partial_rerun import _open_text, _plan, _stats_md, _theme
+        from tests.test_survey_report_versions import _base_session, _isolated_report_runtime, _writer
+
         sess = _base_session()
-        sess["report_mode"] = "insight"
-        writer = AsyncMock(side_effect=[("# 洞察", "mock"), ("<!--CORE_START-->\n## 总体判断\n需要验证。\n<!--CORE_END-->", "mock")])
-        with _isolated_report_runtime(sess, writer), patch.object(service, "_get_prompt_text", return_value="简洁判断"):
-            events = _event_payloads([event async for event in service.report_stream("concise-insight", None)])
-        self.assertFalse([e for e in events if e["type"] == "error"], events)
-        self.assertEqual(writer.await_count, 2)
-        self.assertNotIn("## 行动建议", sess["report_md"])
+        sess.update(
+            mode="standard", report_mode="insight", analysis_mode="qualitative",
+            plan=_plan(), stats_md=_stats_md(), open_text=_open_text(),
+            rows=[["玩家ID", "总体评分", "概念排名原因", "其他建议"], ["A", "4", "合成反馈", ""]],
+            qualitative_context={"problem": "合成活动背景"},
+        )
+        if large:
+            sess["open_text"][2] *= service.LARGE_SAMPLE_THRESHOLD + 1
+
+        async def fake_themes(*_args, **_kwargs):
+            clustered = _theme("2", 2, 1, "概念评价", "合成大样本主题")
+            for item in clustered["themes"]:
+                item.update(positive_summary="", positive_count=0, negative_summary="", negative_count=0)
+                item["quote_evidence"] = [{"source": "玩家ID=A；地区=中国", "quote": "概念一更清楚。"}]
+            yield ("result", {"2": clustered})
+
+        async def fake_viewpoints(*_args, **_kwargs):
+            yield ("result", [])
+
+        title, _, core, review, action = _writer("洞察").side_effect
+        part = (
+            "## Part 1 概念评价\n\n**本节总结：**\n\n1. **合成发现**：概念表达更清楚。\n\n"
+            "**观点：概念清晰度**\n\n**相关具体信息引用：**\n\n"
+            "| 玩家ID | 画像信息 | 中文翻译 |\n|---|---|---|\n| A | 中国 | 概念一更清楚。 |"
+        )
+        writer = AsyncMock(side_effect=[
+            title, (part, "writer-model"),
+            ("## Part 2 补充反馈\n\n**本节总结：**\n\n教程反馈", "writer-model"),
+            ("## Bug 或待确认问题\n\n合成问题", "writer-model"),
+            core, review, ("格式待修复", "writer-model"), action,
+        ])
+        with (
+            _isolated_report_runtime(sess, writer),
+            patch.object(service, "_batch_qualitative_analysis", fake_themes),
+            patch.object(service, "build_report_viewpoint_stats", fake_viewpoints),
+            patch.object(service, "inject_qualitative_stats", stats_presentation.inject_qualitative_stats),
+            patch.object(service, "_inject_research_background", report_render._inject_research_background),
+            patch.object(service, "_report_writer_attempt_callback", wraps=service._report_writer_attempt_callback) as callback,
+        ):
+            events = _event_payloads([event async for event in service.report_stream("full-insight", None)])
+        self.assertFalse([event for event in events if event["type"] == "error"], events)
+        self.assertEqual([call.kwargs["step"] for call in callback.call_args_list],
+                         ["title", "part", "part", "bug_check", "core", "core_review", "action", "action_repair"])
+        part_query = writer.await_args_list[1].args[1]
+        self.assertIn("<report_spec>", part_query)
+        self.assertIn("**本节总结：**", part_query)
+        self.assertIn("观点自己的 1–5 条", part_query)
+        self.assertNotIn("不写本节总结", part_query)
+        self.assertNotIn("不生成逐观点引用表", part_query)
+        if large:
+            self.assertIn("主观题原文展示（关键）", part_query)
+            self.assertIn("确定性插入", part_query)
+            self.assertIn("合成大样本主题", part_query)
+            self.assertIn("玩家ID=A；地区=中国", part_query)
+            self.assertNotIn("合成大样本主题", writer.await_args_list[2].args[1])
+
+        report = sess["report_md"]
+        stats_block = service.render_qualitative_stats_by_part(_stats_md(), _plan())["Part 1 概念评价"]
+        self.assertEqual(report.count(stats_block), 1)
+        for expected in ("## 调研背景", "合成活动背景", "以下为详细信息", "## Bug 或待确认问题",
+                         "## 行动建议", "相关具体信息引用", "| A | 中国 | 概念一更清楚。 |"):
+            self.assertIn(expected, report)
 
 
 if __name__ == "__main__":

@@ -345,14 +345,29 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_only_calls_target_scope_and_commits_expected_sections(self):
         await self._assert_target_rerun()
 
+    async def test_insight_rerun_updates_action_with_full_writer(self):
+        await self._assert_target_rerun(insight=True)
+
+    async def test_legacy_insight_rerun_appends_missing_action_after_bug(self):
+        await self._assert_target_rerun(insight=True, missing_action=True)
+
     async def test_stream_discards_stale_target_themes_on_identifier_skip_or_budget_stop(self):
         for reason in ("identifier_column", "scope_deadline", "split_failed"):
             with self.subTest(reason=reason):
                 await self._assert_target_rerun(stop_reason=reason)
 
-    async def _assert_target_rerun(self, *, stop_reason=""):
+    async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False):
         entry = _entry()
-        captured = {}
+        base = entry["report_versions"][0]
+        if insight:
+            base.update(report_mode="insight", input_snapshot={
+                "report_mode": "insight",
+                "plan": deepcopy(entry["plan"]),
+                "partial_rerun_source": deepcopy(entry["partial_rerun_source"]),
+            })
+        if missing_action:
+            base["report_md"] = base["report_md"].split("## 行动建议", 1)[0] + "## Bug 或待确认问题\n\n旧问题。"
+        captured = {"rounds": []}
 
         async def fake_batch(*args, **kwargs):
             scopes = kwargs.get("_scopes_override") or []
@@ -381,9 +396,15 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             )
             if "<part_theme_catalog>" in last:
                 captured["part_query"] = last
+                captured["rounds"].append("part")
             if "核心结论覆盖与表达复核" in last:
+                captured["rounds"].append("core_review")
                 return "PASS", "writer-test"
             if "行动建议" in last and "只重新输出行动建议" in last:
+                captured["rounds"].append("action")
+                return "待修正的行动建议", "writer-test"
+            if "上一轮已经完成行动建议内容" in last:
+                captured["rounds"].append("action_repair")
                 return (
                     "## 行动建议\n\n"
                     "1. **验证新概念**（优先级：高）\n"
@@ -395,6 +416,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                     "writer-test",
                 )
             if "<!--CORE_START-->" in last and "核心结论覆盖与表达复核" not in last:
+                captured["rounds"].append("core")
                 return (
                     "<!--CORE_START-->\n## 核心结论\n\n### 总体判断\n\n新核心判断。\n<!--CORE_END-->",
                     "writer-test",
@@ -451,6 +473,14 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("旧概念主题", captured["part_query"])
             self.assertIn("概念一更清楚。", captured["part_query"])
             self.assertIn("2", entry["report_versions"][0]["analysis_artifacts"]["clustered_themes"])
+        self.assertEqual(captured["rounds"], ["part", "core", "core_review", "action", "action_repair"])
+        self.assertIn("必须立即单独写", captured["part_query"])
+        self.assertEqual(snapshot["report_md"].count("## 行动建议"), 1)
+        if missing_action:
+            self.assertLess(snapshot["report_md"].index("## Bug 或待确认问题"),
+                            snapshot["report_md"].index("## 行动建议"))
+        else:
+            self.assertNotIn("旧建议", snapshot["report_md"])
         self.assertIn("新总结", snapshot["report_md"])
         self.assertIn("新核心判断", snapshot["report_md"])
         self.assertIn("验证新概念", snapshot["report_md"])
