@@ -2,13 +2,21 @@
 // 历史记录抽屉
 // ============================================================
 
+const HISTORY_REPORT_MODES = {
+  quick: '快速总结',
+  insight: '观点洞察',
+  statistics: '统计解读',
+  legacy: '历史默认',
+};
+const HISTORY_DEFAULT_FILTERS = { type: 'all', from: '', to: '', reportMode: 'all', groupKey: '' };
+const historyNarrowLayout = window.matchMedia('(max-width: 820px)');
+
 const historyState = {
   all: [],
-  filters: {
-    type: 'all',
-    from: '',
-    to: '',
-  },
+  filters: { ...HISTORY_DEFAULT_FILTERS },
+  view: 'flat',
+  openVersionCardId: null,
+  collapsedGroups: new Set(),
 };
 let historyEntryLoadSerial = 0;
 
@@ -91,16 +99,28 @@ function renderHistoryPanel() {
     return;
   }
 
+  const canFilterSurveys = ['all', 'survey'].includes(historyState.filters.type);
+  const groups = groupHistorySurveys(list);
+  const selectedGroup = groups.get(historyState.filters.groupKey);
+  if (!selectedGroup) historyState.filters.groupKey = '';
   const filtered = filterHistoryList(list);
+  if (!filtered.some(item => String(item.id) === historyState.openVersionCardId && item.version_cards?.length > 1)) {
+    historyState.openVersionCardId = null;
+  }
   body.innerHTML = `
-    ${renderHistoryFilters(filtered.length, list.length)}
+    <div class="hist-filter-bar">
+      ${renderHistoryFilters(filtered.length, list.length)}
+      ${canFilterSurveys ? renderHistorySurveyFilters() : ''}
+      ${selectedGroup ? renderHistoryGroupBanner(selectedGroup[0].source_group_label, filtered) : ''}
+    </div>
     ${filtered.length
-      ? `<div class="hist-list">` + filtered.map(renderHistoryCard).join('') + `</div>`
+      ? canFilterSurveys && historyState.view === 'grouped'
+        ? renderHistoryGroups(filtered)
+        : renderHistoryGrid(filtered, groups)
       : `<div class="hist-empty">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
           没有符合筛选条件的历史记录
         </div>`}`;
-  bindHistoryFilters();
 }
 
 function renderHistoryFilters(count, total) {
@@ -130,36 +150,105 @@ function renderHistoryFilters(count, total) {
     </div>`;
 }
 
-function bindHistoryFilters() {
-  const types = document.querySelectorAll('[data-hist-filter-type]');
-  const from = document.querySelector('[data-hist-filter-from]');
-  const to = document.querySelector('[data-hist-filter-to]');
-  const clear = document.querySelector('[data-hist-filter-clear]');
-  types.forEach(btn => btn.addEventListener('click', e => {
-    e.stopPropagation();
-    historyState.filters.type = btn.dataset.histFilterType || 'all';
-    renderHistoryPanel();
-  }));
-  if (from) from.addEventListener('change', () => {
-    historyState.filters.from = from.value;
-    renderHistoryPanel();
+function renderHistorySurveyFilters() {
+  const renderOptions = (options, current, attr) => Object.entries(options).map(([key, label]) => `
+    <button type="button" data-hist-${attr}="${key}" aria-pressed="${key === current}">${label}</button>`).join('');
+  return `
+    <div class="hist-subbar">
+      <div class="hist-subbar__control">
+        <span>报告方式</span>
+        <div class="hist-segments" role="group" aria-label="报告方式筛选">
+          ${renderOptions({ all: '全部方式', ...HISTORY_REPORT_MODES }, historyState.filters.reportMode, 'filter-report-mode')}
+        </div>
+      </div>
+      <div class="hist-subbar__control">
+        <span>视图</span>
+        <div class="hist-segments" role="group" aria-label="历史记录视图">
+          ${renderOptions({ flat: '卡片平铺', grouped: '按问卷归组' }, historyState.view, 'view')}
+        </div>
+      </div>
+    </div>`;
+}
+
+function groupHistorySurveys(items) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = item.source_group_key;
+    if (!key || historyTypeKey(item.mode) !== 'survey') continue;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  return groups;
+}
+
+function historyVersionCount(item) {
+  return Number(item.version_count || item.version_cards?.length || item.report_versions?.length) || 1;
+}
+
+function historyGroupStats(items) {
+  const versions = items.reduce((sum, item) => sum + historyVersionCount(item), 0);
+  return `${items.length} 份报告 · 合计 ${versions} 个版本`;
+}
+
+function renderHistoryGroupBanner(label, items) {
+  return `
+    <div class="hist-group-banner">
+      <div class="hist-group-banner__text">
+        <strong>已筛选同一份问卷：</strong>
+        <span class="hist-ellipsis" title="${esc(label)}">${esc(label)}</span>
+        <span>（${historyGroupStats(items)}）</span>
+      </div>
+      <button class="hist-small-btn" type="button" data-hist-clear-group>查看全部问卷 ×</button>
+    </div>`;
+}
+
+function renderHistoryGroups(items) {
+  const groups = groupHistorySurveys(items);
+  const ungrouped = items.filter(item => !groups.has(item.source_group_key) || historyTypeKey(item.mode) !== 'survey');
+  const sections = [...groups].map(([key, reports]) => {
+    const collapsed = historyState.collapsedGroups.has(key);
+    const label = esc(reports[0].source_group_label);
+    const modes = new Set(reports.map(item => item.display_report_mode));
+    return `
+      <section class="hist-group">
+        <button class="hist-group__head" type="button" data-hist-toggle-group="${esc(key)}" aria-expanded="${!collapsed}">
+          <span class="hist-group__summary">
+            <span class="hist-group__arrow" aria-hidden="true">${collapsed ? '▾' : '▴'}</span>
+            <strong class="hist-ellipsis" title="${label}">${label}</strong>
+            <span class="hist-group__stats">${historyGroupStats(reports)}</span>
+          </span>
+          <span class="hist-group__modes">${[...modes].map(mode => renderHistoryModePill(mode, true)).join('')}</span>
+        </button>
+        ${collapsed ? '' : `<div class="hist-group__body">${renderHistoryGrid(reports)}</div>`}
+      </section>`;
   });
-  if (to) to.addEventListener('change', () => {
-    historyState.filters.to = to.value;
-    renderHistoryPanel();
-  });
-  if (clear) clear.addEventListener('click', e => {
-    e.stopPropagation();
-    historyState.filters = { type: 'all', from: '', to: '' };
-    renderHistoryPanel();
-  });
+  if (ungrouped.length) sections.push(renderHistoryGrid(ungrouped));
+  return `<div class="hist-groups">${sections.join('')}</div>`;
+}
+
+function renderHistoryGrid(items, groups = new Map()) {
+  const cells = [];
+  const columns = historyNarrowLayout.matches ? 1 : 2;
+  for (let offset = 0; offset < items.length; offset += columns) {
+    const row = items.slice(offset, offset + columns);
+    for (const item of row) {
+      cells.push(renderHistoryCard(item, groups.get(item.source_group_key)?.length || 0));
+    }
+    const expanded = row.findIndex(item => isHistoryVersionExpanded(item));
+    if (expanded !== -1) {
+      cells.push(renderHistoryVersionPanel(row[expanded], expanded === 0 ? 'left' : 'right'));
+    }
+  }
+  return `<div class="hist-list">${cells.join('')}</div>`;
 }
 
 function filterHistoryList(list) {
-  const { type, from, to } = historyState.filters;
+  const { type, from, to, reportMode, groupKey } = historyState.filters;
   return list.filter(item => {
     const itemType = historyTypeKey(item.mode);
     if (type !== 'all' && itemType !== type) return false;
+    if (reportMode !== 'all' && (itemType !== 'survey' || item.display_report_mode !== reportMode)) return false;
+    if (groupKey && (itemType !== 'survey' || item.source_group_key !== groupKey)) return false;
     const date = historyDateKey(item.created_at);
     if ((from || to) && !date) return false;
     if (from && date && date < from) return false;
@@ -185,15 +274,83 @@ function historyTypeKey(mode) {
   return 'survey';
 }
 
-function renderHistoryCard(h) {
+function historyReportNumber(h) {
+  return String(h.report_no || '').trim()
+    || (h.id ? `R-${String(h.id).slice(0, 4).toUpperCase()}` : 'R-?');
+}
+
+function renderHistoryModePill(mode, compact = false) {
+  const key = Object.hasOwn(HISTORY_REPORT_MODES, mode) ? mode : 'legacy';
+  return `<span class="hist-mode-pill hist-mode-pill--${key}${compact ? ' hist-mode-pill--compact' : ''}">${HISTORY_REPORT_MODES[key]}</span>`;
+}
+
+function isHistoryVersionExpanded(item) {
+  return historyState.openVersionCardId === String(item.id) && item.version_cards?.length > 1;
+}
+
+function renderHistoryVersionBadge(item) {
+  const count = historyVersionCount(item);
+  if (count <= 1 || !item.version_cards?.length) {
+    return `<span class="hist-version-badge">${count} 个版本</span>`;
+  }
+  const open = isHistoryVersionExpanded(item);
+  return `<button class="hist-version-badge hist-version-badge--toggle" type="button" data-hist-toggle-versions="${esc(item.id)}" aria-expanded="${open}">
+    ${count} 个版本 <span aria-hidden="true">${open ? '▴' : '▾'}</span>
+  </button>`;
+}
+
+function renderHistoryVersionPanel(item, side) {
+  return `
+    <div class="hist-ver-panel hist-ver-panel--${side}">
+      <div class="hist-ver-panel__head">
+        <div class="hist-ver-panel__summary">
+          <span class="hist-card__no">${esc(historyReportNumber(item))}</span>
+          <strong class="hist-ellipsis" title="${esc(item.title)}">${esc(item.title)}</strong>
+          <span class="hist-ver-panel__count">· 共 ${historyVersionCount(item)} 个版本</span>
+        </div>
+        <button class="hist-small-btn" type="button" data-hist-close-versions>收起 ✕</button>
+      </div>
+      <div class="hist-ver-panel__rows">
+        ${[...item.version_cards].sort((a, b) => b.version - a.version).map(version => renderHistoryVersionRow(item.id, version)).join('')}
+      </div>
+    </div>`;
+}
+
+function renderHistoryVersionRow(historyId, version) {
+  const duration = formatReportDuration(version.report_duration_seconds);
+  const time = [formatTime(version.created_at) || '时间未记录', duration].filter(Boolean).join(' · ');
+  const target = version.rerun_details?.target_label;
+  const qa = version.qa_count > 0 ? `已追问 ${version.qa_count} 轮` : version.has_qa ? '已追问' : '';
+  let revision = '首次生成';
+  if (version.kind !== 'initial') {
+    const base = version.base_version != null ? `基于 V${version.base_version} ` : '';
+    const action = target ? `局部重做（${target}）` : '重新生成';
+    revision = [base + action, version.instruction].filter(Boolean).join(' · ');
+  }
+  return `
+    <div class="hist-ver-row${version.is_active ? ' hist-ver-row--current' : ''}">
+      <div class="hist-ver-row__main">
+        <div class="hist-ver-row__meta">
+          <span class="hist-ver-row__number">V${esc(version.version)}</span>
+          ${version.is_active ? '<span class="hist-ver-row__current">当前生效</span>' : ''}
+          ${renderHistoryModePill(version.display_report_mode, true)}
+          ${qa ? `<span class="hist-ver-row__qa">${esc(qa)}</span>` : ''}
+          <span class="hist-ver-row__time">${esc(time)}</span>
+        </div>
+        <div class="hist-ellipsis" title="${esc(revision)}">${esc(revision)}</div>
+      </div>
+      <button class="hist-small-btn hist-ver-row__open" type="button" data-hist-open-version="${esc(version.version)}" data-hist-entry-id="${esc(historyId)}">打开 V${esc(version.version)}</button>
+    </div>`;
+}
+
+function renderHistoryCard(h, sameGroupCount) {
   const isActive = (state.viewMode === 'history' && state.historyId === h.id)
     || (h.mode === 'interview' && ivState.fromHistory && ivState.sessionId === h.id);
-  const reportNo = String(h.report_no || '').trim()
-    || (h.id ? `R-${String(h.id).slice(0, 4).toUpperCase()}` : 'R-?');
+  const isExpanded = isHistoryVersionExpanded(h);
   const source = historySourceMeta(h.mode);
+  const isSurvey = source.key === 'survey' && h.display_report_mode !== '';
   const qa = historyQaMeta(h);
   const quantity = historyQuantityText(h);
-  const versionCount = Number(h.version_count || h.report_versions?.length || 0);
   const action = h.mode === 'annotate'
     ? `<button class="hist-card__edit hist-card__download" type="button" data-hist-download title="下载标注结果" aria-label="下载标注结果">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -220,11 +377,11 @@ function renderHistoryCard(h) {
     ? `${isAnnotate ? '质量打标总耗时' : '总耗时'} ${duration}`
     : '';
   return `
-    <div class="hist-card hist-card--${esc(source.key)}${isActive ? ' hist-card--active' : ''}" data-hist-id="${esc(h.id)}" data-hist-mode="${esc(h.mode || '')}">
+    <div class="hist-card hist-card--${esc(source.key)}${isActive ? ' hist-card--active' : ''}${isExpanded ? ' hist-card--expanded-source' : ''}" data-hist-id="${esc(h.id)}" data-hist-mode="${esc(h.mode || '')}">
       <div class="hist-card__top">
-        <span class="hist-card__no">${esc(reportNo)}</span>
-        ${versionCount > 1 ? `<span class="hist-card__qa hist-card__qa--done">${esc(versionCount)} 个版本</span>` : ''}
-        <span class="hist-card__source hist-card__source--${esc(source.key)}">${esc(source.label)}</span>
+        <span class="hist-card__no">${esc(historyReportNumber(h))}</span>
+        ${isSurvey ? renderHistoryVersionBadge(h) : ''}
+        ${isSurvey ? renderHistoryModePill(h.display_report_mode) : `<span class="hist-card__source hist-card__source--${esc(source.key)}">${esc(source.label)}</span>`}
       </div>
       <div class="hist-card__title-row">
         <div class="hist-card__title" data-hist-title>${esc(h.title)}</div>
@@ -233,6 +390,9 @@ function renderHistoryCard(h) {
         <div class="hist-card__meta" title="${esc(h.filename || '文件未记录')}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
           <span>${esc(h.filename || '文件未记录')}</span>
+          ${isSurvey && sameGroupCount > 1 && !historyState.filters.groupKey
+            ? `<button class="hist-small-btn hist-card__same-group" type="button" data-hist-filter-group="${esc(h.source_group_key)}">同问卷 ${sameGroupCount} 份</button>`
+            : ''}
         </div>
         <div class="hist-card__meta">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-7"/></svg>
@@ -269,7 +429,13 @@ function historyQaMeta(h) {
   if (h.mode === 'interview') return { key: 'disabled', label: '证据型报告' };
   if (h.mode === 'comment') return { key: 'disabled', label: '无追问功能' };
   if (h.mode === 'annotate') return { key: 'disabled', label: '无追问功能' };
-  if (Number(h.qa_count || 0) > 0) return { key: 'done', label: '已追问' };
+  if (Array.isArray(h.qa_versions)) {
+    if (!h.qa_versions.length) return { key: 'pending', label: '未追问' };
+    const versions = [...h.qa_versions].sort((a, b) => a - b).map(version => `V${version}`);
+    const label = historyVersionCount(h) > 1 ? `已追问（${versions.join('、')}）` : '已追问';
+    return { key: 'done', label };
+  }
+  if (Number(h.qa_count || 0) > 0 || h.has_qa) return { key: 'done', label: '已追问' };
   return { key: 'pending', label: '未追问' };
 }
 
@@ -298,7 +464,101 @@ function formatTime(iso) {
   } catch { return iso; }
 }
 
+function setHistoryVersionExpansion(id, focusId = id) {
+  historyState.openVersionCardId = id;
+  renderHistoryPanel();
+  if (focusId) {
+    [...$('history-body').querySelectorAll('[data-hist-toggle-versions]')]
+      .find(button => button.dataset.histToggleVersions === focusId)?.focus({ preventScroll: true });
+  }
+}
+
+historyNarrowLayout.addEventListener('change', () => {
+  if (historyState.openVersionCardId && $('history-drawer').classList.contains('drawer--open')) {
+    renderHistoryPanel();
+  }
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || e.defaultPrevented || !historyState.openVersionCardId) return;
+  if (!$('history-drawer').classList.contains('drawer--open')) return;
+  if (e.target.closest?.('.hist-card-title-edit') || document.querySelector('.workflow-dialog[open]')) return;
+  e.preventDefault();
+  e.stopPropagation();
+  setHistoryVersionExpansion(null, historyState.openVersionCardId);
+}, true);
+
+$('history-body').addEventListener('change', e => {
+  if (e.target.matches('[data-hist-filter-from]')) historyState.filters.from = e.target.value;
+  else if (e.target.matches('[data-hist-filter-to]')) historyState.filters.to = e.target.value;
+  else return;
+  renderHistoryPanel();
+});
+
 $('history-body').addEventListener('click', async e => {
+  const button = e.target.closest('button');
+  if (button?.matches('[data-hist-close-versions]')) {
+    e.stopPropagation();
+    setHistoryVersionExpansion(null, historyState.openVersionCardId);
+    return;
+  }
+  if (button?.matches('[data-hist-open-version]')) {
+    e.stopPropagation();
+    await openHistoryEntry(button.dataset.histEntryId, button.dataset.histOpenVersion);
+    return;
+  }
+  if (e.target.closest('.hist-ver-panel')) {
+    e.stopPropagation();
+    return;
+  }
+  if (button?.matches('[data-hist-toggle-versions]')) {
+    e.stopPropagation();
+    const id = button.dataset.histToggleVersions;
+    setHistoryVersionExpansion(historyState.openVersionCardId === id ? null : id, id);
+    return;
+  }
+  if (button?.matches('[data-hist-toggle-group]')) {
+    e.stopPropagation();
+    const key = button.dataset.histToggleGroup;
+    const { collapsedGroups } = historyState;
+    if (collapsedGroups.has(key)) {
+      collapsedGroups.delete(key);
+    } else {
+      collapsedGroups.add(key);
+      if (button.closest('.hist-group').querySelector('.hist-card--expanded-source')) {
+        historyState.openVersionCardId = null;
+      }
+    }
+    renderHistoryPanel();
+    [...$('history-body').querySelectorAll('[data-hist-toggle-group]')]
+      .find(toggle => toggle.dataset.histToggleGroup === key)?.focus({ preventScroll: true });
+    return;
+  }
+  if (button?.matches('[data-hist-filter-type], [data-hist-filter-report-mode], [data-hist-view], [data-hist-filter-group], [data-hist-clear-group], [data-hist-filter-clear]')) {
+    e.stopPropagation();
+    const { histFilterType, histFilterReportMode, histView, histFilterGroup } = button.dataset;
+    const { filters } = historyState;
+    if (histFilterType) {
+      filters.type = histFilterType;
+      if (!['all', 'survey'].includes(histFilterType)) {
+        filters.reportMode = 'all';
+        filters.groupKey = '';
+      }
+    } else if (histFilterReportMode) {
+      filters.reportMode = histFilterReportMode;
+    } else if (histView) {
+      historyState.view = histView;
+    } else if (button.matches('[data-hist-filter-clear]')) {
+      historyState.filters = { ...HISTORY_DEFAULT_FILTERS };
+      historyState.view = 'flat';
+      historyState.collapsedGroups.clear();
+    } else {
+      filters.groupKey = histFilterGroup || '';
+    }
+    historyState.openVersionCardId = null;
+    renderHistoryPanel();
+    return;
+  }
   const downloadBtn = e.target.closest('[data-hist-download]');
   if (downloadBtn) {
     e.stopPropagation();
@@ -325,7 +585,7 @@ $('history-body').addEventListener('click', async e => {
   await openHistoryEntry(id);
 });
 
-async function openHistoryEntry(id) {
+async function openHistoryEntry(id, version = null) {
   if (state.qaLoading || state.reportVersionLoading) {
     showToast('当前操作完成后才能切换历史报告', 'info');
     return;
@@ -335,7 +595,8 @@ async function openHistoryEntry(id) {
   updateReportVersionUi();
   applyQAAvailability();
   try {
-    const resp = await fetch(`/api/history/${id}`);
+    const url = `/api/history/${encodeURIComponent(id)}`;
+    const resp = await fetch(version == null ? url : `${url}?version=${encodeURIComponent(version)}`);
     const entry = await resp.json();
     if (requestId !== historyEntryLoadSerial) return;
     if (!resp.ok) throw new Error(entry.detail || '加载失败');
@@ -401,7 +662,7 @@ async function openHistoryEntry(id) {
       report_mode: entry.report_mode,
       report_status: entry.report_status,
       versions: entry.report_versions || [],
-      active_version: entry.version || entry.active_report_version,
+      active_version: entry.active_report_version || entry.active_version || entry.version,
       version: entry.version || entry.active_report_version,
       selected_version: entry.selected_version || entry.version || entry.active_report_version,
       max_versions: entry.max_versions,
@@ -476,6 +737,9 @@ function startHistoryTitleEdit(card) {
       const data = await updateReportTitle(historyId, nextTitle);
       titleEl.textContent = data.title;
       finish();
+      const summary = historyState.all.find(item => String(item.id) === historyId);
+      if (summary) summary.title = data.title;
+      if (historyState.openVersionCardId === historyId) renderHistoryPanel();
       applyRenamedReport(data);
       updateReportContextSwitch();
       showToast('报告名称已更新', 'success');
