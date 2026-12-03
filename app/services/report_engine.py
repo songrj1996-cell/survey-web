@@ -8,6 +8,7 @@ import re
 import time
 from contextlib import suppress
 from copy import deepcopy
+from inspect import isawaitable
 
 from app.core.column_roles import is_profile_dim, is_profile_grouping, profile_scope, question_type
 from app.core.config import (
@@ -32,6 +33,7 @@ from app.core.config import (
     LLM_THEME_MERGE_MODEL,
     LLM_THEME_MERGE_REASONING,
 )
+from app.core.llm_context import current_llm_attempt_observer
 from app.services.llm_model_settings import model_attempt_budget, call_model
 from app.integrations.llm_client import collect_chat_completion
 from app.services.branch_logic import branch_rule_for_column, branch_rule_label
@@ -700,8 +702,37 @@ def _json_loads_loose(raw: str) -> tuple[dict | None, str]:
     return None, last_err[:180] if "last_err" in locals() else "invalid json"
 
 
+def _theme_call_diagnostics(result: dict, *, default_calls: int = 1) -> dict:
+    defaults = {
+        "input_chars": 0,
+        "finish_reason": None,
+        "truncated": False,
+        "timed_out": False,
+        "attempt_count": 0,
+        "normalized_count": 0,
+        "split_count": 0,
+        "planned_calls": default_calls,
+        "completed_calls": default_calls,
+        "stop_reason": "",
+        "skipped_reason": "",
+    }
+    return {key: result.get(key, default) for key, default in defaults.items()}
+
+
+def _add_theme_call_diagnostics(total: dict, result: dict) -> None:
+    for key in ("attempt_count", "normalized_count", "split_count",
+                "planned_calls", "completed_calls"):
+        total[key] += result[key]
+    for key in ("truncated", "timed_out"):
+        total[key] = total[key] or result[key]
+    for key in ("finish_reason", "stop_reason"):
+        if result[key]:
+            total[key] = result[key]
+
+
 def _cluster_diag_column(col_idx: int, col_name: str, total: int, batches: int) -> dict:
     return {
+        **_theme_call_diagnostics({}, default_calls=0),
         "col_index": col_idx,
         "col_name": col_name,
         "total": total,
@@ -752,6 +783,37 @@ async def _direct_json_call(
     with model_attempt_budget(model_task_key):
         call_started = time.monotonic()
         initial_started = call_started
+        finish_reason = None
+        attempt_count = 0
+        truncated = False
+        timed_out = False
+
+        async def _observe_attempt(event):
+            nonlocal finish_reason, attempt_count, truncated, timed_out
+            if event.get("status") == "started":
+                attempt_count += 1
+                finish_reason = None
+            else:
+                finish_reason = event.get("finish_reason")
+                truncated |= finish_reason in {"length", "max_tokens", "max_output_tokens"}
+                timed_out |= str(event.get("error_category") or "").endswith("timeout")
+            if on_attempt_event and on_attempt_event is not current_llm_attempt_observer():
+                observed = on_attempt_event(event)
+                if isawaitable(observed):
+                    await observed
+
+        def _call_diagnostics(stop_reason=""):
+            return {
+                "input_chars": len(query),
+                "finish_reason": finish_reason,
+                "attempt_count": attempt_count,
+                "truncated": truncated,
+                "timed_out": timed_out,
+                "planned_calls": 1,
+                "completed_calls": 1,
+                "stop_reason": stop_reason,
+            }
+
         try:
             answer, model = await asyncio.wait_for(
                 call_model(collect_chat_completion, model_task_key,
@@ -759,12 +821,14 @@ async def _direct_json_call(
                     models=models,
                     max_tokens=max_tokens,
                     reasoning_effort=reasoning_effort,
-                    on_attempt_event=on_attempt_event,
+                    on_attempt_event=_observe_attempt,
                 ),
                 timeout=LLM_QUALITATIVE_CALL_TIMEOUT_SECONDS,
             )
         except Exception as exc:
+            timed_out |= isinstance(exc, TimeoutError)
             return {
+                **_call_diagnostics("timeout" if timed_out else "call_failed"),
                 "data": None,
                 "model": "",
                 "raw_len": 0,
@@ -780,6 +844,7 @@ async def _direct_json_call(
         validation_error = validator(parsed) if parsed else (parse_error or "invalid JSON")
         if not validation_error:
             return {
+                **_call_diagnostics(),
                 "data": normalize_glossary_data(
                     parsed,
                     protected_keys=_GLOSSARY_PROTECTED_DATA_KEYS,
@@ -817,12 +882,14 @@ async def _direct_json_call(
                     models=repair_models,
                     max_tokens=max_tokens,
                     reasoning_effort=reasoning_effort,
-                    on_attempt_event=on_attempt_event,
+                    on_attempt_event=_observe_attempt,
                 ),
                 timeout=LLM_QUALITATIVE_CALL_TIMEOUT_SECONDS,
             )
         except Exception as exc:
+            timed_out |= isinstance(exc, TimeoutError)
             return {
+                **_call_diagnostics("timeout" if timed_out else "call_failed"),
                 "data": None,
                 "model": model,
                 "raw_len": len(answer),
@@ -839,6 +906,7 @@ async def _direct_json_call(
             validator(repaired) if repaired else (repair_parse_error or "invalid JSON")
         )
         return {
+            **_call_diagnostics("invalid_output" if repair_validation_error else ""),
             "data": (
                 normalize_glossary_data(
                     repaired,
@@ -1390,6 +1458,7 @@ async def _classify_batch_direct(
     duration_seconds = float(first.get("duration_seconds") or 0)
     repair_attempt_count = 0
     repair_errors: list[str] = []
+    call_diagnostics = _theme_call_diagnostics(first)
 
     async def _repair_ids(response_ids: list[str]) -> dict:
         nonlocal repair_model, duration_seconds, repair_attempt_count
@@ -1411,6 +1480,7 @@ async def _classify_batch_direct(
             on_attempt_event=on_attempt_event,
             model_task_key=model_task_key,
         )
+        _add_theme_call_diagnostics(call_diagnostics, _theme_call_diagnostics(miss))
         repaired = _normalize_classifications(
             miss.get("data"), response_ids, valid_theme_ids
         )
@@ -1447,6 +1517,7 @@ async def _classify_batch_direct(
         normalized[response_id] = [{"theme_id": "other", "sentiment": "neutral"}]
 
     return {
+        **call_diagnostics,
         "classifications": [
             {
                 "response_id": response_id,
@@ -1657,6 +1728,7 @@ async def _batch_qualitative_analysis(
             empty_diag["status"] = "skipped"
             empty_diag["quality_status"] = "ok"
             empty_diag["reason"] = "没有符合条件的有效回答"
+            empty_diag["stop_reason"] = empty_diag["skipped_reason"] = "no_responses"
             diagnostics[str(scope_key)] = empty_diag
             empty_diag["elapsed_seconds"] = round(time.monotonic() - scope_started, 3)
             yield (
@@ -1677,6 +1749,7 @@ async def _batch_qualitative_analysis(
         all_candidates: list[dict] = []
         diag = _cluster_diag_column(col_idx, col_name, total, len(batches))
         diagnostics[str(scope_key)] = diag
+        diag["input_chars"] = sum(len(str(entry.get("text") or "")) for entry in entries)
 
         extract_factories = []
         repair_events: asyncio.Queue = asyncio.Queue()
@@ -1762,6 +1835,7 @@ async def _batch_qualitative_analysis(
             parsed = result.get("data")
             themes = parsed.get("themes", []) if isinstance(parsed, dict) else []
             phase_a = {
+                **_theme_call_diagnostics(result),
                 "batch": bi,
                 "raw_len": result.get("raw_len", 0),
                 "parsed": bool(themes),
@@ -1772,6 +1846,7 @@ async def _batch_qualitative_analysis(
                 "duration_seconds": result.get("duration_seconds", 0),
             }
             diag["phase_a"].append(phase_a)
+            _add_theme_call_diagnostics(diag, phase_a)
             if themes:
                 extracted_by_batch[bi] = themes
                 if result.get("repaired"):
@@ -1917,6 +1992,7 @@ async def _batch_qualitative_analysis(
                 if item
             )
         diag["phase_b"] = {
+            **_theme_call_diagnostics(merge_result),
             "raw_len": merge_result.get("raw_len", 0),
             "parsed": bool(final_themes),
             "themes": len(final_themes),
@@ -1929,6 +2005,7 @@ async def _batch_qualitative_analysis(
             "candidate_count": len(all_candidates),
             "source_candidate_coverage": 1.0 if final_themes else 0.0,
         }
+        _add_theme_call_diagnostics(diag, diag["phase_b"])
         if recovery_strategy:
             diag["phase_b"]["initial_error"] = merge_error or "未返回 themes"
         diag["themes"] = len(final_themes)
@@ -2035,6 +2112,7 @@ async def _batch_qualitative_analysis(
             result = classified_by_batch[batch_index]
             classifications = result.get("classifications", [])
             phase_c = {
+                **_theme_call_diagnostics(result),
                 "batch": bi,
                 "raw_len": result.get("raw_len", 0),
                 "parsed": bool(classifications),
@@ -2093,6 +2171,7 @@ async def _batch_qualitative_analysis(
                         ))
             diag["assignments"] += phase_c["assignments"]
             diag["phase_c"].append(phase_c)
+            _add_theme_call_diagnostics(diag, phase_c)
 
         # ── 统计汇总 ──────────────────────────────────────────────────────
         classified_responses = sum(

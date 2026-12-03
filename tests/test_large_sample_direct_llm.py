@@ -28,6 +28,27 @@ class LargeSampleDirectLLMTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["error"], "TimeoutError")
         self.assertGreater(result["duration_seconds"], 0)
 
+    async def test_direct_json_call_records_attempts_and_forwards_events(self):
+        forwarded = AsyncMock()
+
+        async def truncated_completion(_messages, *, on_attempt_event, **_kwargs):
+            for status, reason in (("started", None), ("failed", "length")):
+                await on_attempt_event({"status": status, "finish_reason": reason})
+            raise RuntimeError("output truncated")
+
+        with patch.object(report_engine, "collect_chat_completion", new=truncated_completion):
+            result = await report_engine._direct_json_call(
+                "system", "query", models=("example",), max_tokens=1024,
+                reasoning_effort=None, validator=lambda _data: None,
+                on_attempt_event=forwarded,
+            )
+
+        self.assertEqual(result["attempt_count"], 1)
+        self.assertEqual(result["finish_reason"], "length")
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["input_chars"], len("query"))
+        self.assertEqual(forwarded.await_count, 2)
+
     def test_theme_extract_uses_response_ids_and_hydrates_verbatim_quotes(self):
         batch = [
             {"text": "The interface is clean."},
