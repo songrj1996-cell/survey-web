@@ -296,6 +296,62 @@ class DirectLLMClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.calls[0]["url"].endswith("/responses"))
         self.assertEqual(client.calls[0]["json"]["instructions"], "rules")
 
+    def test_protocol_order_by_model_name(self):
+        cases = {
+            "gemini-3.8-flash": ("chat", "responses", "messages"),
+            "gemini-4-argon": ("chat", "responses", "messages"),
+            "fc/gemini-4-neon": ("chat", "responses", "messages"),
+            "fc/GeMiNi-4-NeOn": ("chat", "responses", "messages"),
+            "claude-sonnet-5-5": ("messages", "responses", "chat"),
+            "gpt-6.2-sol": ("responses", "chat", "messages"),
+            "deepseek-v4-pro": ("responses", "chat", "messages"),
+        }
+        for model, expected in cases.items():
+            with self.subTest(model=model):
+                self.assertEqual(llm_client._protocol_order(model), expected)
+
+    async def test_gemini_uses_chat_completions_first_and_reports_usage(self):
+        model = "gemini-3.8-flash"
+        requests = []
+        events = []
+
+        def mock_gateway(request):
+            requests.append((request.method, request.url.path))
+            if request.url.path != "/v1/chat/completions":
+                return httpx.Response(500, text="synthetic upstream failure")
+            return httpx.Response(200, text="\n\n".join([
+                _sse({"model": model, "choices": [{"delta": {"content": "Gemini answer"}}]}),
+                _sse({"choices": [{"finish_reason": "stop"}]}),
+                _sse({
+                    "choices": [],
+                    "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13},
+                }),
+                "data: [DONE]",
+            ]))
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(mock_gateway))
+        with (
+            patch.object(llm_client, "LLM_API_BASE", "https://llm.example/v1"),
+            patch.object(llm_client.httpx, "AsyncClient", return_value=client),
+        ):
+            result = await llm_client.collect_chat_completion(
+                [{"role": "user", "content": "question"}],
+                models=(model,),
+                api_key="fixture-key",
+                on_attempt_event=events.append,
+            )
+
+        self.assertEqual(requests, [("POST", "/v1/chat/completions")])
+        self.assertEqual(result, ("Gemini answer", model))
+        self.assertEqual([event["status"] for event in events], ["started", "completed"])
+        self.assertEqual(events[-1]["protocol"], "chat")
+        self.assertEqual(events[-1]["usage"], {
+            "input_tokens": 9,
+            "output_tokens": 4,
+            "total_tokens": 13,
+        })
+        self.assertTrue(events[-1]["usage_complete"])
+
     async def test_optional_http_cap_counts_protocol_and_usage_compatibility_requests(self):
         client = _FakeClient([
             _FakeResponse(404, body=b"not found"),

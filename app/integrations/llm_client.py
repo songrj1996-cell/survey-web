@@ -124,8 +124,11 @@ def _configured_models(model_overrides=None) -> list[str]:
 
 
 def _protocol_order(model: str) -> tuple[_Protocol, ...]:
-    if "claude" in model.lower():
+    model_name = model.lower()
+    if "claude" in model_name:
         return ("messages", "responses", "chat")
+    if "gemini" in model_name:
+        return ("chat", "responses", "messages")
     return ("responses", "chat", "messages")
 
 
