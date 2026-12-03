@@ -343,6 +343,14 @@ class PartialRerunAtomicHistoryTests(unittest.TestCase):
 
 class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_only_calls_target_scope_and_commits_expected_sections(self):
+        await self._assert_target_rerun()
+
+    async def test_stream_discards_stale_target_themes_on_identifier_skip_or_budget_stop(self):
+        for reason in ("identifier_column", "scope_deadline", "split_failed"):
+            with self.subTest(reason=reason):
+                await self._assert_target_rerun(stop_reason=reason)
+
+    async def _assert_target_rerun(self, *, stop_reason=""):
         entry = _entry()
         captured = {}
 
@@ -350,10 +358,19 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             scopes = kwargs.get("_scopes_override") or []
             captured["scope_keys"] = [str(scope[0]) for scope in scopes]
             yield ("analysis_metrics", {"scope_count": 1, "elapsed_seconds": 3.5})
-            yield ("diagnostics", {"2": {"status": "completed"}})
-            yield ("result", {"2": _theme("2", 2, 1, "概念评价", "新决策标准")})
+            if stop_reason:
+                yield ("diagnostics", {"2": {
+                    "status": "skipped" if stop_reason == "identifier_column" else "failed",
+                    "stop_reason": stop_reason,
+                    "split_count": int(stop_reason == "split_failed"),
+                }})
+                yield ("result", {})
+            else:
+                yield ("diagnostics", {"2": {"status": "completed"}})
+                yield ("result", {"2": _theme("2", 2, 1, "概念评价", "新决策标准")})
 
-        async def fake_viewpoints(*_args, **_kwargs):
+        async def fake_viewpoints(themes, *_args, **_kwargs):
+            captured["synthesis_scopes"] = set(themes)
             yield ("result", [])
 
         async def fake_completion(messages, **_kwargs):
@@ -362,6 +379,8 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 for message in reversed(messages)
                 if message.get("role") == "user"
             )
+            if "<part_theme_catalog>" in last:
+                captured["part_query"] = last
             if "核心结论覆盖与表达复核" in last:
                 return "PASS", "writer-test"
             if "行动建议" in last and "只重新输出行动建议" in last:
@@ -425,6 +444,13 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(captured["scope_keys"], ["2"])
         snapshot = captured["snapshot"]
+        expected_scopes = {"3"} if stop_reason else {"2", "3"}
+        self.assertEqual(captured["synthesis_scopes"], expected_scopes)
+        self.assertEqual(set(snapshot["analysis_artifacts"]["clustered_themes"]), expected_scopes)
+        if stop_reason:
+            self.assertNotIn("旧概念主题", captured["part_query"])
+            self.assertIn("概念一更清楚。", captured["part_query"])
+            self.assertIn("2", entry["report_versions"][0]["analysis_artifacts"]["clustered_themes"])
         self.assertIn("新总结", snapshot["report_md"])
         self.assertIn("新核心判断", snapshot["report_md"])
         self.assertIn("验证新概念", snapshot["report_md"])

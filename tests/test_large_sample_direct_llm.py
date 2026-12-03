@@ -1,7 +1,11 @@
 import asyncio
+import json
+import re
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from app.integrations import llm_client
 from app.services import report_engine
 
 
@@ -82,10 +86,282 @@ class LargeSampleDirectLLMTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["col_index"] for item in skipped], [0, 1])
         self.assertTrue(all(item["completed_calls"] == 0 for item in skipped))
         self.assertTrue(all(item["quality_status"] == "ok" for item in skipped))
-        self.assertEqual(call.await_count, 3)
+        self.assertEqual(call.await_count, 5)
+        self.assertFalse(any("T-88291" in item.args[1] for item in call.await_args_list))
         progress = [item for kind, item in events if kind == "analysis_progress"]
         self.assertEqual([item["impact"] for item in progress if item["status"] == "skipped"], ["none", "none"])
         self.assertEqual([[entry["text"] for entry in col] for col in open_text.values()], values)
+
+    def test_extract_uses_character_and_row_limits_without_dropping_entries(self):
+        entries = [{"text": "长" * 300} for _ in range(200)]
+        batches = report_engine._split_extract_batches(entries, max_items=300, max_chars=28_000)
+        self.assertEqual([len(batch) for batch in batches], [93, 93, 14])
+        self.assertEqual([entry for batch in batches for entry in batch], entries)
+        oversize = {"text": "超" * 28_001}
+        self.assertEqual(
+            report_engine._split_extract_batches(entries[:2] + [oversize] + entries[2:3], max_items=2),
+            [entries[:2], [oversize], entries[2:3]],
+        )
+
+    def test_extract_normalizes_real_references_and_rejects_unusable_themes(self):
+        data = {"themes": [{
+            "name": " 界面 ",
+            "description": " 操作体验 ",
+            "representative_response_ids": ["r1", "[r0002]", "r9999", "3", "R02"],
+        }]}
+        texts = ["原文一", "原文二", "原文三"]
+        stats = report_engine._normalize_theme_candidates(data, texts)
+        self.assertEqual(data["themes"][0]["representative_response_ids"], ["r0001", "r0002", "r0003", "r0002"])
+        self.assertEqual(stats["normalized_dropped_invalid_ref_count"], 1)
+        self.assertIsNone(report_engine._validate_theme_candidates(data, texts))
+        data["themes"].append({
+            "name": "界面", "description": "不同含义", "representative_response_ids": ["r1"],
+        })
+        report_engine._normalize_theme_candidates(data, texts)
+        self.assertIn("主题名称重复", report_engine._validate_theme_candidates(data, texts))
+        data["themes"] = [{
+            "name": " UI ", "description": "体验", "representative_response_ids": ["r9999"],
+        }]
+        report_engine._normalize_theme_candidates(data, texts)
+        self.assertIsNotNone(report_engine._validate_theme_candidates(data, texts))
+
+    async def test_format_repair_prefers_fallback_but_cross_keeps_its_model(self):
+        for key, expected in (("insight.extract", "backup"), ("insight.cross", "primary")):
+            with self.subTest(key=key), patch.object(
+                report_engine, "collect_chat_completion", new_callable=AsyncMock,
+            ) as collector:
+                collector.side_effect = [("invalid", "primary"), ('{"ok": true}', expected)]
+                result = await report_engine._direct_json_call(
+                    "system", "request", models=("primary", "backup"), max_tokens=1024,
+                    reasoning_effort=None, validator=lambda data: None,
+                    model_task_key=key,
+                )
+                self.assertEqual(result["data"], {"ok": True})
+                self.assertTrue(result["repaired"])
+                self.assertEqual(collector.await_args.kwargs["models"][0], expected)
+
+    async def test_extract_client_stops_on_truncation_or_timeout_before_trying_backup(self):
+        for failure in ("length", "read_timeout"):
+            with self.subTest(failure=failure):
+                async def request(_client, _messages, _model, _protocol, _max_tokens, _effort, observation, **_kw):
+                    if failure == "length":
+                        observation.finish_reason = "length"
+                        raise llm_client._LLMRequestError(
+                            "synthetic truncation", error_category="output_truncated",
+                        )
+                    raise llm_client.httpx.ReadTimeout("synthetic timeout")
+
+                with (
+                    patch.object(llm_client, "LLM_API_BASE", "https://example.test"),
+                    patch.object(llm_client.httpx, "AsyncClient", return_value=AsyncMock()),
+                    patch.object(llm_client, "_request_once", side_effect=request) as upstream,
+                ):
+                    events = []
+                    with self.assertRaisesRegex(
+                        (RuntimeError, llm_client.httpx.ReadTimeout), "synthetic",
+                    ):
+                        await llm_client.collect_chat_completion(
+                            [{"role": "user", "content": "request"}],
+                            models=("primary", "backup"), api_key="synthetic-key",
+                            on_attempt_event=events.append, stop_on_truncation_or_timeout=True,
+                        )
+                self.assertEqual(upstream.await_count, 1)
+                if failure == "length":
+                    self.assertEqual(events[-1]["finish_reason"], "length")
+                else:
+                    self.assertEqual(events[-1]["error_category"], "read_timeout")
+
+    async def _run_theme_scope(self, entries):
+        plan = {"columns": [{"index": 0, "name": "反馈"}]}
+        return [
+            item async for item in report_engine._batch_qualitative_analysis(
+                {0: entries}, plan, ["反馈"], "sid", deduplicate_respondents=True,
+            )
+        ]
+
+    async def test_pipeline_splits_truncated_batch_once_and_requires_merge(self):
+        entries = [{"text": f"独立回答 {index}"} for index in range(4)]
+        for outcome in ("success", "partial", "merge_failure", "children_failure"):
+            with self.subTest(outcome=outcome):
+                calls = []
+
+                async def collect(messages, *, on_attempt_event, **_kw):
+                    phase = messages[0]["content"]
+                    query = messages[1]["content"]
+                    calls.append(phase)
+                    await on_attempt_event({"status": "started"})
+                    if phase == "extract":
+                        parent = "<response_count>4</response_count>" in query
+                        failed_child = outcome == "children_failure" or (
+                            outcome == "partial" and "独立回答 2" in query
+                        )
+                        await on_attempt_event({
+                            "status": "completed",
+                            "finish_reason": "length" if parent or failed_child else "stop",
+                        })
+                        payload = {"themes": [{
+                            "name": "操作", "description": "操作反馈",
+                            "representative_response_ids": ["r1", "[r0002]", "r9999"],
+                        }]}
+                    elif phase == "merge":
+                        if outcome == "merge_failure":
+                            raise RuntimeError("synthetic merge failure")
+                        await on_attempt_event({"status": "completed", "finish_reason": "stop"})
+                        candidates = ["c0001"] if outcome == "partial" else ["c0001", "c0002"]
+                        payload = {"themes": [{
+                            "id": "t01", "name": "操作", "description": "操作反馈",
+                            "source_candidate_ids": candidates,
+                        }]}
+                    else:
+                        await on_attempt_event({"status": "completed", "finish_reason": "stop"})
+                        payload = {"classifications": [
+                            {"response_id": str(i), "assignments": [{"theme_id": "t01", "sentiment": "neutral"}]}
+                            for i in range(4)
+                        ]}
+                    return json.dumps(payload), phase
+
+                with (
+                    patch.object(report_engine, "_get_theme_extract_system_prompt", return_value="extract"),
+                    patch.object(report_engine, "_get_theme_merge_system_prompt", return_value="merge"),
+                    patch.object(report_engine, "_get_response_classify_system_prompt", return_value="classify"),
+                    patch.object(report_engine, "collect_chat_completion", side_effect=collect),
+                    patch.object(report_engine, "_recover_single_batch_themes") as recover,
+                ):
+                    events = await self._run_theme_scope(entries)
+                recover.assert_not_called()
+                results = dict(events)
+                diag = results["diagnostics"]["0"]
+                self.assertEqual(calls[:3], ["extract"] * 3)
+                self.assertEqual(diag["phase_a"][0]["attempt_count"], 3)
+                self.assertEqual(diag["phase_a"][0]["finish_reason"], "length")
+                self.assertEqual(diag["split_count"], 1)
+                self.assertEqual(diag["effective_batch_count"], 2)
+                self.assertTrue(diag["truncated"])
+                if outcome in {"success", "partial"}:
+                    self.assertEqual(calls, ["extract"] * 3 + ["merge", "classify"])
+                    self.assertEqual(diag["planned_calls"], 5)
+                    self.assertEqual(diag["completed_calls"], 5)
+                    self.assertEqual(diag["phase_b"]["source_candidate_coverage"], 1.0)
+                    self.assertEqual(diag["classification_coverage"], 1.0)
+                    self.assertEqual(diag["quality_status"], "degraded" if outcome == "partial" else "ok")
+                    self.assertEqual(diag["phase_a"][0]["normalized_dropped_invalid_ref_count"], 1 if outcome == "partial" else 2)
+                    self.assertEqual(results["result"][0]["themes"][0]["count"], 4)
+                    self.assertTrue(any(
+                        kind == "analysis_progress" and "拆成两批" in event["message"]
+                        for kind, event in events
+                    ))
+                else:
+                    self.assertEqual(results["result"], {})
+                    self.assertEqual(diag["status"], "failed")
+                    self.assertEqual(calls, ["extract"] * 3 + (["merge"] if outcome == "merge_failure" else []))
+
+    async def test_pipeline_deadline_stops_before_merge_or_classify(self):
+        clock = [0.0]
+        entries = [{"text": "体验细节"} for _ in range(4)]
+
+        async def collect(*_args, **_kw):
+            clock[0] = 481.0
+            raise TimeoutError
+
+        with (
+            patch.object(report_engine, "time", SimpleNamespace(monotonic=lambda: clock[0])),
+            patch.object(report_engine, "collect_chat_completion", side_effect=collect) as call,
+        ):
+            events = await self._run_theme_scope(entries)
+
+        diag = dict(events)["diagnostics"]["0"]
+        self.assertEqual(dict(events)["result"], {})
+        self.assertEqual(call.await_count, 1)
+        self.assertEqual(diag["planned_calls"], 3)
+        self.assertEqual(diag["completed_calls"], 1)
+        self.assertEqual(diag["stop_reason"], "scope_deadline")
+        self.assertTrue(diag["timed_out"])
+        self.assertTrue(any(
+            kind == "analysis_progress" and "达到分析时间上限" in event["message"]
+            for kind, event in events
+        ))
+
+    async def test_pipeline_classification_uses_time_left_after_extraction_and_merge(self):
+        clock = [0.0]
+        entries = [{"text": "操作卡顿"}, {"text": "切换页面慢"}]
+
+        async def collect(messages, **_kw):
+            phase = messages[0]["content"]
+            if phase == "extract":
+                clock[0] += 200
+                payload = {"themes": [{
+                    "name": "卡顿", "description": "页面切换卡顿",
+                    "representative_response_ids": ["r1"],
+                }]}
+            elif phase == "merge":
+                clock[0] += 270
+                payload = {"themes": [{
+                    "id": "t01", "name": "卡顿", "description": "页面切换卡顿",
+                    "source_candidate_ids": ["c0001"],
+                }]}
+            else:
+                clock[0] += 10
+                raise TimeoutError
+            return json.dumps(payload), phase
+
+        with (
+            patch.object(report_engine, "time", SimpleNamespace(monotonic=lambda: clock[0])),
+            patch.object(report_engine, "_get_theme_extract_system_prompt", return_value="extract"),
+            patch.object(report_engine, "_get_theme_merge_system_prompt", return_value="merge"),
+            patch.object(report_engine, "_get_response_classify_system_prompt", return_value="classify"),
+            patch.object(report_engine, "collect_chat_completion", side_effect=collect) as call,
+        ):
+            events = await self._run_theme_scope(entries)
+
+        result = dict(events)
+        diag = result["diagnostics"]["0"]
+        self.assertEqual(result["result"], {})
+        self.assertEqual(call.await_count, 3)
+        self.assertEqual(diag["scope_budget_seconds"], 480)
+        self.assertEqual(diag["stop_reason"], "scope_deadline")
+        self.assertEqual(diag["classification_fallback_count"], 2)
+        self.assertEqual(diag["phase_c"][0]["fallback_response_ids"], ["0", "1"])
+        self.assertEqual(diag["classification_coverage"], 0.0)
+        self.assertEqual(diag["completed_calls"], 3)
+        self.assertEqual(diag["planned_calls"], 4)
+
+    async def test_variable_batches_use_contiguous_fallback_respondent_keys(self):
+        entries = [{"text": "反馈" * length} for length in (4, 3, 5, 4, 3)]
+
+        async def collect(messages, **_kw):
+            phase = messages[0]["content"]
+            query = messages[1]["content"]
+            if phase == "extract":
+                payload = {"themes": [{
+                    "name": "主题", "description": "描述", "representative_response_ids": ["r1"],
+                }]}
+            elif phase == "merge":
+                payload = {"themes": [{
+                    "id": "t01", "name": "主题", "description": "描述",
+                    "source_candidate_ids": re.findall(r'"candidate_id": "(c[0-9]+)"', query),
+                }]}
+            else:
+                payload = {"classifications": [
+                    {"response_id": i, "assignments": [{"theme_id": "t01", "sentiment": "neutral"}]}
+                    for i in re.findall(r"(?m)^\[([0-9]+)\] ", query)
+                ]}
+            return json.dumps(payload), phase
+
+        with (
+            patch.object(report_engine, "LLM_THEME_EXTRACT_MAX_BATCH_CHARS", 16),
+            patch.object(report_engine, "_get_theme_extract_system_prompt", return_value="extract"),
+            patch.object(report_engine, "_get_theme_merge_system_prompt", return_value="merge"),
+            patch.object(report_engine, "_get_response_classify_system_prompt", return_value="classify"),
+            patch.object(report_engine, "collect_chat_completion", side_effect=collect),
+        ):
+            events = await self._run_theme_scope(entries)
+
+        diag = dict(events)["diagnostics"]["0"]
+        theme = dict(events)["result"][0]["themes"][0]
+        self.assertEqual(diag["batches"], 3)
+        self.assertEqual(theme["respondent_keys"], [f"entry:{i}" for i in range(5)])
+        self.assertEqual(theme["count"], 5)
+        self.assertEqual(theme["percentage"], 100.0)
 
     def test_theme_extract_uses_response_ids_and_hydrates_verbatim_quotes(self):
         batch = [

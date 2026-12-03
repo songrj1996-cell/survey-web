@@ -24,6 +24,7 @@ class QuestionDetectTests(unittest.TestCase):
             ("请详细说明您的反馈", ["账号 ID 在登录后突然消失，不能创建比赛，重新登录也没有帮助。"] * 3, "open_text"),
             ("请说明您在 ADV Server 遇到的账号问题及原因", ["登录反馈：" + "始终无法加载服务器列表" * 3], "open_text"),
             ("请评价账号 ID 的显示", ["T-88291"] * 5, "single_choice"),
+            ("账号ID_feedback", ["T-88291"] * 5, "single_choice"),
             ("Tournament ID", ["T-88291", "T-88292", "未找到，赛事页面上也没有显示入口"], "single_choice"),
             ("Room ID", ["R-101", "R-102", "R-103", "R-104", "赛事页面打不开，无法看到编号。"], "id"),
         ]

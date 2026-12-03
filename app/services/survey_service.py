@@ -3830,9 +3830,15 @@ async def partial_report_rerun_stream(
                     new_themes = item[1]
             for key, value in new_themes.items():
                 clustered_themes[str(key)] = deepcopy(value)
+            removed_themes = False
             for key, value in new_diagnostics.items():
-                cluster_diagnostics[str(key)] = deepcopy(value)
-            changed_themes = bool(new_themes)
+                scoped_key = str(key)
+                cluster_diagnostics[scoped_key] = deepcopy(value)
+                if value.get("stop_reason") in {"identifier_column", "scope_deadline"} or (
+                    value.get("status") == "failed" and value.get("split_count")
+                ):
+                    removed_themes |= clustered_themes.pop(scoped_key, None) is not None
+            changed_themes = bool(new_themes) or removed_themes
             yield progress(
                 "themes",
                 2,

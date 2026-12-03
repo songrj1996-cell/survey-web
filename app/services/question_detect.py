@@ -38,9 +38,9 @@ _IDENTIFIER_HEADER = re.compile(
     re.IGNORECASE,
 )
 _OPINION_HEADER = re.compile(
-    r"反馈|建议|原因|体验|问题|意见|评价|看法|感受|故障|为什么|怎么|如何|用来|用于"
+    r"反馈|建议|原因|体验|问题|意见|评价|评分|看法|感受|故障|为什么|怎么|如何|用来|用于"
     r"|\b(?:feedback|suggestions?|reasons?|experience|issues?|problems?|opinions?|"
-    r"ratings?|comments?|why|how|thoughts?|complaints?)\b",
+    r"ratings?|comments?|why|how|thoughts?|complaints?|what do you think)\b",
     re.IGNORECASE,
 )
 _IDENTIFIER_VALUE = re.compile(
@@ -57,7 +57,7 @@ def has_identifier_column_evidence(
     header: str, values: Iterable[str], *, minimum_ratio: float = 0.8,
 ) -> bool:
     """要求表头和实际值同时支持标识用途，反馈题始终放行。"""
-    title = str(header or "").strip()
+    title = str(header or "").replace("_", " ").strip()
     if _OPINION_HEADER.search(title) or not _IDENTIFIER_HEADER.search(title):
         return False
     non_empty = [

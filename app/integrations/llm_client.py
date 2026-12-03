@@ -799,6 +799,7 @@ async def collect_chat_completion(
     model_config_version: int | None = None,
     model_task_key: str | None = None,
     timeout_seconds: int | None = None,
+    stop_on_truncation_or_timeout: bool = False,
 ) -> tuple[str, str]:
     """返回完整回答和实际请求模型；失败轮次不会暴露半截文本。
 
@@ -807,6 +808,7 @@ async def collect_chat_completion(
     则在本次 collect 调用内按真实请求顺序递增。
     max_http_attempts 若给定，限制包括重试、协议兼容与模型回退在内的真实请求总数。
     省略时保持既有每模型/协议重试行为。
+    需要拆分输入的调用方可选择在输出截断或请求超时后立即接管。
     """
     if max_http_attempts is not None and (type(max_http_attempts) is not int or max_http_attempts < 1):
         raise ValueError("max_http_attempts must be a positive integer")
@@ -1020,6 +1022,8 @@ async def collect_chat_completion(
                         )
                         return result.answer, model
                     except _LLMRequestError as exc:
+                        if stop_on_truncation_or_timeout and exc.error_category == "output_truncated":
+                            raise
                         last_error = exc
                         if exc.endpoint_incompatible:
                             switch_protocol = True
@@ -1027,6 +1031,8 @@ async def collect_chat_completion(
                         if not exc.retryable:
                             break
                     except (httpx.TimeoutException, httpx.TransportError) as exc:
+                        if stop_on_truncation_or_timeout and isinstance(exc, httpx.TimeoutException):
+                            raise
                         last_error = exc
 
                     if max_http_attempts is not None and attempt_number >= max_http_attempts:

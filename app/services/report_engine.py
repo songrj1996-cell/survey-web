@@ -21,11 +21,14 @@ from app.core.config import (
     LLM_CLASSIFY_MAX_TOKENS,
     LLM_CLASSIFY_MODEL,
     LLM_CLASSIFY_REASONING,
+    LLM_CLASSIFY_SINGLETON_RETRY_MAX,
     LLM_QUALITATIVE_CALL_TIMEOUT_SECONDS,
     LLM_QUALITATIVE_SCOPE_CONCURRENCY,
+    LLM_QUALITATIVE_SCOPE_TIMEOUT_SECONDS,
     LLM_STREAM_HEARTBEAT_SECONDS,
     LLM_THEME_EXTRACT_CONCURRENCY,
     LLM_THEME_EXTRACT_FALLBACK_MODELS,
+    LLM_THEME_EXTRACT_MAX_BATCH_CHARS,
     LLM_THEME_EXTRACT_MAX_TOKENS,
     LLM_THEME_EXTRACT_MODEL,
     LLM_THEME_EXTRACT_REASONING,
@@ -710,6 +713,7 @@ def _theme_call_diagnostics(result: dict, *, default_calls: int = 1) -> dict:
         "truncated": False,
         "timed_out": False,
         "attempt_count": 0,
+        "fallback_attempt_count": 0,
         "normalized_count": 0,
         "split_count": 0,
         "planned_calls": default_calls,
@@ -721,14 +725,26 @@ def _theme_call_diagnostics(result: dict, *, default_calls: int = 1) -> dict:
 
 
 def _add_theme_call_diagnostics(total: dict, result: dict) -> None:
-    for key in ("attempt_count", "normalized_count", "split_count",
-                "planned_calls", "completed_calls"):
+    for key in ("attempt_count", "fallback_attempt_count", "normalized_count",
+                "split_count", "planned_calls", "completed_calls"):
         total[key] += result[key]
     for key in ("truncated", "timed_out"):
         total[key] = total[key] or result[key]
-    for key in ("finish_reason", "stop_reason"):
-        if result[key]:
-            total[key] = result[key]
+    if result["finish_reason"]:
+        total["finish_reason"] = result["finish_reason"]
+    if result["stop_reason"] and total["stop_reason"] != "scope_deadline":
+        total["stop_reason"] = result["stop_reason"]
+
+
+def _theme_call_record(result: dict) -> dict:
+    return {
+        **_theme_call_diagnostics(result),
+        "model": result.get("model", ""),
+        "initial_model": result.get("initial_model", ""),
+        "repaired": bool(result.get("repaired")),
+        "raw_len": result.get("raw_len", 0),
+        "duration_seconds": result.get("duration_seconds", 0),
+    }
 
 
 def _cluster_diag_column(col_idx: int, col_name: str, total: int, batches: int) -> dict:
@@ -752,6 +768,8 @@ def _cluster_diag_column(col_idx: int, col_name: str, total: int, batches: int) 
 
 def _theme_failure_summary(error: str) -> str:
     detail = str(error or "")
+    if "output truncated" in detail or "finish_reason=length" in detail:
+        return "模型输出被截断"
     if "引用" in detail or "回答 ID" in detail or "response" in detail.lower():
         return "主题证据校验未通过"
     if "json" in detail.lower() or "themes" in detail.lower():
@@ -780,21 +798,32 @@ async def _direct_json_call(
     on_attempt_event=None,
     model_task_key="insight.extract",
     preferred_model: str | None = None,
+    prefer_fallback_on_repair: bool = True,
+    skip_repair_on_truncation: bool = False,
     deadline: float | None = None,
 ) -> dict:
-    """调用直连 LLM 并做一次针对 JSON/业务 schema 的纠错重试。"""
+    """在时间预算内调用模型，必要时修正一次 JSON 或业务契约。"""
     with model_attempt_budget(model_task_key):
         call_started = time.monotonic()
-        initial_started = call_started
         finish_reason = None
         attempt_count = 0
+        fallback_attempt_count = 0
+        attempt_model = ""
         truncated = False
         timed_out = False
+        repaired = False
+        model = ""
+        initial_model = ""
+        raw = ""
+        initial_duration = repair_duration = 0.0
 
         async def _observe_attempt(event):
-            nonlocal finish_reason, attempt_count, truncated, timed_out
+            nonlocal finish_reason, attempt_count, fallback_attempt_count, attempt_model
+            nonlocal truncated, timed_out
             if event.get("status") == "started":
                 attempt_count += 1
+                fallback_attempt_count += int(bool(event.get("fallback")))
+                attempt_model = event.get("model") or ""
                 finish_reason = None
             else:
                 finish_reason = event.get("finish_reason")
@@ -805,16 +834,53 @@ async def _direct_json_call(
                 if isawaitable(observed):
                     await observed
 
-        def _request_timeout():
-            if deadline is None:
-                return LLM_QUALITATIVE_CALL_TIMEOUT_SECONDS
-            return min(LLM_QUALITATIVE_CALL_TIMEOUT_SECONDS, deadline - time.monotonic())
+        def _deadline_reached():
+            return deadline is not None and time.monotonic() >= deadline
 
-        def _call_diagnostics(stop_reason="", *, completed_calls=1):
+        async def _ask(messages, chain, preferred):
+            timeout = LLM_QUALITATIVE_CALL_TIMEOUT_SECONDS
+            if deadline is not None:
+                timeout = min(timeout, 300, deadline - time.monotonic())
+                if timeout <= 0:
+                    raise TimeoutError
+            options = {"stop_on_truncation_or_timeout": True} if skip_repair_on_truncation else {}
+            return await asyncio.wait_for(
+                call_model(
+                    collect_chat_completion, model_task_key,
+                    prepare_glossary_messages(messages),
+                    preferred_model=preferred,
+                    models=chain,
+                    max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
+                    on_attempt_event=_observe_attempt,
+                    **options,
+                ),
+                timeout=timeout,
+            )
+
+        def _validate(answer):
+            if skip_repair_on_truncation and finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+                return None, "output truncated"
+            parsed, parse_error = _json_loads_loose(answer)
+            return parsed, validator(parsed) if parsed else (parse_error or "invalid JSON")
+
+        def _finish(data=None, error="", stop_reason="", *, completed_calls=1):
             return {
+                "data": normalize_glossary_data(
+                    data, protected_keys=_GLOSSARY_PROTECTED_DATA_KEYS,
+                ) if data is not None else None,
+                "model": model or attempt_model,
+                "initial_model": initial_model or attempt_model,
+                "raw_len": len(raw),
+                "repaired": repaired,
+                "error": error,
+                "duration_seconds": round(time.monotonic() - call_started, 3),
+                "initial_duration_seconds": round(initial_duration, 3),
+                "repair_duration_seconds": round(repair_duration, 3),
                 "input_chars": len(query),
                 "finish_reason": finish_reason,
                 "attempt_count": attempt_count,
+                "fallback_attempt_count": fallback_attempt_count,
                 "truncated": truncated,
                 "timed_out": timed_out,
                 "planned_calls": 1,
@@ -822,137 +888,71 @@ async def _direct_json_call(
                 "stop_reason": stop_reason,
             }
 
-        initial_timeout = _request_timeout()
-        if initial_timeout <= 0:
-            timed_out = True
-            return {
-                **_call_diagnostics("scope_deadline", completed_calls=0),
-                "data": None,
-                "error": "TimeoutError",
-            }
-
-        try:
-            answer, model = await asyncio.wait_for(
-                call_model(collect_chat_completion, model_task_key,
-                    prepare_glossary_messages(_llm_json_messages(system_prompt, query)),
-                    preferred_model=preferred_model,
-                    models=models,
-                    max_tokens=max_tokens,
-                    reasoning_effort=reasoning_effort,
-                    on_attempt_event=_observe_attempt,
-                ),
-                timeout=initial_timeout,
+        def _failure(exc):
+            nonlocal timed_out
+            timed_out |= isinstance(exc, TimeoutError) or _deadline_reached()
+            stop = (
+                "scope_deadline" if _deadline_reached()
+                else "output_truncated" if truncated
+                else "timeout" if timed_out else "call_failed"
             )
-        except Exception as exc:
-            timed_out |= isinstance(exc, TimeoutError)
-            return {
-                **_call_diagnostics("timeout" if timed_out else "call_failed"),
-                "data": None,
-                "model": "",
-                "raw_len": 0,
-                "repaired": False,
-                "error": (str(exc).strip() or type(exc).__name__)[:300],
-                "duration_seconds": round(time.monotonic() - call_started, 3),
-                "initial_duration_seconds": round(time.monotonic() - initial_started, 3),
-                "repair_duration_seconds": 0.0,
-            }
-        initial_duration = time.monotonic() - initial_started
+            return _finish(error=(str(exc).strip() or type(exc).__name__)[:300], stop_reason=stop)
 
-        parsed, parse_error = _json_loads_loose(answer)
-        validation_error = validator(parsed) if parsed else (parse_error or "invalid JSON")
-        if not validation_error:
-            return {
-                **_call_diagnostics(),
-                "data": normalize_glossary_data(
-                    parsed,
-                    protected_keys=_GLOSSARY_PROTECTED_DATA_KEYS,
-                ),
-                "model": model,
-                "raw_len": len(answer),
-                "repaired": False,
-                "error": "",
-                "duration_seconds": round(time.monotonic() - call_started, 3),
-                "initial_duration_seconds": round(initial_duration, 3),
-                "repair_duration_seconds": 0.0,
-            }
-
-        repair_timeout = _request_timeout()
-        if repair_timeout <= 0:
+        if _deadline_reached():
             timed_out = True
-            return {
-                **_call_diagnostics("scope_deadline"),
-                "data": None,
-                "model": model,
-                "raw_len": len(answer),
-                "error": "TimeoutError",
-                "duration_seconds": round(time.monotonic() - call_started, 3),
-                "initial_duration_seconds": round(initial_duration, 3),
-            }
-        if on_repair:
-            on_repair(validation_error)
+            return _finish(error="TimeoutError", stop_reason="scope_deadline", completed_calls=0)
 
+        messages = _llm_json_messages(system_prompt, query)
+        try:
+            raw, initial_model = await _ask(messages, models, preferred_model)
+            model = initial_model
+        except Exception as exc:
+            initial_duration = time.monotonic() - call_started
+            return _failure(exc)
+        initial_duration = time.monotonic() - call_started
+
+        parsed, error = _validate(raw)
+        if not error:
+            return _finish(parsed)
+        if skip_repair_on_truncation and finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+            return _finish(error=error, stop_reason="output_truncated")
+        if _deadline_reached():
+            timed_out = True
+            return _finish(error="TimeoutError", stop_reason="scope_deadline")
+
+        if on_repair:
+            on_repair(error)
         repair_messages = [
-            *_llm_json_messages(system_prompt, query),
-            {"role": "assistant", "content": answer[:24000]},
+            *messages,
+            {"role": "assistant", "content": raw[:24000]},
             {
                 "role": "user",
                 "content": (
-                    f"上一次输出未通过校验：{validation_error}。"
+                    f"上一次输出未通过校验：{error}。"
                     "请修复后重新输出完整 JSON；不得解释、不得使用 Markdown 围栏。"
                 ),
             },
         ]
-        repair_models = (model, *(m for m in models if m != model))
+        # 跨题筛选使用独立契约并保留原模型修正策略。
+        if prefer_fallback_on_repair and model_task_key != "insight.cross":
+            chain = task_model_chain(model_task_key, models)
+            repair_models = (*(candidate for candidate in chain if candidate != model), model)
+        else:
+            repair_models = (model, *(candidate for candidate in models if candidate != model))
+        repaired = True
         repair_started = time.monotonic()
         try:
-            repaired_answer, repaired_model = await asyncio.wait_for(
-                call_model(collect_chat_completion, model_task_key,
-                    prepare_glossary_messages(repair_messages),
-                    preferred_model=model,
-                    models=repair_models,
-                    max_tokens=max_tokens,
-                    reasoning_effort=reasoning_effort,
-                    on_attempt_event=_observe_attempt,
-                ),
-                timeout=repair_timeout,
-            )
+            raw, model = await _ask(repair_messages, repair_models, repair_models[0])
         except Exception as exc:
-            timed_out |= isinstance(exc, TimeoutError)
-            return {
-                **_call_diagnostics("timeout" if timed_out else "call_failed"),
-                "data": None,
-                "model": model,
-                "raw_len": len(answer),
-                "repaired": True,
-                "error": (str(exc).strip() or type(exc).__name__)[:300],
-                "duration_seconds": round(time.monotonic() - call_started, 3),
-                "initial_duration_seconds": round(initial_duration, 3),
-                "repair_duration_seconds": round(time.monotonic() - repair_started, 3),
-            }
+            repair_duration = time.monotonic() - repair_started
+            model = attempt_model or model
+            return _failure(exc)
         repair_duration = time.monotonic() - repair_started
-
-        repaired, repair_parse_error = _json_loads_loose(repaired_answer)
-        repair_validation_error = (
-            validator(repaired) if repaired else (repair_parse_error or "invalid JSON")
-        )
-        return {
-            **_call_diagnostics("invalid_output" if repair_validation_error else ""),
-            "data": (
-                normalize_glossary_data(
-                    repaired,
-                    protected_keys=_GLOSSARY_PROTECTED_DATA_KEYS,
-                )
-                if not repair_validation_error
-                else None
-            ),
-            "model": repaired_model,
-            "raw_len": len(repaired_answer),
-            "repaired": True,
-            "error": repair_validation_error or "",
-            "duration_seconds": round(time.monotonic() - call_started, 3),
-            "initial_duration_seconds": round(initial_duration, 3),
-            "repair_duration_seconds": round(repair_duration, 3),
-        }
+        parsed, error = _validate(raw)
+        if error:
+            stop = "output_truncated" if truncated else "invalid_output"
+            return _finish(error=error, stop_reason=stop)
+        return _finish(parsed)
 
 
 async def _run_bounded_calls(
@@ -995,6 +995,10 @@ async def _run_bounded_calls(
                 continue
             if queue_task and queue_task in done:
                 yield ("call_progress", queue_task.result())
+                queue_task = None
+            while event_queue is not None and not event_queue.empty():
+                yield ("call_progress", event_queue.get_nowait())
+            if event_queue is not None and queue_task is None:
                 queue_task = asyncio.create_task(event_queue.get())
             completed_calls = done & pending
             pending -= completed_calls
@@ -1018,6 +1022,43 @@ def _text_key(value: str) -> str:
 
 def _response_ref(index: int) -> str:
     return f"r{index + 1:04d}"
+
+
+def _normalize_theme_candidates(data: dict, source_texts: list[str]) -> Counter:
+    """清理引用格式，保留能追溯到本批真实回答的证据。"""
+    changes = Counter()
+    themes = data.get("themes")
+    if not isinstance(themes, list):
+        return changes
+    max_digits = len(str(len(source_texts)))
+    for theme in themes:
+        if not isinstance(theme, dict):
+            continue
+        for field in ("name", "description"):
+            text = theme.get(field)
+            if isinstance(text, str) and text != text.strip():
+                theme[field] = text.strip()
+                changes["normalized_text_count"] += 1
+        refs = theme.get("representative_response_ids")
+        if not isinstance(refs, list):
+            continue
+        valid_refs = []
+        for ref in refs:
+            text = str(ref).strip()
+            if text.startswith("[") and text.endswith("]"):
+                text = text[1:-1].strip()
+            match = re.fullmatch(r"r?([0-9]+)", text, flags=re.IGNORECASE)
+            digits = match[1].lstrip("0") if match else ""
+            index = int(digits) if 0 < len(digits) <= max_digits else 0
+            if not 1 <= index <= len(source_texts) or not source_texts[index - 1].strip():
+                changes["normalized_dropped_invalid_ref_count"] += 1
+                continue
+            normalized = _response_ref(index - 1)
+            valid_refs.append(normalized)
+            if normalized != ref:
+                changes["normalized_ref_count"] += 1
+        theme["representative_response_ids"] = valid_refs
+    return changes
 
 
 def _validate_theme_candidates(data: dict | None, source_texts: list[str]) -> str | None:
@@ -1301,7 +1342,6 @@ def _recover_single_batch_themes(
 
 _VALID_SENTIMENTS = {"positive", "negative", "neutral", "mixed"}
 _CLASSIFY_REPAIR_BATCH_SIZE = 8
-_CLASSIFY_SINGLETON_RETRY_MAX = 12
 
 
 def _normalize_classifications(
@@ -1391,6 +1431,27 @@ def _normalize_classifications(
         for response_id in normalized:
             stats.update(changes[response_id])
     return normalized
+
+
+def _split_extract_batches(
+    entries: list[dict],
+    max_items: int = BATCH_SIZE,
+    max_chars: int = LLM_THEME_EXTRACT_MAX_BATCH_CHARS,
+) -> list[list[dict]]:
+    batches = []
+    batch = []
+    batch_chars = 0
+    for entry in entries:
+        size = len(str(entry.get("text") or ""))
+        if batch and (len(batch) >= max_items or batch_chars + size > max_chars):
+            batches.append(batch)
+            batch = []
+            batch_chars = 0
+        batch.append(entry)
+        batch_chars += size
+    if batch:
+        batches.append(batch)
+    return batches
 
 
 def _build_theme_extract_query(
@@ -1524,6 +1585,7 @@ async def _classify_batch_direct(
         on_attempt_event=on_attempt_event,
         model_task_key=model_task_key,
         deadline=deadline,
+        prefer_fallback_on_repair=scope_recovery,
     )
     normalized = _normalize_classifications(
         first.get("data"), expected_ids, valid_theme_ids,
@@ -1536,6 +1598,7 @@ async def _classify_batch_direct(
     repair_attempt_count = 0
     repair_errors: list[str] = []
     call_diagnostics = _theme_call_diagnostics(first)
+    calls = [_theme_call_record(first)] if scope_recovery else []
 
     async def _repair_ids(response_ids: list[str], *, singleton_models=None) -> dict:
         nonlocal repair_model, duration_seconds, repair_attempt_count
@@ -1559,8 +1622,11 @@ async def _classify_batch_direct(
             on_attempt_event=on_attempt_event,
             model_task_key=model_task_key,
             deadline=deadline,
+            prefer_fallback_on_repair=scope_recovery,
         )
         _add_theme_call_diagnostics(call_diagnostics, _theme_call_diagnostics(miss))
+        if scope_recovery:
+            calls.append({**_theme_call_record(miss), "response_count": len(response_ids)})
         repaired = _normalize_classifications(
             miss.get("data"), response_ids, valid_theme_ids,
             stats=normalization_stats, safe_cleanup=scope_recovery,
@@ -1577,10 +1643,13 @@ async def _classify_batch_direct(
         return deadline is not None and time.monotonic() >= deadline
 
     singleton_retry_ids: set[str] = set()
-    for start in range(0, len(missing_ids), _CLASSIFY_REPAIR_BATCH_SIZE):
+    repair_starts = range(0, len(missing_ids), _CLASSIFY_REPAIR_BATCH_SIZE)
+    call_diagnostics["planned_calls"] += len(repair_starts)
+    for start in repair_starts:
         if _budget_expired():
             break
         repair_batch = missing_ids[start:start + _CLASSIFY_REPAIR_BATCH_SIZE]
+        call_diagnostics["planned_calls"] -= 1
         repair_result = await _repair_ids(repair_batch)
         if scope_recovery or not repair_result.get("error"):
             singleton_retry_ids.update(repair_batch)
@@ -1591,7 +1660,7 @@ async def _classify_batch_direct(
     stop_reason = ""
     if _budget_expired() and still_missing:
         stop_reason = "scope_deadline"
-    elif scope_recovery and len(still_missing) > _CLASSIFY_SINGLETON_RETRY_MAX:
+    elif scope_recovery and len(still_missing) > LLM_CLASSIFY_SINGLETON_RETRY_MAX:
         stop_reason = "singleton_retry_limit"
     elif still_missing:
         singleton_models = None
@@ -1600,17 +1669,21 @@ async def _classify_batch_direct(
             first_model = first.get("model") or (chain[0] if chain else "")
             if first_model in chain:
                 singleton_models = (*(model for model in chain if model != first_model), first_model)
-        for response_id in still_missing:
+        pending_singletons = [response_id for response_id in still_missing if response_id in singleton_retry_ids]
+        call_diagnostics["planned_calls"] += len(pending_singletons)
+        for response_id in pending_singletons:
             if _budget_expired():
                 stop_reason = "scope_deadline"
                 break
-            if response_id in singleton_retry_ids:
-                await _repair_ids([response_id], singleton_models=singleton_models)
+            call_diagnostics["planned_calls"] -= 1
+            await _repair_ids([response_id], singleton_models=singleton_models)
 
     fallback_ids = [
         response_id for response_id in expected_ids if response_id not in normalized
     ]
     repaired_count = len(normalized) - initial_classified_count
+    if fallback_ids and _budget_expired():
+        stop_reason = "scope_deadline"
     for response_id in fallback_ids:
         normalized[response_id] = [{"theme_id": "other", "sentiment": "neutral"}]
 
@@ -1618,6 +1691,7 @@ async def _classify_batch_direct(
         **call_diagnostics,
         **normalization_stats,
         "normalized_count": sum(normalization_stats.values()),
+        "calls": calls,
         "stop_reason": stop_reason or ("unclassified_responses" if fallback_ids else ""),
         "classifications": [
             {
@@ -1784,6 +1858,12 @@ async def _batch_qualitative_analysis(
 
     for item_index, (scope_key, col_idx, part_index, part, entries) in enumerate(scopes, 1):
         scope_started = time.monotonic()
+        use_scope_recovery = task_prefix == "insight"
+        deadline = scope_started + LLM_QUALITATIVE_SCOPE_TIMEOUT_SECONDS if use_scope_recovery else None
+
+        def _scope_expired():
+            return deadline is not None and time.monotonic() >= deadline
+
         display_index, display_total = _scope_position or (item_index, len(scopes))
         col = next((c for c in plan["columns"] if c["index"] == col_idx), None)
         question_name = (col and col.get("name")) or (
@@ -1855,7 +1935,7 @@ async def _batch_qualitative_analysis(
 
         original_header = headers[col_idx] if 0 <= col_idx < len(headers) else question_name
         column_entries = open_text.get(col_idx, open_text.get(str(col_idx), entries))
-        if task_prefix == "insight" and _is_non_opinion_identifier_scope(original_header, column_entries):
+        if use_scope_recovery and _is_non_opinion_identifier_scope(original_header, column_entries):
             reason = "标识/编号类字段，已跳过观点主题提炼"
             skipped_diag = _cluster_diag_column(col_idx, col_name, total, 0)
             skipped_diag.update(
@@ -1882,14 +1962,105 @@ async def _batch_qualitative_analysis(
             continue
 
         # ── Phase A：分批提取主题候选 ──────────────────────────────────────
-        batches = [entries[i:i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
+        batches = (
+            _split_extract_batches(entries, BATCH_SIZE, LLM_THEME_EXTRACT_MAX_BATCH_CHARS)
+            if use_scope_recovery
+            else [entries[i:i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
+        )
         all_candidates: list[dict] = []
         diag = _cluster_diag_column(col_idx, col_name, total, len(batches))
         diagnostics[str(scope_key)] = diag
         diag["input_chars"] = sum(len(str(entry.get("text") or "")) for entry in entries)
-
+        diag["initial_planned_calls"] = len(batches) * 2 + 1
+        diag["scope_budget_seconds"] = LLM_QUALITATIVE_SCOPE_TIMEOUT_SECONDS if deadline is not None else None
+        # Phase B 和 C 的初始调用先计入计划，执行时由各自的实际计划替换。
+        diag["planned_calls"] = len(batches) + 1
         extract_factories = []
         repair_events: asyncio.Queue = asyncio.Queue()
+
+        async def _extract_once(batch: list[dict], bi: int) -> dict:
+            query, source_texts = _build_theme_extract_query(col_name, batch)
+            normalized = Counter()
+
+            def _validate(data):
+                if use_scope_recovery:
+                    normalized.update(_normalize_theme_candidates(data, source_texts))
+                return _validate_theme_candidates(data, source_texts)
+
+            result = await _direct_json_call(
+                _get_theme_extract_system_prompt(),
+                query,
+                models=(LLM_THEME_EXTRACT_MODEL, *LLM_THEME_EXTRACT_FALLBACK_MODELS),
+                max_tokens=LLM_THEME_EXTRACT_MAX_TOKENS,
+                reasoning_effort=LLM_THEME_EXTRACT_REASONING or None,
+                validator=_validate,
+                on_repair=lambda error: repair_events.put_nowait({"batch": bi, "error": error}),
+                on_attempt_event=on_attempt_event,
+                model_task_key=f"{task_prefix}.extract",
+                prefer_fallback_on_repair=use_scope_recovery,
+                skip_repair_on_truncation=use_scope_recovery,
+                deadline=deadline,
+            )
+            return {
+                **_theme_call_diagnostics(result),
+                **result,
+                **normalized,
+                "input_chars": sum(map(len, source_texts)),
+                "input_responses": len(batch),
+                "normalized_count": sum(normalized.values()),
+                "data": _hydrate_theme_candidate_quotes(result.get("data"), source_texts),
+            }
+
+        async def _extract(batch: list[dict], bi: int) -> dict:
+            original = await _extract_once(batch, bi)
+            themes = (original["data"] or {}).get("themes") or []
+            if themes or deadline is None or len(batch) < 4 or deadline - time.monotonic() <= 30:
+                return original
+
+            repair_events.put_nowait({
+                "batch": bi,
+                "split": True,
+                "stop_reason": original["stop_reason"],
+            })
+            split_started = time.monotonic()
+            mid = len(batch) // 2
+            children = []
+            combined = original.copy()
+            combined["split_count"] = 1
+            for child_batch in (batch[:mid], batch[mid:]):
+                # 子批沿用父批的并发槽位和截止时间，且不再继续拆分。
+                child = await _extract_once(child_batch, bi)
+                child_themes = (child["data"] or {}).get("themes") or []
+                themes.extend(child_themes)
+                _add_theme_call_diagnostics(combined, child)
+                combined["normalized_dropped_invalid_ref_count"] = (
+                    combined.get("normalized_dropped_invalid_ref_count", 0)
+                    + child.get("normalized_dropped_invalid_ref_count", 0)
+                )
+                children.append({
+                    **_theme_call_record(child),
+                    "input_responses": len(child_batch),
+                    "themes": len(child_themes),
+                })
+            combined["split_batches"] = children
+            combined["finish_reason"] = original["finish_reason"]
+            combined["duration_seconds"] = round(
+                original.get("duration_seconds", 0) + time.monotonic() - split_started, 3,
+            )
+            combined["data"] = {"themes": themes} if themes else None
+            if themes:
+                combined["initial_error"] = original.get("error", "")
+                combined["error"] = ""
+            if _scope_expired() or any(child["stop_reason"] == "scope_deadline" for child in children):
+                combined["stop_reason"] = "scope_deadline"
+            elif not themes:
+                combined["stop_reason"] = "split_failed"
+            elif any(not child["themes"] for child in children):
+                combined["stop_reason"] = "partial_split_recovery"
+            else:
+                combined["stop_reason"] = ""
+            return combined
+
         for bi, batch in enumerate(batches, 1):
             yield (
                 "analysis_progress",
@@ -1904,37 +2075,11 @@ async def _batch_qualitative_analysis(
                     "impact": "none",
                 },
             )
-            query, source_texts = _build_theme_extract_query(col_name, batch)
 
-            async def _extract(
-                query=query,
-                source_texts=source_texts,
-                bi=bi,
-            ):
-                result = await _direct_json_call(
-                    _get_theme_extract_system_prompt(),
-                    query,
-                    models=(
-                        LLM_THEME_EXTRACT_MODEL,
-                        *LLM_THEME_EXTRACT_FALLBACK_MODELS,
-                    ),
-                    max_tokens=LLM_THEME_EXTRACT_MAX_TOKENS,
-                    reasoning_effort=LLM_THEME_EXTRACT_REASONING or None,
-                    validator=lambda data: _validate_theme_candidates(
-                        data, source_texts
-                    ),
-                    on_repair=lambda error: repair_events.put_nowait(
-                        {"batch": bi, "error": error}
-                    ),
-                    on_attempt_event=on_attempt_event,
-                    model_task_key=f"{task_prefix}.extract",
-                )
-                result["data"] = _hydrate_theme_candidate_quotes(
-                    result.get("data"), source_texts
-                )
-                return result
+            async def _run_extract(batch=batch, bi=bi):
+                return await _extract(batch, bi)
 
-            extract_factories.append(_extract)
+            extract_factories.append(_run_extract)
 
         extracted_by_batch: dict[int, list[dict]] = {}
         async for event_type, payload in _run_bounded_calls(
@@ -1946,6 +2091,23 @@ async def _batch_qualitative_analysis(
                 yield ("heartbeat", "")
                 continue
             if event_type == "call_progress":
+                split = payload.get("split", False)
+                if split:
+                    reason = {
+                        "output_truncated": "模型输出被截断",
+                        "timeout": "模型请求超时",
+                    }.get(payload["stop_reason"], "本批未生成有效主题")
+                    message = f"{reason}，正在拆成两批重试"
+                    impact = "原始回答完整保留，正在等待重试结果。"
+                else:
+                    message = (
+                        f"{_theme_failure_summary(payload.get('error', ''))}，"
+                        "正在自动修正并重新调用（1/1）"
+                    )
+                    impact = (
+                        "格式校验未通过，正在自动重试（1/1），"
+                        "原始回答不受影响；恢复后此提醒将自动消失。"
+                    )
                 yield (
                     "analysis_progress",
                     {
@@ -1956,14 +2118,8 @@ async def _batch_qualitative_analysis(
                         "batch_total": len(batches),
                         "retry_index": 1,
                         "retry_total": 1,
-                        "message": (
-                            f"{_theme_failure_summary(payload.get('error', ''))}，"
-                            "正在自动修正并重新调用（1/1）"
-                        ),
-                        "impact": (
-                            "格式校验未通过，正在自动重试（1/1），"
-                            "原始回答不受影响；恢复后此提醒将自动消失。"
-                        ),
+                        "message": message,
+                        "impact": impact,
                     },
                 )
                 continue
@@ -1972,21 +2128,36 @@ async def _batch_qualitative_analysis(
             parsed = result.get("data")
             themes = parsed.get("themes", []) if isinstance(parsed, dict) else []
             phase_a = {
-                **_theme_call_diagnostics(result),
+                **_theme_call_record(result),
                 "batch": bi,
-                "raw_len": result.get("raw_len", 0),
+                "input_responses": result["input_responses"],
+                "split_batches": result.get("split_batches", []),
+                "normalized_dropped_invalid_ref_count": result.get("normalized_dropped_invalid_ref_count", 0),
                 "parsed": bool(themes),
                 "themes": len(themes),
-                "model": result.get("model", ""),
-                "repaired": bool(result.get("repaired")),
                 "error": result.get("error", ""),
-                "duration_seconds": result.get("duration_seconds", 0),
             }
+            if result.get("initial_error"):
+                phase_a["initial_error"] = result["initial_error"]
             diag["phase_a"].append(phase_a)
             _add_theme_call_diagnostics(diag, phase_a)
             if themes:
                 extracted_by_batch[bi] = themes
-                if result.get("repaired"):
+                if result.get("split_count"):
+                    partial = result.get("stop_reason") in {"partial_split_recovery", "scope_deadline"}
+                    yield (
+                        "analysis_progress",
+                        {
+                            **progress_base,
+                            "status": "degraded" if partial else "recovered",
+                            "step": "extracting",
+                            "batch_index": bi,
+                            "batch_total": len(batches),
+                            "message": "拆批后已保留部分主题" if partial else "拆批重试成功，继续处理",
+                            "impact": "部分回答未生成主题候选，原文已保留。" if partial else "none",
+                        },
+                    )
+                elif result.get("repaired"):
                     yield (
                         "analysis_progress",
                         {
@@ -2026,9 +2197,18 @@ async def _batch_qualitative_analysis(
         for bi in sorted(extracted_by_batch):
             all_candidates.extend(extracted_by_batch[bi])
 
-        if not all_candidates:
+        effective_batch_count = len(batches) + diag["split_count"]
+        diag["effective_batch_count"] = effective_batch_count
+        diag["candidate_count"] = len(all_candidates)
+        budget_exhausted = _scope_expired() or diag["stop_reason"] == "scope_deadline"
+        if not all_candidates or budget_exhausted:
             diag["status"] = "failed"
-            diag["reason"] = diag["reason"] or "主题提取未返回 themes"
+            diag["quality_status"] = "failed"
+            if budget_exhausted:
+                diag.update(timed_out=True, stop_reason="scope_deadline", reason="逐题分析达到总时间预算")
+            else:
+                diag["reason"] = "主题提取未返回 themes"
+                diag["stop_reason"] = diag["stop_reason"] or "no_themes"
             diag["elapsed_seconds"] = round(time.monotonic() - scope_started, 3)
             yield (
                 "analysis_progress",
@@ -2036,10 +2216,16 @@ async def _batch_qualitative_analysis(
                     **progress_base,
                     "status": "degraded",
                     "step": "completed",
-                    "message": "本题未形成可用主题，报告写作将直接分析全部原文",
+                    "message": (
+                        "本题达到分析时间上限，报告写作将使用原文兜底"
+                        if diag["stop_reason"] == "scope_deadline"
+                        else "本题未形成可用主题，报告写作将直接分析全部原文"
+                    ),
                     "impact": (
-                        "未生成本题的主题统计表，写报告时会直接阅读全部玩家原文；"
-                        "结论可正常写出，仅缺少本题的精确主题人数与占比。"
+                        "本题原文仍供写作参考，本次缺少精确的主题人数与占比。"
+                        if diag["stop_reason"] == "scope_deadline"
+                        else "未生成本题的主题统计表，写报告时会直接阅读全部玩家原文；"
+                             "结论可正常写出，仅缺少本题的精确主题人数与占比。"
                     ),
                     "elapsed_seconds": diag["elapsed_seconds"],
                 },
@@ -2079,6 +2265,8 @@ async def _batch_qualitative_analysis(
                 ),
                 on_attempt_event=on_attempt_event,
                 model_task_key=f"{task_prefix}.merge",
+                prefer_fallback_on_repair=use_scope_recovery,
+                deadline=deadline,
             )
 
         async for event_type, payload in _run_bounded_calls(
@@ -2113,8 +2301,10 @@ async def _batch_qualitative_analysis(
         recovery_error = ""
         if (
             not final_themes
-            and len(batches) == 1
+            and effective_batch_count == 1
             and len(extracted_by_batch) == 1
+            and not _scope_expired()
+            and merge_result.get("stop_reason") != "scope_deadline"
         ):
             recovered, recovery_error = _recover_single_batch_themes(all_candidates)
             if recovered:
@@ -2129,29 +2319,30 @@ async def _batch_qualitative_analysis(
                 if item
             )
         diag["phase_b"] = {
-            **_theme_call_diagnostics(merge_result),
-            "raw_len": merge_result.get("raw_len", 0),
+            **_theme_call_record(merge_result),
             "parsed": bool(final_themes),
             "themes": len(final_themes),
-            "model": merge_result.get("model", ""),
-            "repaired": bool(merge_result.get("repaired")),
             "error": phase_b_error,
-            "duration_seconds": merge_result.get("duration_seconds", 0),
             "strategy": recovery_strategy or "llm_merge",
             "recovered": bool(recovery_strategy),
             "candidate_count": len(all_candidates),
             "source_candidate_coverage": 1.0 if final_themes else 0.0,
         }
+        diag["planned_calls"] -= 1
         _add_theme_call_diagnostics(diag, diag["phase_b"])
         if recovery_strategy:
             diag["phase_b"]["initial_error"] = merge_error or "未返回 themes"
         diag["themes"] = len(final_themes)
 
-        if not final_themes:
+        budget_exhausted = _scope_expired() or diag["stop_reason"] == "scope_deadline"
+        if not final_themes or budget_exhausted:
             diag["status"] = "failed"
-            diag["reason"] = (
-                f"主题合并失败：{diag['phase_b']['error'] or '未返回 themes'}"
-            )
+            diag["quality_status"] = "failed"
+            if budget_exhausted:
+                diag.update(timed_out=True, stop_reason="scope_deadline", reason="逐题分析达到总时间预算")
+            else:
+                diag["reason"] = f"主题合并失败：{diag['phase_b']['error'] or '未返回 themes'}"
+                diag["stop_reason"] = diag["stop_reason"] or "merge_failed"
             diag["elapsed_seconds"] = round(time.monotonic() - scope_started, 3)
             yield (
                 "analysis_progress",
@@ -2159,10 +2350,16 @@ async def _batch_qualitative_analysis(
                     **progress_base,
                     "status": "degraded",
                     "step": "completed",
-                    "message": "主题合并未完成，报告写作将直接分析全部原文",
+                    "message": (
+                        "本题达到分析时间上限，报告写作将使用原文兜底"
+                        if diag["stop_reason"] == "scope_deadline"
+                        else "主题合并未完成，报告写作将直接分析全部原文"
+                    ),
                     "impact": (
-                        "主题合并未完成，写报告时会直接阅读全部玩家原文；"
-                        "结论可正常写出，仅缺少本题的精确主题人数与占比。"
+                        "本题原文仍供写作参考，本次缺少精确的主题人数与占比。"
+                        if diag["stop_reason"] == "scope_deadline"
+                        else "主题合并未完成，写报告时会直接阅读全部玩家原文；"
+                             "结论可正常写出，仅缺少本题的精确主题人数与占比。"
                     ),
                     "elapsed_seconds": diag["elapsed_seconds"],
                 },
@@ -2206,7 +2403,11 @@ async def _batch_qualitative_analysis(
         quotes_pool: dict[str, list] = {t["id"]: [] for t in final_themes}
 
         classify_factories = []
+        batch_offsets = []
+        offset = 0
         for bi, batch in enumerate(batches, 1):
+            batch_offsets.append(offset)
+            offset += len(batch)
             yield (
                 "analysis_progress",
                 {
@@ -2228,7 +2429,8 @@ async def _batch_qualitative_analysis(
                     batch,
                     on_attempt_event=on_attempt_event,
                     model_task_key=f"{task_prefix}.classify",
-                    scope_recovery=task_prefix == "insight",
+                    scope_recovery=use_scope_recovery,
+                    deadline=deadline,
                 )
 
             classify_factories.append(_classify)
@@ -2251,6 +2453,8 @@ async def _batch_qualitative_analysis(
             classifications = result.get("classifications", [])
             phase_c = {
                 **_theme_call_diagnostics(result),
+                "calls": result.get("calls", []),
+                "input_responses": len(batch),
                 "normalized_redundant_other_count": result.get("normalized_redundant_other_count", 0),
                 "normalized_other_sentiment_count": result.get("normalized_other_sentiment_count", 0),
                 "batch": bi,
@@ -2282,7 +2486,7 @@ async def _batch_qualitative_analysis(
                     (
                         batch[resp_idx].get("respondent_key")
                         if deduplicate_respondents else ""
-                    ) or f"entry:{batch_index * BATCH_SIZE + resp_idx}"
+                    ) or f"entry:{batch_offsets[batch_index] + resp_idx}"
                 )
                 phase_c["assignments"] += len(assignments)
                 for assign in assignments:
@@ -2311,20 +2515,26 @@ async def _batch_qualitative_analysis(
                         ))
             diag["assignments"] += phase_c["assignments"]
             diag["phase_c"].append(phase_c)
+            diag["planned_calls"] -= 1
             _add_theme_call_diagnostics(diag, phase_c)
 
         # ── 统计汇总 ──────────────────────────────────────────────────────
         fallback_count = sum(item["missing_fallback"] for item in diag["phase_c"])
         diag["classification_fallback_count"] = fallback_count
         classified_responses = diag["classifications"]
-        if task_prefix == "insight":
+        if use_scope_recovery:
             classified_responses -= fallback_count
         diag["classification_coverage"] = (
             round(classified_responses / total, 4) if total else 0.0
         )
-        if classified_responses == 0 or total == 0:
+        if classified_responses == 0 or diag["stop_reason"] == "scope_deadline":
             diag["status"] = "failed"
-            diag["reason"] = "分类阶段未产生任何主题归属"
+            diag["quality_status"] = "failed"
+            if diag["stop_reason"] == "scope_deadline":
+                diag.update(timed_out=True, reason="逐题分析达到总时间预算")
+            else:
+                diag["reason"] = "分类阶段未产生任何主题归属"
+                diag["stop_reason"] = diag["stop_reason"] or "no_classifications"
             diag["elapsed_seconds"] = round(time.monotonic() - scope_started, 3)
             yield (
                 "analysis_progress",
@@ -2332,10 +2542,16 @@ async def _batch_qualitative_analysis(
                     **progress_base,
                     "status": "degraded",
                     "step": "completed",
-                    "message": "回答归类未完成，报告写作将直接分析全部原文",
+                    "message": (
+                        "本题达到分析时间上限，报告写作将使用原文兜底"
+                        if diag["stop_reason"] == "scope_deadline"
+                        else "回答归类未完成，报告写作将直接分析全部原文"
+                    ),
                     "impact": (
-                        "未完成本题的主题归类，写报告时会直接阅读全部玩家原文；"
-                        "结论可正常写出，仅缺少本题的主题人数与情感分布。"
+                        "本题原文仍供写作参考，本次缺少精确的主题人数与情感分布。"
+                        if diag["stop_reason"] == "scope_deadline"
+                        else "未完成本题的主题归类，写报告时会直接阅读全部玩家原文；"
+                             "结论可正常写出，仅缺少本题的主题人数与情感分布。"
                     ),
                     "elapsed_seconds": diag["elapsed_seconds"],
                 },
@@ -2414,15 +2630,23 @@ async def _batch_qualitative_analysis(
         diag["status"] = "ok"
         diag["reason"] = ""
         failed_extract_batches = len(batches) - len(extracted_by_batch)
+        partial_extract_batches = sum(
+            item["stop_reason"] == "partial_split_recovery" for item in diag["phase_a"]
+        )
+        diag["failed_extract_batches"] = failed_extract_batches
+        diag["partial_extract_batches"] = partial_extract_batches
         degraded_reasons = []
+        if partial_extract_batches:
+            degraded_reasons.append(f"{partial_extract_batches} 个批次仅恢复部分主题")
         if failed_extract_batches:
             degraded_reasons.append(
                 f"{failed_extract_batches} 个批次改用原文直写"
             )
         if fallback_count:
-            degraded_reasons.append(
-                f"有 {fallback_count} 条回答未归入具体主题"
-            )
+            description = f"有 {fallback_count} 条回答未归入具体主题"
+            if any(item["stop_reason"] == "singleton_retry_limit" for item in diag["phase_c"]):
+                description += "，部分批次待补修条数超过逐条重试上限"
+            degraded_reasons.append(description)
         diag["quality_status"] = "degraded" if degraded_reasons else "ok"
         diag["elapsed_seconds"] = round(time.monotonic() - scope_started, 3)
         yield (
