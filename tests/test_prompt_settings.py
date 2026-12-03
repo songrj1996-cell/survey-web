@@ -37,8 +37,6 @@ EXPECTED_PROMPT_KEYS = {
     "report_writer_system",
     "writer_requirements",
     "large_sample_writer_requirements",
-    "insight_writer_requirements",
-    "insight_core_requirements",
     "report_source_translation_system",
     "report_qa_system",
     "theme_extract_system",
@@ -146,7 +144,7 @@ class PromptCatalogTests(unittest.TestCase):
         catalog = prompt_storage.DEFAULT_PROMPTS
 
         self.assertEqual(set(catalog), EXPECTED_PROMPT_KEYS)
-        self.assertEqual(len(catalog), 41)
+        self.assertEqual(len(catalog), 39)
         self.assertNotIn("upload_guide", catalog)
         self.assertNotIn("quick_writer_requirements", catalog)
         self.assertEqual(
@@ -255,6 +253,37 @@ class PromptCatalogTests(unittest.TestCase):
                 self.assertEqual({key: saved[key] for key in keys}, archived)
                 self.assertEqual(prompt_storage._get_prompt_text("postwrite_writer_system"),
                                  prompt_storage.DEFAULT_POSTWRITE_WRITER)
+
+    def test_retired_insight_prompts_stay_on_disk_and_out_of_writer_context(self):
+        from app.services import report_engine
+        archived = {
+            "insight_writer_requirements": {"current": "OLD_INSIGHT_PART", "history": [], "version": 1},
+            "insight_core_requirements": {"current": "OLD_INSIGHT_CORE", "history": [], "version": 1},
+        }
+        with tempfile.TemporaryDirectory(prefix="insight-prompt-isolation-") as temp_dir:
+            prompt_file = os.path.join(temp_dir, "prompts.json")
+            _write_json(prompt_file, {**deepcopy(prompt_storage.DEFAULT_PROMPTS), **archived})
+            before = _sha256(prompt_file)
+            plan = {"columns": [], "parts": [{"name": "概念", "column_indexes": []}]}
+            with patch.object(prompt_storage, "PROMPTS_FILE", prompt_file):
+                saved = prompt_storage._load_prompts()
+                parts = report_engine._writer_parts_meta(plan, [])
+                queries = [
+                    report_engine._build_writer_part_context_query(
+                        parts[0], part_stats_md="", open_text={}, plan=plan, headers=[],
+                    ),
+                    report_engine._build_writer_part_context_query(
+                        parts[0], part_stats_md="", open_text={}, plan=plan, headers=[], clustered_themes={},
+                    ),
+                    report_engine._build_writer_core_context_query(
+                        parts, [], stats_md="", viewpoint_stats_md="", bug_section="",
+                    ),
+                ]
+                self.assertTrue(archived.keys().isdisjoint(prompt_storage.DEFAULT_PROMPTS))
+                self.assertEqual({key: saved[key] for key in archived}, archived)
+                for query in queries:
+                    self.assertNotIn("OLD_INSIGHT_", query)
+                self.assertEqual(_sha256(prompt_file), before)
 
     def test_version_bumps_refresh_defaults_but_preserve_custom_content(self):
         for key, previous_version in (

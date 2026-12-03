@@ -53,7 +53,6 @@ from app.storage.prompts import (
     _get_theme_extract_system_prompt,
     _get_theme_merge_system_prompt as _get_theme_merge_system_prompt_base,
     _get_writer_requirements,
-    _get_prompt_text,
 )
 
 _THEME_MERGE_RUNTIME_CONTRACT = """\
@@ -2745,6 +2744,8 @@ def _build_open_text_fallback_md(
     clustered_themes: dict,
     plan: dict,
     headers: list[str],
+    *,
+    part_index: int | None = None,
 ) -> str:
     """Build a deterministic raw-text fallback for open columns without themes."""
     if not open_text:
@@ -2755,7 +2756,9 @@ def _build_open_text_fallback_md(
     total_chars = 0
     max_chars = 45000
 
-    for scope_key, col_idx, part_index, part, entries in _open_text_scopes(open_text, plan):
+    for scope_key, col_idx, scope_part_index, part, entries in _open_text_scopes(open_text, plan):
+        if part_index is not None and scope_part_index != part_index:
+            continue
         idx_key = str(scope_key)
         if idx_key in clustered_keys:
             continue
@@ -2769,7 +2772,7 @@ def _build_open_text_fallback_md(
             name = _question_name_with_branch(name, plan, col_idx)
         filter_desc = _part_filter_desc(part, plan)
         if filter_desc:
-            name = f"Part {part_index} {part.get('name')} / {name}【{filter_desc}】"
+            name = f"Part {scope_part_index} {part.get('name')} / {name}【{filter_desc}】"
         lines = [f"### {name}（列 {col_idx}，共 {len(entries)} 条非空回答；以下为抽样原文）"]
         name = f"{name}{_open_text_source_note(entries)}"
         lines[0] = f"### {name} (col {col_idx}, {len(entries)} responses; sampled raw text)"
@@ -2797,35 +2800,7 @@ def _build_open_text_fallback_md(
     )
 
 
-def _build_large_sample_writer_query(
-    stats_md: str,
-    clustered_themes: dict,
-    plan: dict,
-    headers: list[str],
-    open_text: dict | None = None,
-    qualitative_context: dict | None = None,
-    quantitative_first: bool = False,
-    viewpoint_stats_md: str = "",
-    concise_insight: bool = False,
-) -> str:
-    parts_lines = ["  Part 1 受访者画像（固定）"]
-    for i, p in enumerate(plan["parts"], 2):
-        if "column_indexes" in p:
-            col_names = []
-            for idx in p["column_indexes"]:
-                col = next((c for c in plan["columns"] if c["index"] == idx), None)
-                nm = (col and col.get("name")) or (headers[idx] if idx < len(headers) else f"列{idx}")
-                rl = col["role"] if col else "?"
-                col_names.append(f"{nm}({rl})")
-            filter_desc = _part_filter_desc(p, plan)
-            suffix = f"；{filter_desc}" if filter_desc else ""
-            parts_lines.append(f"  Part {i} {p['name']}: {'; '.join(col_names)}{suffix}")
-        else:
-            scope = p.get("scope", "")
-            parts_lines.append(f"  Part {i} {p['name']}" + (f": {scope}" if scope else ""))
-    plan_summary = "<plan>\n报告结构：\n" + "\n".join(parts_lines) + "\n</plan>"
-    branch_logic_block = _build_branch_logic_block(plan.get("branch_rules"))
-
+def _render_large_sample_themes(clustered_themes: dict, *, include_sources: bool = False) -> str:
     theme_blocks = []
     for col_idx, data in clustered_themes.items():
         col_name = data["col_name"]
@@ -2853,7 +2828,12 @@ def _build_large_sample_writer_query(
                 lines.append(f"- 正面（{t['positive_count']:,} / {t['positive_pct']}%）：{t['positive_summary']}")
             if t["negative_summary"] or t["negative_count"]:
                 lines.append(f"- 负面（{t['negative_count']:,} / {t['negative_pct']}%）：{t['negative_summary']}")
-            if t["quotes"]:
+            if include_sources and t.get("quote_evidence"):
+                lines.append("- 代表原文及来源：")
+                for item in t["quote_evidence"]:
+                    source = item.get("source") or "来源未标注"
+                    lines.append(f'  > [{source}] "{item["quote"]}"')
+            elif t["quotes"]:
                 lines.append(f"- 代表原文（请在报告中完整引用，并附中文翻译）：")
                 for q in t["quotes"]:
                     lines.append(f'  > "{q}"')
@@ -2867,10 +2847,41 @@ def _build_large_sample_writer_query(
 
         theme_blocks.append("\n".join(lines))
 
-    open_text_md = (
+    return (
         "<open_text_themes>\n" + "\n\n".join(theme_blocks) + "\n</open_text_themes>"
         if theme_blocks else "<open_text_themes>（无开放题聚类结果）</open_text_themes>"
     )
+
+
+def _build_large_sample_writer_query(
+    stats_md: str,
+    clustered_themes: dict,
+    plan: dict,
+    headers: list[str],
+    open_text: dict | None = None,
+    qualitative_context: dict | None = None,
+    quantitative_first: bool = False,
+    viewpoint_stats_md: str = "",
+) -> str:
+    parts_lines = ["  Part 1 受访者画像（固定）"]
+    for i, p in enumerate(plan["parts"], 2):
+        if "column_indexes" in p:
+            col_names = []
+            for idx in p["column_indexes"]:
+                col = next((c for c in plan["columns"] if c["index"] == idx), None)
+                nm = (col and col.get("name")) or (headers[idx] if idx < len(headers) else f"列{idx}")
+                rl = col["role"] if col else "?"
+                col_names.append(f"{nm}({rl})")
+            filter_desc = _part_filter_desc(p, plan)
+            suffix = f"；{filter_desc}" if filter_desc else ""
+            parts_lines.append(f"  Part {i} {p['name']}: {'; '.join(col_names)}{suffix}")
+        else:
+            scope = p.get("scope", "")
+            parts_lines.append(f"  Part {i} {p['name']}" + (f": {scope}" if scope else ""))
+    plan_summary = "<plan>\n报告结构：\n" + "\n".join(parts_lines) + "\n</plan>"
+    branch_logic_block = _build_branch_logic_block(plan.get("branch_rules"))
+
+    open_text_md = _render_large_sample_themes(clustered_themes)
     fallback_md = _build_open_text_fallback_md(open_text, clustered_themes, plan, headers)
 
     satisfaction_md = _extract_satisfaction_stats(stats_md)
@@ -2883,13 +2894,11 @@ def _build_large_sample_writer_query(
         has_satisfaction=bool(satisfaction_md),
         has_business_context=has_context,
     )
-    if concise_insight:
-        requirements = _get_prompt_text("insight_writer_requirements") + "\n" + _get_prompt_text("insight_core_requirements")
     qualitative_stats_rule = (
         "\n- 系统会在对应 Part 内确定性插入客观题统计表。不要自行复制客观题统计表或新增统计章节；"
         "必须在本节总结或后续主题分析中说明相关统计大致代表什么、有哪些样本或解释限制，"
         "无法形成可靠解释时不要机械复述最高项和最低项。"
-        if not quantitative_first and not concise_insight else ""
+        if not quantitative_first else ""
     )
     viewpoint_rule = (
         "\n- 玩家直接表达的观点，其人数、分母和占比必须逐字使用 "
@@ -3114,27 +3123,42 @@ def _build_writer_part_context_query(
     analysis_focus: dict | None = None,
     viewpoint_stats_md: str = "",
     quantitative_first: bool = False,
-    concise_insight: bool = False,
+    clustered_themes: dict | None = None,
 ) -> str:
     """为单个 Part 构造自包含且不含其它 Part 原文的写作请求。"""
     plan_summary, open_text_md, requirements = _build_writer_context(
         "",
-        open_text,
+        open_text if clustered_themes is None else {},
         plan,
         headers,
         analysis_focus=analysis_focus,
         viewpoint_stats_md=viewpoint_stats_md,
         part_index=part["i"],
     )
-    if concise_insight:
-        return (
-            f"{plan_summary}\n\n<stats>\n{part_stats_md}\n</stats>\n{open_text_md}\n{viewpoint_stats_md}\n"
-            + _build_business_context_block(qualitative_context, "仅用于本章决策问题")
-            + "\n" + _get_prompt_text("insight_writer_requirements")
-            + f"\n本轮只输出 ## Part {part['i']} {part['name']}，选择影响决策的发现；不写本节总结、总体判断或末尾行动清单。"
-            + "每条发现只展开一次，说明可靠数字、原因或场景、分歧与行动含义。跨题分析应标注为分析推断。"
-            + "数字仅取自提供的统计，分母、人群与分支不得改变；证据不足说明无法判断。"
-            + "正文不生成大段引文和逐观点引用表，用户可按题查看原文；低频严重风险保留并标注待核实。"
+    if clustered_themes is not None:
+        scope_keys = {
+            str(scope_key)
+            for scope_key, _, scope_part_index, _, _ in _open_text_scopes(open_text, plan)
+            if scope_part_index == part["i"]
+        }
+        part_themes = {
+            key: value for key, value in clustered_themes.items()
+            if str(key) in scope_keys
+        }
+        open_text_md = "\n\n".join(filter(None, (
+            _render_large_sample_themes(part_themes, include_sources=True),
+            _build_open_text_fallback_md(
+                open_text, part_themes, plan, headers, part_index=part["i"],
+            ),
+            viewpoint_stats_md,
+        )))
+        large_requirements = _get_large_sample_writer_requirements(
+            has_business_context=_has_business_context(qualitative_context),
+        )
+        requirements += (
+            "\n\n大样本写作要求适用证据取舍和样本口径。"
+            "本轮只写指定 Part，章节顺序、引用格式和数量以本轮 Part 写作指令为准。\n"
+            + large_requirements
         )
     return (
         "下面只提供当前 Part 可使用的证据；不得假设或引用其它 Part 的原文。\n\n"
@@ -3221,10 +3245,14 @@ def _build_writer_part_query(
     )
 
 
-def _build_writer_bug_query() -> str:
+def _build_writer_bug_query(*, uses_sampled_evidence: bool = False) -> str:
     """多轮生成的 Bug 模块轮：需要则只输出该模块，否则只回 NONE。"""
+    review_scope = (
+        "逐题主题证据与抽样原文，判断"
+        if uses_sampled_evidence else "**全部**开放反馈，按 <report_spec> 第 8 条判断"
+    )
     return (
-        "**本轮任务**：现在通览 <open_text> 里的**全部**开放反馈，按 <report_spec> 第 8 条判断是否需要 "
+        f"**本轮任务**：现在通览 <open_text> 里的{review_scope}是否需要 "
         "`## Bug 或待确认问题` 模块（仅当确有疑似功能 bug、体验异常、规则不明、玩家无法判断是否设计如此的问题时才需要）。\n"
         "- 若需要：**只**输出该模块——以 `## Bug 或待确认问题` 开头，下接 Markdown 表格，字段固定为 "
         "`问题类型`、`待确认问题`、`玩家信息`、`玩家原文翻译`，不要输出任何其它章节或解释。\n"
@@ -3612,15 +3640,23 @@ def _build_writer_bug_context_query(
     plan: dict,
     headers: list[str],
     qualitative_context: dict | None = None,
+    *,
+    clustered_themes: dict | None = None,
 ) -> str:
-    """Bug 轮独立读取一次全量原文，但不继承任何章节写作历史。"""
+    """Bug 轮独立读取原文证据，不继承章节写作历史。"""
     plan_summary, open_text_md, _requirements = _build_writer_context(
-        "", open_text, plan, headers,
+        "", open_text if clustered_themes is None else {}, plan, headers,
     )
+    if clustered_themes is not None:
+        open_text_md = (
+            "<open_text>\n" + _render_large_sample_themes(clustered_themes, include_sources=True)
+            + "\n" + _build_open_text_fallback_md(open_text, {}, plan, headers)
+            + "\n</open_text>"
+        )
     return (
         f"{plan_summary}\n\n{open_text_md}"
         f"{_build_business_context_block(qualitative_context, '仅用于判断是否存在待确认问题')}\n\n"
-        + _build_writer_bug_query()
+        + _build_writer_bug_query(uses_sampled_evidence=clustered_themes is not None)
     )
 
 
@@ -3633,7 +3669,6 @@ def _build_writer_core_context_query(
     bug_section: str,
     qualitative_context: dict | None = None,
     analysis_focus: dict | None = None,
-    concise_insight: bool = False,
 ) -> str:
     """核心结论轮只读取章节成品和压缩统计，不再读取全量原始回答。"""
     generated_parts = "\n\n".join(section.strip() for section in part_sections if section.strip())
@@ -3651,11 +3686,6 @@ def _build_writer_core_context_query(
             "用于约束核心结论，原始回答已在各 Part 中完成归纳",
         )
     )
-    if concise_insight:
-        return "\n\n".join(evidence_blocks) + "\n" + _get_prompt_text("insight_core_requirements") + (
-            f"\n用 {CORE_START} 和 {CORE_END} 包裹总体判断。最多三条短判断，总计不超过250字；"
-            "不重复展开章节证据，不逐章摘要、不生成行动清单。不得补造原文中不存在的共同原因。"
-        )
     return (
         "\n\n".join(block for block in evidence_blocks if block)
         + "\n\n"

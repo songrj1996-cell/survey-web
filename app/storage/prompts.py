@@ -42,8 +42,6 @@ from app.core.config import (
     DEFAULT_REPORT_QA_SYSTEM_PROMPT,
     DEFAULT_REPORT_SOURCE_TRANSLATION_SYSTEM,
     DEFAULT_REPORT_WRITER_SYSTEM_PROMPT,
-    DEFAULT_INSIGHT_WRITER_REQUIREMENTS,
-    DEFAULT_INSIGHT_CORE_REQUIREMENTS,
     DEFAULT_RESPONSE_CLASSIFY_SYSTEM_PROMPT,
     DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT,
     DEFAULT_THEME_EXTRACT_SYSTEM_PROMPT,
@@ -189,18 +187,6 @@ DEFAULT_PROMPTS: dict = {
         order=30,
         kind="instruction",
         current=DEFAULT_LARGE_SAMPLE_WRITER_REQUIREMENTS,
-    ),
-    "insight_writer_requirements": _prompt(
-        "insight_writer_requirements", "观点洞察：正文写作",
-        "按决策价值精简正文，同一发现只展开一次，业务含义紧随发现。",
-        group="报告生成与追问", group_order=20, order=37,
-        kind="instruction", current=DEFAULT_INSIGHT_WRITER_REQUIREMENTS,
-    ),
-    "insight_core_requirements": _prompt(
-        "insight_core_requirements", "观点洞察：简短总判断",
-        "用少量判断标明优先级，不重复章节解释或行动清单。",
-        group="报告生成与追问", group_order=20, order=38,
-        kind="instruction", current=DEFAULT_INSIGHT_CORE_REQUIREMENTS,
     ),
     "report_source_translation_system": _prompt(
         "report_source_translation_system", "报告原文：中文翻译",
