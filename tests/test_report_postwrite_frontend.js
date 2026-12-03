@@ -25,8 +25,9 @@ function generationFixture(options = {}) {
   const details = new Element('div');
   const tokens = new Element('span');
   const nodes = {'report-writer-capacity':chip, 'report-generation-detail-body':details, 'report-llm-total':tokens};
+  const sessionReport = {running:true};
   const sandbox = vm.createContext({
-    $:id=>nodes[id], state:{sessionReport:{running:true}},
+    $:id=>nodes[id], state:{sessionReport},
     esc:value=>String(value ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'),
   });
   vm.runInContext(section('const REPORT_PHASE_LABELS', 'function renderReportLlmUsage('), sandbox);
@@ -35,7 +36,8 @@ function generationFixture(options = {}) {
   const progress = start();
   return {chip, details, tokens, sandbox, start, progress,
     render:(next = progress)=>sandbox._renderReportGenerationDetails(next),
-    apply:event=>sandbox._applyAnalysisProgress(progress, event)};
+    apply:event=>sandbox._applyAnalysisProgress(progress, event),
+    usage:raw=>{sessionReport.reportLlmUsage = sandbox.normalizeReportLlmUsage(raw);}};
 }
 
 test('capacity estimate and model usage share the bottom row, and explanation stays in details', () => {
@@ -48,7 +50,7 @@ test('capacity estimate and model usage share the bottom row, and explanation st
     impact:'预计可一次完成写作；预估值仅供参考。'}});
   f.render();
   assert.equal(f.chip.textContent, '容量余量充足 · 39.7%');
-  assert.match(f.tokens.textContent, /模型 \/ Token/);
+  assert.match(f.tokens.innerHTML, /模型 \/ Token/);
   assert.match(f.details.innerHTML, /含输出预留.*预估值仅供参考/);
 });
 
@@ -80,6 +82,104 @@ test('capacity stays advisory during later events and resets on every new run', 
   assert.equal(f.chip.hidden, true);
   assert.equal(f.chip.textContent, '');
   assert.doesNotMatch(f.details.innerHTML, /容量预估/);
+});
+
+test('a recovered or completed question clears its retry notice and summary badge', () => {
+  const resolutions = [
+    [{status:'recovered', impact:'none'}],
+    [{status:'recovered', impact:'已继续统计', recovery_strategy:'single_batch_candidate_recovery'}],
+    [{status:'completed', impact:'none'}],
+    [{status:'completed'}],
+    [{status:'active', step:'merging', impact:'none'}],
+    [{status:'active', step:'extracting'}, {status:'active', step:'merging'}],
+  ];
+  for (const events of resolutions) {
+    const f = generationFixture({mode:'insight', sampleCount:501});
+    const question = {phase:'themes', scope_key:'q1', question_name:'合成体验题'};
+    f.apply({...question, step:'extracting', status:'retrying', impact:'格式校验未通过，正在自动重试'});
+    f.render();
+    assert.equal(f.progress.notices.get('scope:q1').tone, 'info');
+    assert.match(f.tokens.innerHTML, /1 项自动重试中/);
+    assert.match(f.details.innerHTML, /无需手动干预/);
+    for (const event of events) f.apply({...question, ...event});
+    f.render();
+    assert.equal(f.progress.notices.size, 0, JSON.stringify(events));
+    assert.doesNotMatch(f.tokens.innerHTML, /notice-count/);
+    assert.doesNotMatch(f.details.innerHTML, /处理提醒|自动重试中/);
+  }
+});
+
+test('theme phase summary is shown only when no degraded question already explains it', () => {
+  const f = generationFixture({mode:'insight', sampleCount:501});
+  const summary = {phase:'themes', status:'degraded', impact:'部分题目已改用简化统计'};
+  f.apply({phase:'themes', scope_key:'themes', question_name:'合成题三',
+    status:'degraded', impact:'有 6 条回答未归入具体主题'});
+  f.apply(summary);
+  f.render();
+  assert.equal(f.progress.notices.size, 2, 'question and phase keys stay distinct');
+  assert.match(f.tokens.innerHTML, /1 项处理提醒/);
+  assert.match(f.details.innerHTML, /以下 1 道题使用了简化统计/);
+  assert.match(f.details.innerHTML, /少量回答未归类.*合成题三/s);
+  assert.doesNotMatch(f.details.innerHTML, /部分题目已改用简化统计/);
+  assert.equal((f.details.innerHTML.match(/<li class="report-generation-details__notice">/g) || []).length, 1);
+  f.apply({phase:'themes', scope_key:'themes', status:'completed'});
+  f.render();
+  assert.match(f.details.innerHTML, /逐题主题分析.*部分题目已改用简化统计/s);
+  assert.doesNotMatch(f.details.innerHTML, /合成题三/);
+});
+
+test('an interrupted run stops showing active retries and retains degradation notices', () => {
+  const f = generationFixture({mode:'insight', sampleCount:501});
+  f.apply({phase:'themes', scope_key:'q1', status:'retrying', impact:'正在自动重试'});
+  f.apply({phase:'themes', scope_key:'q2', status:'degraded', impact:'已改用原文直写'});
+  f.progress.endedAt = Date.now();
+  f.render();
+  assert.match(f.tokens.innerHTML, /1 项处理提醒/);
+  assert.match(f.details.innerHTML, /已改用原文直写/);
+  assert.doesNotMatch(f.details.innerHTML, /自动重试/);
+});
+
+test('usage shows a lower bound and a short phase note when billing data is missing', () => {
+  const f = generationFixture();
+  const usage = {total_tokens:99777, usage_missing_call_count:46};
+  f.usage({totals:usage, phases:{writing:usage}});
+  f.render();
+  assert.match(f.tokens.innerHTML, /已统计 99,777\+ tokens（46 次未返回计费数据，不影响正文）/);
+  assert.match(f.details.innerHTML, /99,777\+ tokens（46 次未返回计费数据）/);
+  assert.match(f.details.innerHTML, /不代表调用失败/);
+  assert.doesNotMatch(f.tokens.innerHTML + f.details.innerHTML, /usage 未返回或不完整/);
+  f.usage({totals:{usage_missing_call_count:2}});
+  f.render();
+  assert.match(f.tokens.innerHTML, /0\+ tokens（2 次未返回计费数据/);
+});
+
+test('reported zero usage is visible, while a normal run has no notice section', () => {
+  const f = generationFixture();
+  const usage = {usage_reported_call_count:1};
+  f.usage({totals:usage, phases:{writing:usage}});
+  f.render();
+  assert.match(f.tokens.innerHTML, /已统计 0 tokens/);
+  assert.match(f.details.innerHTML, /模型与用量.*已统计 0 tokens/s);
+  assert.doesNotMatch(f.details.innerHTML, /处理提醒|未返回计费数据|<button/);
+  assert.doesNotMatch(f.tokens.innerHTML, /notice-count/);
+  f.usage({totals:{call_count:1}});
+  f.render();
+  assert.match(f.tokens.innerHTML, /Token 待统计/);
+  assert.doesNotMatch(f.tokens.innerHTML, /0 tokens/);
+});
+
+test('notice and usage render dynamic labels and text as escaped content', () => {
+  const f = generationFixture();
+  const usage = {models_used:['<img src=x>'], total_tokens:20};
+  f.usage({totals:usage, phases:{writing:usage}});
+  f.apply({phase:'themes', scope_key:0, question_name:'<b>合成题</b>', status:'degraded',
+    impact:'<button>查看</button><script>bad()</script>'});
+  f.render();
+  assert.match(f.details.innerHTML, /&lt;b&gt;合成题&lt;\/b&gt;/);
+  assert.match(f.details.innerHTML, /&lt;button&gt;查看&lt;\/button&gt;/);
+  assert.match(f.details.innerHTML, /&lt;img src=x&gt;/);
+  assert.match(f.tokens.innerHTML, /&lt;img src=x&gt;/);
+  assert.doesNotMatch(f.tokens.innerHTML + f.details.innerHTML, /<button|<img|<script|<b>/);
 });
 
 function fixture(audit, canEdit = true) {
@@ -323,7 +423,7 @@ test('review uses the wider responsive right-side layout and has a local-only mo
   assert.match(css, /max-width: 900px/);
   assert.match(html, /\/static\/style\.css\?v=\d+"/);
   assert.match(html, /report-postwrite-review\.js\?v=11"/);
-  assert.match(html, /features\/report\.js\?v=69/);
+  assert.match(html, /features\/report\.js\?v=70/);
   assert.ok(html.indexOf('report-postwrite-review.js') < html.indexOf('features/report.js'));
 });
 

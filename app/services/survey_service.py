@@ -2912,7 +2912,8 @@ async def _full_report_stream(
                     "degraded",
                     msg,
                     impact=(
-                        "全部原始回答仍会交给报告写作，但失败题目的主题人数、占比和跨题归纳可能不完整"
+                        "其余题目正常；部分题目已改用原文直写或简化统计，"
+                        "写报告时仍会读取全部玩家原文，仅缺少对应题目的精确主题人数与跨题统计。"
                     ),
                 )
             else:
@@ -3084,7 +3085,8 @@ async def _full_report_stream(
                         else f"逐题主题分析完成，共处理 {len(cluster_diagnostics)} 道题"
                     ) + _elapsed_suffix(cluster_metrics),
                     impact=(
-                        "原文完整保留，但兜底题目的主题统计和跨题归纳可能不完整"
+                        "其余题目正常；部分题目已改用原文直写或简化统计，"
+                        "写报告时仍会读取全部玩家原文，仅缺少对应题目的精确主题人数与跨题统计。"
                         if failed_count or degraded_count else "none"
                     ),
                     elapsed_seconds=cluster_metrics.get("elapsed_seconds", 0),

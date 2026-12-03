@@ -112,6 +112,7 @@ function normalizeReportLlmUsage(raw) {
       || phaseUsage.fallback_models_used.length
       || phaseUsage.total_tokens
       || phaseUsage.call_count
+      || phaseUsage.usage_reported_call_count
       || phaseUsage.usage_missing_call_count
       || phaseUsage.active_calls
       || Object.keys(phaseUsage.active_models).length
@@ -125,6 +126,7 @@ function normalizeReportLlmUsage(raw) {
     || totals.fallback_models_used.length
     || totals.total_tokens
     || totals.call_count
+    || totals.usage_reported_call_count
     || totals.usage_missing_call_count
     || totals.active_calls
     || Object.keys(totals.active_models).length
@@ -160,19 +162,17 @@ function _reportUsageModelText(usage, { running = false } = {}) {
   return running ? '等待开始' : '未记录模型';
 }
 
-function _reportUsageTokensText(usage, { waitingText = 'Token 待统计' } = {}) {
+function _reportUsageTokensText(usage, { waitingText = 'Token 待统计', compact = false } = {}) {
   if (!usage) return waitingText;
-  if (
-    !usage.total_tokens
-    && !usage.usage_missing_call_count
-    && !usage.usage_reported_call_count
-  ) {
+  if (!usage.total_tokens && !usage.usage_missing_call_count && !usage.usage_reported_call_count) {
     return usage.call_count > 0 ? waitingText : '等待开始';
   }
-  const totalText = `${usage.usage_missing_call_count > 0 ? '已统计至少 ' : ''}${(usage.total_tokens || 0).toLocaleString('zh-CN')} token`;
-  return usage.usage_missing_call_count > 0
-    ? `${totalText} · ${usage.usage_missing_call_count}次调用 usage 未返回或不完整`
-    : totalText;
+  const total = (usage.total_tokens || 0).toLocaleString('zh-CN');
+  if (usage.usage_missing_call_count > 0) {
+    const missing = `${usage.usage_missing_call_count} 次未返回计费数据`;
+    return `已统计 ${total}+ tokens（${missing}${compact ? '' : '，不影响正文'}）`;
+  }
+  return `已统计 ${total} tokens`;
 }
 
 function _reportUsagePhaseMeta(
@@ -189,6 +189,7 @@ function _reportUsagePhaseMeta(
   if (!phaseUsage || (
     !phaseUsage.call_count
     && !phaseUsage.total_tokens
+    && !phaseUsage.usage_reported_call_count
     && !phaseUsage.usage_missing_call_count
     && !phaseUsage.active_calls
     && !phaseUsage.models_used.length
@@ -228,7 +229,7 @@ function _reportUsagePhaseDetailLines(usage, fallbackText) {
     || usage.usage_reported_call_count > 0
     || usage.usage_missing_call_count > 0
   ) {
-    let tokenText = _reportUsageTokensText(usage, { waitingText: '待统计' });
+    let tokenText = _reportUsageTokensText(usage, { waitingText: '待统计', compact: true });
     if (tokenText === '等待开始') tokenText = '待统计';
     lines.push(`Token 消耗：${tokenText}`);
   }
@@ -298,6 +299,7 @@ function renderReportLlmUsage({ progressState = null, running = false } = {}) {
       && (
         phaseUsage.call_count
         || phaseUsage.total_tokens
+        || phaseUsage.usage_reported_call_count
         || phaseUsage.usage_missing_call_count
         || phaseUsage.active_calls
         || phaseUsage.models_used.length
@@ -376,6 +378,16 @@ function _reportQuestionLabel(item) {
   return `${part} · ${item.question_name || '开放题'}`;
 }
 
+function _reportNoticeTag(event) {
+  if (event.status === 'retrying') return '自动重试中';
+  if (event.status === 'skipped') return '已跳过';
+  if (/未(?:能)?归入(?:具体主题|跨题观点)/.test(event.impact)) return '少量回答未归类';
+  if (event.status === 'degraded') {
+    return event.phase === 'synthesis' ? '已跳过跨题汇总' : '改用原文直写';
+  }
+  return '处理提醒';
+}
+
 function _applyAnalysisProgress(progress, event) {
   if (event.phase === 'postwrite' && event.stage === 'writer_capacity') {
     progress.capacity = event.writer_capacity || progress.capacity;
@@ -391,15 +403,30 @@ function _applyAnalysisProgress(progress, event) {
     ? (event.stage === 'comparison' ? 'comparison' : 'writing')
     : event.phase;
   const status = event.status || 'active';
-  if (event.scope_key != null) {
-    const key = String(event.scope_key);
-    progress.items.set(key, {...progress.items.get(key), ...event});
+  const scopeKey = event.scope_key != null ? String(event.scope_key) : null;
+  const previousItem = scopeKey != null ? progress.items.get(scopeKey) : null;
+  if (scopeKey != null) {
+    progress.items.set(scopeKey, {...previousItem, ...event});
   }
   // A completed question does not mean the entire phase is complete.
-  progress.phases[phase] = event.scope_key == null ? status : 'active';
-  if (event.impact && event.impact !== 'none') {
-    progress.notices.set(event.scope_key ?? phase, {
-      label: event.scope_key != null ? _reportQuestionLabel(progress.items.get(String(event.scope_key))) : REPORT_PHASE_LABELS[phase],
+  progress.phases[phase] = scopeKey == null ? status : 'active';
+  const noticeKey = scopeKey != null ? `scope:${scopeKey}` : `phase:${phase}`;
+  const movedPastRetry = previousItem && progress.notices.get(noticeKey)?.status === 'retrying' && (
+    previousItem.phase !== event.phase || (event.step && previousItem.step !== event.step)
+  );
+  if (status === 'recovered' || event.impact === 'none' || (!event.impact && (status === 'completed' || movedPastRetry))) {
+    progress.notices.delete(noticeKey);
+  } else if (event.impact) {
+    progress.notices.set(noticeKey, {
+      key: noticeKey,
+      scopeKey,
+      phase,
+      status,
+      tag: _reportNoticeTag(event),
+      tone: status === 'retrying' ? 'info' : 'warning',
+      label: scopeKey != null
+        ? _reportQuestionLabel(progress.items.get(scopeKey))
+        : (REPORT_PHASE_LABELS[phase] || '处理提醒'),
       text: event.impact,
     });
   }
@@ -483,32 +510,80 @@ function _renderWriterCapacity(notice) {
   chip.textContent = Number.isFinite(percent) ? `${label} · ${percent}%` : label;
 }
 
+function _visibleReportNotices(progress) {
+  const notices = [...progress.notices.values()].filter(
+    notice => !progress.endedAt || notice.status !== 'retrying',
+  );
+  const affectedThemeQuestions = notices.filter(
+    notice => notice.phase === 'themes' && notice.scopeKey != null && notice.status === 'degraded',
+  ).length;
+  return {
+    affectedThemeQuestions,
+    notices: affectedThemeQuestions
+      ? notices.filter(notice => notice.key !== 'phase:themes' || notice.status !== 'degraded')
+      : notices,
+  };
+}
+
 function _renderReportGenerationDetails(progress) {
   const usage = state.sessionReport.reportLlmUsage;
   const running = state.sessionReport.running && !progress.endedAt;
   const summary = _reportUsageSummaryTexts(usage, {running});
+  const {notices, affectedThemeQuestions} = _visibleReportNotices(progress);
+  const onlyRetrying = notices.length > 0 && notices.every(notice => notice.status === 'retrying');
   _renderWriterCapacity(progress.capacity);
-  $('report-llm-total').textContent = usage?.hasAnySignal
+  const totalText = usage?.hasAnySignal
     ? [summary.note, summary.total].filter(Boolean).join(' · ')
     : running ? '模型 / Token 将在调用后显示' : '本轮用量尚未返回';
+  const badge = notices.length
+    ? `<span class="report-generation-details__notice-count">${esc(`${notices.length} 项${onlyRetrying ? '自动重试中' : '处理提醒'}`)}</span>`
+    : '';
+  $('report-llm-total').innerHTML = esc(totalText) + badge;
   const body = $('report-generation-detail-body');
   const phases = progress.mode === 'quick' || progress.auditResume
     ? [progress.auditResume ? 'audit' : 'writing']
     : REPORT_PHASE_ORDER.filter(phase => progress.large || phase === 'writing' || usage?.phases?.[phase]?.call_count);
-  const rows = phases.map(phase => ({
-    label: REPORT_USAGE_PHASE_LABELS[phase],
-    lines: _reportUsagePhaseDetailLines(usage?.phases?.[phase], _reportUsagePhaseMeta(phase, progress, usage, {running})),
-  }));
-  if (progress.capacity) rows.unshift({
-    label: '容量预估',
-    lines: [progress.capacity.message, progress.capacity.impact].filter(Boolean),
-  });
-  for (const notice of progress.notices.values()) {
-    rows.push({label: notice.label || '处理提示', lines: [notice.text]});
+  const capacity = progress.capacity ? `
+    <section class="report-generation-details__capacity">
+      <h3>容量预估</h3>
+      ${[progress.capacity.message, progress.capacity.impact].filter(Boolean)
+        .map(line => `<div>${esc(line)}</div>`).join('')}
+    </section>` : '';
+  const usageCards = phases.map(phase => {
+    const meta = _reportUsagePhaseMeta(phase, progress, usage, {running});
+    const lines = _reportUsagePhaseDetailLines(usage?.phases?.[phase], meta);
+    return `<div class="report-generation-details__usage-card">
+      <strong>${esc(REPORT_USAGE_PHASE_LABELS[phase])}</strong>
+      ${lines.map(line => `<div>${esc(line)}</div>`).join('')}
+    </div>`;
+  }).join('');
+  const missingUsageNote = usage?.totals?.usage_missing_call_count > 0
+    ? '<p>“未返回计费数据”仅表示模型服务未回传 Token 数，不代表调用失败。</p>' : '';
+  const modelUsage = `
+    <section class="report-generation-details__usage">
+      <h3>模型与用量</h3>
+      ${missingUsageNote}
+      <div class="report-generation-details__usage-grid">${usageCards}</div>
+    </section>`;
+  let overview = '审阅时可留意以下处理情况。';
+  if (onlyRetrying && running) {
+    overview = '系统正在自动处理临时波动，无需手动干预。';
+  } else if (affectedThemeQuestions) {
+    overview = `${running ? '报告继续生成。' : ''}以下 ${affectedThemeQuestions} 道题使用了简化统计，审阅时可留意。`;
   }
-  body.innerHTML = rows.map(({label, lines}) =>
-    `<div><strong>${esc(label)}</strong>${lines.map(line => `<div>${esc(line)}</div>`).join('')}</div>`
-  ).join('');
+  const noticeSection = notices.length ? `
+    <section class="report-generation-details__notices">
+      <h3>处理提醒</h3>
+      <p>${esc(overview)}</p>
+      <ul class="report-generation-details__notice-list">
+        ${notices.map(({tag, tone, label, text}) => `
+          <li class="report-generation-details__notice">
+            <span class="report-generation-details__notice-tag report-generation-details__notice-tag--${esc(tone)}">${esc(tag)}</span>
+            <div><strong>${esc(label)}</strong><div>${esc(text)}</div></div>
+          </li>`).join('')}
+      </ul>
+    </section>` : '';
+  body.innerHTML = capacity + modelUsage + noticeSection;
 }
 
 function _renderReportGenerationClock(progress) {

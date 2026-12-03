@@ -1666,7 +1666,7 @@ async def _batch_qualitative_analysis(
                     "status": "skipped",
                     "step": "completed",
                     "message": "没有符合条件的有效回答，本题已跳过",
-                    "impact": "本题没有可用于报告的开放回答",
+                    "impact": "本题暂无有效开放回答，已自动跳过。",
                     "elapsed_seconds": empty_diag["elapsed_seconds"],
                 },
             )
@@ -1750,7 +1750,10 @@ async def _batch_qualitative_analysis(
                             f"{_theme_failure_summary(payload.get('error', ''))}，"
                             "正在自动修正并重新调用（1/1）"
                         ),
-                        "impact": "当前尚未丢失信息，等待自动修正结果",
+                        "impact": (
+                            "格式校验未通过，正在自动重试（1/1），"
+                            "原始回答不受影响；恢复后此提醒将自动消失。"
+                        ),
                     },
                 )
                 continue
@@ -1800,7 +1803,8 @@ async def _batch_qualitative_analysis(
                             else f"{failure_summary}，本批次改用原文兜底"
                         ),
                         "impact": (
-                            "原始回答完整保留，但本题的主题人数、占比和跨题归纳可能不完整"
+                            "部分批次主题提炼未通过校验，该批将改用原文直写；"
+                            "原文均已保留，但本题主题人数与占比可能不完整。"
                         ),
                         "error_summary": failure_summary,
                     },
@@ -1822,8 +1826,8 @@ async def _batch_qualitative_analysis(
                     "step": "completed",
                     "message": "本题未形成可用主题，报告写作将直接分析全部原文",
                     "impact": (
-                        "不会丢失玩家原文，但本题无法提供结构化主题人数与占比，"
-                        "内容覆盖完整性可能下降"
+                        "未生成本题的主题统计表，写报告时会直接阅读全部玩家原文；"
+                        "结论可正常写出，仅缺少本题的精确主题人数与占比。"
                     ),
                     "elapsed_seconds": diag["elapsed_seconds"],
                 },
@@ -1880,7 +1884,10 @@ async def _batch_qualitative_analysis(
                         "retry_index": 1,
                         "retry_total": 1,
                         "message": "主题合并结果未通过校验，正在自动修正并重新调用（1/1）",
-                        "impact": "当前各批次主题和原文仍完整保留",
+                        "impact": (
+                            "主题合并未通过校验，正在自动重试（1/1），"
+                            "已提炼结果不受影响；恢复后此提醒将自动消失。"
+                        ),
                     },
                 )
             else:
@@ -1940,7 +1947,8 @@ async def _batch_qualitative_analysis(
                     "step": "completed",
                     "message": "主题合并未完成，报告写作将直接分析全部原文",
                     "impact": (
-                        "原始回答和已提取候选仍保留，但统一主题人数、占比和跨题归纳可能不完整"
+                        "主题合并未完成，写报告时会直接阅读全部玩家原文；"
+                        "结论可正常写出，仅缺少本题的精确主题人数与占比。"
                     ),
                     "elapsed_seconds": diag["elapsed_seconds"],
                 },
@@ -1958,8 +1966,7 @@ async def _batch_qualitative_analysis(
                         "继续逐条归类"
                     ),
                     "impact": (
-                        "本题全部回答已由同一批次读取，候选映射完整保留；"
-                        "主题人数仍将基于全部回答重新归类计算"
+                        "已自动改用单批次结果继续统计，数据与人数统计不受影响。"
                     ),
                     "recovery_strategy": recovery_strategy,
                 },
@@ -2106,7 +2113,8 @@ async def _batch_qualitative_analysis(
                     "step": "completed",
                     "message": "回答归类未完成，报告写作将直接分析全部原文",
                     "impact": (
-                        "原始回答完整保留，但主题提及人数、占比和情感分布不可用"
+                        "未完成本题的主题归类，写报告时会直接阅读全部玩家原文；"
+                        "结论可正常写出，仅缺少本题的主题人数与情感分布。"
                     ),
                     "elapsed_seconds": diag["elapsed_seconds"],
                 },
@@ -2192,11 +2200,11 @@ async def _batch_qualitative_analysis(
         degraded_reasons = []
         if failed_extract_batches:
             degraded_reasons.append(
-                f"{failed_extract_batches} 个主题提取批次改用原文兜底"
+                f"{failed_extract_batches} 个批次改用原文直写"
             )
         if fallback_count:
             degraded_reasons.append(
-                f"{fallback_count} 条回答未能归入具体主题"
+                f"有 {fallback_count} 条回答未归入具体主题"
             )
         diag["quality_status"] = "degraded" if degraded_reasons else "ok"
         diag["elapsed_seconds"] = round(time.monotonic() - scope_started, 3)
@@ -2209,8 +2217,8 @@ async def _batch_qualitative_analysis(
                 "theme_count": len(themes_out),
                 "message": f"分析完成，识别 {len(themes_out)} 个主要主题",
                 "impact": (
-                    "；".join(degraded_reasons)
-                    + "；原文完整保留，但主题统计可能略低估"
+                    "，".join(degraded_reasons)
+                    + "，原文均已保留；本题各主题统计人数可能略低于实际。"
                     if degraded_reasons else "none"
                 ),
                 "elapsed_seconds": diag["elapsed_seconds"],

@@ -867,7 +867,7 @@ class LargeSampleDirectLLMTests(unittest.IsolatedAsyncioTestCase):
             if item.get("step") == "merging" and item.get("status") == "recovered"
         ]
         self.assertEqual(len(recovered), 1)
-        self.assertIn("全部回答", recovered[0]["impact"])
+        self.assertIn("数据与人数统计不受影响", recovered[0]["impact"])
         self.assertEqual(progress[-1]["status"], "completed")
 
     async def test_phase_b_failure_does_not_promote_multiple_batches(self):
@@ -964,7 +964,7 @@ class LargeSampleDirectLLMTests(unittest.IsolatedAsyncioTestCase):
         final = progress[-1]
         self.assertEqual(final["status"], "degraded")
         self.assertIn("全部原文", final["message"])
-        self.assertIn("不会丢失玩家原文", final["impact"])
+        self.assertIn("直接阅读全部玩家原文", final["impact"])
         clustered = next(item[1] for item in items if item[0] == "result")
         self.assertEqual(clustered, {})
 

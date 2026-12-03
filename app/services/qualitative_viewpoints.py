@@ -364,7 +364,10 @@ async def build_report_viewpoint_stats(
                         "status": "retrying",
                         "step": "selecting",
                         "message": "跨题筛选未通过独立契约，正在预算内修正一次",
-                        "impact": "逐题主题和原文仍完整保留",
+                        "impact": (
+                            "跨题归纳正在自动重试，各题的逐题结果与原文不受影响；"
+                            "恢复后此提醒将自动消失。"
+                        ),
                         **payload,
                     },
                 )
@@ -443,7 +446,10 @@ async def build_report_viewpoint_stats(
                 "status": "degraded",
                 "step": "completed",
                 "message": "跨题观点筛选在整体预算内停止，继续使用逐题结果撰写报告",
-                "impact": "逐题主题和原文均保留，本次不生成跨题共同观点",
+                "impact": (
+                    "本次未生成跨题共同观点统计；各道题的逐题主题、"
+                    "人数统计和玩家原文均完整保留，不影响分章成稿。"
+                ),
                 "stop_reason": stop_reason,
                 "elapsed_seconds": synthesis_diagnostics["elapsed_seconds"],
             },
@@ -537,7 +543,10 @@ async def build_report_viewpoint_stats(
                 "status": "degraded",
                 "step": "completed",
                 "message": "跨题原文回查达到整体预算，继续使用逐题结果撰写报告",
-                "impact": "逐题主题和原文均保留，本次不使用不完整的跨题统计",
+                "impact": (
+                    "本次未生成跨题共同观点统计；各道题的逐题主题、"
+                    "人数统计和玩家原文均完整保留，不影响分章成稿。"
+                ),
                 "stop_reason": "stage_timeout",
                 "elapsed_seconds": synthesis_diagnostics["elapsed_seconds"],
             },
@@ -625,7 +634,7 @@ async def build_report_viewpoint_stats(
             "viewpoint_count": len(result),
             "message": f"跨题归纳完成，共形成 {len(result)} 个跨题观点",
             "impact": (
-                f"有 {fallback_count} 条回答未能归入跨题观点；逐题结果和原文不受影响"
+                f"有 {fallback_count} 条回答未归入跨题观点；各道题的逐题主题与玩家原文不受影响。"
                 if fallback_count
                 else "筛选出的共同观点未在至少两道题原文中形成有效统计"
                 if not result

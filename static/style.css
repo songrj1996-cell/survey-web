@@ -2571,17 +2571,87 @@ body {
 }
 
 .report-generation-details__body {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
   padding-top: 10px;
   margin-top: 10px;
   border-top: 1px solid var(--border);
   overflow-wrap: anywhere;
 }
 
+.report-generation-details__body h3,
 .report-generation-details__body strong {
   color: var(--text);
+}
+
+.report-generation-details__body h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+}
+
+.report-generation-details__body p {
+  margin: 0 0 8px;
+}
+
+.report-generation-details__usage-grid {
+  --usage-card-min: max(220px, calc((100% - 20px) / 3));
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--usage-card-min)), 1fr));
+  gap: 10px;
+}
+
+.report-generation-details__usage-card,
+.report-generation-details__capacity,
+.report-generation-details__notice {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.report-generation-details__notice-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.report-generation-details__notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 4px 8px;
+}
+
+.report-generation-details__notice > div {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.report-generation-details__notice-count,
+.report-generation-details__notice-tag {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 6px;
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.report-generation-details__notice-count {
+  margin-inline-start: 6px;
+  background: var(--surface);
+}
+
+.report-generation-details__notice-tag--info {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: color-mix(in srgb, var(--accent) 60%, var(--text));
+}
+
+.report-generation-details__notice-tag--warning {
+  background: color-mix(in srgb, var(--amber) 16%, transparent);
+  color: color-mix(in srgb, var(--amber) 55%, var(--text));
 }
 
 .report-stream-container {
@@ -2670,8 +2740,7 @@ body {
 
 @container (max-width: 550px) {
   .report-phase-track,
-  .report-phase-track[data-length="4"],
-  .report-generation-details__body {
+  .report-phase-track[data-length="4"] {
     grid-template-columns: minmax(0, 1fr);
   }
 
