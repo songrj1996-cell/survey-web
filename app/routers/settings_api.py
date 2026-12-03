@@ -21,10 +21,10 @@ from app.schemas.llm_model_catalog_sync import ManualPriceRequest
 from app.services.llm_model_catalog_sync import synchronize_catalog, update_manual_price
 from app.services.auth import _require_feature, _require_admin
 from app.schemas.llm_model_settings import (
-    CheckModelSettingsRequest, PublishModelSettingsRequest, RestoreModelSettingsRequest,
+    CheckModelSettingsRequest, ImportModelSettingsRequest, PublishModelSettingsRequest, RestoreModelSettingsRequest,
 )
 from app.services.llm_model_settings import (
-    get_model_settings, check_model_settings, publish_model_settings, restore_model_settings,
+    get_model_settings, check_model_settings, import_model_settings_draft, publish_model_settings, restore_model_settings,
 )
 from app.services.glossary_service import (
     build_glossary_template_xlsx,
@@ -68,6 +68,12 @@ async def get_model_settings_endpoint(request: Request):
 async def check_model_settings_endpoint(req: CheckModelSettingsRequest, request: Request):
     await _require_admin(request)
     return await check_model_settings(req)
+
+
+@router.post("/api/model-settings/import-draft")
+async def import_model_settings_draft_endpoint(req: ImportModelSettingsRequest, request: Request):
+    await _require_admin(request)
+    return await import_model_settings_draft(req)
 
 
 @router.post("/api/model-settings/sync")

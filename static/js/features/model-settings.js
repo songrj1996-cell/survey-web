@@ -8,6 +8,9 @@ window.ModelSettings = (() => {
   let root, saved, draft, tab = 'tasks', business = '', task = '', editor = null;
   let busy = false, loading = null, review = null, restoredFrom = null, note = '', message = '', error = '', conflict = false, merges = [];
   let advanced = false, catalogQuery = '', picker = null, priceDraft = null;
+  let importedDraft = null;
+  const configurationFormat = 'survey_model_settings_v1';
+  const importLimit = 2 * 1024 * 1024;
   const meta = id => saved?.sync?.models?.[id] || {};
   const capacityLabel = value => value == null ? '未知' : value >= 1000000 ? `${Number((value/1000000).toFixed(2))}M` : value >= 1000 ? `${Number((value/1000).toFixed(1))}K` : String(value);
   const unavailable = m => !m.verified ? '未核实，请先填写核实依据' : meta(m.id).deprecated_at ? '已下线，不可新选' : '';
@@ -33,7 +36,7 @@ window.ModelSettings = (() => {
     if (!response.ok) {
       const detail = data.detail;
       const text = typeof detail === 'string' ? detail : detail?.message || (response.status === 422 ? '字段格式不正确，请检查模型标识、推理选项和数字范围。' : '配置操作未完成，请稍后重试。');
-      throw Object.assign(new Error(text + `（HTTP ${response.status}）`), {status:response.status, problems:detail?.errors || []});
+      throw Object.assign(new Error(text + `（HTTP ${response.status}）`), {status:response.status, problems:detail?.errors || [], warnings:detail?.warnings || []});
     }
     return data;
   }
@@ -42,6 +45,7 @@ window.ModelSettings = (() => {
     if (!saved.tasks.some(s => s.key === task)) task = saved.tasks[0]?.key || '';
     business = saved.tasks.find(s => s.key === task)?.business || '';
     review = null; editor = null; restoredFrom = null; conflict = false; merges = [];
+    importedDraft = null;
   }
   async function load() {
     root = document.getElementById('model-settings-root');
@@ -57,6 +61,184 @@ window.ModelSettings = (() => {
     return loading;
   }
   function startEdit() { review = null; restoredFrom = null; error = ''; message = ''; }
+  function importBlocked() { return hasDraft() || conflict || merges.length > 0; }
+  function resetImportedDraft() {
+    if (importedDraft) note = importedDraft.previousNote;
+    importedDraft = null;
+  }
+  function openTransferDialog(trigger, title, fields, footer) {
+    closePicker();
+    root.querySelector('.model-settings').insertAdjacentHTML('beforeend', `
+      <dialog class="ms-transfer-dialog" aria-labelledby="ms-transfer-title">
+        <div class="model-settings-title">
+          <h2 id="ms-transfer-title">${title}</h2>
+          ${button('关闭', 'data-ms-transfer-close')}
+        </div>
+        ${fields}
+        <div class="model-settings-actions ms-transfer-footer">${footer}</div>
+      </dialog>`);
+    const dialog = root.querySelector('.ms-transfer-dialog');
+    dialog.querySelector('[data-ms-transfer-close]').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      if (trigger.isConnected && !trigger.disabled) trigger.focus();
+    });
+    dialog.showModal();
+    return dialog;
+  }
+  function exportConfiguration(fromDraft) {
+    const config = fromDraft ? draft : saved.configuration;
+    const exportCandidate = ({model, reasoning, max_tokens}) => ({model, reasoning, max_tokens});
+    // Use the configuration schema as an allowlist. Metadata from settings and sync responses stays out.
+    const models = config.models.map(({id, name, efforts, context_tokens, max_output_tokens, verified, verification_note}) =>
+      ({id, name, efforts, context_tokens, max_output_tokens, verified, verification_note}));
+    const tasks = Object.fromEntries(saved.tasks.map(({key}) => {
+      const {primary, fallbacks, timeout_seconds, max_http_attempts} = config.tasks[key];
+      return [key, {primary: exportCandidate(primary), fallbacks: fallbacks.map(exportCandidate), timeout_seconds, max_http_attempts}];
+    }));
+    return {
+      export_format: configurationFormat,
+      exported_at: new Date().toISOString(),
+      source_version: saved.version,
+      ...(fromDraft ? {from_draft: true} : {}),
+      configuration: {models, tasks},
+    };
+  }
+  function openExport(trigger) {
+    const dialog = openTransferDialog(trigger, '导出模型配置', `
+      <fieldset class="ms-transfer-options">
+        <legend>导出来源</legend>
+        <label><input type="radio" name="ms-export-source" value="published" checked autofocus>
+          <span>${saved.version ? '当前已发布配置' : '当前环境默认配置'}</span></label>
+        <label><input type="radio" name="ms-export-source" value="draft" ${dirty() ? '' : 'disabled'}><span>当前草稿</span></label>
+      </fieldset>
+      <label for="ms-export-json">JSON 预览</label>
+      <textarea id="ms-export-json" class="ms-transfer-json" rows="9" readonly spellcheck="false"></textarea>
+      <p class="model-settings-muted">导出内容包含模型目录和业务环节配置。密钥与版本历史不会随配置导出。</p>
+      <p class="model-settings-status" role="status" hidden></p>`,
+    `${button('复制 JSON', 'id="ms-copy-export"')}${button('下载 .json 文件', 'id="ms-download-export"', true)}`);
+    const preview = dialog.querySelector('#ms-export-json');
+    const status = dialog.querySelector('[role="status"]');
+    const refresh = () => {
+      const fromDraft = dialog.querySelector('[name="ms-export-source"]:checked').value === 'draft';
+      preview.value = JSON.stringify(exportConfiguration(fromDraft), null, 2);
+      status.hidden = true;
+    };
+    refresh();
+    dialog.addEventListener('change', refresh);
+    dialog.querySelector('#ms-copy-export').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(preview.value);
+        status.textContent = '已复制 JSON。';
+      } catch (_) {
+        preview.select();
+        status.textContent = '浏览器无法自动复制，请手动复制选中的 JSON，或下载文件。';
+      }
+      status.hidden = false;
+    });
+    dialog.querySelector('#ms-download-export').addEventListener('click', () => {
+      const {exported_at, source_version, from_draft} = JSON.parse(preview.value);
+      const date = timeLabel(exported_at).slice(0, 10).replaceAll('-', '');
+      const url = URL.createObjectURL(new Blob([preview.value], {type: 'application/json'}));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `model-settings-v${source_version}-${date}${from_draft ? '-draft' : ''}.json`;
+      dialog.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+  }
+  function openImport(trigger) {
+    if (importBlocked()) return;
+    const dialog = openTransferDialog(trigger, '导入模型配置', `
+      <fieldset class="ms-transfer-options">
+        <legend>导入范围</legend>
+        <label><input type="radio" name="ms-import-scope" value="full" checked autofocus>
+          <span>完整导入<small>模型目录和全部业务环节</small></span></label>
+        <label><input type="radio" name="ms-import-scope" value="tasks_only">
+          <span>仅导入业务环节<small>保留当前模型目录</small></span></label>
+      </fieldset>
+      <label for="ms-import-file">选择 .json 文件（最大 2 MB）</label>
+      <input id="ms-import-file" type="file" accept=".json,application/json">
+      <label for="ms-import-json">或粘贴 JSON</label>
+      <textarea id="ms-import-json" class="ms-transfer-json" rows="7" spellcheck="false"></textarea>
+      <p class="model-settings-muted">导入后先预览差异，确认发布后才会更新配置。</p>
+      <div class="model-settings-error" role="alert" hidden></div>
+      <p class="model-settings-status" role="status" hidden></p>`,
+    button('校验并载入草稿', 'id="ms-submit-import"', true));
+    const input = dialog.querySelector('#ms-import-json');
+    const file = dialog.querySelector('#ms-import-file');
+    const submit = dialog.querySelector('#ms-submit-import');
+    const alert = dialog.querySelector('[role="alert"]');
+    const status = dialog.querySelector('[role="status"]');
+    const showError = lines => {
+      alert.textContent = lines.join('\n');
+      alert.hidden = false;
+    };
+    const setWorking = label => {
+      dialog.querySelectorAll('input, textarea, #ms-submit-import').forEach(el => { el.disabled = !!label; });
+      status.textContent = label;
+      status.hidden = !label;
+    };
+    file.addEventListener('change', async () => {
+      const selected = file.files[0];
+      if (!selected) return;
+      file.value = '';
+      if (selected.size > importLimit) {
+        showError(['文件超过 2 MB，请选择更小的 JSON 文件。']);
+        return;
+      }
+      alert.hidden = true;
+      setWorking('正在读取 JSON 文件…');
+      try {
+        input.value = await selected.text();
+      } catch (_) {
+        showError(['无法读取此文件，请重新选择文件或粘贴 JSON。']);
+      } finally {
+        setWorking('');
+        if (dialog.open) input.focus();
+      }
+    });
+    input.addEventListener('input', () => { alert.hidden = true; });
+    submit.addEventListener('click', async () => {
+      let payload;
+      try { payload = JSON.parse(input.value); }
+      catch (_) {
+        showError(['JSON 格式不正确，请检查括号、逗号和引号后重试。']);
+        return;
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        showError(['请提供包含模型配置的 JSON 对象。']);
+        return;
+      }
+      const scope = dialog.querySelector('[name="ms-import-scope"]:checked').value;
+      const revision = saved.revision;
+      alert.hidden = true;
+      setWorking('正在校验导入配置…');
+      try {
+        const result = await request('/import-draft', {expected_revision: revision, scope, payload});
+        if (!dialog.open || !dialog.isConnected || importBlocked() || saved.revision !== revision) return;
+        dialog.close();
+        error = '';
+        message = result.message;
+        if (!result.no_change) {
+          importedDraft = {notes: result.compatibility_notes, previousNote: note};
+          draft = copy(result.configuration);
+          restoredFrom = null;
+          review = result.check;
+          if (!note) note = result.suggested_note;
+        }
+        render();
+        if (result.no_change) root.querySelector('[data-ms="open-import"]')?.focus();
+        else root.querySelector('.model-settings-review h3')?.focus();
+      } catch (e) {
+        showError([e.message, ...(e.problems || []), ...(e.warnings || []).map(w => '提示：' + w)]);
+      } finally {
+        setWorking('');
+      }
+    });
+  }
   function tags(m) {
     const info=meta(m.id),health=info.health_status;
     const healthClass=['healthy','ok','good'].includes(String(health).toLowerCase())?'good':['unhealthy','error','down'].includes(String(health).toLowerCase())?'bad':'unknown';
@@ -135,15 +317,42 @@ window.ModelSettings = (() => {
     const candidates = [value.primary,...value.fallbacks];
     return candidates.map((c,i)=>`${i?'备用 '+i:'主模型'}：${c.model || '尚未配置'} / ${effortLabel(c.reasoning)} / 输出 ${c.max_tokens.toLocaleString()}`).join(' → ') + `；等待 ${value.timeout_seconds??'原规则'}；请求上限 ${value.max_http_attempts??'原规则'}`;
   }
+  function modelReview() {
+    const previous = saved.configuration.models;
+    if (equal(draft.models, previous)) return '';
+    const describe = m => `名称 ${m.name}；推理 ${m.efforts.map(effortLabel).join(' / ')}；上下文 ${m.context_tokens ?? '未知'}；输出 ${m.max_output_tokens ?? '未知'}；${verifiedLabel(m)}${m.verification_note ? ' · ' + m.verification_note : ''}`;
+    const removed = deletedModels().map(m => `<p>删除模型：${html(m.id)}（${html(m.name)}）</p>`);
+    const changed = draft.models.flatMap(m => {
+      const old = previous.find(v => v.id === m.id);
+      if (equal(m, old)) return [];
+      return `<p>${old ? '修改模型' : '新增模型'}：${html(m.id)}</p>
+        ${old ? `<p>原配置：${html(describe(old))}</p>` : ''}
+        <p>新配置：${html(describe(m))}</p>`;
+    });
+    const currentOrder = draft.models.filter(m => previous.some(v => v.id === m.id)).map(m => m.id);
+    const previousOrder = previous.filter(m => model(m.id)).map(m => m.id);
+    const order = equal(currentOrder, previousOrder) ? '' : '<p>已有模型的目录顺序已调整。</p>';
+    return `<div class="model-settings-diff"><strong>模型目录变更</strong>${removed.join('')}${changed.join('')}${order}</div>`;
+  }
   function reviewPanel() {
     if (!review) return '';
-    return `<section class="model-settings-review" aria-label="发布预览"><h3>发布配置版本 v${saved.version+1}</h3><p class="model-settings-notice">发布后，新任务使用新版本；进行中的任务及从检查点恢复的任务沿用各自原有快照。保存配置本身不调用模型。</p>${changedTasks().map(s=>`<div class="model-settings-diff"><strong>${html(s.business)} / ${html(s.label)}</strong><div><p>原配置：${html(brief(saved.configuration.tasks[s.key]))}</p><p>新配置：${html(brief(draft.tasks[s.key]))}</p></div></div>`).join('')}${!equal(draft.models,saved.configuration.models)?`<div class="model-settings-diff"><strong>模型目录变更</strong>${deletedModels().map(m=>`<p>删除模型：${html(m.id)}（${html(m.name)}）</p>`).join('')}${draft.models.filter(m=>!equal(m,saved.configuration.models.find(old=>old.id===m.id))).map(m=>`<p>${html(m.id)}：推理 ${m.efforts.map(e=>html(effortLabel(e))).join(' / ')}；上下文 ${m.context_tokens??'未知'}；输出 ${m.max_output_tokens??'未知'}；${verifiedLabel(m)}</p>`).join('')}</div>`:''}<p class="model-settings-notice">新任务使用这些配置后，换模型可能影响准确性、信息完整性与引用可靠性；推理程度和备用尝试可能增加等待及费用。保存配置本身不调用模型。</p><details><summary>查看待核实事项（${review.warnings.length} 项）</summary><ul>${review.warnings.map(w=>`<li>${html(w)}</li>`).join('')}</ul></details><label>修改说明（选填）<textarea id="ms-note" maxlength="1000">${html(note)}</textarea></label><div class="model-settings-actions">${button('发布配置版本','data-ms="publish"',true)}${button('继续编辑','data-ms="close-review"')}</div></section>`;
+    const compatibility = importedDraft?.notes || [];
+    const importNotice = compatibility.length
+      ? `<div class="model-settings-notice ms-import-notes"><strong>导入兼容提示</strong><ul>${compatibility.map(item => `<li>${html(item)}</li>`).join('')}</ul></div>`
+      : '';
+    return `<section class="model-settings-review" aria-label="发布预览"><h3 tabindex="-1">发布配置版本 v${saved.version+1}</h3>${importNotice}<p class="model-settings-notice">发布后，新任务使用新版本；进行中的任务及从检查点恢复的任务沿用各自原有快照。保存配置本身不调用模型。</p>${changedTasks().map(s=>`<div class="model-settings-diff"><strong>${html(s.business)} / ${html(s.label)}</strong><div><p>原配置：${html(brief(saved.configuration.tasks[s.key]))}</p><p>新配置：${html(brief(draft.tasks[s.key]))}</p></div></div>`).join('')}${modelReview()}<p class="model-settings-notice">新任务使用这些配置后，换模型可能影响准确性、信息完整性与引用可靠性；推理程度和备用尝试可能增加等待及费用。保存配置本身不调用模型。</p><details><summary>查看待核实事项（${review.warnings.length} 项）</summary><ul>${review.warnings.map(w=>`<li>${html(w)}</li>`).join('')}</ul></details><label>修改说明（选填）<textarea id="ms-note" maxlength="1000">${html(note)}</textarea></label><div class="model-settings-actions">${button('发布配置版本','data-ms="publish"',true)}${button('继续编辑','data-ms="close-review"')}</div></section>`;
   }
   function render() {
     if (!root || !saved) return;
     picker=null;
+    if (!dirty()) resetImportedDraft();
     const count=changedTasks().length, catalogChanged=!equal(draft.models,saved.configuration.models);
-    root.innerHTML=`<section class="model-settings"><div class="model-settings-title"><div><h2>模型管理</h2><p class="model-settings-muted">按业务环节维护模型、推理程度和备用顺序</p></div><span>${saved.version?'最新保存 v'+saved.version:'环境默认值'}</span></div><p class="model-settings-notice">${html(saved.message)}</p><div class="model-settings-tabs" role="tablist" aria-label="模型管理页面">${[['tasks','业务配置'],['models','模型目录'],['history','版本历史']].map(([key,label])=>`<button type="button" id="ms-tab-${key}" role="tab" aria-controls="ms-panel" aria-selected="${tab===key}" data-ms-tab="${key}">${label}</button>`).join('')}</div><div id="ms-panel" role="tabpanel" aria-labelledby="ms-tab-${tab}">${tab==='tasks'?renderTasks():tab==='models'?renderModels():renderHistory()}</div><div class="model-settings-error" role="alert" ${error?'':'hidden'}>${html(error)}</div>${conflict?`<div class="model-settings-notice">草稿没有丢失。加载最新配置后，可逐项核对双方修改。${button('加载最新版本并核对','data-ms="reconcile"')}</div>`:''}${merges.map((m,i)=>`<div class="model-settings-conflict"><strong>${html(m.label)}：双方均已修改</strong><p>我的草稿：${html(m.kind==='task'?brief(m.mine):(m.mine ? JSON.stringify(m.mine) : '已删除模型条目'))}</p><p>最新配置：${html(m.kind==='task'?brief(m.theirs):(m.theirs ? JSON.stringify(m.theirs) : '已删除模型条目'))}</p><div class="model-settings-actions">${button('保留我的修改',`data-ms-resolve="${i}" data-choice="mine"`)}${button('采用最新修改',`data-ms-resolve="${i}" data-choice="theirs"`)}</div></div>`).join('')}<div class="model-settings-footer"><div><strong>${dirty()?[count?count+' 个环节已修改':'',catalogChanged?'模型目录已修改':''].filter(Boolean).join(' · '):'没有未保存修改'}</strong><p class="model-settings-muted">${restoredFrom?'已恢复 v'+restoredFrom+' 为草稿，尚未发布。':'草稿保留在当前页面；刷新或离开页面前会提醒。'}</p></div><div class="model-settings-actions">${button('撤销全部修改','data-ms="discard"',false,!hasDraft())}${button('预览发布','data-ms="preview"',true,!dirty()||!!editor||merges.length>0||conflict)}</div></div><p class="model-settings-status" role="status" aria-live="polite">${html(busy?'正在处理配置，请稍候…':message)}</p>${reviewPanel()}</section>`;
+    const transferActions = `<div class="ms-transfer-actions">
+      <span>${saved.version ? '最新保存 v'+saved.version : '环境默认值'}</span>
+      ${button('导出配置', 'data-ms="open-export"')}
+      ${button('导入配置', 'data-ms="open-import"'+(importBlocked()?' title="请先保存或撤销当前草稿，再导入配置"':''),false,importBlocked())}
+    </div>`;
+    root.innerHTML=`<section class="model-settings"><div class="model-settings-title"><div><h2>模型管理</h2><p class="model-settings-muted">按业务环节维护模型、推理程度和备用顺序</p></div>${transferActions}</div><p class="model-settings-notice">${html(saved.message)}</p><div class="model-settings-tabs" role="tablist" aria-label="模型管理页面">${[['tasks','业务配置'],['models','模型目录'],['history','版本历史']].map(([key,label])=>`<button type="button" id="ms-tab-${key}" role="tab" aria-controls="ms-panel" aria-selected="${tab===key}" data-ms-tab="${key}">${label}</button>`).join('')}</div><div id="ms-panel" role="tabpanel" aria-labelledby="ms-tab-${tab}">${tab==='tasks'?renderTasks():tab==='models'?renderModels():renderHistory()}</div><div class="model-settings-error" role="alert" ${error?'':'hidden'}>${html(error)}</div>${conflict?`<div class="model-settings-notice">草稿没有丢失。加载最新配置后，可逐项核对双方修改。${button('加载最新版本并核对','data-ms="reconcile"')}</div>`:''}${merges.map((m,i)=>`<div class="model-settings-conflict"><strong>${html(m.label)}：双方均已修改</strong><p>我的草稿：${html(m.kind==='task'?brief(m.mine):(m.mine ? JSON.stringify(m.mine) : '已删除模型条目'))}</p><p>最新配置：${html(m.kind==='task'?brief(m.theirs):(m.theirs ? JSON.stringify(m.theirs) : '已删除模型条目'))}</p><div class="model-settings-actions">${button('保留我的修改',`data-ms-resolve="${i}" data-choice="mine"`)}${button('采用最新修改',`data-ms-resolve="${i}" data-choice="theirs"`)}</div></div>`).join('')}<div class="model-settings-footer"><div><strong>${dirty()?[count?count+' 个环节已修改':'',catalogChanged?'模型目录已修改':''].filter(Boolean).join(' · '):'没有未保存修改'}</strong><p class="model-settings-muted">${restoredFrom?'已恢复 v'+restoredFrom+' 为草稿，尚未发布。':'草稿保留在当前页面；刷新或离开页面前会提醒。'}</p></div><div class="model-settings-actions">${button('撤销全部修改','data-ms="discard"',false,!hasDraft())}${button('预览发布','data-ms="preview"',true,!dirty()||!!editor||merges.length>0||conflict)}</div></div><p class="model-settings-status" role="status" aria-live="polite">${html(busy?'正在处理配置，请稍候…':message)}</p>${reviewPanel()}</section>`;
     root.querySelectorAll('button,input,select,textarea').forEach(el=>{if(busy)el.disabled=true;});
     root.querySelector('[data-ms-advanced]')?.addEventListener('toggle',e=>{advanced=e.target.open;});
   }
@@ -216,12 +425,14 @@ window.ModelSettings = (() => {
         return action(async()=>{const response=await request('/sync/models/'+encodeURIComponent(editor.id)+'/price',{manual_price:price,note:noteValue},'PUT');saved.sync=response.sync;message='显示价格已保存，配置版本未改变。';});
       }
 
+      case 'open-export': return openExport(b);
+      case 'open-import': return openImport(b);
       case 'reload': return load();
       case 'add-fallback': {const m=draft.models.find(m=>!unavailable(m)&&![current().primary,...current().fallbacks].some(c=>c.model===m.id));if(!m){message='没有可添加的其他已核实且未下线模型，请先维护模型目录。';render();return;}startEdit();current().fallbacks.push({model:m.id,reasoning:'default',max_tokens:Math.min(current().primary.max_tokens,m.max_output_tokens??current().primary.max_tokens)});render();break;}
       case 'new-model': if(editor){message='请先保存或取消正在编辑的模型。';render();return;}editor={id:'',name:'',efforts:['default'],context_tokens:null,max_output_tokens:null,verified:false,verification_note:''};render();break;
       case 'cancel-model':editor=null;render();break;
       case 'close-review':review=null;render();break;
-      case 'discard':if(window.workflowConfirm && !await window.workflowConfirm('撤销全部未保存的模型配置修改？已保存版本不受影响。','撤销修改'))return;draft=copy(saved.configuration);editor=null;review=null;restoredFrom=null;merges=[];conflict=false;error='';message='已撤销全部草稿修改。';render();break;
+      case 'discard':if(window.workflowConfirm && !await window.workflowConfirm('撤销全部未保存的模型配置修改？已保存版本不受影响。','撤销修改'))return;resetImportedDraft();draft=copy(saved.configuration);editor=null;review=null;restoredFrom=null;merges=[];conflict=false;error='';message='已撤销全部草稿修改。';render();break;
       case 'preview':return action(async()=>{const result=await request('/check',{expected_revision:saved.revision,configuration:draft,restored_from:restoredFrom});if(!result.valid){error=result.errors.join('\n');review=null;}else{review=result;message='配置检查完成，没有调用模型。';}});
       case 'publish':return action(async()=>{const response=await request('/publish',{expected_revision:saved.revision,configuration:draft,note,restored_from:restoredFrom});accept(response);note='';message=response.message;});
       case 'reconcile':return action(reconcile);

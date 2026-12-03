@@ -35,6 +35,70 @@
 .model-settings summary{cursor:pointer}
 .model-settings-section{border-top:1px solid var(--border);margin-top:18px;padding-top:16px}
 .model-settings-actions{display:flex;gap:6px;flex-wrap:wrap}
+.ms-transfer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ms-transfer-actions > span {
+  margin-inline-end: 4px;
+  color: var(--accent);
+  font-size: 12px;
+}
+.ms-transfer-dialog {
+  width: min(640px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: clamp(12px, 4vw, 24px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  overflow: auto;
+}
+.ms-transfer-dialog::backdrop { background: rgb(15 23 42 / 52%); }
+.ms-transfer-dialog .model-settings-title { gap: 6px; }
+.model-settings .ms-transfer-dialog h2 { margin: 0; font-size: 18px; }
+.ms-transfer-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 8px;
+  min-width: 0;
+  margin: 14px 0;
+  padding: 0;
+  border: 0;
+}
+.ms-transfer-options legend { margin-bottom: 6px; font-size: 12px; }
+.ms-transfer-options label {
+  display: flex;
+  align-items: flex-start;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.ms-transfer-options label:has(:checked) {
+  border-color: var(--border-act);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.ms-transfer-options label:has(:disabled) { opacity: .6; }
+.ms-transfer-options small { display: block; margin-top: 2px; font-size: inherit; }
+.model-settings .ms-transfer-options input[type="radio"] {
+  width: auto;
+  min-height: 0;
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+}
+.model-settings .ms-transfer-dialog input[type="file"] { margin: 4px 0 12px; }
+.model-settings .ms-transfer-json {
+  margin-top: 4px;
+  font: 12px/1.55 Consolas, ui-monospace, monospace;
+  tab-size: 2;
+}
+.ms-transfer-dialog .model-settings-error { margin: 8px 0; }
+.ms-transfer-footer { justify-content: flex-end; margin-top: 12px; }
+.ms-import-notes ul { margin: 4px 0 0; padding-inline-start: 20px; }
 .model-settings .btn{white-space:normal;min-height:36px}
 .model-settings-fallback{border-bottom:1px solid var(--border);padding:14px 0}
 .model-settings-fallback:last-child{border-bottom:0}

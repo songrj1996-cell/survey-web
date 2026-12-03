@@ -98,8 +98,63 @@ class ModelSettingsRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get("/api/model-settings")).status_code, 403)
             for path, payload in (("/check", body), ("/publish", body), ("/versions/1/restore", {"expected_revision": state["revision"]})):
                 self.assertEqual((await self.client.post("/api/model-settings" + path, json=payload)).status_code, 403)
+            denied = await self.client.post("/api/model-settings/import-draft", json={
+                "expected_revision": state["revision"], "payload": state["configuration"]})
+            self.assertEqual(denied.status_code, 403)
         self.assertFalse(self.path.exists())
         self.audit.assert_not_called()
+
+    async def test_import_then_publish_reuses_revision_and_preserves_history(self):
+        state = (await self.client.get("/api/model-settings")).json()
+        configuration = deepcopy(state["configuration"])
+        configuration["models"][0]["name"] += " 一"
+        first = await self.client.post("/api/model-settings/publish", json={
+            "expected_revision": state["revision"], "configuration": configuration, "note": "原始版本"})
+        self.assertEqual(first.status_code, 200, first.text)
+        baseline = (await self.client.get("/api/model-settings")).json()
+        original_bytes = self.path.read_bytes()
+        configuration["models"][0]["name"] += " 二"
+        imported = {"expected_revision": state["revision"], "payload": {"configuration": configuration, "source_version": 9}}
+        stale = await self.client.post("/api/model-settings/import-draft", json=imported)
+        self.assertEqual(stale.status_code, 409)
+        imported["expected_revision"] = baseline["revision"]
+        result = await self.client.post("/api/model-settings/import-draft", json=imported)
+        self.assertEqual(result.status_code, 200, result.text)
+        draft = result.json()
+        self.assertEqual(self.path.read_bytes(), original_bytes)
+        self.assertEqual((await self.client.get("/api/model-settings")).json(), baseline)
+        self.assertEqual(self.audit.await_count, 1)
+        second = await self.client.post("/api/model-settings/publish", json={
+            "expected_revision": draft["revision"], "configuration": draft["configuration"], "note": draft["suggested_note"]})
+        self.assertEqual(second.status_code, 200, second.text)
+        published = second.json()
+        self.assertEqual(published["version"], 2)
+        self.assertEqual(published["history"][0]["note"], "导入自本地配置 v9")
+        self.assertEqual(published["history"][1:], baseline["history"])
+        self.assertEqual(self.audit.await_count, 2)
+        source_bytes = self.path.read_bytes()
+        destination_path = self.path.with_name("destination.json")
+        with patch.object(config, "LLM_MODEL_SETTINGS_FILE", str(destination_path)):
+            destination = (await self.client.get("/api/model-settings")).json()
+            exported = {
+                "export_format": "survey_model_settings_v1", "source_version": published["version"],
+                "configuration": published["configuration"],
+            }
+            received = await self.client.post("/api/model-settings/import-draft", json={
+                "expected_revision": destination["revision"], "payload": exported})
+            self.assertEqual(received.status_code, 200, received.text)
+            self.assertFalse(destination_path.exists())
+            transferred = received.json()
+            destination_publish = await self.client.post("/api/model-settings/publish", json={
+                "expected_revision": transferred["revision"], "configuration": transferred["configuration"],
+                "note": transferred["suggested_note"],
+            })
+            self.assertEqual(destination_publish.status_code, 200, destination_publish.text)
+            self.assertEqual(destination_publish.json()["configuration"], published["configuration"])
+            self.assertEqual([version["version"] for version in destination_publish.json()["history"]], [1])
+            self.assertEqual(destination_publish.json()["history"][0]["note"], "导入自本地配置 v2")
+        self.assertEqual(self.path.read_bytes(), source_bytes)
+        self.model_call.assert_not_called()
 
     async def test_conflict_invalid_fields_and_corruption_are_clear(self):
         state = (await self.client.get("/api/model-settings")).json()

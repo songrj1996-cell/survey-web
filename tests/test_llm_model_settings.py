@@ -15,7 +15,9 @@ from app.core import config
 from app.core.feature_permissions import permission_levels
 from app.core.llm_context import bind_llm_model_snapshot, current_llm_model_snapshot
 from app.core.llm_model_registry import LEGACY_TASK_INHERITANCE, RETIRED_TASK_KEY, environment_defaults, fingerprint, task_catalog
-from app.schemas.llm_model_settings import CheckModelSettingsRequest, PublishModelSettingsRequest, RestoreModelSettingsRequest
+from app.schemas.llm_model_settings import (
+    CheckModelSettingsRequest, ImportModelSettingsRequest, PublishModelSettingsRequest, RestoreModelSettingsRequest,
+)
 from app.services import llm_model_settings as service
 from app.storage import llm_model_settings as storage
 
@@ -105,6 +107,92 @@ class ModelSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(Path(self.directory.name).iterdir()), [])
         self.assertTrue(state["runtime_active"])
         self.assertEqual(state["version"], 0)
+
+    async def import_draft(self, state, payload, scope="full"):
+        return await service.import_model_settings_draft(ImportModelSettingsRequest(
+            expected_revision=state["revision"], scope=scope, payload=payload))
+
+    async def test_import_accepts_all_three_formats_without_creating_files(self):
+        state, configuration = await self.draft()
+        inputs = (
+            ({"export_format": "survey_model_settings_v1", "source_version": 9,
+              "from_draft": True, "configuration": configuration}, 9),
+            ({"schema_version": 1, "current": {"version": 3, "configuration": configuration,
+              "actor_name": "合成管理员", "note": "合成历史"}, "history": []}, 3),
+            (configuration, None),
+        )
+        with patch.object(storage, "update_document", side_effect=AssertionError("Import cannot write")):
+            for payload, version in inputs:
+                with self.subTest(source_version=version):
+                    result = await self.import_draft(state, payload)
+                    self.assertEqual(result["source_version"], version)
+                    self.assertEqual(result["configuration"], configuration)
+                    self.assertEqual(result["revision"], state["revision"])
+                    self.assertFalse(result["no_change"])
+                    self.assertTrue(result["check"]["valid"])
+                    self.assertNotIn("合成管理员", str(result))
+                    self.assertNotIn("合成历史", str(result))
+        self.assertEqual(list(Path(self.directory.name).iterdir()), [])
+        result = await self.import_draft(state, state["configuration"])
+        self.assertTrue(result["no_change"])
+
+    async def test_import_scope_compatibility_and_missing_model_in_target(self):
+        state, configuration = await self.draft()
+        configuration["tasks"]["survey.plan"]["timeout_seconds"] = 75
+        del configuration["tasks"]["quick.plan"]
+        del configuration["tasks"]["survey.columns"]
+        configuration["tasks"][RETIRED_TASK_KEY] = deepcopy(configuration["tasks"]["survey.plan"])
+        changed = await self.import_draft(state, configuration)
+        self.assertEqual(changed["configuration"]["models"], configuration["models"])
+        result = await self.import_draft(state, configuration, "tasks_only")
+        tasks = result["configuration"]["tasks"]
+        self.assertEqual(result["configuration"]["models"], state["configuration"]["models"])
+        self.assertEqual(tasks["quick.plan"]["timeout_seconds"], 75)
+        self.assertEqual(tasks["survey.columns"], state["configuration"]["tasks"]["survey.columns"])
+        self.assertNotIn(RETIRED_TASK_KEY, tasks)
+        notes = "\n".join(result["compatibility_notes"])
+        self.assertIn("已沿用", notes)
+        self.assertIn("已保留当前环境配置", notes)
+        self.assertIn(RETIRED_TASK_KEY, notes)
+
+        configuration["models"].append({
+            "id": "import-model-test", "name": "导入模型", "efforts": ["default"],
+            "verified": True, "verification_note": "合成核实依据",
+        })
+        configuration["tasks"]["survey.plan"]["primary"]["model"] = "import-model-test"
+        configuration["tasks"]["survey.plan"]["primary"]["reasoning"] = "default"
+        self.assertTrue((await self.import_draft(state, configuration))["check"]["valid"])
+        with self.assertRaises(HTTPException) as error:
+            await self.import_draft(state, configuration, "tasks_only")
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertIn("所选模型不在目录中", "\n".join(error.exception.detail["errors"]))
+
+    async def test_import_rejects_malformed_or_unsupported_configuration(self):
+        state, configuration = await self.draft()
+        bad_task = deepcopy(configuration)
+        bad_task["tasks"]["unknown.task"] = bad_task["tasks"]["survey.plan"]
+        bad_tokens = deepcopy(configuration)
+        bad_tokens["tasks"]["survey.plan"]["primary"]["max_tokens"] = 1000
+        bad_model = deepcopy(configuration)
+        bad_model["models"].append({"id": "import-unverified", "name": "待核实", "efforts": ["default"]})
+        nested_secret = deepcopy(configuration)
+        nested_secret["models"][0]["api_key"] = "synthetic-secret-value"
+        cases = (
+            (bad_task, "unknown.task"),
+            (bad_tokens, "max_tokens"),
+            (bad_model, "核实模型能力"),
+            (nested_secret, "未知字段"),
+            ({**configuration, "token": "synthetic-secret-value"}, "未知字段"),
+            ({"configuration": {**configuration, "secret": "synthetic-secret-value"}}, "额外字段"),
+            ({"configuration": configuration, "export_format": "survey_model_settings_v2"}, "不支持此导出格式"),
+        )
+        for payload, expected in cases:
+            with self.subTest(expected=expected), self.assertRaises(HTTPException) as error:
+                await self.import_draft(state, payload)
+            self.assertEqual(error.exception.status_code, 422)
+            self.assertIn(expected, "\n".join(error.exception.detail["errors"]))
+            self.assertNotIn("synthetic-secret-value", str(error.exception.detail))
+        self.assertFalse(self.path.exists())
 
     async def test_all_default_stages_and_postwrite_rules_preserved(self):
         state = await service.get_model_settings()

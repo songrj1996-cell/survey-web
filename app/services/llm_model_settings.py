@@ -22,7 +22,7 @@ from app.core.llm_model_registry import (
 )
 from app.core.runtime_logging import runtime_log
 from app.core.llm_context import bind_llm_model_snapshot, current_llm_model_snapshot, bind_llm_model_budget, current_llm_model_budget
-from app.schemas.llm_model_settings import ModelConfiguration, ModelSettingsDocument
+from app.schemas.llm_model_settings import ImportModelSettingsRequest, ModelConfiguration, ModelSettingsDocument
 from app.storage import llm_model_settings as storage
 
 
@@ -99,6 +99,111 @@ async def check_model_settings(request) -> dict:
         baseline = target["configuration"]
     result = check_configuration(configuration, baseline)
     return {**result, "revision": state["revision"], "runtime_active": True}
+
+
+def _reject_model_import(errors, warnings=()):
+    raise HTTPException(status_code=422, detail={
+        "message": "导入配置校验未通过，未修改当前草稿与线上配置",
+        "errors": errors,
+        "warnings": list(warnings),
+    })
+
+
+def _unpack_model_import(payload):
+    if "configuration" in payload or "export_format" in payload:
+        if payload.get("export_format", "survey_model_settings_v1") != "survey_model_settings_v1":
+            _reject_model_import(["不支持此导出格式，请使用 survey_model_settings_v1 配置。"])
+        if payload.keys() <= {"configuration", "export_format", "exported_at", "source_version", "from_draft"}:
+            return payload.get("configuration"), payload.get("source_version")
+    elif "current" in payload:
+        current = payload["current"]
+        if (payload.keys() <= {"schema_version", "current", "history"} and isinstance(current, dict)
+                and current.keys() <= {"configuration", "version", "created_at", "actor_name", "note", "restored_from"}):
+            return current.get("configuration"), current.get("version")
+    elif payload.keys() == {"models", "tasks"}:
+        return payload, None
+    _reject_model_import(["配置包包含未知字段或结构不正确。请移除密钥等额外字段，并检查导出格式。"])
+
+
+async def import_model_settings_draft(request: ImportModelSettingsRequest) -> dict:
+    state = await get_model_settings()
+    _require_revision(state["revision"], request.expected_revision)
+    raw, source_version = _unpack_model_import(request.payload)
+    if not isinstance(raw, dict) or raw.keys() != {"models", "tasks"} or not isinstance(raw["tasks"], dict):
+        _reject_model_import(["配置必须包含 models 和 tasks，且不能包含密钥等额外字段。"])
+
+    baseline = state["configuration"]
+    labels = {item["key"]: f"{item['business']} / {item['label']}" for item in state["tasks"]}
+    unknown = raw["tasks"].keys() - labels.keys() - {RETIRED_TASK_KEY}
+    if unknown:
+        _reject_model_import([f"未知业务环节：{', '.join(sorted(unknown))}"])
+    try:
+        imported = ModelConfiguration.model_validate(raw).model_dump()
+    except ValidationError as exc:
+        _reject_model_import(_model_import_validation_errors(exc))
+
+    compatibility_notes = []
+    if RETIRED_TASK_KEY in imported["tasks"]:
+        compatibility_notes.append(f"已忽略停用环节「{RETIRED_TASK_KEY}」。")
+    projected_tasks = active_model_configuration(imported)["tasks"]
+    for key, settings in baseline["tasks"].items():
+        if key not in projected_tasks:
+            projected_tasks[key] = settings
+            compatibility_notes.append(f"导入包未包含环节「{labels[key]}」，已保留当前环境配置。")
+        elif key not in imported["tasks"]:
+            source = LEGACY_TASK_INHERITANCE[key]
+            compatibility_notes.append(f"环节「{labels[key]}」已沿用导入包中的「{labels[source]}」。")
+
+    models = imported["models"] if request.scope == "full" else baseline["models"]
+    configuration = ModelConfiguration(models=models, tasks=projected_tasks).model_dump()
+    check = check_configuration(configuration, baseline)
+    if request.scope == "full":
+        current_ids = {model["id"] for model in baseline["models"]}
+        for model in models:
+            if model["id"] not in current_ids and not model["verified"]:
+                check["errors"].append(f"{model['id']}：导入新增模型前，请先核实模型能力。")
+    if check["errors"]:
+        _reject_model_import(check["errors"], check["warnings"])
+
+    no_change = fingerprint(configuration) == fingerprint(baseline)
+    source_version = source_version if type(source_version) is int and 0 <= source_version <= 9_007_199_254_740_991 else None
+    return {
+        "configuration": configuration,
+        "revision": state["revision"],
+        "source_version": source_version,
+        "scope": request.scope,
+        "no_change": no_change,
+        "compatibility_notes": compatibility_notes,
+        "check": check,
+        "suggested_note": "导入自本地配置" if source_version is None else f"导入自本地配置 v{source_version}",
+        "message": ("导入配置与当前已发布版本完全一致，无需更新" if no_change else
+                    "已载入为草稿并完成校验（未调用模型）；请核对差异后发布。"),
+    }
+
+
+def _model_import_validation_errors(exc):
+    messages = {
+        "extra_forbidden": "包含未知字段，请移除额外字段",
+        "missing": "缺少必填字段",
+        "int_type": "请填整数",
+        "bool_type": "请填 true 或 false",
+        "string_type": "请填写文本",
+        "string_pattern_mismatch": "文本格式不正确",
+        "list_type": "请使用数组",
+        "dict_type": "请使用对象",
+        "model_type": "请使用对象",
+        "greater_than_equal": "数值至少为 {ge:,}",
+        "less_than_equal": "数值不能超过 {le:,}",
+    }
+    errors = []
+    for issue in exc.errors(include_input=False, include_url=False):
+        # Do not return uploaded values or unknown field names.
+        kind = issue["type"]
+        location = issue["loc"][:-1] if kind == "extra_forbidden" else issue["loc"]
+        path = ".".join(map(str, location))
+        message = messages.get(kind, "字段格式、长度或数量不符合要求").format(**issue.get("ctx", {}))
+        errors.append(f"{path or '配置'}：{message}")
+    return errors
 
 
 async def publish_model_settings(request, actor_name: str) -> dict:

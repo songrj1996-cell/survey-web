@@ -48,6 +48,12 @@ class CheckModelSettingsRequest(StrictShape):
     restored_from: Annotated[StrictInt, Field(ge=1)] | None = None
 
 
+class ImportModelSettingsRequest(StrictShape):
+    expected_revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    scope: Literal["full", "tasks_only"] = "full"
+    payload: dict
+
+
 class PublishModelSettingsRequest(CheckModelSettingsRequest):
     note: str = Field(default="", max_length=1000)
 
