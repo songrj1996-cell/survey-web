@@ -342,6 +342,7 @@ async def build_report_viewpoint_stats(
                 "error": str(error)[:300],
             }),
             on_attempt_event=on_attempt_event,
+            deadline=stage_deadline,
         )
 
     stage_timed_out = False
@@ -395,7 +396,7 @@ async def build_report_viewpoint_stats(
         else []
     )
     stop_reason = ""
-    if stage_timed_out:
+    if stage_timed_out or selection_result.get("stop_reason") == "scope_deadline":
         stop_reason = "stage_timeout"
     elif not isinstance(selection_data, dict):
         error = str(selection_result.get("error") or "selection_failed")
@@ -511,6 +512,7 @@ async def build_report_viewpoint_stats(
                 themes,
                 batch,
                 on_attempt_event=on_attempt_event,
+                deadline=stage_deadline,
             )
         factories.append(_classify)
 
@@ -548,6 +550,49 @@ async def build_report_viewpoint_stats(
                     "人数统计和玩家原文均完整保留，不影响分章成稿。"
                 ),
                 "stop_reason": "stage_timeout",
+                "elapsed_seconds": synthesis_diagnostics["elapsed_seconds"],
+            },
+        )
+        yield ("result", [])
+        return
+
+    synthesis_diagnostics.update({
+        "classification_planned_calls": sum(item.get("planned_calls", 1) for item in classified.values()),
+        "classification_completed_calls": sum(item.get("completed_calls", 1) for item in classified.values()),
+        "classification_http_attempts": sum(item.get("attempt_count", 0) for item in classified.values()),
+    })
+    batch_stops = [
+        item.get("stop_reason") for item in classified.values()
+        if item.get("stop_reason") in {"rate_limited", "upstream_batch_failed", "scope_deadline"}
+    ]
+    if batch_stops:
+        reason, message = next(
+            (reason, message) for reason, message in (
+                ("scope_deadline", "跨题原文回查达到整体预算"),
+                ("rate_limited", "模型服务限流，部分跨题原文回查未完成"),
+                ("upstream_batch_failed", "模型请求失败，部分跨题原文回查未完成"),
+            ) if reason in batch_stops
+        )
+        synthesis_diagnostics.update({
+            "status": "failed",
+            "stop_reason": reason,
+            "elapsed_seconds": round(time.monotonic() - synthesis_started, 3),
+            "completed_logical_call_count": 1 + len(classified),
+            "classification_fallback_count": sum(item.get("fallback_count", 0) for item in classified.values()),
+            "final_viewpoint_count": 0,
+        })
+        yield ("diagnostics", synthesis_diagnostics)
+        yield (
+            "analysis_progress",
+            {
+                "phase": "synthesis",
+                "phase_index": 2,
+                "phase_total": 4,
+                "status": "degraded",
+                "step": "completed",
+                "message": f"{message}，继续使用逐题结果撰写报告",
+                "impact": "本次未生成跨题共同观点统计，各道题的逐题主题和原文继续保留。",
+                "stop_reason": reason,
                 "elapsed_seconds": synthesis_diagnostics["elapsed_seconds"],
             },
         )

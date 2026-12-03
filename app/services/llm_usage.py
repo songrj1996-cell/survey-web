@@ -214,6 +214,24 @@ class LLMUsageRecorder:
             if type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0:
                 entry["elapsed_seconds"] = round(entry["elapsed_seconds"] + elapsed, 6)
 
+            if event.get("error_category") == "rate_limited" or event.get("rate_limit_wait_seconds"):
+                diagnostic = {
+                    "http_status": event.get("http_status"),
+                    "error_category": "rate_limited" if event.get("error_category") == "rate_limited" else None,
+                    "attempt_kind": event.get("attempt_kind") if event.get("attempt_kind") in (
+                        "initial", "retry", "model_fallback", "protocol_fallback", "usage_compatibility",
+                    ) else None,
+                }
+                status_code = diagnostic["http_status"]
+                if type(status_code) is not int or not 100 <= status_code <= 599:
+                    diagnostic["http_status"] = None
+                for key in ("elapsed_seconds", "retry_after_seconds", "rate_limit_cooldown_seconds", "rate_limit_wait_seconds"):
+                    value = event.get(key)
+                    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                        diagnostic[key] = value
+                diagnostic["rate_limit_waited"] = bool(diagnostic.get("rate_limit_wait_seconds", 0))
+                entry.setdefault("rate_limit_attempts", []).append(diagnostic)
+
     def finish(self, status: str) -> None:
         resolved = status if status in _ALLOWED_STATUSES else "failed"
         with self._lock:
