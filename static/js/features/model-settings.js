@@ -1,4 +1,4 @@
-// Administrator configuration A/B. Publishing stores versions; business routing is not connected yet.
+// Administrator model configuration, draft editing, and version review.
 window.ModelSettings = (() => {
   const copy = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
@@ -8,7 +8,10 @@ window.ModelSettings = (() => {
   let root, saved, draft, tab = 'tasks', business = '', task = '', editor = null;
   let busy = false, loading = null, review = null, restoredFrom = null, note = '', message = '', error = '', conflict = false, merges = [];
   let advanced = false, catalogQuery = '', picker = null, priceDraft = null;
-  let importedDraft = null;
+  let taskQuery = '', taskFilter = 'all', catalogFilter = 'all', exactTaskModel = null;
+  let syncReportOpen = false, showZeroSyncCats = false;
+  let importedDraft = null, modalTrigger = null;
+  const expandedHistory = new Map(), historyCompareMode = new Map();
   const configurationFormat = 'survey_model_settings_v1';
   const importLimit = 2 * 1024 * 1024;
   const meta = id => saved?.sync?.models?.[id] || {};
@@ -19,12 +22,11 @@ window.ModelSettings = (() => {
   const dirty = () => !!saved && !equal(draft, saved.configuration);
   const hasDraft = () => dirty() || !!editor;
   const changedTasks = () => saved ? saved.tasks.filter(s => !equal(draft.tasks[s.key], saved.configuration.tasks[s.key])) : [];
-  const deletedModels = () => saved.configuration.models.filter(m => !model(m.id));
   const model = id => draft.models.find(m => m.id === id);
   const current = () => draft.tasks[task];
   const button = (label, attrs = '', primary = false, disabled = false) => `<button type="button" class="btn ${primary?'btn--primary':'btn--ghost'}" ${attrs} ${disabled?'disabled':''}>${label}</button>`;
   function timeLabel(value) {
-    const date = new Date(value);
+    const date = value ? new Date(value) : new Date(NaN);
     return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'medium'}).format(date) + ' +08:00' : '时间未记录';
   }
   async function request(path, body, method) {
@@ -231,7 +233,10 @@ window.ModelSettings = (() => {
         }
         render();
         if (result.no_change) root.querySelector('[data-ms="open-import"]')?.focus();
-        else root.querySelector('.model-settings-review h3')?.focus();
+        else {
+          modalTrigger = '[data-ms="open-import"]';
+          root.querySelector('.model-settings-review h3')?.focus();
+        }
       } catch (e) {
         showError([e.message, ...(e.problems || []), ...(e.warnings || []).map(w => '提示：' + w)]);
       } finally {
@@ -239,14 +244,29 @@ window.ModelSettings = (() => {
       }
     });
   }
-  function tags(m) {
-    const info=meta(m.id),health=info.health_status;
-    const healthClass=['healthy','ok','good'].includes(String(health).toLowerCase())?'good':['unhealthy','error','down'].includes(String(health).toLowerCase())?'bad':'unknown';
-    return `<span class="ms-tags">${(info.input_capabilities||[]).some(v=>['image','vision'].includes(v.toLowerCase()))?'<span>支持图片</span>':''}${!m.verified?'<span>未核实</span>':''}${info.deprecated_at?'<span class="ms-warning">已下线</span>':''}${info.missing_since?'<span class="ms-warning">接口已不再返回该模型</span>':''}${health?`<span><i class="ms-health ms-health--${healthClass}"></i>${html(health)}</span>`:''}</span>`;
+  const tag = (text, color = '') => `<span class="ms-tag${color ? ` ms-tag--${color}` : ''}">${html(text)}</span>`;
+  const dot = color => `<i class="ms-dot ms-dot--${color}" aria-hidden="true"></i>`;
+  function healthInfo(raw) {
+    const status = String(raw ?? '').trim().toLowerCase();
+    if (['healthy','ok','good','green'].includes(status)) return {dot:'green', tag:'ms-tag--green', text:'健康'};
+    if (['unhealthy','error','down','red'].includes(status)) return {dot:'red', tag:'ms-tag--red', text:'异常'};
+    if (['degraded','yellow','amber','warn'].includes(status)) return {dot:'amber', tag:'ms-tag--amber', text:'波动'};
+    return {dot:'gray', tag:'', text:'状态未知'};
+  }
+  function tags(m, inCatalog = false) {
+    const info = meta(m.id), health = healthInfo(info.health_status);
+    const badges = [`<span class="ms-tag ${health.tag}">${dot(health.dot)}${health.text}</span>`];
+    if (inCatalog) badges.unshift(tag(verifiedLabel(m), m.verified ? 'green' : 'amber'));
+    else if (!m.verified) badges.push(tag('未核实', 'amber'));
+    if ((info.input_capabilities || []).some(v => ['image','vision'].includes(String(v).toLowerCase()))) badges.push(tag('支持图片', 'accent'));
+    if (info.deprecated_at) badges.push(tag('已下线', 'red'));
+    if (info.missing_since) badges.push(tag('接口已缺失 · 接口已不再返回该模型', 'amber'));
+    if (!inCatalog && info.price != null) badges.push(tag(`参考价 ${priceLabel(m.id)}`));
+    return `<span class="ms-tags">${badges.join('')}</span>`;
   }
   function mismatch(id) {
-    const item=(saved.sync?.last_report?.max_tokens_mismatch||[]).find(v=>v.id===id);
-    return item?`<p class="ms-warning">接口的 max_tokens 为 ${item.max_tokens}，与最大输出 ${item.max_output_tokens} 不一致，请向接口维护方确认</p>`:'';
+    const item = (saved.sync?.last_report?.max_tokens_mismatch || []).find(v => v.id === id);
+    return item ? `<p class="ms-warning">接口的 max_tokens 为 ${html(item.max_tokens)}，与最大输出 ${html(item.max_output_tokens)} 不一致，请向接口维护方确认</p>` : '';
   }
   function chooseModel(index, id) {
     const selected=model(id);if(!selected || unavailable(selected))return;
@@ -272,67 +292,349 @@ window.ModelSettings = (() => {
     trigger.insertAdjacentHTML('afterend','<div class="ms-picker-panel"><input id="ms-picker-search" role="combobox" aria-label="搜索模型" aria-expanded="true" aria-controls="ms-picker-list" aria-autocomplete="list" placeholder="搜索模型名称或标识…"><div id="ms-picker-list" role="listbox" aria-label="模型搜索结果"></div></div>');
     pickerResults();root.querySelector('#ms-picker-search').focus();
   }
-  function selector(candidate,index,name) {
-    const m=model(candidate.model);
-    return `<div class="ms-picker"><span>${name}</span><button type="button" role="combobox" aria-label="${name}" aria-expanded="false" aria-haspopup="listbox" aria-controls="ms-picker-list" data-ms-picker="${index}" data-ms-candidate="${index}" data-field="model">${html(m?m.name:candidate.model?candidate.model+'（目录缺失）':'尚未配置')}<span aria-hidden="true"> ▾</span></button>${m?tags(m):''}</div>`;
+  function field(label, control, extra = '') {
+    return `<label class="ms-field"><span class="ms-field-head">${label}</span>${control}${extra}</label>`;
+  }
+  function selector(candidate, index, name) {
+    const m = model(candidate.model);
+    const title = m?.name || (candidate.model ? `${candidate.model}（目录缺失）` : '尚未配置');
+    return `<div class="ms-field"><span class="ms-field-head">${name}</span>
+      <div class="ms-picker"><button type="button" role="combobox" aria-label="${name}" aria-expanded="false" aria-haspopup="listbox" aria-controls="ms-picker-list" data-ms-picker="${index}" data-ms-candidate="${index}" data-field="model"><span class="ms-combobox-value" title="${html(title)}">${html(title)}</span><span aria-hidden="true">▾</span></button>
+      ${m ? tags(m) : ''}</div></div>`;
   }
   function candidateFields(candidate, index) {
-    const m = model(candidate.model), supported = m?.efforts || ['default'];
-    const values = supported.includes(candidate.reasoning) ? supported : [candidate.reasoning,...supported];
+    const supported = model(candidate.model)?.efforts || ['default'];
+    const values = supported.includes(candidate.reasoning) ? supported : [candidate.reasoning, ...supported];
     const name = index < 0 ? '主模型' : `备用模型 ${index+1}`;
-    return `<div class="model-settings-fields">${selector(candidate,index,name)}<label>推理程度<select aria-label="${name}推理程度" data-ms-candidate="${index}" data-field="reasoning">${values.map(v=>`<option value="${html(v)}" ${v===candidate.reasoning?'selected':''}>${html(effortLabel(v))}${supported.includes(v)?'':'（目录未声明）'}</option>`).join('')}</select></label></div>`;
+    return `${selector(candidate, index, name)}${field('推理程度', `<select aria-label="${name}推理程度" data-ms-candidate="${index}" data-field="reasoning">${values.map(v => `<option value="${html(v)}" ${v === candidate.reasoning ? 'selected' : ''}>${html(effortLabel(v))}${supported.includes(v) ? '' : '（目录未声明）'}</option>`).join('')}</select>`)}`;
+  }
+  const taskChanged = key => !equal(draft.tasks[key], saved.configuration.tasks[key]);
+  const candidates = route => [route.primary, ...route.fallbacks];
+  const modelUsage = id => saved.tasks.filter(s => candidates(draft.tasks[s.key]).some(c => c.model === id));
+  const hasModelIssue = id => !!(meta(id).missing_since || meta(id).deprecated_at);
+  const taskWarning = key => candidates(draft.tasks[key]).some(({model:id}) => id && (!model(id)?.verified || hasModelIssue(id)));
+  function filterPills(group, options, active) {
+    return `<div class="ms-filter-pills" role="group" aria-label="${group === 'task' ? '业务环节筛选' : '模型目录筛选'}">${options.map(([key, label, count]) =>
+      `<button type="button" class="ms-pill" data-ms-${group}-filter="${key}" aria-pressed="${active === key}">${label} <span>(${count})</span></button>`).join('')}</div>`;
+  }
+  function renderStages() {
+    const query = taskQuery.trim().toLowerCase();
+    const across = !!query || taskFilter !== 'all';
+    const matching = saved.tasks.filter(s => {
+      if (!across) return s.business === business;
+      if (taskFilter === 'dirty' && !taskChanged(s.key)) return false;
+      if (taskFilter === 'warning' && !taskWarning(s.key)) return false;
+      const ids = candidates(draft.tasks[s.key]).map(c => c.model);
+      if (exactTaskModel !== null) return ids.includes(exactTaskModel);
+      return [s.business, s.label, ...ids].some(v => String(v ?? '').toLowerCase().includes(query));
+    });
+    if (!matching.length) return '<p class="model-settings-muted">没有匹配的业务环节。</p>';
+    const byBusiness = new Map();
+    for (const entry of matching) {
+      if (!byBusiness.has(entry.business)) byBusiness.set(entry.business, []);
+      byBusiness.get(entry.business).push(entry);
+    }
+    return [...byBusiness].map(([group, entries]) => `
+      ${across ? `<div class="ms-stage-group-hdr">${html(group)}</div>` : ''}
+      ${entries.map(s => {
+        const config = draft.tasks[s.key], modelId = config.primary.model || '尚未配置';
+        return `<button type="button" data-ms-task="${html(s.key)}" aria-pressed="${s.key === task}">
+          <span class="ms-stage-top"><strong>${html(s.label)}</strong><span class="ms-stage-indicators">
+            ${taskChanged(s.key) ? '<span class="ms-dot ms-dot--accent" role="img" aria-label="已修改" title="已修改"></span>' : ''}
+            ${taskWarning(s.key) ? '<span class="ms-dot ms-dot--amber" role="img" aria-label="异常引用" title="异常引用"></span>' : ''}
+          </span></span>
+          <small><span class="ms-stage-model" title="${html(modelId)}">${html(modelId)}</span>${config.primary.reasoning !== 'default' ? tag(effortLabel(config.primary.reasoning)) : ''}${config.fallbacks.length ? tag(`+${config.fallbacks.length} 备`) : ''}</small>
+        </button>`;
+      }).join('')}`).join('');
   }
   function renderTasks() {
-    const groups = [...new Set(saved.tasks.map(s=>s.business))], selected = saved.tasks.find(s=>s.key===task), cfg = current();
-    return `<div class="model-settings-business"><label for="ms-business">业务</label><select id="ms-business">${groups.map(g=>`<option ${g===business?'selected':''}>${html(g)}</option>`).join('')}</select><span>${saved.tasks.filter(s=>s.business===business).length} 个环节</span></div><div class="model-settings-workspace"><nav class="model-settings-stages" aria-label="业务环节">${saved.tasks.filter(s=>s.business===business).map(s=>`<button type="button" data-ms-task="${s.key}" aria-pressed="${s.key===task}"><strong>${html(s.label)}${equal(draft.tasks[s.key],saved.configuration.tasks[s.key])?'':' · 已修改'}</strong><small>${html(draft.tasks[s.key].primary.model || '尚未配置')}</small></button>`).join('')}</nav><section class="model-settings-editor"><h3>${html(selected.label)}</h3><p class="model-settings-muted">${html(selected.business)} · 仅调整此环节，其他环节独立配置</p>${candidateFields(cfg.primary,-1)}<details data-ms-advanced ${advanced?'open':''}><summary>高级设置：输出长度与请求限制</summary><div class="model-settings-fields"><label>主模型最大输出（tokens）<input aria-label="主模型最大输出" type="number" min="1024" step="1" value="${cfg.primary.max_tokens}" data-ms-candidate="-1" data-field="max_tokens"></label><label>单次最长等待（秒）<input aria-label="单次最长等待" type="number" min="1" step="1" placeholder="沿用原有规则" value="${cfg.timeout_seconds??''}" data-ms-route="timeout_seconds"></label><label>真实请求上限（包含重试和备用）<input aria-label="真实请求上限" type="number" min="1" max="100" step="1" placeholder="沿用原有规则" value="${cfg.max_http_attempts??''}" data-ms-route="max_http_attempts"></label></div></details><div class="model-settings-section"><div class="model-settings-title"><h4>备用模型</h4>${button('＋ 添加备用','data-ms="add-fallback"',false,cfg.fallbacks.length>=16)}</div><p class="model-settings-muted">按顺序尝试，每个模型使用自己的参数。发布后用于新任务；正在运行的任务沿用原配置。</p>${cfg.fallbacks.length?cfg.fallbacks.map((c,i)=>`<div class="model-settings-fallback"><div class="model-settings-title"><span>备用 ${i+1}</span><div class="model-settings-actions">${button('上移',`data-ms-move="${i}" data-dir="-1" aria-label="上移备用 ${i+1}"`,false,i===0)}${button('下移',`data-ms-move="${i}" data-dir="1" aria-label="下移备用 ${i+1}"`,false,i===cfg.fallbacks.length-1)}${button('移除',`data-ms-remove="${i}" aria-label="移除备用 ${i+1}"`)}</div></div>${candidateFields(c,i)}<label class="model-settings-cap">最大输出（tokens）<input aria-label="备用 ${i+1}最大输出" type="number" min="1024" step="1" value="${c.max_tokens}" data-ms-candidate="${i}" data-field="max_tokens"></label></div>`).join(''):'<p class="model-settings-muted">未设置备用，保留失败后停止的配置。</p>'}</div><p class="model-settings-notice">未核实的模型不能被新选。请先在模型目录填写核实依据；接口未提供的容量可留空。</p></section></div>`;
+    const groups = [...new Set(saved.tasks.map(s => s.business))];
+    const selected = saved.tasks.find(s => s.key === task), cfg = current();
+    const options = [['all','全部',saved.tasks.length], ['dirty','已修改',changedTasks().length],
+      ['warning','异常引用',saved.tasks.filter(s => taskWarning(s.key)).length]];
+    return `<div class="ms-tasks-toolbar tasks-toolbar">
+      ${field('业务', `<select id="ms-business">${groups.map(g => `<option ${g === business ? 'selected' : ''}>${html(g)}</option>`).join('')}</select>`)}
+      ${field('搜索业务环节', `<input id="ms-task-search" type="search" placeholder="业务、环节或模型 ID" value="${html(taskQuery)}">`)}
+      ${filterPills('task', options, taskFilter)}
+      </div>
+      <div class="model-settings-workspace">
+        <nav class="model-settings-stages" aria-label="业务环节">${renderStages()}</nav>
+        <section class="model-settings-editor">
+          <header class="ms-editor-head"><div><h3>${html(selected.label)}</h3><p class="model-settings-muted">${html(selected.business)} · 仅调整此环节，其他环节独立配置</p></div>
+            ${taskChanged(task) ? button('撤销本环节修改', 'data-ms="discard-task"') : ''}</header>
+          <div class="ms-primary-grid">${candidateFields(cfg.primary, -1)}</div>
+          <details class="ms-adv-details" data-ms-advanced ${advanced ? 'open' : ''}>
+            <summary>高级设置 <span>输出 ${html(capacityLabel(cfg.primary.max_tokens))} tokens · 等待 ${html(cfg.timeout_seconds == null ? '原规则' : `${cfg.timeout_seconds} 秒`)} · 请求 ${html(cfg.max_http_attempts == null ? '原规则' : `${cfg.max_http_attempts} 次`)}</span></summary>
+            <div class="ms-adv-grid">
+              ${field('主模型最大输出', `<input aria-label="主模型最大输出" type="number" min="1024" step="1" value="${html(cfg.primary.max_tokens)}" data-ms-candidate="-1" data-field="max_tokens">`)}
+              ${field('单次最长等待', `<input aria-label="单次最长等待" type="number" min="1" step="1" placeholder="沿用原有规则" value="${html(cfg.timeout_seconds)}" data-ms-route="timeout_seconds">`, '<small>单位：秒</small>')}
+              ${field('真实请求上限', `<input aria-label="真实请求上限" type="number" min="1" max="100" step="1" placeholder="沿用原有规则" value="${html(cfg.max_http_attempts)}" data-ms-route="max_http_attempts">`, '<small>包含重试和备用</small>')}
+            </div>
+          </details>
+          <div class="model-settings-section">
+            <div class="model-settings-title"><h4>备用模型</h4>${button('＋ 添加备用','data-ms="add-fallback"',false,cfg.fallbacks.length>=16)}</div>
+            <p class="model-settings-muted">按顺序尝试，每个模型使用自己的参数，最大输出以 tokens 为单位。</p>
+            ${cfg.fallbacks.length ? cfg.fallbacks.map((c,i) => `<div class="model-settings-fallback">
+              <div class="model-settings-title"><strong>备用 ${i+1}</strong><div class="model-settings-actions">
+                ${button('上移',`data-ms-move="${i}" data-dir="-1" aria-label="上移备用 ${i+1}"`,false,i===0)}
+                ${button('下移',`data-ms-move="${i}" data-dir="1" aria-label="下移备用 ${i+1}"`,false,i===cfg.fallbacks.length-1)}
+                ${button('移除',`data-ms-remove="${i}" aria-label="移除备用 ${i+1}"`)}</div></div>
+              <div class="ms-fallback-grid">${candidateFields(c,i)}
+                ${field('最大输出', `<input aria-label="备用 ${i+1}最大输出" type="number" min="1024" step="1" value="${html(c.max_tokens)}" data-ms-candidate="${i}" data-field="max_tokens">`)}</div>
+              </div>`).join('') : '<p class="ms-empty">未设置备用，保留失败后停止的配置。</p>'}
+          </div>
+        </section>
+      </div>`;
   }
   function modelForm() {
-    const m = editor;
-    const info=meta(m.id);
-    return `<form id="ms-model-form" class="model-settings-editor"><h3>${m.original?'编辑模型':'新增模型'}</h3><div class="model-settings-fields"><label>模型标识<input name="id" aria-label="模型标识" value="${html(m.id)}" maxlength="100" ${m.original?'readonly':''} required></label><label>显示名称<input name="name" aria-label="显示名称" value="${html(m.name)}" maxlength="100" required></label><label>上下文容量（tokens）<input name="context_tokens" aria-label="上下文容量" type="number" min="1024" step="1" placeholder="未知，留空" value="${m.context_tokens??''}">${interfaceHint('context_tokens',info)}</label><label>最大输出（tokens）<input name="max_output_tokens" aria-label="模型最大输出" type="number" min="1024" step="1" placeholder="未知，留空" value="${m.max_output_tokens??''}">${interfaceHint('max_output_tokens',info)}</label></div>${mismatch(m.id)}${m.original?priceEditor():''}<label>支持的推理选项（英文值，以逗号分隔）<input name="efforts" aria-label="支持的推理选项" value="${html(m.efforts.join(', '))}" required></label><p class="model-settings-muted">保留 default（模型默认），其余选项以实际服务支持为准，例如 medium、high。</p><label class="model-settings-checkbox"><input name="verified" type="checkbox" ${m.verified?'checked':''}>已按实际模型服务资料核实以上能力</label><label>核实依据<textarea name="verification_note" aria-label="核实依据" maxlength="1000" placeholder="填写资料来源、版本或核对说明；不要填写密钥">${html(m.verification_note)}</textarea></label><p class="model-settings-muted">这是管理员声明；本页面不会发起真实模型测试。</p><p class="model-settings-error" id="ms-model-error" role="alert"></p><div class="model-settings-actions"><button type="submit" class="btn btn--primary">保存到草稿</button>${button('取消','data-ms="cancel-model"')}</div></form>`;
+    const m = editor, info = meta(m.id);
+    return `<dialog class="ms-modal-dialog" aria-labelledby="ms-model-title">
+      <form id="ms-model-form">
+        <header class="model-settings-title"><h3 id="ms-model-title">${m.original ? '编辑模型' : '新增模型'}</h3></header>
+        <div class="ms-dialog-grid-2">
+          ${field('模型标识', `<input name="id" aria-label="模型标识" value="${html(m.id)}" maxlength="100" ${m.original ? 'readonly' : 'autofocus'} required>`)}
+          ${field('显示名称', `<input name="name" aria-label="显示名称" value="${html(m.name)}" maxlength="100" ${m.original ? 'autofocus' : ''} required>`)}
+          ${capacityField('上下文容量', '上下文容量', 'context_tokens', info)}
+          ${capacityField('最大输出', '模型最大输出', 'max_output_tokens', info)}
+        </div>
+        ${mismatch(m.id)}${m.original ? priceEditor() : ''}
+        ${field('支持的推理选项（英文值，以逗号分隔）', `<input name="efforts" aria-label="支持的推理选项" value="${html(m.efforts.join(', '))}" required>`)}
+        <p class="model-settings-muted">保留 default（模型默认），其余选项以实际服务支持为准，例如 medium、high。</p>
+        <label class="model-settings-checkbox"><input name="verified" type="checkbox" ${m.verified ? 'checked' : ''}>已按实际模型服务资料核实以上能力</label>
+        ${field('核实依据', `<textarea name="verification_note" aria-label="核实依据" maxlength="1000" placeholder="填写资料来源、版本或核对说明；不要填写密钥">${html(m.verification_note)}</textarea>`)}
+        <p class="model-settings-muted">这是管理员声明；本页面不会发起真实模型测试。</p>
+        <p class="model-settings-error" id="ms-model-error" role="alert">${html(error)}</p>
+        <p class="model-settings-status" role="status">${html(busy ? '正在处理配置，请稍候…' : message)}</p>
+        <div class="model-settings-actions ms-modal-actions">${button('取消', 'data-ms="cancel-model"')}<button type="submit" class="btn btn--primary">保存到草稿</button></div>
+      </form>
+    </dialog>`;
   }
-  function interfaceHint(field,info) {
-    return `<small class="model-settings-muted">接口值：${info[field]??'未提供'}</small>${button('恢复为接口值',`data-ms-interface="${field}" aria-label="${field==='context_tokens'?'上下文':'最大输出'}恢复为接口值"`,false,info[field]==null)}`;
+  function capacityField(label, ariaLabel, key, info) {
+    return `<div class="ms-field">
+      <span class="ms-field-head"><label for="ms-${key}">${label}（tokens）</label>
+        ${info[key] == null ? '' : `<button type="button" class="ms-link" data-ms-interface="${key}" aria-label="${key === 'context_tokens' ? '上下文' : '最大输出'}恢复为接口值">恢复接口值</button>`}
+      </span>
+      <input id="ms-${key}" name="${key}" aria-label="${ariaLabel}" type="number" min="1024" step="1" placeholder="未知，留空" value="${html(editor[key])}">
+      <small class="model-settings-muted">接口值：${html(info[key] ?? '未提供')}</small>
+    </div>`;
   }
   function priceEditor() {
     const value=priceDraft || {value:meta(editor.id).manual_price??'',note:meta(editor.id).manual_price_note||''};
     return `<fieldset class="ms-price"><legend>显示价格（单独保存）</legend><p class="model-settings-muted">接口平均价格，单位和口径以接口维护方为准</p><p>当前显示：${html(priceLabel(editor.id))}</p><label>手动价格<input id="ms-price-value" aria-label="手动价格" type="number" min="0" max="1000000" step="any" value="${html(value.value)}" placeholder="留空则显示接口平均价格"></label><label>价格备注<input id="ms-price-note" aria-label="价格备注" maxlength="1000" value="${html(value.note)}"></label>${button('保存价格','data-ms="save-price"')}<small>仅保存显示价格，不发布配置版本；清空后保存即可恢复接口价格。</small></fieldset>`;
   }
-  function syncReport() {
-    const report=saved.sync?.last_report;if(!report?.finished_at)return '';
-    const labels={adjusted_tasks:'已调整环节输出长度',updated:'已更新',added:'已新增',kept_manual:'已保留手动值',skipped_by_check:'未更新',missing_in_interface:'接口已缺失',deprecated_in_use:'使用中的已下线模型',max_tokens_mismatch:'接口容量字段不一致',invalid_records:'接口记录提示'};
-    return `<details class="ms-sync-report" open><summary>最近同步报告 · ${html(timeLabel(report.finished_at))}</summary>${Object.entries(labels).map(([key,label])=>`<section><h4>${label}（${(report[key]||[]).length}）</h4><ul>${(report[key]||[]).map(item=>`<li>${html(item.id)} ${key==='adjusted_tasks'?`已将 ${html(item.task_label)}（${html(item.candidate)}，${html(item.model)}）的输出长度从 ${item.old_max_tokens} 调到 ${item.new_max_tokens}，以符合模型上限`:key==='updated'?`${html(item.field)}：${item.old??'未知'} → ${item.new}`:key==='kept_manual'?`${html(item.field)}：当前 ${item.current_value}，接口 ${item.interface_value}`:key==='max_tokens_mismatch'?`接口的 max_tokens 为 ${item.max_tokens}，与最大输出 ${item.max_output_tokens} 不一致，请向接口维护方确认`:html(item.reason||'')}</li>`).join('')}</ul></section>`).join('')}</details>`;
+  const syncCategories = [
+    ['adjusted_tasks','已调整环节输出长度','accent'], ['updated','已更新','accent'], ['added','已新增','green'],
+    ['kept_manual','已保留手动值'], ['skipped_by_check','未更新'], ['missing_in_interface','接口已缺失','amber'],
+    ['deprecated_in_use','使用中的已下线模型','red'], ['max_tokens_mismatch','接口容量字段不一致','amber'], ['invalid_records','接口记录提示']
+  ];
+  function syncItem(key, item) {
+    switch (key) {
+      case 'adjusted_tasks': return `已将 ${item.task_label}（${item.candidate}，${item.model}）的输出长度从 ${item.old_max_tokens} 调到 ${item.new_max_tokens}，以符合模型上限`;
+      case 'updated': return `${item.field}：${item.old ?? '未知'} → ${item.new}`;
+      case 'kept_manual': return `${item.field}：当前 ${item.current_value}，接口 ${item.interface_value}`;
+      case 'max_tokens_mismatch': return `接口的 max_tokens 为 ${item.max_tokens}，与最大输出 ${item.max_output_tokens} 不一致，请向接口维护方确认`;
+      default: return item.reason || '';
+    }
+  }
+  function syncReport(report) {
+    if (!report?.finished_at) return '';
+    const categories = syncCategories.map(([key, label, color]) => ({key, label, color, items: report[key] || []}));
+    const changed = categories.filter(category => category.items.length);
+    const zero = categories.length - changed.length;
+    return `<div class="ms-sync-summary">
+      <div class="ms-filter-pills">${changed.map(({label,items,color}) => tag(`${label} ${items.length}`, color)).join('')}${zero ? tag(`${changed.length ? '其余 ' : ''}${zero} 类无变化`) : ''}</div>
+      <button type="button" class="ms-link" data-ms="toggle-sync-report" aria-expanded="${syncReportOpen}" aria-controls="ms-sync-report">${syncReportOpen ? '收起同步报告 ▴' : '展开同步报告 ▾'}</button>
+      </div>
+      <div class="ms-sync-report" id="ms-sync-report" ${syncReportOpen ? '' : 'hidden'}>
+        <div class="model-settings-title"><strong>最近同步报告 · ${html(timeLabel(report.finished_at))}</strong>
+          <label class="model-settings-checkbox"><input type="checkbox" id="ms-sync-show-zero" ${showZeroSyncCats ? 'checked' : ''}>显示无变化的 0 项分类</label></div>
+        ${categories.map(({key,label,items}) => `<section ${!items.length && !showZeroSyncCats ? 'hidden' : ''}>
+          <h4>${label}（${items.length}）</h4>${items.length ? `<ul>${items.map(item => `<li>${html(item.id)} ${html(syncItem(key,item))}</li>`).join('')}</ul>` : ''}
+        </section>`).join('')}
+      </div>`;
   }
   function syncBar() {
-    const sync=saved.sync||{},status={success:'同步成功',no_change:'无配置变化',failed:'同步失败'}[sync.last_status]||'尚未同步';
-    return `<section class="ms-sync-bar" aria-label="模型同步状态"><div><strong>${status}</strong><p>上次成功：${sync.last_success_at?html(timeLabel(sync.last_success_at)):'尚无记录'}</p><p>自动同步：${sync.enabled?'已开启':'已关闭'} · 间隔 ${sync.interval_hours||168} 小时</p><p>下次预计：${sync.enabled?(sync.auto_blocked_reason?'等待管理员手动初始化':sync.next_attempt_at?html(timeLabel(sync.next_attempt_at)):'下一轮后台检查'):'自动同步未开启'}</p>${sync.auto_blocked_reason?`<p class="ms-warning">${html(sync.auto_blocked_reason)}</p>`:''}${sync.last_error?`<p class="ms-warning">${html(sync.last_error)}</p>`:''}${hasDraft()?'<p>请先保存或撤销草稿，再立即同步。</p>':''}</div>${button('立即同步','data-ms="sync"',true,hasDraft()||conflict||merges.length>0)}</section>`;
+    const sync = saved.sync || {};
+    const [status,color] = ({success:['同步成功','green'], no_change:['无配置变化','green'], failed:['同步失败','red']})[sync.last_status] || ['尚未同步','gray'];
+    const next = sync.enabled ? (sync.auto_blocked_reason ? '等待管理员手动初始化' : sync.next_attempt_at ? timeLabel(sync.next_attempt_at) : '下一轮后台检查') : '自动同步未开启';
+    return `<section class="ms-sync-bar" aria-label="模型同步状态">
+      <div class="model-settings-title"><div class="ms-sync-status">${dot(color)}<strong>${status}</strong>
+        <span>上次成功：${html(sync.last_success_at ? timeLabel(sync.last_success_at) : '尚无记录')}</span>
+        <span>自动同步：${sync.enabled ? '已开启' : '已关闭'} · 间隔 ${html(sync.interval_hours || 168)} 小时</span>
+        <span>下次预计：${html(next)}</span></div>
+        ${button('立即同步','data-ms="sync"',true,hasDraft()||conflict||merges.length>0)}
+      </div>
+      ${sync.auto_blocked_reason ? `<p class="ms-warning">${html(sync.auto_blocked_reason)}</p>` : ''}
+      ${sync.last_error ? `<p class="ms-warning">${html(sync.last_error)}</p>` : ''}
+      ${hasDraft() ? '<p class="model-settings-muted">请先保存或撤销草稿，再立即同步。</p>' : ''}
+      ${syncReport(sync.last_report)}
+      </section>`;
+  }
+  function catalogEntries() {
+    const query = catalogQuery.trim().toLowerCase();
+    const entries = draft.models.map(m => ({
+      model: m, used: modelUsage(m.id).length, issues: hasModelIssue(m.id)
+    }));
+    const filters = [
+      ['all','全部',() => true],
+      ['verified','已核实',e => e.model.verified],
+      ['unverified','未核实',e => !e.model.verified],
+      ['issues','缺失·下线',e => e.issues],
+      ['used','业务引用',e => e.used > 0]
+    ];
+    const matchFilter = filters.find(([key]) => key === catalogFilter)[2];
+    const matches = entries.filter(entry => matchFilter(entry) &&
+      `${entry.model.id}\n${entry.model.name}`.toLowerCase().includes(query));
+    return {
+      pills: filterPills('catalog', filters.map(([key,label,match]) => [key,label,entries.filter(match).length]), catalogFilter),
+      cards: matches.length ? matches.map(({model:m,used}) => catalogCard(m,used)).join('') : '<p class="ms-empty">没有匹配的模型。</p>'
+    };
+  }
+  function catalogCard(m, used) {
+    return `<article data-ms-catalog-id="${html(m.id)}">
+      <div class="ms-catalog-main">
+        <div class="ms-catalog-title"><strong>${html(m.name)}</strong><code class="ms-mono">${html(m.id)}</code>${tags(m,true)}</div>
+        <div class="ms-catalog-specs"><span>推理 ${html(m.efforts.map(effortLabel).join(' / '))}</span>
+          <span>上下文 ${html(m.context_tokens?.toLocaleString() ?? '未知')}</span>
+          <span>最大输出 ${html(m.max_output_tokens?.toLocaleString() ?? '未知')} tokens</span>
+          <span>${meta(m.id).price == null ? '价格未知' : `参考价 ${html(priceLabel(m.id))}`}</span>
+          ${used ? `<button type="button" class="ms-link" data-ms-usage="${html(m.id)}">被 ${used} 个环节引用 →</button>` : ''}
+        </div>
+        ${meta(m.id).differs?.length ? '<p class="ms-warning">与接口值不一致</p>' : ''}${mismatch(m.id)}
+      </div>
+      <div class="model-settings-actions">${button('编辑',`data-ms-model="${html(m.id)}"`)}${button('删除',`data-ms-delete-model="${html(m.id)}" aria-label="删除模型 ${html(m.id)}"`)}</div>
+    </article>`;
   }
   function renderModels() {
-    return `${syncBar()}${syncReport()}<div class="model-settings-title"><div><h3>模型目录</h3><p class="model-settings-muted">全部接口模型均进入目录；未知容量保持未知。删除先进入草稿，预览发布后生效；被业务环节使用的模型须先调整引用。</p></div>${button('＋ 新增模型','data-ms="new-model"')}</div><label class="ms-catalog-search">搜索模型目录<input id="ms-catalog-search" aria-label="搜索模型目录" placeholder="输入名称或标识，例如 gpt" value="${html(catalogQuery)}"></label>${editor?modelForm():''}<div class="model-settings-catalog">${draft.models.map(m=>`<article data-ms-catalog-id="${html(m.id)}" ${`${m.id}\n${m.name}`.toLowerCase().includes(catalogQuery.toLowerCase())?'':'hidden'}><div><strong>${html(m.name)}</strong><p class="model-settings-muted">${html(m.id)}</p><p class="model-settings-muted">推理：${m.efforts.map(e=>html(effortLabel(e))).join(' / ')}<br>上下文 ${m.context_tokens?.toLocaleString()??'未知'} · 最大输出 ${m.max_output_tokens?.toLocaleString()??'未知'} tokens<br>价格 ${html(priceLabel(m.id))}</p>${tags(m)}${meta(m.id).differs?.length?'<p class="ms-warning">与接口值不一致</p>':''}${mismatch(m.id)}<span class="model-settings-${m.verified?'verified':'unknown'}">${verifiedLabel(m)}</span></div><div class="model-settings-actions">${button('编辑',`data-ms-model="${html(m.id)}"`)}${button('删除',`data-ms-delete-model="${html(m.id)}" aria-label="删除模型 ${html(m.id)}"`)}</div></article>`).join('')}</div>`;
+    const entries = catalogEntries();
+    return `${syncBar()}
+      <div class="ms-catalog-toolbar">
+        <input id="ms-catalog-search" aria-label="搜索模型目录" placeholder="搜索模型名称或标识…" value="${html(catalogQuery)}">
+        <div class="ms-catalog-filters">${entries.pills}</div>
+        ${button('＋ 新增模型','data-ms="new-model"',true)}
+      </div>
+      <p class="model-settings-muted">删除先进入草稿。被业务环节引用的模型须先调整引用。</p>
+      <div class="model-settings-catalog">${entries.cards}</div>`;
+  }
+  function historySummary(diff) {
+    if (!diff) return tag('最早保留版本');
+    const {tasks, models, reordered} = diff;
+    const added = models.filter(m => m.kind === 'added').length;
+    const updated = models.filter(m => m.kind === 'updated').length;
+    const removed = models.filter(m => m.kind === 'removed').length;
+    return [
+      tasks.length && tag(`业务环节改 ${tasks.length} 项`, 'accent'),
+      added && tag(`模型 +${added}`, 'green'),
+      updated && tag(`模型改 ${updated}`, 'accent'),
+      removed && tag(`模型 -${removed}`, 'red'),
+      reordered && tag('目录顺序调整'),
+    ].filter(Boolean).join('') || tag('无有效参数变化');
+  }
+  function historyPreview(diff) {
+    if (!diff) return '';
+    const rows = [...diff.tasks, ...diff.models].flatMap(item => item.rows.map(row => ({...row, label:item.title}))).slice(0,2);
+    return rows.length ? `<div class="ms-history-preview">${rows.map(row => `<div><strong>${html(row.label)}</strong> · ${html(row.field)} ${diffValues(row)}</div>`).join('')}</div>` : '';
+  }
+  function renderHistoryCard(h, previous) {
+    const latest = h.version === saved.version;
+    const before = previous?.configuration;
+    const diff = before ? computeConfigDiff(before, h.configuration, saved.tasks) : null;
+    const expanded = expandedHistory.get(h.version) ?? latest;
+    const mode = !latest && (!before || historyCompareMode.get(h.version) === 'current') ? 'current' : 'prev';
+    const active = expanded && mode === 'current' ? computeConfigDiff(saved.configuration, h.configuration, saved.tasks) : diff;
+    const compare = (key, label) => `<button type="button" aria-pressed="${mode === key}" data-ms-history-mode="${key}" data-version="${html(h.version)}">${label}</button>`;
+    return `<article class="model-settings-history${latest ? ' ms-history-current' : ''}">
+      <header class="ms-history-top">
+        <div><div class="ms-history-badges"><strong>v${html(h.version)}</strong>
+          ${latest ? tag('当前已发布','green') : ''}${h.restored_from ? tag(`恢复自 v${h.restored_from}`,'amber') : ''}${historySummary(diff)}</div>
+          <p>${html(h.actor_name)} · <time>${html(timeLabel(h.created_at))}</time></p>
+        </div>
+        <div class="model-settings-actions">
+          ${button(expanded ? '收起变更详情 ▴' : '查看变更详情 ▾',`data-ms-history="${html(h.version)}" aria-expanded="${expanded}" aria-controls="ms-history-${html(h.version)}"`)}
+          ${button('恢复为草稿',`data-ms-restore="${html(h.version)}"`,false,latest)}
+        </div>
+      </header>
+      ${h.note?.trim() ? `<p class="ms-history-note">备注：${html(h.note)}</p>` : ''}
+      ${!expanded ? historyPreview(diff) : ''}
+      <div id="ms-history-${html(h.version)}" class="ms-diff-box" ${expanded ? '' : 'hidden'}>
+        ${expanded ? `<div class="ms-diff-mode-bar">
+          ${!latest ? `<div class="ms-segmented" role="group" aria-label="版本对比视角">${before ? compare('prev',`较上一版变更（v${html(previous.version)} → v${html(h.version)}）`) : ''}${compare('current',`若恢复此版，与当前 v${html(saved.version)} 的差异`)}</div>` : ''}
+          ${mode === 'current' ? `<p class="model-settings-muted">红色为当前 v${html(saved.version)} 的值，绿色为恢复到 v${html(h.version)} 后的值。</p>` : ''}
+          </div>
+          ${active ? renderStructuredDiff(active) : '<p class="ms-empty">这是最早保留的快照，没有更早的版本可供对比。</p>'}` : ''}
+      </div>
+    </article>`;
   }
   function renderHistory() {
-    return `<h3>配置版本历史</h3><p class="model-settings-muted">恢复先形成草稿；确认发布后形成新版本。历史记录不会被覆盖。</p>${saved.history.length?saved.history.map(h=>`<article class="model-settings-history"><div class="model-settings-title"><strong>v${h.version}${h.version===saved.version?' · 最新保存':''}</strong>${button('恢复为草稿',`data-ms-restore="${h.version}"`,false,h.version===saved.version)}</div><p>${html(h.actor_name)} · <time>${html(timeLabel(h.created_at))}</time></p><p>${html(h.note || '未填写修改说明')}${h.restored_from?' · 恢复自 v'+h.restored_from:''}</p></article>`).join(''):'<p class="model-settings-notice">尚未保存配置版本，当前展示环境默认值。读取页面不会创建配置文件。</p>'}`;
+    return `<h3>配置版本历史</h3><p class="model-settings-muted">恢复先形成草稿，确认发布后生成新版本。</p>
+      ${saved.history.length ? saved.history.map((h,i) => renderHistoryCard(h,saved.history[i+1])).join('') : '<p class="ms-empty">尚未保存配置版本，当前展示环境默认值。</p>'}`;
   }
   function brief(value) {
     const candidates = [value.primary,...value.fallbacks];
     return candidates.map((c,i)=>`${i?'备用 '+i:'主模型'}：${c.model || '尚未配置'} / ${effortLabel(c.reasoning)} / 输出 ${c.max_tokens.toLocaleString()}`).join(' → ') + `；等待 ${value.timeout_seconds??'原规则'}；请求上限 ${value.max_http_attempts??'原规则'}`;
   }
-  function modelReview() {
-    const previous = saved.configuration.models;
-    if (equal(draft.models, previous)) return '';
-    const describe = m => `名称 ${m.name}；推理 ${m.efforts.map(effortLabel).join(' / ')}；上下文 ${m.context_tokens ?? '未知'}；输出 ${m.max_output_tokens ?? '未知'}；${verifiedLabel(m)}${m.verification_note ? ' · ' + m.verification_note : ''}`;
-    const removed = deletedModels().map(m => `<p>删除模型：${html(m.id)}（${html(m.name)}）</p>`);
-    const changed = draft.models.flatMap(m => {
-      const old = previous.find(v => v.id === m.id);
-      if (equal(m, old)) return [];
-      return `<p>${old ? '修改模型' : '新增模型'}：${html(m.id)}</p>
-        ${old ? `<p>原配置：${html(describe(old))}</p>` : ''}
-        <p>新配置：${html(describe(m))}</p>`;
+  function computeConfigDiff(beforeCfg, afterCfg, taskOrder) {
+    const fields = (before, after, definitions) => definitions.flatMap(([name, read, format]) => {
+      const a = before ? read(before) : null, b = after ? read(after) : null;
+      if (before && after && equal(a,b)) return [];
+      return [{field:name, old:before ? format(a) : null, now:after ? format(b) : null}];
     });
-    const currentOrder = draft.models.filter(m => previous.some(v => v.id === m.id)).map(m => m.id);
-    const previousOrder = previous.filter(m => model(m.id)).map(m => m.id);
-    const order = equal(currentOrder, previousOrder) ? '' : '<p>已有模型的目录顺序已调整。</p>';
-    return `<div class="model-settings-diff"><strong>模型目录变更</strong>${removed.join('')}${changed.join('')}${order}</div>`;
+    const formatModel = id => id || '尚未配置';
+    const formatLimit = unit => value => value == null ? '原规则' : `${value} ${unit}`;
+    const formatCapacity = value => value == null ? '未知' : `${value.toLocaleString()} tokens`;
+    const formatFallback = list => list.length ? list.map((c,i) =>
+      `${i+1}. ${formatModel(c.model)}（${effortLabel(c.reasoning)} / ${formatCapacity(c.max_tokens)}）`).join(' → ') : '未配置备用';
+    const routeFields = [
+      ['主模型', r => r.primary.model, formatModel],
+      ['主模型推理', r => r.primary.reasoning, effortLabel],
+      ['主模型最大输出', r => r.primary.max_tokens, formatCapacity],
+      ['单次最长等待', r => r.timeout_seconds, formatLimit('秒')],
+      ['真实请求上限', r => r.max_http_attempts, formatLimit('次')],
+      ['备用顺序', r => r.fallbacks, formatFallback]
+    ];
+    const tasks = taskOrder.flatMap(s => {
+      const before = beforeCfg.tasks[s.key], after = afterCfg.tasks[s.key];
+      if (!before || !after) return [];
+      const rows = fields(before,after,routeFields);
+      return rows.length ? [{title:`${s.business} / ${s.label}`, rows}] : [];
+    });
+    const modelFields = [
+      ['显示名称', m => m.name, String],
+      ['上下文容量', m => m.context_tokens, formatCapacity],
+      ['最大输出', m => m.max_output_tokens, formatCapacity],
+      ['推理选项', m => m.efforts, values => values.map(effortLabel).join(' / ')],
+      ['核实状态', m => m.verified, value => value ? '已核实' : '未核实'],
+      ['核实依据', m => m.verification_note, value => value || '空']
+    ];
+    const previous = new Map(beforeCfg.models.map(m => [m.id,m]));
+    const next = new Map(afterCfg.models.map(m => [m.id,m]));
+    const models = afterCfg.models.flatMap(m => {
+      const old = previous.get(m.id);
+      const rows = fields(old,m,modelFields);
+      return rows.length ? [{kind:old ? 'updated' : 'added', title:m.id, rows}] : [];
+    });
+    for (const m of beforeCfg.models) {
+      if (!next.has(m.id)) models.push({kind:'removed', title:m.id, rows:[{field:'显示名称', old:m.name, now:null}]});
+    }
+    const previousOrder = [...previous.keys()].filter(id => next.has(id));
+    const nextOrder = [...next.keys()].filter(id => previous.has(id));
+    return {tasks, models, reordered:!equal(previousOrder,nextOrder)};
+  }
+  function diffValues(row) {
+    return `${row.old != null ? `<span class="ms-diff-old">${html(row.old)}</span>` : ''}
+      ${row.old != null && row.now != null ? '<span class="ms-diff-arrow" aria-label="变更为">→</span>' : ''}
+      ${row.now != null ? `<span class="ms-diff-new">${html(row.now)}</span>` : ''}`;
+  }
+  function renderStructuredDiff(diff, {emptyText = '该对比视角下没有任何参数变化。'} = {}) {
+    const {tasks, models, reordered} = diff;
+    const labels = {added:['新增模型','green'], updated:['修改模型','accent'], removed:['删除模型','red']};
+    const item = ({title, rows, kind}) => `<div class="ms-diff-item">
+      <div class="ms-diff-item-head"><strong>${kind ? `${labels[kind][0]}：` : ''}${html(title)}</strong>${tag(kind ? labels[kind][0] : `${rows.length} 处字段改动`, kind ? labels[kind][1] : 'accent')}</div>
+      ${rows.map(row => `<div class="ms-diff-row"><span>${html(row.field)}</span><div class="ms-diff-values">${diffValues(row)}</div></div>`).join('')}
+    </div>`;
+    if (!tasks.length && !models.length && !reordered) return `<p class="ms-empty">${html(emptyText)}</p>`;
+    return `${tasks.length ? `<h4>业务环节变更（${tasks.length} 项）</h4>${tasks.map(item).join('')}` : ''}
+      ${models.length || reordered ? `<h4>模型目录变更${models.length ? `（${models.length} 项）` : ''}</h4>${models.map(item).join('')}${reordered ? '<p class="ms-empty">已有模型的目录顺序已调整。</p>' : ''}` : ''}`;
   }
   function reviewPanel() {
     if (!review) return '';
@@ -340,27 +642,104 @@ window.ModelSettings = (() => {
     const importNotice = compatibility.length
       ? `<div class="model-settings-notice ms-import-notes"><strong>导入兼容提示</strong><ul>${compatibility.map(item => `<li>${html(item)}</li>`).join('')}</ul></div>`
       : '';
-    return `<section class="model-settings-review" aria-label="发布预览"><h3 tabindex="-1">发布配置版本 v${saved.version+1}</h3>${importNotice}<p class="model-settings-notice">发布后，新任务使用新版本；进行中的任务及从检查点恢复的任务沿用各自原有快照。保存配置本身不调用模型。</p>${changedTasks().map(s=>`<div class="model-settings-diff"><strong>${html(s.business)} / ${html(s.label)}</strong><div><p>原配置：${html(brief(saved.configuration.tasks[s.key]))}</p><p>新配置：${html(brief(draft.tasks[s.key]))}</p></div></div>`).join('')}${modelReview()}<p class="model-settings-notice">新任务使用这些配置后，换模型可能影响准确性、信息完整性与引用可靠性；推理程度和备用尝试可能增加等待及费用。保存配置本身不调用模型。</p><details><summary>查看待核实事项（${review.warnings.length} 项）</summary><ul>${review.warnings.map(w=>`<li>${html(w)}</li>`).join('')}</ul></details><label>修改说明（选填）<textarea id="ms-note" maxlength="1000">${html(note)}</textarea></label><div class="model-settings-actions">${button('发布配置版本','data-ms="publish"',true)}${button('继续编辑','data-ms="close-review"')}</div></section>`;
+    return `<dialog class="ms-review-dialog" aria-labelledby="ms-review-title">
+      <section class="model-settings-review" aria-label="发布预览">
+        <header><h3 id="ms-review-title" tabindex="-1">发布配置版本 v${html(saved.version+1)}</h3></header>
+        ${importNotice}
+        <p class="model-settings-notice">发布后，新任务使用新版本；进行中的任务及从检查点恢复的任务沿用各自原有快照。保存配置本身不调用模型。</p>
+        <div class="ms-diff-box">${renderStructuredDiff(computeConfigDiff(saved.configuration,draft,saved.tasks))}</div>
+        <p class="model-settings-notice">新任务使用这些配置后，换模型可能影响准确性、信息完整性与引用可靠性；推理程度和备用尝试可能增加等待及费用。保存配置本身不调用模型。</p>
+        <details class="ms-adv-details"><summary>查看待核实事项（${review.warnings.length} 项）</summary><ul>${review.warnings.map(w => `<li>${html(w)}</li>`).join('')}</ul></details>
+        ${field('修改说明（选填）', `<textarea id="ms-note" maxlength="1000">${html(note)}</textarea>`)}
+        ${error ? `<p class="model-settings-error" role="alert">${html(error)}</p>` : ''}
+        ${busy ? '<p class="model-settings-status" role="status">正在处理配置，请稍候…</p>' : ''}
+        <div class="model-settings-actions ms-modal-actions">${button('继续编辑','data-ms="close-review"')}${button('发布配置版本','data-ms="publish"',true)}</div>
+      </section>
+    </dialog>`;
+  }
+  function footer(count, catalogChanged) {
+    const summary = [count && `${count} 个环节已修改`, catalogChanged && '模型目录已修改'].filter(Boolean).join(' · ');
+    return `<div class="model-settings-footer${hasDraft() ? ' model-settings-footer--dirty' : ''}">
+      <div><strong class="ms-footer-summary">${dot(hasDraft() ? 'accent' : 'green')}${summary || (editor ? '正在编辑模型' : '没有未保存修改')}</strong>
+        <p class="model-settings-muted">${restoredFrom ? `已恢复 v${html(restoredFrom)} 为草稿，尚未发布。` : '草稿保留在当前页面；刷新或离开页面前会提醒。'}</p></div>
+      <div class="model-settings-actions">
+        ${count ? button('定位已改环节','data-ms="locate-dirty"') : ''}
+        ${button('撤销全部修改','data-ms="discard"',false,!hasDraft())}
+        ${button('预览发布','data-ms="preview"',true,!dirty()||!!editor||merges.length>0||conflict)}
+      </div>
+    </div>`;
+  }
+  function renderConflicts() {
+    const describe = (kind, value) => kind === 'task' ? brief(value) : (value ? JSON.stringify(value) : '已删除模型条目');
+    return `${conflict ? `<div class="model-settings-notice">草稿没有丢失。加载最新配置后，可逐项核对双方修改。${button('加载最新版本并核对','data-ms="reconcile"')}</div>` : ''}
+      ${merges.map((m,i) => `<div class="model-settings-conflict"><strong>${html(m.label)}：双方均已修改</strong>
+        <p>我的草稿：${html(describe(m.kind,m.mine))}</p>
+        <p>最新配置：${html(describe(m.kind,m.theirs))}</p>
+        <div class="model-settings-actions">${button('保留我的修改',`data-ms-resolve="${i}" data-choice="mine"`)}${button('采用最新修改',`data-ms-resolve="${i}" data-choice="theirs"`)}</div>
+      </div>`).join('')}`;
+  }
+  function closeModal() {
+    if (busy) return;
+    const trigger = modalTrigger;
+    modalTrigger = null;
+    if (editor) {
+      editor = null;
+      priceDraft = null;
+    }
+    review = null;
+    error = '';
+    render();
+    const opener = trigger && root.querySelector(trigger);
+    if (opener && !opener.disabled) opener.focus({preventScroll:true});
+    else root.querySelector('[data-ms="preview"]:enabled, [data-ms-tab][aria-selected="true"]')?.focus({preventScroll:true});
   }
   function render() {
     if (!root || !saved) return;
-    picker=null;
+    const oldModal = root.querySelector('.ms-modal-dialog[open], .ms-review-dialog[open]');
+    const modalScroll = oldModal?.scrollTop ?? 0;
+    picker = null;
     if (!dirty()) resetImportedDraft();
-    const count=changedTasks().length, catalogChanged=!equal(draft.models,saved.configuration.models);
-    const transferActions = `<div class="ms-transfer-actions">
-      <span>${saved.version ? '最新保存 v'+saved.version : '环境默认值'}</span>
-      ${button('导出配置', 'data-ms="open-export"')}
-      ${button('导入配置', 'data-ms="open-import"'+(importBlocked()?' title="请先保存或撤销当前草稿，再导入配置"':''),false,importBlocked())}
-    </div>`;
-    root.innerHTML=`<section class="model-settings"><div class="model-settings-title"><div><h2>模型管理</h2><p class="model-settings-muted">按业务环节维护模型、推理程度和备用顺序</p></div>${transferActions}</div><p class="model-settings-notice">${html(saved.message)}</p><div class="model-settings-tabs" role="tablist" aria-label="模型管理页面">${[['tasks','业务配置'],['models','模型目录'],['history','版本历史']].map(([key,label])=>`<button type="button" id="ms-tab-${key}" role="tab" aria-controls="ms-panel" aria-selected="${tab===key}" data-ms-tab="${key}">${label}</button>`).join('')}</div><div id="ms-panel" role="tabpanel" aria-labelledby="ms-tab-${tab}">${tab==='tasks'?renderTasks():tab==='models'?renderModels():renderHistory()}</div><div class="model-settings-error" role="alert" ${error?'':'hidden'}>${html(error)}</div>${conflict?`<div class="model-settings-notice">草稿没有丢失。加载最新配置后，可逐项核对双方修改。${button('加载最新版本并核对','data-ms="reconcile"')}</div>`:''}${merges.map((m,i)=>`<div class="model-settings-conflict"><strong>${html(m.label)}：双方均已修改</strong><p>我的草稿：${html(m.kind==='task'?brief(m.mine):(m.mine ? JSON.stringify(m.mine) : '已删除模型条目'))}</p><p>最新配置：${html(m.kind==='task'?brief(m.theirs):(m.theirs ? JSON.stringify(m.theirs) : '已删除模型条目'))}</p><div class="model-settings-actions">${button('保留我的修改',`data-ms-resolve="${i}" data-choice="mine"`)}${button('采用最新修改',`data-ms-resolve="${i}" data-choice="theirs"`)}</div></div>`).join('')}<div class="model-settings-footer"><div><strong>${dirty()?[count?count+' 个环节已修改':'',catalogChanged?'模型目录已修改':''].filter(Boolean).join(' · '):'没有未保存修改'}</strong><p class="model-settings-muted">${restoredFrom?'已恢复 v'+restoredFrom+' 为草稿，尚未发布。':'草稿保留在当前页面；刷新或离开页面前会提醒。'}</p></div><div class="model-settings-actions">${button('撤销全部修改','data-ms="discard"',false,!hasDraft())}${button('预览发布','data-ms="preview"',true,!dirty()||!!editor||merges.length>0||conflict)}</div></div><p class="model-settings-status" role="status" aria-live="polite">${html(busy?'正在处理配置，请稍候…':message)}</p>${reviewPanel()}</section>`;
-    root.querySelectorAll('button,input,select,textarea').forEach(el=>{if(busy)el.disabled=true;});
-    root.querySelector('[data-ms-advanced]')?.addEventListener('toggle',e=>{advanced=e.target.open;});
+    const count = changedTasks().length, catalogChanged = !equal(draft.models,saved.configuration.models);
+    const tabs = [
+      ['tasks','业务配置', count ? tag(`改 ${count}`,'accent') : tag(saved.tasks.length)],
+      ['models','模型目录', catalogChanged ? tag('已修改','accent') : tag(draft.models.length)],
+      ['history','版本历史', tag(saved.history.length)]
+    ];
+    root.innerHTML = `<section class="model-settings">
+      <header class="model-settings-title">
+        <div><h2>模型管理</h2><p class="model-settings-muted">配置发布后用于新任务，进行中及恢复的任务沿用原配置。未核实的模型不能新选，接口未提供的容量可留空。</p></div>
+        <div class="ms-transfer-actions">
+          <span class="ms-version-chip">${saved.version ? `最新保存 v${html(saved.version)}` : '环境默认值'}</span>
+          ${button('导出配置','data-ms="open-export"')}
+          ${button('导入配置','data-ms="open-import"'+(importBlocked()?' title="请先保存或撤销当前草稿，再导入配置"':''),false,importBlocked())}
+        </div>
+      </header>
+      ${editor || review ? '' : `<p class="model-settings-status" role="status" aria-live="polite">${html(busy ? '正在处理配置，请稍候…' : message)}</p>`}
+      <div class="model-settings-tabs" role="tablist" aria-label="模型管理页面">
+        ${tabs.map(([key,label,badge]) => `<button type="button" id="ms-tab-${key}" role="tab" aria-label="${label}" aria-controls="ms-panel" aria-selected="${tab === key}" tabindex="${tab === key ? 0 : -1}" data-ms-tab="${key}">${label}<span aria-hidden="true">${badge}</span></button>`).join('')}
+      </div>
+      <div id="ms-panel" role="tabpanel" aria-labelledby="ms-tab-${tab}">${tab === 'tasks' ? renderTasks() : tab === 'models' ? renderModels() : renderHistory()}</div>
+      ${error && !editor && !review ? `<div class="model-settings-error" role="alert">${html(error)}</div>` : ''}
+      ${renderConflicts()}
+      ${footer(count,catalogChanged)}
+      ${editor ? modelForm() : reviewPanel()}
+    </section>`;
+    if (busy) root.querySelectorAll('button,input,select,textarea').forEach(el => {el.disabled = true;});
+    root.querySelector('[data-ms-advanced]')?.addEventListener('toggle', e => {advanced = e.target.open;});
+    const modal = root.querySelector('.ms-modal-dialog, .ms-review-dialog');
+    if (modal) {
+      modal.addEventListener('cancel', e => {e.preventDefault();closeModal();});
+      modal.showModal();
+      if (review) modal.querySelector('h3').focus({preventScroll:true});
+      modal.scrollTop = modalScroll;
+    }
+    root.dispatchEvent(new CustomEvent('model-settings:draft-change', {bubbles:true, detail:{dirty:hasDraft()}}));
   }
   async function action(fn) {
     if (busy) return;
     busy=true;error='';render();
     try { await fn(); }
-    catch (e) {error=[e.message,...(e.problems||[])].join('\n');if(e.status===409)conflict=true;}
+    catch (e) {error=[e.message,...(e.problems||[])].join('\n');if(e.status===409){conflict=true;review=null;}}
     finally {busy=false;render();}
   }
   async function reconcile() {
@@ -387,8 +766,29 @@ window.ModelSettings = (() => {
     if(b.hasAttribute('data-ms-picker')){if(picker?.index===Number(b.dataset.msPicker))closePicker(true);else openPicker(Number(b.dataset.msPicker));return;}
     if(b.hasAttribute('data-ms-option')){chooseModel(picker.index,b.dataset.msOption);return;}
     if(b.hasAttribute('data-ms-interface')){const field=b.dataset.msInterface;if(editor&&meta(editor.id)[field]!=null){startEdit();editor[field]=meta(editor.id)[field];render();}return;}
-    if(b.dataset.msTab){tab=b.dataset.msTab;review=null;render();return;}
-    if(b.dataset.msTask){task=b.dataset.msTask;render();return;}
+    const refreshFocus = () => {
+      const selector = [...b.attributes].filter(attr => attr.name.startsWith('data-ms-') || attr.name === 'data-version' || attr.name === 'data-ms')
+        .map(attr => `[${attr.name}="${CSS.escape(attr.value)}"]`).join('');
+      render();
+      if (selector) root.querySelector(selector)?.focus({preventScroll:true});
+    };
+    if(b.dataset.msTab){tab=b.dataset.msTab;refreshFocus();return;}
+    if(b.dataset.msTask){task=b.dataset.msTask;business=saved.tasks.find(s=>s.key===task).business;refreshFocus();return;}
+    if(b.dataset.msTaskFilter){taskFilter=b.dataset.msTaskFilter;refreshFocus();return;}
+    if(b.dataset.msCatalogFilter){catalogFilter=b.dataset.msCatalogFilter;refreshFocus();return;}
+    if(b.dataset.msUsage){
+      tab='tasks';taskFilter='all';taskQuery=b.dataset.msUsage;exactTaskModel=taskQuery;
+      const entry=modelUsage(taskQuery)[0];
+      if(entry){task=entry.key;business=entry.business;}
+      render();root.querySelector('#ms-task-search')?.focus({preventScroll:true});return;
+    }
+    if(b.dataset.msHistory){
+      const version=Number(b.dataset.msHistory);
+      expandedHistory.set(version,!(expandedHistory.get(version) ?? (version===saved.version)));refreshFocus();return;
+    }
+    if(b.dataset.msHistoryMode){
+      historyCompareMode.set(Number(b.dataset.version),b.dataset.msHistoryMode);refreshFocus();return;
+    }
     if(b.hasAttribute('data-ms-remove')){startEdit();current().fallbacks.splice(Number(b.dataset.msRemove),1);render();return;}
     if(b.hasAttribute('data-ms-move')){startEdit();const i=Number(b.dataset.msMove),j=i+Number(b.dataset.dir);[current().fallbacks[i],current().fallbacks[j]]=[current().fallbacks[j],current().fallbacks[i]];render();return;}
     if(b.hasAttribute('data-ms-delete-model')){
@@ -407,7 +807,11 @@ window.ModelSettings = (() => {
         message=`模型 ${id} 已从草稿移除，尚未发布；可撤销全部修改。`;
       });
     }
-    if(b.dataset.msModel){priceDraft=null;editor={...copy(model(b.dataset.msModel)),original:b.dataset.msModel};render();return;}
+    if(b.dataset.msModel){
+      priceDraft=null;error='';message='';
+      editor={...copy(model(b.dataset.msModel)),original:b.dataset.msModel};
+      modalTrigger=`[data-ms-model="${CSS.escape(b.dataset.msModel)}"]`;render();return;
+    }
     if(b.hasAttribute('data-ms-resolve')){const i=Number(b.dataset.msResolve),m=merges[i],chosen=copy(b.dataset.choice==='mine'?m.mine:m.theirs);if(m.kind==='task')draft.tasks[m.key]=chosen;else{draft.models=draft.models.filter(v=>v.id!==m.key);if(chosen)draft.models.push(chosen);}merges.splice(i,1);render();return;}
     if(b.hasAttribute('data-ms-restore')){
       if(hasDraft()){message='请先保存或撤销现有草稿，再恢复历史版本。';render();return;}
@@ -416,7 +820,7 @@ window.ModelSettings = (() => {
     switch(b.dataset.ms){
       case 'sync':if(hasDraft())return;return action(async()=>{
         if(!await window.workflowConfirm('将从内部模型接口读取模型信息；有变化会直接发布新的配置版本，新任务使用新值，进行中任务不受影响','同步模型目录'))return;
-        const response=await request('/sync',{});accept(response);message='模型目录同步完成，请核对同步报告。';
+        const response=await request('/sync',{});accept(response);syncReportOpen=false;showZeroSyncCats=false;message='模型目录同步完成，请核对同步报告。';
       });
       case 'save-price':{
         const value=root.querySelector('#ms-price-value').value,noteValue=root.querySelector('#ms-price-note').value;
@@ -429,12 +833,39 @@ window.ModelSettings = (() => {
       case 'open-import': return openImport(b);
       case 'reload': return load();
       case 'add-fallback': {const m=draft.models.find(m=>!unavailable(m)&&![current().primary,...current().fallbacks].some(c=>c.model===m.id));if(!m){message='没有可添加的其他已核实且未下线模型，请先维护模型目录。';render();return;}startEdit();current().fallbacks.push({model:m.id,reasoning:'default',max_tokens:Math.min(current().primary.max_tokens,m.max_output_tokens??current().primary.max_tokens)});render();break;}
-      case 'new-model': if(editor){message='请先保存或取消正在编辑的模型。';render();return;}editor={id:'',name:'',efforts:['default'],context_tokens:null,max_output_tokens:null,verified:false,verification_note:''};render();break;
-      case 'cancel-model':editor=null;render();break;
-      case 'close-review':review=null;render();break;
+      case 'new-model':
+        if(editor)return;
+        error='';message='';priceDraft=null;
+        editor={id:'',name:'',efforts:['default'],context_tokens:null,max_output_tokens:null,verified:false,verification_note:''};
+        modalTrigger='[data-ms="new-model"]';render();break;
+      case 'cancel-model':
+      case 'close-review':closeModal();break;
+      case 'toggle-sync-report':syncReportOpen=!syncReportOpen;refreshFocus();break;
+      case 'locate-dirty': {
+        const entry=changedTasks()[0];
+        tab='tasks';taskQuery='';exactTaskModel=null;taskFilter='dirty';
+        if(entry){task=entry.key;business=entry.business;}
+        render();root.querySelector(`[data-ms-task="${CSS.escape(task)}"]`)?.focus();break;
+      }
+      case 'discard-task':
+        startEdit();draft.tasks[task]=copy(saved.configuration.tasks[task]);
+        message='已撤销本环节修改。';render();root.querySelector('[data-ms-picker="-1"]')?.focus({preventScroll:true});break;
       case 'discard':if(window.workflowConfirm && !await window.workflowConfirm('撤销全部未保存的模型配置修改？已保存版本不受影响。','撤销修改'))return;resetImportedDraft();draft=copy(saved.configuration);editor=null;review=null;restoredFrom=null;merges=[];conflict=false;error='';message='已撤销全部草稿修改。';render();break;
-      case 'preview':return action(async()=>{const result=await request('/check',{expected_revision:saved.revision,configuration:draft,restored_from:restoredFrom});if(!result.valid){error=result.errors.join('\n');review=null;}else{review=result;message='配置检查完成，没有调用模型。';}});
-      case 'publish':return action(async()=>{const response=await request('/publish',{expected_revision:saved.revision,configuration:draft,note,restored_from:restoredFrom});accept(response);note='';message=response.message;});
+      case 'preview':return action(async()=>{const result=await request('/check',{expected_revision:saved.revision,configuration:draft,restored_from:restoredFrom});if(!result.valid){error=result.errors.join('\n');review=null;}else{review=result;modalTrigger='[data-ms="preview"]';message='配置检查完成，没有调用模型。';}});
+      case 'publish': {
+        let published = false;
+        await action(async () => {
+          const response = await request('/publish',{expected_revision:saved.revision,configuration:draft,note,restored_from:restoredFrom});
+          accept(response);
+          modalTrigger = null;
+          note = '';
+          message = response.message;
+          tab = 'history';
+          published = true;
+        });
+        if (published) root.querySelector('#ms-tab-history')?.focus();
+        return;
+      }
       case 'reconcile':return action(reconcile);
     }
   }
@@ -442,7 +873,15 @@ window.ModelSettings = (() => {
   document.addEventListener('change',e=>{
     if(!root?.contains(e.target)||busy||!saved)return;
     const el=e.target;
-    if(el.id==='ms-business'){business=el.value;task=saved.tasks.find(s=>s.business===business).key;render();return;}
+    if(el.id==='ms-business'){
+      business=el.value;task=saved.tasks.find(s=>s.business===business).key;
+      taskQuery='';exactTaskModel=null;taskFilter='all';render();root.querySelector('#ms-business')?.focus({preventScroll:true});return;
+    }
+    if(el.id==='ms-sync-show-zero'){
+      showZeroSyncCats=el.checked;
+      root.querySelectorAll('.ms-sync-report section').forEach(section=>{section.hidden=!showZeroSyncCats&&!section.querySelector('ul');});
+      return;
+    }
     if(el.hasAttribute('data-ms-candidate')){
       startEdit();const i=Number(el.dataset.msCandidate),field=el.dataset.field,c=i<0?current().primary:current().fallbacks[i];c[field]=field==='max_tokens'?Number(el.value):el.value;
       if(field==='model' && !model(c.model)?.efforts.includes(c.reasoning)){c.reasoning='default';message='新模型未声明原推理选项，已改为模型默认；输出长度仍保留，请检查能力限制。';}
@@ -454,7 +893,18 @@ window.ModelSettings = (() => {
     if(!root?.contains(e.target)||busy)return;
     if(e.target.id==='ms-note')note=e.target.value;
     if(e.target.id==='ms-picker-search'){pickerResults(e.target.value);return;}
-    if(e.target.id==='ms-catalog-search'){catalogQuery=e.target.value;root.querySelectorAll('[data-ms-catalog-id]').forEach(el=>{const m=model(el.dataset.msCatalogId);el.hidden=!`${m.id}\n${m.name}`.toLowerCase().includes(catalogQuery.toLowerCase());});return;}
+    if(e.target.id==='ms-catalog-search'){
+      catalogQuery=e.target.value;
+      const entries=catalogEntries();
+      root.querySelector('.ms-catalog-filters').innerHTML=entries.pills;
+      root.querySelector('.model-settings-catalog').innerHTML=entries.cards;
+      return;
+    }
+    if(e.target.id==='ms-task-search'){
+      taskQuery=e.target.value;exactTaskModel=null;
+      root.querySelector('.model-settings-stages').innerHTML=renderStages();
+      return;
+    }
     if(['ms-price-value','ms-price-note'].includes(e.target.id)){priceDraft={value:root.querySelector('#ms-price-value').value,note:root.querySelector('#ms-price-note').value};return;}
 
     if(editor && e.target.name && e.target.closest('#ms-model-form')){
@@ -474,7 +924,9 @@ window.ModelSettings = (() => {
     if(m.context_tokens!==null&&m.max_output_tokens!==null&&m.max_output_tokens>=m.context_tokens)problems.push('最大输出必须小于上下文容量');
     if(m.verified&&!m.verification_note.trim())problems.push('标记已核实前，请填写核实依据');
     if(problems.length){root.querySelector('#ms-model-error').textContent=problems.join('；');return;}
-    startEdit();const index=draft.models.findIndex(v=>v.id===editor.original);if(index<0)draft.models.push(m);else draft.models[index]=m;editor=null;message='模型目录已更新到草稿，尚未保存版本。';render();
+    startEdit();const index=draft.models.findIndex(v=>v.id===editor.original);if(index<0)draft.models.push(m);else draft.models[index]=m;const trigger=modalTrigger;editor=null;priceDraft=null;modalTrigger=null;
+    message='模型目录已更新到草稿，尚未保存版本。';render();
+    (trigger && root.querySelector(trigger) || root.querySelector('[data-ms="new-model"]'))?.focus({preventScroll:true});
   });
   document.addEventListener('keydown',e=>{
     if(root?.contains(e.target)&&e.target.hasAttribute('data-ms-picker')&&['ArrowDown','ArrowUp'].includes(e.key)&&!busy){e.preventDefault();openPicker(Number(e.target.dataset.msPicker));return;}

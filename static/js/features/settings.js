@@ -5,6 +5,7 @@
 function openDrawer(id) { $(id).classList.add('drawer--open'); }
 async function closeDrawer(id) {
   if (id === 'settings-drawer' && window.membersHasDraft?.() && !await window.membersMayLeave()) return;
+  if (id === 'settings-drawer' && !await modelSettingsMayClose()) return;
   $(id).classList.remove('drawer--open');
   if (id === 'settings-drawer') closePromptEditor();
 }
@@ -13,14 +14,12 @@ document.querySelectorAll('[data-drawer-close]').forEach(el => {
   el.addEventListener('click', async e => {
     const drawer = e.target.closest('.drawer');
     if (drawer) {
-      if (drawer.id === 'settings-drawer' && window.membersHasDraft?.() && !await window.membersMayLeave()) return;
-      drawer.classList.remove('drawer--open');
-      if (drawer.id === 'settings-drawer') closePromptEditor();
+      await closeDrawer(drawer.id);
     }
   });
 });
 document.addEventListener('keydown', async e => {
-  if (document.querySelector('.workflow-dialog[open]')) return;
+  if (e.defaultPrevented || document.querySelector('.workflow-dialog[open], #model-settings-root dialog[open]')) return;
   if (e.key === 'Tab' && promptEditorState.key) {
     const layer = $('prompt-editor-layer');
     const focusable = layer ? Array.from(layer.querySelectorAll(
@@ -46,7 +45,9 @@ document.addEventListener('keydown', async e => {
     return;
   }
   if (window.membersHasDraft?.() && !await window.membersMayLeave()) return;
-  document.querySelectorAll('.drawer--open').forEach(d => d.classList.remove('drawer--open'));
+  const drawers = [...document.querySelectorAll('.drawer--open')];
+  if (drawers.some(d => d.id === 'settings-drawer') && !await modelSettingsMayClose()) return;
+  drawers.forEach(d => d.classList.remove('drawer--open'));
 });
 
 // ============================================================
@@ -76,6 +77,30 @@ const SETTINGS_PAGES = {
 };
 const SETTINGS_LAST_TAB = 'settings-last-tab';
 
+function syncModelSettingsDraftDot() {
+  const item = document.querySelector('#settings-nav [data-stab="models"]');
+  if (!item) return;
+  let dot = item.querySelector('.nav-dirty-dot');
+  if (!dot) {
+    dot = document.createElement('i');
+    dot.className = 'nav-dirty-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    item.append(dot);
+  }
+  const dirty = !!window.ModelSettings?.hasDraft?.();
+  dot.hidden = !dirty;
+  item.setAttribute('title', dirty ? '模型管理（有未保存草稿）' : '模型管理');
+  if (dirty) item.setAttribute('aria-description', '有未保存草稿');
+  else item.removeAttribute('aria-description');
+}
+document.addEventListener('model-settings:draft-change', syncModelSettingsDraftDot);
+
+async function modelSettingsMayClose() {
+  if (!window.ModelSettings?.hasDraft?.()) return true;
+  return window.workflowConfirm('模型配置草稿会保留在当前页面，重新打开设置可以继续编辑。刷新或离开页面会丢失草稿。是否关闭设置？', '关闭设置');
+}
+
+
 async function switchSettingsTab(name) {
   if (!STAB_LOADERS[name] || !PlatformPermissions.canOpenTab(name)) return false;
   if (window.membersHasDraft?.() && !await window.membersMayLeave()) return;
@@ -97,6 +122,7 @@ async function switchSettingsTab(name) {
   }
   try { localStorage.setItem(SETTINGS_LAST_TAB, name); } catch {}
   if (name !== 'prompts') closePromptEditor();
+  syncModelSettingsDraftDot();
   await STAB_LOADERS[name]();
   return true;
 }

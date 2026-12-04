@@ -14,8 +14,9 @@ const {chromium} = require('playwright');
   await new Promise(resolve => socket.listen(0,'127.0.0.1',resolve));
   const port = socket.address().port;
   await new Promise(resolve => socket.close(resolve));
-  const configFile = path.join(dataDir, 'ui-' + Date.now(), 'models.json');
-  const server = spawn('python',['-c',`import uvicorn; from tests.test_llm_model_settings_routes import make_model_settings_ui_app; uvicorn.run(make_model_settings_ui_app(),host='127.0.0.1',port=${port},log_level='error')`],{cwd:project,env:{...process.env,LLM_MODEL_SETTINGS_FILE:configFile,LLM_MODEL_CATALOG_SYNC_FILE:path.join(path.dirname(configFile),'sync.json'),PYTHONIOENCODING:'utf-8',PYTHONDONTWRITEBYTECODE:'1'},windowsHide:true,stdio:['ignore','pipe','pipe']});
+  const runDir = fs.mkdtempSync(path.join(dataDir, 'ui-'));
+  const configFile = path.join(runDir, 'models.json');
+  const server = spawn('python',['-c',`import uvicorn; from tests.test_llm_model_settings_routes import make_model_settings_ui_app; uvicorn.run(make_model_settings_ui_app(),host='127.0.0.1',port=${port},log_level='error')`],{cwd:runDir,env:{...process.env,PYTHONPATH:project,DATA_DIR:runDir,LLM_MODEL_SETTINGS_FILE:configFile,LLM_MODEL_CATALOG_SYNC_FILE:path.join(runDir,'sync.json'),PYTHON_DOTENV_DISABLED:'1',PYTHONIOENCODING:'utf-8',PYTHONDONTWRITEBYTECODE:'1'},windowsHide:true,stdio:['ignore','pipe','pipe']});
   let output=''; server.stdout.on('data',b=>{output+=b.toString();});server.stderr.on('data',b=>{output+=b.toString();});
   let browser;
   const base=`http://127.0.0.1:${port}`;
@@ -39,6 +40,28 @@ const {chromium} = require('playwright');
     page.on('pageerror',e=>errors.push(e.message));
     await page.route('**/*',route=>{if(route.request().url().startsWith(base+'/'))return route.continue();external.push(route.request().url());return route.abort();});
     const checks=[];
+    const modelDialog = page.locator('.ms-modal-dialog');
+    const reviewDialog = page.locator('.ms-review-dialog');
+    const businessTab = page.getByRole('tab',{name:'业务配置',exact:true});
+    const catalogTab = page.getByRole('tab',{name:'模型目录',exact:true});
+    const historyTab = page.getByRole('tab',{name:'版本历史',exact:true});
+    const readGeometry = locator => locator.evaluateAll(elements =>
+      elements.map(element => {
+        const {top,height,bottom} = element.getBoundingClientRect();
+        return {top,height,bottom};
+      })
+    );
+    async function assertAligned(locator, count) {
+      const controls = await readGeometry(locator);
+      assert.equal(controls.length, count);
+      assert(controls.every(control => Math.abs(control.top-controls[0].top) <= 1 && control.height === 38), JSON.stringify(controls));
+    }
+    async function assertDialogFits(dialog) {
+      assert(await dialog.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        return el.open && rect.left >= 0 && rect.right <= innerWidth && el.scrollWidth <= el.clientWidth;
+      }));
+    }
     async function chooseModel(label,id){
       await page.getByRole('combobox',{name:label,exact:true}).click();
       await page.getByRole('combobox',{name:'搜索模型',exact:true}).fill(id);
@@ -75,7 +98,7 @@ const {chromium} = require('playwright');
     assert(!fs.existsSync(configFile),'Exporting settings must not create configuration');
     await page.getByRole('tab',{name:'模型目录',exact:true}).click();
     await page.getByRole('button',{name:'＋ 新增模型',exact:true}).click();
-    assert(await page.getByRole('button', {name: '导入配置', exact: true}).isDisabled());
+    assert(await page.locator('[data-ms="open-import"]').isDisabled());
     await page.getByRole('textbox',{name:'模型标识',exact:true}).fill('ui-model-test');
     await page.getByRole('textbox',{name:'显示名称',exact:true}).fill('界面合成模型');
     await page.getByRole('spinbutton',{name:'上下文容量',exact:true}).fill('1000000');
@@ -83,10 +106,16 @@ const {chromium} = require('playwright');
     await page.getByRole('textbox',{name:'支持的推理选项',exact:true}).fill('default, medium, high');
     await page.getByRole('checkbox').check();
     await page.getByRole('textbox',{name:'核实依据',exact:true}).fill('合成测试能力声明，不代表真实服务');
-    await page.getByRole('tab',{name:'业务配置',exact:true}).click();
-    await page.getByRole('tab',{name:'模型目录',exact:true}).click();
-    assert.equal(await page.getByRole('textbox',{name:'模型标识',exact:true}).inputValue(),'ui-model-test');
     await page.getByRole('button',{name:'保存到草稿',exact:true}).click();
+    await modelDialog.waitFor({state:'detached'});
+    await businessTab.click();
+    await catalogTab.click();
+    await page.locator('[data-ms-model="ui-model-test"]').click();
+    assert.equal(await modelDialog.getByRole('textbox',{name:'模型标识',exact:true}).inputValue(),'ui-model-test');
+    assert.equal(await modelDialog.getByRole('textbox',{name:'显示名称',exact:true}).inputValue(),'界面合成模型');
+    assert.equal(await modelDialog.getByRole('spinbutton',{name:'模型最大输出',exact:true}).inputValue(),'64000');
+    await page.keyboard.press('Escape');
+    await modelDialog.waitFor({state:'detached'});
     await page.getByRole('button',{name:'＋ 新增模型',exact:true}).click();
     await page.getByRole('textbox',{name:'模型标识',exact:true}).fill('ui-unknown-capacity');
     await page.getByRole('textbox',{name:'显示名称',exact:true}).fill('容量未知的合成模型');
@@ -110,6 +139,11 @@ const {chromium} = require('playwright');
     await page.getByRole('tab',{name:'业务配置',exact:true}).click();
     await page.locator('#ms-business').selectOption({label:'问卷分析-快速总结'});
     await page.getByRole('button',{name:/初稿写作/}).click();
+    await assertAligned(page.locator('.ms-primary-grid :is([data-ms-picker],select)'),2);
+    await page.getByRole('combobox',{name:'主模型',exact:true}).click();
+    const [control,panel] = await readGeometry(page.locator('.ms-primary-grid :is([data-ms-picker],.ms-picker-panel)'));
+    assert(panel.top-control.bottom >= 2 && panel.top-control.bottom <= 8);
+    await page.keyboard.press('Escape');
     await chooseModel('主模型','ui-model-test');
     await page.getByRole('combobox',{name:'主模型推理程度',exact:true}).selectOption('high');
     await page.getByRole('button',{name:'＋ 添加备用',exact:true}).click();
@@ -122,6 +156,9 @@ const {chromium} = require('playwright');
     assert.match(await page.getByRole('combobox',{name:'备用模型 1',exact:true}).innerText(),/gpt-5.6-sol/);
     assert.equal(await page.getByRole('combobox',{name:'备用模型 1推理程度',exact:true}).inputValue(),'high');
     await page.locator('[data-ms-advanced] summary').click();
+    await assertAligned(page.locator('.ms-adv-grid input'),3);
+    await assertAligned(page.locator('.ms-fallback-grid').first().locator(':is([data-ms-picker],select,input)'),3);
+    checks.push('桌面主模型、高级设置和备用模型同列控件等高对齐，模型选择面板贴合按钮');
     await page.getByRole('spinbutton',{name:'真实请求上限',exact:true}).fill('3');
     await page.getByRole('spinbutton',{name:'真实请求上限',exact:true}).press('Tab');
     await chooseModel('备用模型 1','ui-model-test');
@@ -139,7 +176,16 @@ const {chromium} = require('playwright');
     await page.getByRole('button',{name:'预览发布',exact:true}).click();
     await page.getByRole('button',{name:'发布配置版本',exact:true}).waitFor();
     assert.match(await page.locator('.model-settings-review').innerText(),/ui-model-test/);
+    assert(await reviewDialog.evaluate(el => el.matches(':modal')));
     const preview=await page.locator('.model-settings-review').innerText();
+    const previewRow = reviewDialog.locator('.ms-diff-row').filter({hasText:'真实请求上限'});
+    assert.equal(await previewRow.locator('.ms-diff-old').innerText(),'1 次');
+    assert.equal(await previewRow.locator('.ms-diff-new').innerText(),'3 次');
+    await page.keyboard.press('Escape');
+    await reviewDialog.waitFor({state:'detached'});
+    assert(await page.locator('[data-ms="preview"]').evaluate(el=>el===document.activeElement));
+    await page.getByRole('button',{name:'预览发布',exact:true}).click();
+    await reviewDialog.waitFor();
     assert.match(preview,/发布后，新任务使用新版本/);
     assert.match(preview,/进行中的任务及从检查点恢复的任务沿用各自原有快照/);
     assert.match(preview,/换模型可能影响准确性、信息完整性与引用可靠性/);
@@ -153,15 +199,59 @@ const {chromium} = require('playwright');
     const first=JSON.parse(fs.readFileSync(configFile,'utf8'));
     assert.equal(first.current.configuration.tasks['insight.writer'].primary.reasoning,'high');
     assert.equal(first.current.actor_name,'界面验证管理员');
+    assert.equal(await historyTab.getAttribute('aria-selected'),'true');
+    assert(await page.locator('#ms-history-1').isVisible());
     checks.push('新增目录、跨页草稿、真实设置接口检查与发布 v1');
+    await businessTab.click();
+    const taskSearch = page.locator('#ms-task-search');
+    const referenceId = 'gpt-5.6-sol';
+    const taskData = await (await fetch(base+'/api/model-settings')).json();
+    const matching = taskData.tasks.filter(({key,business,label}) => {
+      const route = taskData.configuration.tasks[key];
+      return [business,label,route.primary.model,...route.fallbacks.map(item=>item.model)]
+        .some(value => String(value ?? '').includes(referenceId));
+    });
+    await taskSearch.fill(referenceId);
+    assert(matching.length > 1);
+    assert.equal(await page.locator('.ms-stage-group-hdr').count(),new Set(matching.map(task=>task.business)).size);
+    assert.deepEqual(await page.locator('[data-ms-task]').evaluateAll(items=>items.map(el=>el.dataset.msTask)),matching.map(task=>task.key));
+    await page.locator('[data-ms-task="insight.writer"]').click();
+    await taskSearch.fill('');
+    const warningKeys = taskData.tasks.filter(({key}) => {
+      const route = taskData.configuration.tasks[key];
+      return [route.primary, ...route.fallbacks].some(({model:id}) => {
+        const data = taskData.sync.models?.[id];
+        return id && (!taskData.configuration.models.find(m=>m.id===id)?.verified || data?.deprecated_at || data?.missing_since);
+      });
+    }).map(task=>task.key);
+    await page.locator('[data-ms-task-filter="warning"]').click();
+    assert.deepEqual(await page.locator('[data-ms-task]').evaluateAll(items=>items.map(el=>el.dataset.msTask)),warningKeys);
+    await page.locator('[data-ms-task-filter="all"]').click();
     await page.getByRole('combobox',{name:'主模型推理程度',exact:true}).selectOption('medium');
-    // A second administrator changes the same field and another business stage.
+    await page.locator('#ms-business').selectOption({label:'问卷分析-数据导入与题型识别'});
+    await page.locator('[data-ms-task="survey.columns"]').click();
+    const timeout = page.getByRole('spinbutton',{name:'单次最长等待',exact:true});
+    await timeout.fill('113');
+    await timeout.press('Tab');
+    await page.getByRole('button',{name:'定位已改环节'}).click();
+    assert.deepEqual(await page.locator('[data-ms-task]').evaluateAll(items=>items.map(el=>el.dataset.msTask)),['survey.columns','insight.writer']);
+    await page.locator('[data-ms-task="survey.columns"]').click();
+    await page.getByRole('button',{name:'撤销本环节修改'}).click();
+    assert.deepEqual(await page.locator('[data-ms-task]').evaluateAll(items=>items.map(el=>el.dataset.msTask)),['insight.writer']);
+    await page.locator('[data-ms-task="insight.writer"]').click();
+    assert.equal(await page.getByRole('combobox',{name:'主模型推理程度',exact:true}).inputValue(),'medium');
+    await page.locator('[data-ms-task-filter="all"]').click();
+    checks.push('跨业务匹配、异常引用筛选、定位改动及撤销单环节均符合配置');
+    await page.getByRole('button',{name:'预览发布',exact:true}).click();
+    await reviewDialog.waitFor();
+    // A second administrator publishes while the preview is already open.
     const latest=await (await fetch(base+'/api/model-settings')).json();
     latest.configuration.tasks['insight.writer'].primary.reasoning='default';
     latest.configuration.tasks['survey.columns'].timeout_seconds=120;
-    const remote=await fetch(base+'/api/model-settings/publish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_revision:latest.revision,configuration:latest.configuration,note:'并发测试'})});
+    const remote=await fetch(base+'/api/model-settings/publish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_revision:latest.revision,configuration:latest.configuration,note:''})});
     assert.equal(remote.status,200);
-    await page.getByRole('button',{name:'预览发布',exact:true}).click();
+    await reviewDialog.getByRole('button',{name:'发布配置版本',exact:true}).click();
+    await reviewDialog.waitFor({state:'detached'});
     await page.getByRole('button',{name:'加载最新版本并核对',exact:true}).waitFor();
     await page.getByRole('button',{name:'加载最新版本并核对',exact:true}).click();
     await page.getByRole('button',{name:'保留我的修改',exact:true}).waitFor();
@@ -173,8 +263,27 @@ const {chromium} = require('playwright');
     const merged=JSON.parse(fs.readFileSync(configFile,'utf8')).current.configuration;
     assert.equal(merged.tasks['insight.writer'].primary.reasoning,'medium');
     assert.equal(merged.tasks['survey.columns'].timeout_seconds,120);
-    checks.push('并发冲突保留草稿、逐项选择、保留其他管理员独立修改');
-    await page.getByRole('tab',{name:'版本历史',exact:true}).click();
+    checks.push('发布预览内遇到并发冲突时关闭弹窗，草稿可逐项核对并保留其他管理员独立修改');
+    await historyTab.click();
+    const historyCard = version => page.locator('.model-settings-history').filter({has:page.locator(`[data-ms-history="${version}"]`)});
+    assert.match(await historyCard(2).innerText(),/业务环节改 2 项/);
+    assert.doesNotMatch(await historyCard(2).innerText(),/未填写修改说明/);
+    assert.equal(await historyCard(2).locator('.ms-history-note').count(),0);
+    assert(await historyCard(3).locator('.ms-diff-box').isVisible());
+    await historyCard(2).locator('[data-ms-history="2"]').click();
+    const waitChange = historyCard(2).locator('.ms-diff-row').filter({hasText:'单次最长等待'});
+    assert.equal(await waitChange.locator('.ms-diff-old').innerText(),'原规则');
+    assert.equal(await waitChange.locator('.ms-diff-new').innerText(),'120 秒');
+    await historyCard(2).getByRole('button',{name:/与当前 v3 的差异/}).click();
+    const effortChange = historyCard(2).locator('.ms-diff-row').filter({hasText:'主模型推理'});
+    assert.equal(await effortChange.locator('.ms-diff-old').innerText(),'中');
+    assert.equal(await effortChange.locator('.ms-diff-new').innerText(),'模型默认');
+    await historyCard(1).locator('[data-ms-history="1"]').click();
+    assert.match(await historyCard(1).innerText(),/最早保留版本.*|与当前 v3 的差异/);
+    const oldestWait = historyCard(1).locator('.ms-diff-row').filter({hasText:'单次最长等待'});
+    assert.equal(await oldestWait.locator('.ms-diff-old').innerText(),'120 秒');
+    assert.equal(await oldestWait.locator('.ms-diff-new').innerText(),'原规则');
+    checks.push('无备注自动摘要、上一版及恢复到历史版本的字段旧值和新值');
     await page.locator('[data-ms-restore="1"]').click();
     await page.getByText('已恢复 v1 为草稿，尚未发布。',{exact:true}).waitFor();
     assert.match(await page.locator('#model-settings-root').innerText(),/已恢复 v1 为草稿/);
@@ -190,10 +299,14 @@ const {chromium} = require('playwright');
       await dialog.waitFor({state:'detached'});
     };
     const publishUi=async()=>{
+      const selectedTab=await page.locator('.model-settings-tabs [aria-selected="true"]').getAttribute('data-ms-tab');
       const next=readSaved().current.version+1;
       await page.getByRole('button',{name:'预览发布',exact:true}).click();
       await page.getByRole('button',{name:'发布配置版本',exact:true}).click();
       await page.getByText('最新保存 v'+next,{exact:true}).waitFor();
+      assert.equal(await historyTab.getAttribute('aria-selected'),'true');
+      assert(await page.locator(`#ms-history-${next}`).isVisible());
+      if(selectedTab!=='history')await page.locator(`[data-ms-tab="${selectedTab}"]`).click();
     };
     const deleteDraft=async id=>{
       await page.locator(`[data-ms-delete-model="${id}"]`).click();
@@ -221,11 +334,15 @@ const {chromium} = require('playwright');
     const beforeDelete=readSaved().current.version;
     await page.locator('[data-ms-model="delete-unused-a"]').click();
     await page.getByRole('textbox',{name:'显示名称',exact:true}).fill('未保存模型编辑');
-    await page.locator('[data-ms-delete-model="delete-unused-b"]').click();
-    assert.match(await page.getByRole('status').innerText(),/请先保存到草稿或取消正在编辑/);
-    assert.equal(await page.getByRole('textbox',{name:'显示名称',exact:true}).inputValue(),'未保存模型编辑');
-    assert.equal(await page.getByRole('dialog').count(),0);
-    await page.getByRole('button',{name:'取消',exact:true}).click();
+    assert(await modelDialog.evaluate(el => el.matches(':modal')));
+    assert(await page.locator('[data-ms-delete-model="delete-unused-b"]').evaluate(el => {
+      el.focus();
+      return document.activeElement !== el;
+    }));
+    assert.equal(await modelDialog.getByRole('textbox',{name:'显示名称',exact:true}).inputValue(),'未保存模型编辑');
+    assert.equal(readSaved().current.version,beforeDelete);
+    await modelDialog.getByRole('button',{name:'取消',exact:true}).click();
+    assert.equal(await page.locator('[data-ms-delete-model="delete-unused-b"]').count(),1);
     await page.locator('[data-ms-delete-model="ui-model-test"]').click();
     assert.match(await page.getByRole('alert').innerText(),/初稿写作（主模型）/);
     assert.equal(await page.getByRole('dialog').count(),0);
@@ -388,13 +505,15 @@ const {chromium} = require('playwright');
     };
     await loadImport(changed);
     const importPreview = page.getByRole('region', {name: '发布预览'});
-    assert(await openImport.isDisabled());
+    assert(await page.locator('[data-ms="open-import"]').isDisabled());
     assert.match(await importPreview.innerText(), /已忽略停用环节.*quick.summary/);
     assert.match(await importPreview.innerText(), /已保留当前环境配置/);
-    assert.match(await importPreview.innerText(), /等待 83/);
-    assert.match(await importPreview.innerText(), /新配置：名称 .*（从另一环境导入）/);
+    assert.equal(await importPreview.locator('.ms-diff-row').filter({hasText:'单次最长等待'}).locator('.ms-diff-new').innerText(),'83 秒');
+    assert.match(await importPreview.locator('.ms-diff-row').filter({hasText:'显示名称'}).locator('.ms-diff-new').innerText(),/（从另一环境导入）/);
     assert.equal(await page.locator('#ms-note').inputValue(), '导入自本地配置 v90');
     assert.deepEqual(readSaved(), beforeImport);
+    await importPreview.getByRole('button',{name:'继续编辑',exact:true}).click();
+    await reviewDialog.waitFor({state:'detached'});
     await openExport.click();
     assert.deepEqual(JSON.parse(await previewJson.inputValue()).configuration, beforeImport.current.configuration);
     await exportDialog.getByRole('radio', {name: '当前草稿'}).check();
@@ -440,24 +559,43 @@ const {chromium} = require('playwright');
     await page.getByText('最新保存 v' + newerVersion.current.version, {exact: true}).waitFor();
     checks.push('并发发布后旧页面导入返回 409，保留输入和已发布新版本');
 
-    for(const width of [1024,736,390,320]){
-      await page.setViewportSize({width,height:1000});
-      for(const label of ['业务配置','模型目录','版本历史']){
-        await page.getByRole('tab',{name:label,exact:true}).click();
-        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`${width}px ${label} overflow`);
+    await businessTab.click();
+    await page.locator('#ms-business').selectOption({label:'问卷分析-观点洞察'});
+    await page.locator('[data-ms-task="survey.plan"]').click();
+    const advanced = page.locator('[data-ms-advanced]');
+    if ((await advanced.getAttribute('open')) === null) await advanced.locator('summary').click();
+    const acceptanceTimeout = page.getByRole('spinbutton',{name:'单次最长等待',exact:true});
+    await acceptanceTimeout.fill('85');
+    await acceptanceTimeout.press('Tab');
+
+    for(const theme of ['light','dark']){
+      await page.evaluate(value=>document.documentElement.dataset.theme=value,theme);
+      const surface=await page.locator('.model-settings').evaluate(el=>getComputedStyle(el).getPropertyValue('--ms-surface').trim());
+      assert.equal(surface,theme==='light'?'#ffffff':'#171f33');
+      for(const width of [1024,736,390,320]){
+        await page.setViewportSize({width,height:1000});
+        for(const label of ['业务配置','模型目录','版本历史']){
+          await page.getByRole('tab',{name:label,exact:true}).click();
+          assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`${theme} ${width}px ${label} overflow`);
+        }
+        await catalogTab.click();
+        await page.locator('[data-ms="new-model"]').click();
+        await assertDialogFits(modelDialog);
+        await closeWithEscape(modelDialog);
+        await page.locator('[data-ms="preview"]').click();
+        await assertDialogFits(reviewDialog);
+        await closeWithEscape(reviewDialog);
       }
     }
-    await page.evaluate(()=>document.documentElement.dataset.theme='dark');
-    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-    for (const [trigger, dialog] of [[openExport, exportDialog], [openImport, importDialog]]) {
-      await trigger.click();
-      assert(await dialog.evaluate(el => {
-        const rect = el.getBoundingClientRect();
-        return rect.left >= 0 && rect.right <= innerWidth && el.scrollWidth <= el.clientWidth;
-      }));
-      await closeWithEscape(dialog);
-    }
-    checks.push('1024/736/390/320px 三页无横向溢出，深色主题');
+    await openExport.click();
+    await assertDialogFits(exportDialog);
+    await closeWithEscape(exportDialog);
+    await page.locator('[data-ms="discard"]').click();
+    await dialogAnswer(true);
+    await openImport.click();
+    await assertDialogFits(importDialog);
+    await closeWithEscape(importDialog);
+    checks.push('双主题下四种宽度的三个页签、模型编辑及发布预览均无横向溢出，导入导出弹窗兼容窄屏');
     if(process.env.MODEL_TEST_CAPTURE==='1'){
       await page.getByRole('tab',{name:'模型目录',exact:true}).click();
       await page.setViewportSize({width:1024,height:1000});

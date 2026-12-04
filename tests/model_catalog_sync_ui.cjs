@@ -13,7 +13,7 @@ const {chromium} = require('playwright');
   const port=socket.address().port;await new Promise(r=>socket.close(r));
   const runDir=path.join(dataDir,'catalog-ui-'+Date.now());fs.mkdirSync(runDir,{recursive:true});
   const env={...process.env,PYTHONPATH:project,DATA_DIR:runDir,LLM_MODEL_SETTINGS_FILE:path.join(runDir,'models.json'),
-    LLM_MODEL_CATALOG_SYNC_FILE:path.join(runDir,'sync.json'),PYTHONIOENCODING:'utf-8',PYTHONDONTWRITEBYTECODE:'1'};
+    LLM_MODEL_CATALOG_SYNC_FILE:path.join(runDir,'sync.json'),PYTHON_DOTENV_DISABLED:'1',PYTHONIOENCODING:'utf-8',PYTHONDONTWRITEBYTECODE:'1'};
   const server=spawn('python',['-c',`import uvicorn; from tests.test_llm_model_catalog_sync import make_catalog_ui_app; uvicorn.run(make_catalog_ui_app(),host='127.0.0.1',port=${port},log_level='error')`],{cwd:runDir,env,windowsHide:true,stdio:['ignore','pipe','pipe']});
   let output='',browser;server.stdout.on('data',b=>output+=b);server.stderr.on('data',b=>output+=b);
   const base=`http://127.0.0.1:${port}`,checks=[];
@@ -31,19 +31,58 @@ const {chromium} = require('playwright');
     await dialog.getByRole('button',{name:'同步模型目录',exact:true}).click();
     await page.getByText('最新保存 v2',{exact:true}).waitFor();
     await page.getByText('模型目录同步完成，请核对同步报告。',{exact:true}).waitFor();
+    const report = page.locator('.ms-sync-report');
+    const reportToggle = page.locator('[data-ms="toggle-sync-report"]');
     assert.equal(await page.locator('[data-ms-catalog-id]').count(),100);
-    assert.match(await page.locator('.ms-sync-report').innerText(),/100000000 → 1000000/);
+    assert.equal(await reportToggle.getAttribute('aria-expanded'),'false');
+    assert.equal(await report.isVisible(),false);
+    assert.match(await page.locator('.ms-sync-summary').innerText(),/已新增 99/);
+    assert.match(await page.locator('.ms-sync-summary').innerText(),/其余 \d+ 类无变化/);
+    assert.doesNotMatch(await page.locator('.ms-sync-summary').innerText(),/已保留手动值 0/);
+    await reportToggle.click();
+    const shown = await report.locator('section:visible').count();
+    assert(shown > 0 && shown < 9);
+    assert.doesNotMatch(await report.innerText(),/（0）/);
+    const showZero = report.getByRole('checkbox',{name:'显示无变化的 0 项分类'});
+    await showZero.check();
+    assert.equal(await report.locator('section:visible').count(),9);
+    await showZero.uncheck();
+    assert.equal(await report.locator('section:visible').count(),shown);
+    assert.match(await report.innerText(),/100000000 → 1000000/);
     assert.match(await page.locator('.ms-sync-report').innerText(),/64000.*128000/);
     assert.match(await page.locator('.ms-sync-report').innerText(),/已将.*输出长度从 65536 调到 32768/);
     assert.match(await page.locator('[data-ms-catalog-id="unknown"]').innerText(),/接口已确认/);
-    checks.push('同步确认、真实路由发布新版本、100 模型与容量差异报告');
+    checks.push('同步确认、真实路由发布新版本、100 模型、默认折叠与九类报告切换');
+    const afterSync = await (await fetch(base+'/api/model-settings')).json();
+    const usedIds = new Set(Object.values(afterSync.configuration.tasks).flatMap(route => [route.primary,...route.fallbacks].map(c=>c.model)));
+    const expectedFilters = {
+      all: afterSync.configuration.models,
+      verified: afterSync.configuration.models.filter(m=>m.verified),
+      unverified: afterSync.configuration.models.filter(m=>!m.verified),
+      issues: afterSync.configuration.models.filter(m=>afterSync.sync.models[m.id]?.deprecated_at || afterSync.sync.models[m.id]?.missing_since),
+      used: afterSync.configuration.models.filter(m=>usedIds.has(m.id)),
+    };
+    for (const [filter,expected] of Object.entries(expectedFilters)) {
+      const pill=page.locator(`[data-ms-catalog-filter="${filter}"]`);
+      assert.match(await pill.innerText(),new RegExp(`\\(${expected.length}\\)`));
+      await pill.click();
+      assert.deepEqual(await page.locator('[data-ms-catalog-id]').evaluateAll(cards=>cards.map(card=>card.dataset.msCatalogId)),expected.map(m=>m.id));
+    }
+    await page.locator('[data-ms-catalog-filter="all"]').click();
+    await page.locator('[data-ms-usage="existing"]').click();
+    assert.equal(await page.locator('#ms-task-search').inputValue(),'existing');
+    assert.equal(await page.locator('[data-ms-task]').count(),afterSync.tasks.length);
+    assert.equal(await page.locator('.ms-stage-group-hdr').count(),new Set(afterSync.tasks.map(t=>t.business)).size);
+    await page.getByRole('tab',{name:'模型目录',exact:true}).click();
+    checks.push('五种目录筛选计数与实际条目一致，模型引用可跳转到跨业务环节');
     const search=page.getByRole('textbox',{name:'搜索模型目录',exact:true});
     await search.fill('GPT');assert.equal(await page.locator('[data-ms-catalog-id]:visible').count(),1);
+    assert.match(await page.locator('[data-ms-catalog-filter="all"]').innerText(),/全部 \(100\)/);
     await search.fill('已有');assert.equal(await page.locator('[data-ms-catalog-id]:visible').count(),1);
     await search.fill('');
     await page.locator('[data-ms-model="existing"]').click();
     await page.getByRole('spinbutton',{name:'上下文容量',exact:true}).fill('2000000');
-    assert(await page.getByRole('button',{name:'立即同步',exact:true}).isDisabled());
+    assert(await page.locator('[data-ms="sync"]').isDisabled());
     await page.getByRole('button',{name:'上下文恢复为接口值',exact:true}).click();
     assert.equal(await page.getByRole('spinbutton',{name:'上下文容量',exact:true}).inputValue(),'1000000');
     const before=(await (await fetch(base+'/api/model-settings')).json()).version;
@@ -85,6 +124,7 @@ const {chromium} = require('playwright');
     let selectedOverride='',unverifiedOverride=false,v0Override=false;
     await page.route('**/api/model-settings',async route=>{
       const response=await route.fetch(),data=await response.json();
+      for(const [id,status] of [['existing','green'],['unknown','gray'],['retired','red']]) data.sync.models[id].health_status=status;
       data.sync.last_report.invalid_records=[{id:'safe',reason:'<img src=x onerror="window.badMarkup=true">'}];
       data.sync.last_report.adjusted_tasks=[{task_label:'<img src=x onerror="window.badMarkup=true">',candidate:'主模型',model:'safe',old_max_tokens:65536,new_max_tokens:32768}];
       if(selectedOverride)data.configuration.tasks[data.tasks[0].key].primary.model=selectedOverride;
@@ -93,7 +133,15 @@ const {chromium} = require('playwright');
       await route.fulfill({response,json:data});
     });
     await page.reload();await page.getByRole('tab',{name:'模型目录',exact:true}).click();
-    assert.match(await page.locator('.ms-sync-report').innerText(),/<img src=x/);
+    assert.equal(await report.isVisible(),false);
+    await reportToggle.click();
+    assert.match(await report.innerText(),/<img src=x/);
+    for(const [id,color,label] of [['existing','green','健康'],['unknown','gray','状态未知'],['retired','red','异常']]){
+      const card=page.locator(`[data-ms-catalog-id="${id}"]`);
+      assert.equal(await card.locator(`.ms-dot--${color}`).count(),1);
+      assert.equal(await card.locator(`.ms-dot--${color}`).locator('..').innerText(),label);
+    }
+    checks.push('接口绿、灰、红状态显示对应色点和中文状态');
     assert.equal(await page.locator('.ms-sync-report img').count(),0);
     assert.equal(await page.evaluate(()=>!!window.badMarkup),false);
     checks.push('同步报告转义，接口文本不能注入 HTML');
