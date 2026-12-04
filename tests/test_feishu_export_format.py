@@ -1,15 +1,18 @@
+import json
 import unittest
+from copy import deepcopy
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
+from app.integrations import feishu_client as feishu
 from app.core.config import CORE_END, CORE_START, QUALITATIVE_DISCLAIMER, REPORT_DISCLAIMER
 from app.integrations.feishu_client import (
     _BT_CALLOUT,
     _BT_ORDERED,
     _BT_QUOTE,
-    _FONT_ORANGE,
     _FONT_PURPLE,
     _core_callout_children,
-    _divider_block,
     _markdown_inline_elements,
     _replace_section_with_callout,
 )
@@ -50,7 +53,8 @@ class FeishuExportFormatTests(unittest.TestCase):
         self.assertNotIn("# 测试报告", prepared)
         self.assertIn(f"> *{REPORT_DISCLAIMER.removeprefix('> ')}*", prepared)
         self.assertIn(f"> *{QUALITATIVE_DISCLAIMER.removeprefix('> ')}*", prepared)
-        self.assertIn("> 本次调研共收集 78 份有效回复。", prepared)
+        self.assertIn("*本次调研共收集 78 份有效回复。*", prepared)
+        self.assertEqual(prepared.count("本次调研共收集"), 1)
         self.assertNotIn("### 总体判断", prepared)
         self.assertIn("**玩家画像与聊天意愿**", prepared)
         self.assertIn("## 玩家画像与聊天意愿", prepared)
@@ -115,13 +119,41 @@ class FeishuExportFormatTests(unittest.TestCase):
         self.assertTrue(runs["组合强调"]["underline"])
         self.assertTrue(runs["组合强调"]["bold"])
 
-    def test_detail_divider_is_centered_bold_and_orange(self):
-        block = _divider_block("---------------- 以下为详细信息，各位可以按需查看 ----------------")
+    def test_sample_moves_to_background_once_and_stays_out_of_core(self):
+        note = "本次调研共收集 109 份有效回复。四项满意度评分分别以各题有效回复为准。"
+        background = "## 调研背景\n\n**分析思路**：保留字段。\n\n"
+        for wrapped in [f"*{note}*", f"> **{note}**", f"> {note}"]:
+            with self.subTest(wrapped=wrapped):
+                report = SAMPLE_REPORT.replace(CORE_START, background + CORE_START).replace(
+                    "本次调研共收集 78 份有效回复。", wrapped,
+                )
+                prepared = _prep_feishu_export_md(report)
+                self.assertIn(f"**分析思路**：保留字段。\n\n*{note}*", prepared)
+                self.assertLess(prepared.index(note), prepared.index("## 核心结论"))
+                self.assertEqual(prepared.count(note), 1)
+                self.assertEqual(_prep_feishu_export_md(prepared, include_disclaimer=False).count(note), 1)
+                intro, core = _extract_feishu_callout_sections(report)
+                self.assertEqual(intro["kind"], "background")
+                self.assertEqual(core["kind"], "core")
+                self.assertEqual("\n".join(intro["lines"]).count(note), 1)
+                self.assertNotIn(note, "\n".join(core["lines"]))
+                self.assertNotIn(note, repr(_core_callout_children([wrapped, "核心正文。"])))
 
-        self.assertEqual(block["text"]["style"]["align"], 2)
-        style = block["text"]["elements"][0]["text_run"]["text_element_style"]
-        self.assertTrue(style["bold"])
-        self.assertEqual(style["text_color"], _FONT_ORANGE)
+    def test_business_topics_exclude_labels_tables_cases_code_and_appendix(self):
+        labels = ("本节总结：", "观点：需要改进", "分析推断：原因", "提及情况：3人",
+                  "跨题提及情况：2人", "相关具体信息引用：", "典型玩家案例")
+        source = "## Part 1 体验\n\n**新卡解锁节奏与门槛**\n\n补充正文。\n\n"
+        source += "\n\n".join(f"**{label}**\n\n普通内容。" for label in labels)
+        source += ("\n\n**满意度评分**\n\n| 指标 | 频数 |\n\n**统计声明前的标题**\n\n> 样本量 5。"
+                   "\n\n**均值前的标题**\n\n- **均值：** 4.2"
+                   "\n\n~~~text\n**代码示例**\n## 伪章节\n~~~")
+        appendix = "## 原文附录\n\n**附录加粗**\n\n## Part 2 原话"
+        prepared = _prep_feishu_export_md(f"{source}\n\n{appendix}")
+        self.assertIn("### 新卡解锁节奏与门槛", prepared)
+        self.assertIn("## 体验", prepared)
+        for label in (*labels, "满意度评分", "统计声明前的标题", "均值前的标题", "代码示例"):
+            self.assertIn(f"**{label}**", prepared)
+        self.assertTrue(prepared.endswith(appendix))
 
 
 class _FakeResponse:
@@ -172,7 +204,7 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
 
         async def request(method, url, headers=None, json=None):
             requests.append((method, url, json))
-            if method == "POST" and json.get("children", [{}])[0].get("block_type") == _BT_CALLOUT:
+            if method == "POST" and url.endswith("/descendant"):
                 return _FakeResponse({"code": 0, "data": {"children": [{"block_id": "callout"}]}})
             return _FakeResponse({"code": 0, "data": {"children": []}})
 
@@ -193,10 +225,165 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(changed)
         create_callout = requests[0][2]
         self.assertEqual(create_callout["index"], 2)
-        self.assertEqual(create_callout["children"][0]["block_type"], _BT_CALLOUT)
-        self.assertEqual(create_callout["children"][0]["callout"]["background_color"], 2)
+        self.assertEqual(create_callout["descendants"][0]["block_type"], _BT_CALLOUT)
+        self.assertEqual(create_callout["descendants"][0]["callout"],
+                         {"background_color": 6, "border_color": 6, "emoji_id": "pushpin"})
         delete_payload = next(payload for method, _, payload in requests if method == "DELETE")
         self.assertEqual(delete_payload, {"start_index": 3, "end_index": 5})
+
+    async def test_original_blocks_are_kept_if_replacement_delete_is_rejected(self):
+        original = {"block_id": "old", "parent_id": "doc", **feishu._text_block("原正文")}
+        replacement = {"block_id": "new", "parent_id": "doc", **feishu._text_block("替代正文")}
+        client = AsyncMock()
+        client.request.side_effect = [
+            _FakeResponse({"code": 0, "data": {"children": [replacement]}}),
+            _FakeResponse({"code": 400}),
+            _FakeResponse({"code": 0}),
+        ]
+        client.get.return_value = _FakeResponse({"code": 0, "data": {"items": [replacement, original]}})
+        self.assertFalse(await feishu._replace_report_blocks(
+            client, {}, "doc", 0, [original], children=[replacement],
+        ))
+        self.assertEqual(client.request.await_args.kwargs["json"], {"start_index": 0, "end_index": 1})
+
+    async def test_native_report_styles_and_export_survive_rejected_header_property(self):
+        root, by_id, patches, posts = [], {}, [], []
+
+        def add(block_id, block, parent="doc"):
+            by_id[block_id] = {"block_id": block_id, "parent_id": parent, **block}
+            if parent == "doc":
+                root.append(block_id)
+            return block_id
+
+        def heading(block_id, text):
+            add(block_id, {"block_type": 4, "heading2": {"elements": [feishu._text_element(text)]}})
+
+        heading("background", "调研背景")
+        add("field", feishu._text_block("**分析思路**：按反馈归类。"))
+        note = "本次调研共收集 109 份有效回复。样本口径。"
+        add("sample", feishu._text_block(note))
+        heading("core", "核心结论")
+        add("conclusion", feishu._text_block("核心正文。"))
+        add("divider", feishu._text_block(f"-------- {feishu._DETAIL_DIVIDER_TEXT} --------"))
+        heading("chapter", "体验")
+        add("summary", feishu._text_block("本节总结："))
+        add("list", {**feishu._text_block("**保留加粗**，保留原序号", 13, block_style={"sequence": "1"}),
+                     "children": ["nested"]})
+        add("nested", feishu._text_block("保留子项", 12), "list")
+        semantic = {
+            "view": feishu._text_block("观点：保留原文和标记"),
+            "analysis": feishu._text_block("**分析推断：这是标题**\n正文保持普通"),
+            "mention": feishu._text_block("跨题提及情况：有七项", 12),
+            "quote": feishu._text_block("相关具体信息引用："),
+        }
+        for block_id, block in semantic.items():
+            add(block_id, block)
+
+        def table(table_id, names):
+            cell_ids = [f"{table_id}_cell_{i}" for i in range(len(names))]
+            add(table_id, {"block_type": 31, "children": cell_ids,
+                           "table": {"cells": cell_ids, "property": {"column_size": len(names)}}})
+            for cell, name in zip(cell_ids, names):
+                add(cell, {"block_type": 32, "children": [f"{cell}_p"]}, table_id)
+                add(f"{cell}_p", feishu._text_block(name), cell)
+
+        table("players", ["玩家 ID", "原文", "中文翻译"])
+        table("bugs", ["问题类型", "待确认问题", "频数", "详情"])
+        table("matrix", ["子项", "均值", "中位数", "样本", "标准差"])
+        table("distribution", ["选项", "频数", "占比"])
+        table("other", ["名称", "结果"])
+        heading("appendix", "原文附录")
+        add("appendix-view", semantic["view"])
+        table("appendix-table", ["玩家ID", "原文", "中文翻译"])
+
+        def handler(request):
+            path = request.url.path
+            payload = json.loads(request.content) if request.content and "json" in request.headers.get("content-type", "") else {}
+            data = {}
+            if path.endswith("/files/upload_all"):
+                data = {"file_token": "fake-file"}
+            elif path.endswith("/import_tasks"):
+                data = {"ticket": "fake-ticket"}
+            elif path.endswith("/import_tasks/fake-ticket"):
+                data = {"result": {"job_status": 0, "token": "doc", "type": "docx", "url": "https://example.invalid/docx/doc"}}
+            elif path.endswith("/blocks"):
+                data = {"items": [{"block_id": "doc", "children": list(root)}, *by_id.values()]}
+            elif path.endswith(("/descendant", "/children")):
+                posts.append(deepcopy(payload))
+                if path.endswith("/descendant"):
+                    source = payload["descendants"]
+                    ids = {block["block_id"]: f"new_{len(posts)}_{i}" for i, block in enumerate(source)}
+                    parents = {child: node["block_id"] for node in source for child in node["children"]}
+                    for block in source:
+                        temporary_id = block["block_id"]
+                        block_id = ids[temporary_id]
+                        by_id[block_id] = {
+                            **block, "block_id": block_id, "parent_id": ids.get(parents.get(temporary_id), "doc"),
+                            "children": [ids[child] for child in block["children"]],
+                        }
+                    created = [ids[child] for child in payload["children_id"]]
+                else:
+                    created = [f"new_{len(posts)}_{i}" for i in range(len(payload["children"]))]
+                    for block_id, block in zip(created, payload["children"]):
+                        by_id[block_id] = {"block_id": block_id, "parent_id": "doc", **block}
+                root[payload["index"]:payload["index"]] = created
+                data = {"children": [by_id[block_id] for block_id in created]}
+            elif path.endswith("/batch_delete"):
+                for block_id in root[payload["start_index"]:payload["end_index"]]:
+                    by_id.pop(block_id)
+                del root[payload["start_index"]:payload["end_index"]]
+            elif path.endswith("/batch_update"):
+                patches.extend(payload["requests"])
+                if any("header_row" in req.get("update_table_property", {}) for req in payload["requests"]):
+                    return httpx.Response(400, json={"code": 1770001, "msg": "synthetic rejected header"})
+            else:
+                raise AssertionError(f"Unexpected mock request {path}")
+            return httpx.Response(200, json={"code": 0, "data": data})
+
+        real_client = httpx.AsyncClient
+        sections = [{"kind": "background", "title": "调研背景", "lines": [note]},
+                    {"kind": "core", "title": "核心结论", "lines": ["核心正文。", f"*{note}*"]}]
+        with patch.object(feishu, "_app_access_token", AsyncMock(return_value="synthetic")), \
+             patch.object(feishu.httpx, "AsyncClient", side_effect=lambda **kwargs: real_client(transport=httpx.MockTransport(handler))), \
+             patch.object(feishu, "runtime_log") as log:
+            url, _, _ = await feishu.create_doc_via_bot("合成报告", "合成正文", callout_sections=sections, apply_report_format=True)
+        self.assertEqual(url, "https://example.invalid/docx/doc")
+        self.assertTrue(any("warning" in call.args and "表头高亮" in str(call.args) for call in log.call_args_list))
+        callouts = {post["descendants"][0]["callout"]["emoji_id"]: post["descendants"]
+                    for post in posts if "descendants" in post}
+        for emoji, color in {"clipboard": 7, "pushpin": 6, "bookmark_tabs": 5}.items():
+            self.assertEqual(callouts[emoji][0]["callout"],
+                             {"background_color": color, "border_color": color, "emoji_id": emoji})
+        sample_row = next(row for row in callouts["clipboard"] if feishu._block_text(row) == note)
+        self.assertEqual(sample_row["text"]["elements"][0]["text_run"]["text_element_style"],
+                         {"italic": True, "text_color": 7})
+        self.assertNotIn(note, repr(callouts["pushpin"]))
+        self.assertIn("保留子项", repr(callouts["bookmark_tabs"]))
+        listing = next(row for row in callouts["bookmark_tabs"] if "ordered" in row)
+        self.assertEqual(listing["ordered"]["style"]["sequence"], "1")
+        self.assertTrue(listing["ordered"]["elements"][0]["text_run"]["text_element_style"]["bold"])
+        separators = next(post["children"] for post in posts if "children" in post)
+        self.assertEqual([block["block_type"] for block in separators], [22, 2, 22])
+        self.assertEqual(separators[1]["text"]["style"], {"align": 2})
+        self.assertEqual(separators[1]["text"]["elements"][0]["text_run"]["text_element_style"], {"text_color": 7})
+
+        text_updates = {request["block_id"]: request["update_text_elements"]["elements"]
+                        for request in patches if "update_text_elements" in request}
+        for block_id, color in {"view": 6, "analysis": 2, "mention": 2, "quote": 7}.items():
+            runs = [element["text_run"] for element in text_updates[block_id]]
+            self.assertEqual("".join(run["content"] for run in runs), feishu._block_text(semantic[block_id]))
+            self.assertEqual(runs[0]["text_element_style"]["text_color"], color)
+        self.assertNotIn("text_color", text_updates["analysis"][-1]["text_run"].get("text_element_style", {}))
+        self.assertTrue(text_updates["players_cell_2_p"][0]["text_run"]["text_element_style"]["bold"])
+        props = [(request["block_id"], request["update_table_property"])
+                 for request in patches if "update_table_property" in request]
+        for table_id, widths in {"players": [136, 106, 518], "bugs": [106, 213, 137, 304],
+                                 "matrix": [304, 114, 114, 114, 114], "distribution": [426, 167, 167]}.items():
+            actual = {prop["column_index"]: prop["column_width"] for block_id, prop in props
+                      if block_id == table_id and "column_width" in prop}
+            self.assertEqual(actual, dict(enumerate(widths)))
+        self.assertEqual([prop for block_id, prop in props if block_id == "other"], [{"header_row": True}])
+        self.assertFalse(any(request["block_id"].startswith("appendix") for request in patches))
 
 
 class PlayerCaseFormattingTests(unittest.TestCase):
@@ -350,7 +537,7 @@ class PlayerCaseExportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_style_timeout_is_best_effort_and_does_not_retry_per_case(self):
         from app.integrations import feishu_client as client_module
-        with patch.object(client_module, "_app_access_token", new=AsyncMock(return_value="synthetic")), patch.object(client_module, "_apply_player_case_styles", new=AsyncMock(side_effect=TimeoutError("secret"))) as apply, patch.object(client_module, "_replace_report_divider", new=AsyncMock(return_value=True)), patch.object(client_module, "runtime_log") as log:
+        with patch.object(client_module, "_app_access_token", new=AsyncMock(return_value="synthetic")), patch.object(client_module, "_apply_player_case_styles", new=AsyncMock(side_effect=TimeoutError("secret"))) as apply, patch.object(client_module, "_replace_report_divider", new=AsyncMock(return_value=True)), patch.object(client_module, "_list_doc_blocks", new=AsyncMock(return_value=[])), patch.object(client_module, "runtime_log") as log:
             self.assertFalse(await client_module.apply_report_styles("doc", player_case_texts=["case"]))
         apply.assert_awaited_once()
         self.assertNotIn("secret", repr(log.call_args_list))
