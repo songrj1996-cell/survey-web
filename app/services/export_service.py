@@ -16,7 +16,7 @@ from app.services.report_render import (
     _extract_feishu_callout_sections,
     _prep_export_md,
     _prep_feishu_export_md,
-    _player_case_markdown,
+    _prepare_feishu_player_cases,
 )
 
 
@@ -52,14 +52,14 @@ async def _export_to_feishu(
     title = _clean_feishu_title(title or (title_m.group(1).strip() if title_m else "调研报告"))
     body = _prep_feishu_export_md(report_md, mode=mode)
     callout_sections = _extract_feishu_callout_sections(report_md)
-    case_texts = []
+    case_specs = []
     if player_cases:
         started = time.monotonic()
         try:
-            formatted, texts = _player_case_markdown(body)
+            formatted, specs = _prepare_feishu_player_cases(body)
             sections = _extract_feishu_callout_sections(report_md, player_cases=True)
-            body, case_texts, callout_sections = formatted, texts, sections
-            runtime_log("飞书导出", "info", f"已准备 {len(texts)} 处典型玩家案例格式",
+            body, case_specs, callout_sections = formatted, specs, sections
+            runtime_log("飞书导出", "info", f"已准备 {len(specs)} 处典型玩家案例格式",
                         elapsed_seconds=round(time.monotonic() - started, 3))
         except Exception as exc:
             runtime_log("飞书导出", "warning", "典型玩家案例格式准备失败，已保留普通正文",
@@ -78,7 +78,7 @@ async def _export_to_feishu(
         open_id,
         callout_sections=callout_sections,
         apply_report_format=True,
-        **({"player_case_texts": case_texts} if case_texts else {}),
+        **({"player_case_specs": case_specs} if case_specs else {}),
         **({"block_navigation": navigation} if navigation else {}),
     )
     if navigation and doc_type == "docx":

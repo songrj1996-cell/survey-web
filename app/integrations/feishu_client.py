@@ -189,7 +189,7 @@ async def create_doc_via_bot(
     callout_sections: list[dict] | None = None,
     apply_report_format: bool = False,
     block_navigation: dict | None = None,
-    player_case_texts: list[str] | None = None,
+    player_case_specs: list[dict] | None = None,
 ) -> tuple[str, str, str]:
     """用 tenant_access_token 创建文档，返回 (URL, doc_token, doc_type)。
     若提供 open_id，文档创建后转移所有权给该用户（文档移入用户我的空间）。
@@ -254,7 +254,7 @@ async def create_doc_via_bot(
     if callout_sections:
         await apply_callout_sections(doc_token, callout_sections)
     if apply_report_format:
-        await apply_report_styles(doc_token, **({"player_case_texts": player_case_texts} if player_case_texts else {}))
+        await apply_report_styles(doc_token, **({"player_case_specs": player_case_specs} if player_case_specs else {}))
     if block_navigation:
         # Resolve final block IDs after structural formatting and before handing
         # ownership to the user, while the bot still has edit permission.
@@ -447,11 +447,12 @@ _BT_TEXT = 2
 _BT_HEADING2 = 4
 _BT_BULLET = 12
 _BT_ORDERED = 13
-_BT_CODE = 14
 _BT_QUOTE = 15
 _BT_CALLOUT = 19
 _BT_DIVIDER = 22
 _BT_TABLE = 31
+_BT_QUOTE_CONTAINER = 34
+_FONT_RED = 1
 _FONT_ORANGE = 2
 _FONT_BLUE = 5
 _FONT_PURPLE = 6
@@ -460,11 +461,15 @@ _REPORT_CALLOUT_STYLES = {
     "background": {"background_color": 7, "border_color": 7, "emoji_id": "clipboard"},
     "core": {"background_color": 6, "border_color": 6, "emoji_id": "pushpin"},
     "summary": {"background_color": 5, "border_color": 5, "emoji_id": "bookmark_tabs"},
+    "player_case": {"background_color": 7, "border_color": 7, "emoji_id": "speech_balloon"},
 }
 _HEADING_KEYS = tuple(f"heading{i}" for i in range(1, 10))
+_CORE_TITLE_RE = re.compile(r"^(?:[一二三四五六七八九十\d]+[、.．)）]\s*)?核心结论$")
 _DETAIL_DIVIDER_TEXT = "以下为详细信息，各位可以按需查看"
 _DETAIL_DIVIDER_RE = re.compile(rf"^(?:-{{3,}}\s*)?{_DETAIL_DIVIDER_TEXT}(?:\s*-{{3,}})?$")
 _SAMPLE_NOTE_RE = re.compile(r"^本次调研共收集\s*\d+\s*份有效(?:回复|回答)")
+_CASE_LABEL = "典型玩家案例"
+_PRIORITY_COLORS = {"P0": _FONT_RED, "P1": _FONT_PURPLE, "P2": _FONT_GRAY}
 _SUMMARY_TITLE_RE = re.compile(r"^(?:本节总结|本章总结|章节总结|本部分总结)\s*[:：]?$")
 _LIST_KEYS = ("bullet", "ordered")
 _TEXT_BLOCK_KEYS = (*_HEADING_KEYS, "text", *_LIST_KEYS, "quote")
@@ -478,11 +483,12 @@ def _text_element(content: str, **style) -> dict:
     return {"text_run": run}
 
 
+_INLINE_LINK = r"\[([^\]\n]+)\]\((https?://[^\s()]+)\)"
+_INLINE_LINK_RE = re.compile(_INLINE_LINK, re.IGNORECASE)
 _INLINE_MARKUP_RE = re.compile(
-    r"(<u>.+?</u>|\*\*\*.+?\*\*\*|\*\*.+?\*\*|__.+?__|(?<!\*)\*[^*]+?\*(?!\*)|`[^`]+`)",
+    _INLINE_LINK + r"|<u>.+?</u>|\*\*\*.+?\*\*\*|\*\*.+?\*\*|__.+?__|(?<!\*)\*[^*]+?\*(?!\*)|`[^`]+`",
     flags=re.IGNORECASE | re.DOTALL,
 )
-
 
 def _markdown_inline_elements(text: str, base_style: dict | None = None) -> list[dict]:
     """把核心结论的常用 Markdown/HTML 强调转换成飞书富文本元素。"""
@@ -496,7 +502,11 @@ def _markdown_inline_elements(text: str, base_style: dict | None = None) -> list
             token = match.group(0)
             style = dict(inherited)
             lowered = token.casefold()
-            if lowered.startswith("<u>") and lowered.endswith("</u>"):
+            link = _INLINE_LINK_RE.fullmatch(token)
+            if link:
+                content = link[1]
+                style["link"] = {"url": link[2]}
+            elif lowered.startswith("<u>") and lowered.endswith("</u>"):
                 content = token[3:-4]
                 style["underline"] = True
             elif token.startswith("***"):
@@ -512,7 +522,10 @@ def _markdown_inline_elements(text: str, base_style: dict | None = None) -> list
             else:
                 content = token[1:-1]
                 style["inline_code"] = True
-            elements.extend(parse_fragment(content, style))
+            if style.get("inline_code"):
+                elements.append(_text_element(content, **style))
+            else:
+                elements.extend(parse_fragment(content, style))
             cursor = match.end()
         if cursor < len(fragment):
             elements.append(_text_element(fragment[cursor:], **inherited))
@@ -559,30 +572,12 @@ def _is_sample_note(text: str) -> bool:
     return bool(_SAMPLE_NOTE_RE.match(text.strip().removeprefix(">").lstrip().lstrip("*").lstrip()))
 
 
-def _core_callout_children(lines: list[str], *, code_blocks: list[str] | None = None) -> list[dict]:
+def _core_callout_children(lines: list[str], *, player_cases: bool = False) -> list[dict]:
     """用富文本子标题、引用和视觉缩进保留核心结论框内的阅读层级。"""
     children: list[dict] = []
-    remaining = iter(lines)
-    for raw in remaining:
+    for raw in lines:
         raw_text = str(raw or "").rstrip()
         text = raw_text.strip()
-        opening = re.fullmatch(r"(`{3,})text", text) if code_blocks else None
-        if opening:
-            content = []
-            closing = []
-            for code_line in remaining:
-                if code_line.strip() == opening[1]:
-                    closing = [code_line]
-                    break
-                content.append(code_line)
-            if "\n".join(content) in code_blocks:
-                children.append({"block_type": _BT_CODE, "code": {
-                    "elements": [_text_element("\n".join(content))],
-                    "style": {"language": 1, "wrap": True},
-                }})
-            else:
-                children.extend(_core_callout_children([raw, *content, *closing]))
-            continue
         if not text or text == "---" or text.startswith("<!--"):
             continue
         if re.match(r"^##\s+核心结论\s*$", text):
@@ -607,12 +602,30 @@ def _core_callout_children(lines: list[str], *, code_blocks: list[str] | None = 
             prefix = ("　" * indent_level + "↳ ") if indent_level else ""
             children.append(_text_block(prefix + bullet.group(1), _BT_BULLET))
             continue
+        rich_ordered = re.fullmatch(r"\*\*\d+[.)、]\s*(.+?)\*\*(.*)", text)
         ordered = re.match(r"^\d+[.)、]\s*(.+)$", text)
-        if ordered:
+        if ordered or rich_ordered:
             indent_width = len(raw_text) - len(raw_text.lstrip(" \t"))
             indent_level = min(2, (indent_width + 3) // 4)
             prefix = ("　" * indent_level + "↳ ") if indent_level else ""
-            children.append(_text_block(prefix + ordered.group(1), _BT_ORDERED))
+            content = f"**{rich_ordered[1]}**{rich_ordered[2]}" if rich_ordered else ordered[1]
+            item = _text_block(prefix + content, _BT_ORDERED)
+            if not indent_level:
+                elements = item["ordered"]["elements"]
+                length = 0
+                for element in elements:
+                    run = element["text_run"]
+                    if not run.get("text_element_style", {}).get("bold"):
+                        break
+                    length += len(run["content"])
+                if length:
+                    item["ordered"]["elements"] = _style_text_elements(
+                        elements, {}, prefix_length=length, prefix_style={"text_color": _FONT_PURPLE},
+                    )
+            children.append(item)
+            continue
+        if player_cases and text == f"**{_CASE_LABEL}**":
+            children.append(_text_block(_CASE_LABEL, element_style={"bold": True, "text_color": _FONT_GRAY}))
             continue
         quote = re.match(r"^>\s*(.+)$", text)
         if quote:
@@ -1116,12 +1129,17 @@ def _callout_descendants(kind: str, children: list[dict]) -> list[dict]:
     return descendants
 
 
-def _background_callout_children(blocks: list[dict]) -> list[dict]:
+def _background_callout_children(blocks: list[dict], by_id: dict) -> list[dict]:
     children = []
     for block in blocks:
         key = next((key for key in ("text", "bullet", "ordered", "quote") if key in block), None)
-        if not key or block.get("children"):
+        if not key:
             return []
+        if block.get("children"):
+            if key not in _LIST_KEYS:
+                return []
+            children.append(_summary_list_block(block, by_id))
+            continue
         child = deepcopy(block[key])
         if _is_sample_note(_block_text(block)):
             child["elements"] = _style_text_elements(child["elements"], {"italic": True, "text_color": _FONT_GRAY})
@@ -1136,11 +1154,12 @@ async def _replace_section_with_callout(
     title: str,
     lines: list[str],
     occurrence: int = 1,
-    code_blocks: list[str] | None = None,
     *,
     kind: str = "core",
+    player_cases: bool = False,
 ) -> bool:
-    blocks = _report_body_roots(await _list_doc_blocks(client, headers, doc_token), doc_token)
+    all_blocks = await _list_doc_blocks(client, headers, doc_token)
+    blocks = _report_body_roots(all_blocks, doc_token)
     matches = [i for i, block in enumerate(blocks)
                if _heading_level(block) and _block_text(block).strip() == title]
     if len(matches) < occurrence:
@@ -1158,13 +1177,13 @@ async def _replace_section_with_callout(
     if not originals:
         return False
     if kind == "background":
-        children = _background_callout_children(originals)
+        children = _background_callout_children(originals, {block["block_id"]: block for block in all_blocks})
     else:
         # Keep the Markdown import if the section contains a block we cannot rebuild.
         if any(not any(k in block for k in (*_TEXT_BLOCK_KEYS, "code", "divider", "quote_container"))
                for block in originals):
             return False
-        children = _core_callout_children(lines, code_blocks=code_blocks)
+        children = _core_callout_children(lines, player_cases=player_cases)
     if not children:
         return False
     return await _replace_report_blocks(
@@ -1188,7 +1207,8 @@ async def apply_callout_sections(doc_token: str, sections: list[dict]) -> bool:
                 try:
                     applied = await _replace_section_with_callout(
                         client, headers, doc_token, section.get("title", ""), section.get("lines", []),
-                        max(1, int(section.get("occurrence") or 1)), section.get("code_blocks"), kind=kind,
+                        max(1, int(section.get("occurrence") or 1)), kind=kind,
+                        player_cases=bool(section.get("player_cases")),
                     )
                     changed = applied or changed
                     if applied:
@@ -1220,6 +1240,30 @@ async def _replace_report_divider(client: httpx.AsyncClient, headers: dict, doc_
             return False
         return True
     return False
+
+
+async def _ensure_core_bottom_divider(client, headers: dict, doc_token: str) -> bool:
+    roots = _report_body_roots(await _list_doc_blocks(client, headers, doc_token), doc_token)
+    for index, heading in enumerate(roots[:-2]):
+        if _heading_level(heading) != 2 or not _CORE_TITLE_RE.fullmatch(_block_text(heading).strip()):
+            continue
+        next_index = index + 1
+        while next_index < len(roots) and _is_sample_note(_block_text(roots[next_index])):
+            next_index += 1
+        if next_index + 1 >= len(roots) or roots[next_index].get("block_type") != _BT_CALLOUT:
+            continue
+        following = next_index + 1
+        if roots[following].get("block_type") == _BT_DIVIDER:
+            return True
+        url = f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/{doc_token}/children"
+        result = await _doc_edit(client, "POST", url, headers, {
+            "index": following, "children": [{"block_type": _BT_DIVIDER, "divider": {}}],
+        })
+        if result.get("code") != 0:
+            runtime_log("飞书导出", "warning", "核心结论分割线设置失败，文档仍可查看")
+            return False
+        return True
+    return True
 
 
 def _summary_list_block(block: dict, by_id: dict) -> dict:
@@ -1312,6 +1356,35 @@ async def _batch_report_updates(client, headers: dict, doc_token: str, requests:
     return ok
 
 
+def _style_opening_quotes(all_blocks: list[dict], doc_token: str) -> list[dict]:
+    updates = []
+    roots = _report_body_roots(all_blocks, doc_token)
+    by_id = {block["block_id"]: block for block in all_blocks}
+    text_children = {}
+    for block in all_blocks:
+        if "text" in block:
+            text_children.setdefault(block.get("parent_id"), []).append(block)
+
+    for block in roots:
+        if _heading_level(block):
+            break
+        if "quote" in block:
+            targets = [(block, "quote")]
+        elif block.get("block_type") == _BT_QUOTE_CONTAINER or "quote_container" in block:
+            children = [by_id[child] for child in block.get("children", []) if child in by_id]
+            if "children" not in block:
+                children = text_children.get(block["block_id"], [])
+            targets = [(child, "text") for child in children if "text" in child]
+        else:
+            continue
+        for target, key in targets:
+            elements = target[key].get("elements", [])
+            updated = _style_text_elements(elements, {"italic": True, "text_color": _FONT_GRAY})
+            if request := _text_elements_update(target, elements, updated):
+                updates.append(request)
+    return updates
+
+
 def _apply_semantic_text_styles(block: dict) -> dict | None:
     key = next((name for name in ("text", *_LIST_KEYS) if name in block), None)
     if not key:
@@ -1321,7 +1394,14 @@ def _apply_semantic_text_styles(block: dict) -> dict | None:
     stripped = text.lstrip()
     label = re.match(r"(观点|分析推断|提及情况|跨题提及情况|相关具体信息引用)\s*[:：]", stripped)
     if not label:
-        return None
+        priority = re.match(r"(P[0-2])\s*[｜|]", stripped)
+        if not priority:
+            return None
+        updated = _style_text_elements(
+            elements, {}, prefix_length=len(text) - len(stripped) + priority.end(),
+            prefix_style={"bold": True, "text_color": _PRIORITY_COLORS[priority[1]]},
+        )
+        return _text_elements_update(block, elements, updated)
     role = label[1]
     if role == "观点":
         updated = _style_text_elements(elements, {"bold": True, "text_color": _FONT_PURPLE})
@@ -1431,39 +1511,93 @@ async def _apply_table_styles(client, headers: dict, doc_token: str, blocks: lis
     return ok
 
 
-async def _apply_player_case_styles(client, headers: dict, doc_token: str, texts: list[str]) -> bool:
-    """Style exact imported code contents only; batch updates never rewrite text."""
+def _case_blocks_match(blocks: list[dict], expected: list[dict]) -> bool:
+    return len(blocks) == len(expected) and all(
+        spec["kind"] in block and " ".join(_block_text(block).split()) == spec["plain"]
+        for block, spec in zip(blocks, expected)
+    )
+
+
+def _player_case_children(originals: list[dict], by_id: dict) -> list[dict]:
+    label = originals[0]
+    if label.get("children") or any("text_run" not in element for element in label["text"].get("elements", [])):
+        return []
+    children = [_text_block(_CASE_LABEL, element_style={"bold": True, "text_color": _FONT_GRAY})]
+    for block in originals[1:]:
+        if any(key in block for key in _LIST_KEYS):
+            child = deepcopy(_summary_list_block(block, by_id))
+        elif not block.get("children"):
+            child = {"block_type": _BT_TEXT, "text": deepcopy(block["text"])}
+        else:
+            return []
+        children.append(child)
+    first = children[1]
+    key = next(key for key in ("text", *_LIST_KEYS) if key in first)
+    if player := re.match(r"^\s*R[0-9]+", _block_text(first), re.IGNORECASE):
+        first[key]["elements"] = _style_text_elements(
+            first[key]["elements"], {}, prefix_length=player.end(), prefix_style={"bold": True},
+        )
+    return children
+
+
+async def _wrap_player_cases_as_callout(client, headers: dict, doc_token: str, case_specs: list[dict]) -> bool:
+    """Replace exact imported case blocks from the end, leaving unmatched text in place."""
     started = time.monotonic()
-    expected = set(texts)
-    blocks = await _list_doc_blocks(client, headers, doc_token)
-    found = []
-    matched = set()
-    for block in blocks:
-        code = block.get("code")
-        if not isinstance(code, dict):
-            continue
-        content = "".join(e.get("text_run", {}).get("content", "") for e in code.get("elements", []))
-        if content.rstrip("\r\n") in expected:
-            matched.add(content.rstrip("\r\n"))
-            if code.get("style", {}).get("wrap") is not True or code.get("style", {}).get("language") != 1:
-                found.append({"block_id": block["block_id"], "update_text_style": {
-                    "style": {"language": 1, "wrap": True},
-                }})
-    if matched != expected:
-        runtime_log("飞书导出", "warning", f"典型玩家案例代码块已匹配 {len(matched)}/{len(expected)} 组，正文已保留，请检查文档格式")
-    for start in range(0, len(found), 50):
-        result = await _doc_edit(client, "PATCH", f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/batch_update",
-                                 headers, {"requests": found[start:start + 50]})
-        if result.get("code") != 0:
-            runtime_log("飞书导出", "warning", "典型玩家案例自动换行设置失败，正文已保留，请检查文档格式",
-                        code=result.get("code"))
-            return False
-    runtime_log("飞书导出", "success" if matched == expected else "info", f"典型玩家案例格式处理结束，共更新 {len(found)} 处",
-                elapsed_seconds=round(time.monotonic() - started, 3))
-    return matched == expected
+    all_blocks = await _list_doc_blocks(client, headers, doc_token)
+    roots = _report_body_roots(all_blocks, doc_token)
+    by_id = {block["block_id"]: block for block in all_blocks}
+    candidates = {}
+    heading = ""
+    for index, block in enumerate(roots):
+        if 0 < _heading_level(block) <= 3:
+            heading = " ".join(_block_text(block).split())
+        elif ("text" in block and _block_text(block).strip() == _CASE_LABEL
+              or block.get("callout", {}).get("emoji_id") == _REPORT_CALLOUT_STYLES["player_case"]["emoji_id"]):
+            candidates.setdefault(heading, []).append(index)
+
+    jobs = []
+    confirmed = 0
+    used = set()
+    for spec in case_specs:
+        expected = spec["blocks"]
+        for index in candidates.get(spec["heading"], []):
+            if index in used:
+                continue
+            root = roots[index]
+            if "callout" in root:
+                existing = [by_id.get(child, {}) for child in root.get("children", [])]
+                if _case_blocks_match(existing, expected):
+                    used.add(index)
+                    confirmed += 1
+                    break
+                continue
+            originals = roots[index:index + len(expected)]
+            if _case_blocks_match(originals, expected):
+                used.add(index)
+                jobs.append((index, originals))
+                break
+
+    for index, originals in sorted(jobs, key=lambda job: job[0], reverse=True):
+        try:
+            children = _player_case_children(originals, by_id)
+            if children and await _replace_report_blocks(
+                client, headers, doc_token, index, originals,
+                descendants=_callout_descendants("player_case", children),
+            ):
+                confirmed += 1
+        except Exception as exc:
+            runtime_log("飞书导出", "warning", "有一处典型玩家案例卡片设置失败，正文仍可查看",
+                        error_type=type(exc).__name__)
+    ok = confirmed == len(case_specs)
+    runtime_log(
+        "飞书导出", "success" if ok else "warning",
+        f"典型玩家案例卡片已确认 {confirmed}/{len(case_specs)} 处" + ("" if ok else "，其余正文仍可查看"),
+        elapsed_seconds=round(time.monotonic() - started, 3),
+    )
+    return ok
 
 
-async def apply_report_styles(doc_token: str, *, player_case_texts: list[str] | None = None) -> bool:
+async def apply_report_styles(doc_token: str, *, player_case_specs: list[dict] | None = None) -> bool:
     """补齐 Markdown 导入无法直接表达的飞书报告样式。"""
     try:
         app_token = await _app_access_token()
@@ -1475,10 +1609,11 @@ async def apply_report_styles(doc_token: str, *, player_case_texts: list[str] | 
             ok = True
             steps = [
                 ("详情分割线", _replace_report_divider, ()),
+                ("核心结论分割线", _ensure_core_bottom_divider, ()),
                 ("章节总结卡片", _wrap_chapter_summaries_as_callout, ()),
             ]
-            if player_case_texts:
-                steps.append(("典型玩家案例格式", _apply_player_case_styles, (player_case_texts,)))
+            if player_case_specs:
+                steps.append(("典型玩家案例格式", _wrap_player_cases_as_callout, (player_case_specs,)))
             for label, apply, args in steps:
                 try:
                     changed = await apply(client, headers, doc_token, *args)
@@ -1489,10 +1624,12 @@ async def apply_report_styles(doc_token: str, *, player_case_texts: list[str] | 
                     runtime_log("飞书导出", "warning", f"{label}设置失败，文档仍可查看",
                                 error_type=type(exc).__name__)
 
-            blocks = _report_body_blocks(await _list_doc_blocks(client, headers, doc_token), doc_token)
+            all_blocks = await _list_doc_blocks(client, headers, doc_token)
+            blocks = _report_body_blocks(all_blocks, doc_token)
             try:
-                semantic_updates = [update for block in blocks if (update := _apply_semantic_text_styles(block))]
-                ok = await _batch_report_updates(client, headers, doc_token, semantic_updates, "报告正文颜色") and ok
+                text_updates = _style_opening_quotes(all_blocks, doc_token)
+                text_updates.extend(update for block in blocks if (update := _apply_semantic_text_styles(block)))
+                ok = await _batch_report_updates(client, headers, doc_token, text_updates, "报告文字样式") and ok
             except Exception as exc:
                 ok = False
                 runtime_log("飞书导出", "warning", "报告正文颜色设置失败，文档仍可查看",

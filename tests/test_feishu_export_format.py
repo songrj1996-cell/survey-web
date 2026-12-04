@@ -19,7 +19,7 @@ from app.integrations.feishu_client import (
 from app.services.report_render import (
     _extract_feishu_callout_sections,
     _prep_feishu_export_md,
-    _player_case_markdown,
+    _prepare_feishu_player_cases,
 )
 
 
@@ -121,7 +121,7 @@ class FeishuExportFormatTests(unittest.TestCase):
 
     def test_sample_moves_to_background_once_and_stays_out_of_core(self):
         note = "本次调研共收集 109 份有效回复。四项满意度评分分别以各题有效回复为准。"
-        background = "## 调研背景\n\n**分析思路**：保留字段。\n\n"
+        background = "## 一、调研背景\n\n**分析思路**：保留字段。\n\n"
         for wrapped in [f"*{note}*", f"> **{note}**", f"> {note}"]:
             with self.subTest(wrapped=wrapped):
                 report = SAMPLE_REPORT.replace(CORE_START, background + CORE_START).replace(
@@ -154,6 +154,26 @@ class FeishuExportFormatTests(unittest.TestCase):
         for label in (*labels, "满意度评分", "统计声明前的标题", "均值前的标题", "代码示例"):
             self.assertIn(f"**{label}**", prepared)
         self.assertTrue(prepared.endswith(appendix))
+
+    def test_quick_outline_keeps_existing_subheadings_and_emphasis(self):
+        md = ("## 四、要点分析\n\n### 4.4 执行难度\n\n**（一）明确分工，且有先后顺序。**\n\n"
+              "**分歧一：两类观点。**\n\n**章节中的加粗文字**\n\n正文。")
+        self.assertEqual(_prep_feishu_export_md(md, include_disclaimer=False), md)
+        standard = "## Part 1 体验\n\n**新卡解锁节奏与门槛**\n\n**分歧一：两类观点**\n\n正文。"
+        rendered = _prep_feishu_export_md(standard, include_disclaimer=False)
+        self.assertIn("### 新卡解锁节奏与门槛", rendered)
+        self.assertIn("**分歧一：两类观点**", rendered)
+
+    def test_core_orders_both_markdown_forms_and_colors_only_the_leading_clause(self):
+        children = _core_callout_children([
+            "**1. 主句。** 展开 *说明*。", "2. **下一条。** 正文 **仍加粗**。",
+        ])
+        self.assertEqual([child["block_type"] for child in children], [_BT_ORDERED, _BT_ORDERED])
+        first, second = [[element["text_run"] for element in child["ordered"]["elements"]] for child in children]
+        for run, title in [(first[0], "主句。"), (second[0], "下一条。")]:
+            self.assertEqual(run, {"content": title, "text_element_style": {"bold": True, "text_color": 6}})
+        self.assertEqual(first[2]["text_element_style"], {"italic": True})
+        self.assertEqual(second[2]["text_element_style"], {"bold": True})
 
 
 class _FakeResponse:
@@ -246,6 +266,21 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.assertEqual(client.request.await_args.kwargs["json"], {"start_index": 0, "end_index": 1})
 
+    async def test_core_divider_is_inserted_once_before_next_chapter(self):
+        blocks = [
+            {"block_id": "h", "parent_id": "doc", "heading2": {"elements": [feishu._text_element("三、核心结论")]}},
+            {"block_id": "c", "parent_id": "doc", "block_type": 19, "callout": {}},
+            {"block_id": "p", "parent_id": "doc", **feishu._text_block("下一节正文")},
+        ]
+        with patch.object(feishu, "_list_doc_blocks", AsyncMock(return_value=blocks)), \
+             patch.object(feishu, "_doc_edit", AsyncMock(return_value={"code": 0})) as edit:
+            self.assertTrue(await feishu._ensure_core_bottom_divider(AsyncMock(), {}, "doc"))
+            self.assertEqual(edit.await_args.args[4], {"index": 2, "children": [{"block_type": 22, "divider": {}}]})
+            blocks.insert(2, {"block_id": "d", "parent_id": "doc", "block_type": 22, "divider": {}})
+            edit.reset_mock()
+            self.assertTrue(await feishu._ensure_core_bottom_divider(AsyncMock(), {}, "doc"))
+            edit.assert_not_awaited()
+
     async def test_native_report_styles_and_export_survive_rejected_header_property(self):
         root, by_id, patches, posts = [], {}, [], []
 
@@ -258,11 +293,16 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
         def heading(block_id, text):
             add(block_id, {"block_type": 4, "heading2": {"elements": [feishu._text_element(text)]}})
 
-        heading("background", "调研背景")
+        add("disclaimer", feishu._text_block("合成声明。", 15))
+        add("opening_container", {"block_type": 34, "children": ["translation"], "quote_container": {}})
+        add("translation", feishu._text_block("**合成译文说明。**"), "opening_container")
+        heading("background", "一、调研背景")
+        add("background_list", {**feishu._text_block("调研样本", 13), "children": ["background_nested"]})
+        add("background_nested", feishu._text_block("调研样本的子项", 12), "background_list")
         add("field", feishu._text_block("**分析思路**：按反馈归类。"))
         note = "本次调研共收集 109 份有效回复。样本口径。"
         add("sample", feishu._text_block(note))
-        heading("core", "核心结论")
+        heading("core", "三、核心结论")
         add("conclusion", feishu._text_block("核心正文。"))
         add("divider", feishu._text_block(f"-------- {feishu._DETAIL_DIVIDER_TEXT} --------"))
         heading("chapter", "体验")
@@ -278,6 +318,11 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
         }
         for block_id, block in semantic.items():
             add(block_id, block)
+        add("ordinary_quote", feishu._text_block("保留引用原样。", 15))
+        add("case_label", feishu._text_block("**典型玩家案例**"))
+        add("case_text", feishu._text_block("R90：**合成案例**。"))
+        for priority in range(3):
+            add(f"p{priority}", feishu._text_block(f"**P{priority}｜建议主句** 继续说明。", (2, 12, 13)[priority]))
 
         def table(table_id, names):
             cell_ids = [f"{table_id}_cell_{i}" for i in range(len(names))]
@@ -294,6 +339,7 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
         table("other", ["名称", "结果"])
         heading("appendix", "原文附录")
         add("appendix-view", semantic["view"])
+        add("appendix-priority", feishu._text_block("P0｜原文优先级。"))
         table("appendix-table", ["玩家ID", "原文", "中文翻译"])
 
         def handler(request):
@@ -341,23 +387,30 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"code": 0, "data": data})
 
         real_client = httpx.AsyncClient
-        sections = [{"kind": "background", "title": "调研背景", "lines": [note]},
-                    {"kind": "core", "title": "核心结论", "lines": ["核心正文。", f"*{note}*"]}]
+        sections = [{"kind": "background", "title": "一、调研背景", "lines": [note]},
+                    {"kind": "core", "title": "三、核心结论", "lines": ["核心正文。", f"*{note}*"]}]
+        _, case_specs = _prepare_feishu_player_cases("## 体验\n\n典型玩家案例｜R90：**合成案例**。")
         with patch.object(feishu, "_app_access_token", AsyncMock(return_value="synthetic")), \
              patch.object(feishu.httpx, "AsyncClient", side_effect=lambda **kwargs: real_client(transport=httpx.MockTransport(handler))), \
              patch.object(feishu, "runtime_log") as log:
-            url, _, _ = await feishu.create_doc_via_bot("合成报告", "合成正文", callout_sections=sections, apply_report_format=True)
+            url, _, _ = await feishu.create_doc_via_bot(
+                "合成报告", "合成正文", callout_sections=sections, apply_report_format=True,
+                player_case_specs=case_specs,
+            )
         self.assertEqual(url, "https://example.invalid/docx/doc")
         self.assertTrue(any("warning" in call.args and "表头高亮" in str(call.args) for call in log.call_args_list))
         callouts = {post["descendants"][0]["callout"]["emoji_id"]: post["descendants"]
                     for post in posts if "descendants" in post}
-        for emoji, color in {"clipboard": 7, "pushpin": 6, "bookmark_tabs": 5}.items():
+        for emoji, color in {"clipboard": 7, "pushpin": 6, "bookmark_tabs": 5, "speech_balloon": 7}.items():
             self.assertEqual(callouts[emoji][0]["callout"],
                              {"background_color": color, "border_color": color, "emoji_id": emoji})
         sample_row = next(row for row in callouts["clipboard"] if feishu._block_text(row) == note)
         self.assertEqual(sample_row["text"]["elements"][0]["text_run"]["text_element_style"],
                          {"italic": True, "text_color": 7})
         self.assertNotIn(note, repr(callouts["pushpin"]))
+        self.assertNotIn("case_text", root)
+        self.assertEqual(feishu._block_text(callouts["speech_balloon"][2]), "R90：合成案例。")
+        self.assertIn("调研样本的子项", repr(callouts["clipboard"]))
         self.assertIn("保留子项", repr(callouts["bookmark_tabs"]))
         listing = next(row for row in callouts["bookmark_tabs"] if "ordered" in row)
         self.assertEqual(listing["ordered"]["style"]["sequence"], "1")
@@ -367,8 +420,21 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(separators[1]["text"]["style"], {"align": 2})
         self.assertEqual(separators[1]["text"]["elements"][0]["text_run"]["text_element_style"], {"text_color": 7})
 
+        self.assertEqual([block["block_type"] for block in (by_id[block_id] for block_id in root)].count(22), 2)
         text_updates = {request["block_id"]: request["update_text_elements"]["elements"]
                         for request in patches if "update_text_elements" in request}
+        for block_id in ("disclaimer", "translation"):
+            style = text_updates[block_id][0]["text_run"]["text_element_style"]
+            self.assertTrue(style["italic"])
+            self.assertEqual(style["text_color"], 7)
+        self.assertTrue(text_updates["translation"][0]["text_run"]["text_element_style"]["bold"])
+        self.assertNotIn("ordinary_quote", text_updates)
+        for priority, color in enumerate((1, 6, 7)):
+            runs = [element["text_run"] for element in text_updates[f"p{priority}"]]
+            self.assertEqual(runs[0]["content"], f"P{priority}｜")
+            self.assertEqual(runs[0]["text_element_style"], {"bold": True, "text_color": color})
+            self.assertEqual(runs[1]["text_element_style"], {"bold": True})
+            self.assertNotIn("text_element_style", runs[2])
         for block_id, color in {"view": 6, "analysis": 2, "mention": 2, "quote": 7}.items():
             runs = [element["text_run"] for element in text_updates[block_id]]
             self.assertEqual("".join(run["content"] for run in runs), feishu._block_text(semantic[block_id]))
@@ -387,23 +453,33 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PlayerCaseFormattingTests(unittest.TestCase):
-    def test_inline_case_is_bounded_and_keeps_ids_links_and_words(self):
-        md = "## 体验\n\n典型玩家案例｜R73：**合成案例**，见[证据](https://example.invalid/source)。\n\n普通分析仍在外面。"
-        formatted, texts = _player_case_markdown(md)
-        self.assertEqual(texts, ["典型玩家案例｜\nR73：合成案例，见证据 (https://example.invalid/source)。"])
-        self.assertIn("```\n\n普通分析仍在外面。", formatted)
-        self.assertEqual(_player_case_markdown(formatted), (formatted, []))
+    def test_inline_case_splits_after_sentence_and_keeps_rich_markdown(self):
+        md = ("## 体验\n\n### 4.4 评分\n\n受访者说“有爽感”。典型玩家案例｜R73：**合成案例**，"
+              "见[证据](https://example.invalid/source)。\n\n普通分析仍在外面。")
+        formatted, specs = _prepare_feishu_player_cases(md)
+        self.assertEqual(specs, [{"heading": "4.4 评分", "blocks": [
+            {"kind": "text", "plain": "典型玩家案例"},
+            {"kind": "text", "plain": "R73：合成案例，见证据。"},
+        ]}])
+        self.assertIn("受访者说“有爽感”。\n\n**典型玩家案例**\n\nR73：**合成案例**", formatted)
+        self.assertIn("[证据](https://example.invalid/source)。\n\n普通分析仍在外面。", formatted)
 
-    def test_standalone_labels_collect_only_explicit_player_paragraphs_and_lists(self):
+    def test_standalone_labels_collect_only_adjacent_players_and_their_examples(self):
         for label in ["**典型玩家案例**", "#### 典型玩家案例", "典型玩家案例：", "典型玩家案例\n---"]:
-            md = label + "\n\nR73：合成经历。\n\n1. R74：另一位玩家。\n2. R75 玩家选择放弃。\n\n分析边界。\n\nR90：未标记，不属于案例。"
-            formatted, texts = _player_case_markdown(md)
-            self.assertEqual(len(texts), 1, label)
-            for player in ["R73", "R74", "R75"]:
-                self.assertIn(player, texts[0])
-            self.assertNotIn("分析边界", texts[0])
-            self.assertNotIn("R90", texts[0])
-            self.assertIn("分析边界", formatted)
+            md = (label + "\n\nR73：合成经历。\n\n这位玩家还提到，例如：\n\n"
+                  "- 一种玩法。\n  - 子项。\n- 另一种玩法。\n\n"
+                  "1. R74：另一位玩家。\n2. R75号玩家选择放弃。\n\n"
+                  "分析边界。\n\nR90：未标记，不属于案例。")
+            formatted, specs = _prepare_feishu_player_cases(md)
+            self.assertEqual(len(specs), 1, label)
+            actual = [(item["kind"], item["plain"]) for item in specs[0]["blocks"]]
+            self.assertEqual(actual, [
+                ("text", "典型玩家案例"), ("text", "R73：合成经历。"),
+                ("text", "这位玩家还提到，例如："), ("bullet", "一种玩法。"), ("bullet", "另一种玩法。"),
+                ("ordered", "R74：另一位玩家。"), ("ordered", "R75号玩家选择放弃。"),
+            ])
+            self.assertIn("  - 子项。", formatted)
+            self.assertTrue(formatted.endswith("分析边界。\n\nR90：未标记，不属于案例。"))
 
     def test_negative_controls_do_not_become_cases(self):
         samples = [
@@ -412,45 +488,45 @@ class PlayerCaseFormattingTests(unittest.TestCase):
             "典型玩家案例\n\n总体而言需要改进。\n\nR73：不跨越分析段落。",
             "典型玩家案例\n\n- R73：案例。\n- 这是分析，不是玩家。",
             "典型玩家案例\n\n## 下个章节\n\nR73：原文。",
-            "```text\n典型玩家案例｜R73：已存在的代码块。\n```",
-            "> 典型玩家案例｜R73：证据引用中的标签。",
+            "R7：玩家说“左键没有反应。典型玩家案例｜R73：这句话在引号内。”",
+            "普通正文含行内代码 \x60没有反应。典型玩家案例｜R73：仍是代码。\x60。",
+            "\x60\x60\x60text\n典型玩家案例｜R73：已存在的代码块。\n\x60\x60\x60",
+            "> 典型玩家案例｜R73：证据引用中的标签。\n> 后续引用。",
             "    典型玩家案例｜R73：缩进代码。",
-            "| 典型玩家案例 | 其他 |\n| --- | --- |\n| R73 | 表格 |",
+            "| 典型玩家案例 | 其他 |\n| --- | --- |\n| R73 | 表格。典型玩家案例｜R79：表格内 |",
+            "典型玩家案例 | 其他\n--- | ---\n表格。典型玩家案例｜R79：表格内 | 原值",
+            "## 原文附录\n\n### 原话\n\n典型玩家案例｜R73：原文。",
         ]
         for md in samples:
             with self.subTest(md=md):
-                self.assertEqual(_player_case_markdown(md), (md, []))
+                self.assertEqual(_prepare_feishu_player_cases(md), (md, []))
 
-    def test_separate_cases_line_breaks_and_safe_fences(self):
-        md = "典型玩家案例\nR73：第一位。\n\n普通结论。\n\n典型玩家案例：R74：第二位含 `代码`。"
-        formatted, texts = _player_case_markdown(md)
-        self.assertEqual(len(texts), 2)
-        self.assertIn("R73", texts[0])
-        self.assertIn("R74", texts[1])
-        self.assertIn("代码", texts[1])
+    def test_separate_cases_handle_line_breaks_and_bold_markers(self):
+        md = ("典型玩家案例\nR73：第一位。\n\n"
+              "普通结论。\n\n**典型玩家案例：R74：第二位含 \x60代码\x60。**")
+        formatted, specs = _prepare_feishu_player_cases(md)
+        self.assertEqual([case["blocks"][1]["plain"] for case in specs], ["R73：第一位。", "R74：第二位含 代码。"])
+        self.assertIn("**R74：第二位含 \x60代码\x60。**", formatted)
         self.assertIn("普通结论", formatted)
+        formatted, specs = _prepare_feishu_player_cases("**典型玩家案例｜** **R90**：仍有**加粗**。")
+        self.assertIn("**R90**：仍有**加粗**。", formatted)
+        self.assertEqual(specs[0]["blocks"][1]["plain"], "R90：仍有加粗。")
 
-    def test_core_rebuild_creates_plain_code_only_when_opted_in(self):
-        md = f"{CORE_START}\n## 核心结论\n\n### 主题\n\n典型玩家案例\n\nR73：合成案例。\n\n普通结论。\n{CORE_END}"
-        original = _extract_feishu_callout_sections(md)
-        self.assertNotIn("code_blocks", original[0])
+    def test_core_case_uses_label_and_quote_without_reformatting_unrelated_blocks(self):
+        md = ("## 三、核心结论\n\n### 主题\n\n\x60\x60\x60text\n普通代码块\n\x60\x60\x60\n\n"
+              "典型玩家案例\n\nR73：**合成案例** [示例](https://example.invalid)。\n\n普通结论。")
+        self.assertEqual(_prepare_feishu_player_cases(md)[1], [])
         section = _extract_feishu_callout_sections(md, player_cases=True)[0]
-        children = _core_callout_children(section["lines"], code_blocks=section["code_blocks"])
-        codes = [b["code"] for b in children if b.get("block_type") == 14]
-        self.assertEqual(len(codes), 1)
-        self.assertEqual(codes[0]["style"], {"language": 1, "wrap": True})
-        self.assertIn("R73：合成案例。", codes[0]["elements"][0]["text_run"]["content"])
-        self.assertNotIn("普通结论", codes[0]["elements"][0]["text_run"]["content"])
-
-    def test_case_support_does_not_reformat_other_core_code(self):
-        md = f"{CORE_START}\n## 核心结论\n\n```text\n普通代码块\n```\n\n典型玩家案例｜R73：合成案例。\n{CORE_END}"
-        section = _extract_feishu_callout_sections(md, player_cases=True)[0]
-        children = _core_callout_children(section["lines"], code_blocks=section["code_blocks"])
-        codes = [block for block in children if block.get("block_type") == 14]
-        self.assertEqual(len(codes), 1)
-        self.assertNotIn("普通代码块", repr(codes))
-        original = _core_callout_children(["```text", "普通代码块", "```"])
+        children = _core_callout_children(section["lines"], player_cases=section["player_cases"])
+        original = _core_callout_children(["### 主题", "\x60\x60\x60text", "普通代码块", "\x60\x60\x60"])
         self.assertEqual(children[:len(original)], original)
+        label, quote, conclusion = children[len(original):]
+        self.assertEqual(label, feishu._text_block("典型玩家案例", element_style={"bold": True, "text_color": 7}))
+        self.assertEqual(quote["block_type"], _BT_QUOTE)
+        self.assertEqual(feishu._block_text(quote), "R73：合成案例 示例。")
+        self.assertEqual(quote["quote"]["elements"][3]["text_run"]["text_element_style"]["link"],
+                         {"url": "https://example.invalid"})
+        self.assertEqual(feishu._block_text(conclusion), "普通结论。")
 
 
 class PlayerCaseExportTests(unittest.IsolatedAsyncioTestCase):
@@ -463,54 +539,96 @@ class PlayerCaseExportTests(unittest.IsolatedAsyncioTestCase):
                 await service._export_to_feishu(md, {}, player_cases=enabled, evidence_md=annex)
                 args, options = create.call_args
                 self.assertTrue(args[1].endswith(annex))
-                self.assertEqual("player_case_texts" in options, enabled)
-                self.assertEqual("```text" in args[1], enabled)
-                self.assertNotIn("R90", " ".join(options.get("player_case_texts", [])))
+                self.assertEqual("player_case_specs" in options, enabled)
+                self.assertNotIn("```text", args[1])
+                self.assertEqual("**典型玩家案例**" in args[1], enabled)
+                self.assertNotIn("R90", repr(options.get("player_case_specs", [])))
 
     async def test_case_preparation_failure_retains_body_and_logs_no_source(self):
         from app.services import export_service as service
         md = "# 合成报告\n\n典型玩家案例｜R73：敏感合成内容。"
-        with patch.object(service, "_player_case_markdown", side_effect=ValueError("secret-source")), patch.object(service, "runtime_log") as log, patch.object(service.feishu_export, "create_doc_via_bot", new=AsyncMock(return_value=("synthetic-url", "doc", "docx"))) as create:
+        with patch.object(service, "_prepare_feishu_player_cases", side_effect=ValueError("secret-source")), patch.object(service, "runtime_log") as log, patch.object(service.feishu_export, "create_doc_via_bot", new=AsyncMock(return_value=("synthetic-url", "doc", "docx"))) as create:
             await service._export_to_feishu(md, {}, player_cases=True)
         self.assertEqual(create.call_args.args[1], _prep_feishu_export_md(md))
-        self.assertNotIn("player_case_texts", create.call_args.kwargs)
+        self.assertNotIn("player_case_specs", create.call_args.kwargs)
         warnings = [call for call in log.call_args_list if "warning" in call.args]
         self.assertEqual(len(warnings), 1)
         self.assertNotIn("secret-source", repr(warnings))
         self.assertNotIn("敏感合成内容", repr(warnings))
 
-    async def test_exact_code_updates_are_batched_and_do_not_rewrite_content(self):
-        from app.integrations import feishu_client as client_module
-        text = "典型玩家案例\nR73：合成内容。"
-        blocks = [{"block_id": "case", "code": {"elements": [{"text_run": {"content": text}}]}},
-                  {"block_id": "unrelated", "code": {"elements": [{"text_run": {"content": "unrelated"}}]}}]
-        with patch.object(client_module, "_list_doc_blocks", new=AsyncMock(return_value=blocks)), patch.object(client_module, "_doc_edit", new=AsyncMock(return_value={"code": 0})) as edit:
-            self.assertTrue(await client_module._apply_player_case_styles(AsyncMock(), {}, "doc", [text]))
-        request = edit.call_args.args[4]["requests"]
-        self.assertEqual(request, [{"block_id": "case", "update_text_style": {"style": {"language": 1, "wrap": True}}}])
-        self.assertNotIn("elements", repr(request))
+    async def test_wraps_exact_cases_in_reverse_order_and_preserves_rich_children(self):
+        _, specs = _prepare_feishu_player_cases(
+            "## 同名以外的章节\n\n不匹配。\n\n## 体验\n\n典型玩家案例｜R73：**经历** [内容](https://example.invalid)。\n\n"
+            "- R74：玩家。\n  - 子项。\n\n普通分析。\n\n典型玩家案例｜R90：合成文字。"
+        )
+        blocks = []
 
-    async def test_missing_or_rejected_code_keeps_original_text_and_warns(self):
-        from app.integrations import feishu_client as client_module
-        text = "典型玩家案例\nR73：秘密合成原文。"
-        block = {"block_id": "case", "code": {"elements": [{"text_run": {"content": text}}]}}
-        for blocks, response in [([], {"code": 0}), ([block], {"code": 403})]:
-            with patch.object(client_module, "_list_doc_blocks", new=AsyncMock(return_value=blocks)), patch.object(client_module, "_doc_edit", new=AsyncMock(return_value=response)), patch.object(client_module, "runtime_log") as log:
-                self.assertFalse(await client_module._apply_player_case_styles(AsyncMock(), {}, "doc", [text]))
-                self.assertTrue(any("warning" in c.args for c in log.call_args_list))
+        def add(block_id, block, parent="doc"):
+            blocks.append({"block_id": block_id, "parent_id": parent, **block})
+
+        def heading(block_id, text):
+            add(block_id, {"block_type": 4, "heading2": {"elements": [feishu._text_element(text)]}})
+
+        heading("other", "同名以外的章节")
+        add("false_label", feishu._text_block("典型玩家案例"))
+        add("false_body", feishu._text_block("R90：合成文字。"))
+        heading("chapter", "体验")
+        add("label1", feishu._text_block("典型玩家案例"))
+        add("body1", feishu._text_block("R73：**经历** [内容](https://example.invalid)。"))
+        add("list", {**feishu._text_block("R74：玩家。", 12), "children": ["nested"]})
+        add("nested", feishu._text_block("子项。", 12), "list")
+        add("analysis", feishu._text_block("普通分析。"))
+        add("label2", feishu._text_block("典型玩家案例"))
+        add("body2", feishu._text_block("R90：合成文字。"))
+        heading("appendix", "原文附录")
+        add("appendix_label", feishu._text_block("典型玩家案例"))
+        add("appendix_body", feishu._text_block("R90：合成文字。"))
+        before = deepcopy(blocks)
+
+        with patch.object(feishu, "_list_doc_blocks", AsyncMock(return_value=blocks)), \
+             patch.object(feishu, "_replace_report_blocks", AsyncMock(return_value=True)) as replace:
+            self.assertTrue(await feishu._wrap_player_cases_as_callout(AsyncMock(), {}, "doc", specs))
+        self.assertEqual([[b["block_id"] for b in call.args[4]] for call in replace.await_args_list],
+                         [["label2", "body2"], ["label1", "body1", "list"]])
+        card, label, body, listing, nested = replace.await_args_list[1].kwargs["descendants"]
+        self.assertEqual(card["callout"], {"background_color": 7, "border_color": 7, "emoji_id": "speech_balloon"})
+        self.assertEqual(label["text"]["elements"][0]["text_run"]["text_element_style"],
+                         {"bold": True, "text_color": 7})
+        runs = [elem["text_run"] for elem in body["text"]["elements"]]
+        self.assertEqual(runs[0], {"content": "R73", "text_element_style": {"bold": True}})
+        self.assertEqual(runs[2]["text_element_style"], {"bold": True})
+        self.assertEqual(runs[4]["text_element_style"]["link"], {"url": "https://example.invalid"})
+        self.assertEqual(listing["children"], [nested["block_id"]])
+        self.assertEqual(blocks, before)
+
+    async def test_missing_rejected_or_timed_out_case_leaves_readable_fallback_and_redacts_log(self):
+        _, specs = _prepare_feishu_player_cases("典型玩家案例｜R73：秘密合成原文。")
+        blocks = [
+            {"block_id": "label", "parent_id": "doc", **feishu._text_block("典型玩家案例")},
+            {"block_id": "case", "parent_id": "doc", **feishu._text_block("R73：秘密合成原文。")},
+        ]
+        for imported, result in (([], False), (blocks, False), (blocks, TimeoutError("秘密合成原文"))):
+            with self.subTest(matched=bool(imported), result=type(result)), \
+                 patch.object(feishu, "_list_doc_blocks", AsyncMock(return_value=imported)), \
+                 patch.object(feishu, "_replace_report_blocks", AsyncMock(side_effect=[result])) as replace, \
+                 patch.object(feishu, "runtime_log") as log:
+                self.assertFalse(await feishu._wrap_player_cases_as_callout(AsyncMock(), {}, "doc", specs))
+                self.assertEqual(replace.await_count, int(bool(imported)))
+                self.assertTrue(any("warning" in call.args for call in log.call_args_list))
                 self.assertNotIn("秘密合成原文", repr(log.call_args_list))
 
-    async def test_large_case_lists_use_batches_and_already_wrapped_codes_need_no_write(self):
-        from app.integrations import feishu_client as client_module
-        text = "典型玩家案例\nR73：合成案例。"
-        blocks = [{"block_id": f"case-{i}", "code": {"elements": [{"text_run": {"content": text}}]}} for i in range(101)]
-        with patch.object(client_module, "_list_doc_blocks", new=AsyncMock(return_value=blocks)), patch.object(client_module, "_doc_edit", new=AsyncMock(return_value={"code": 0})) as edit:
-            self.assertTrue(await client_module._apply_player_case_styles(AsyncMock(), {}, "doc", [text]))
-            self.assertEqual([len(c.args[4]["requests"]) for c in edit.call_args_list], [50, 50, 1])
-        blocks[0]["code"]["style"] = {"language": 1, "wrap": True}
-        with patch.object(client_module, "_list_doc_blocks", new=AsyncMock(return_value=blocks[:1])), patch.object(client_module, "_doc_edit", new=AsyncMock()) as edit:
-            self.assertTrue(await client_module._apply_player_case_styles(AsyncMock(), {}, "doc", [text]))
-            edit.assert_not_called()
+    async def test_already_wrapped_case_needs_no_second_write(self):
+        _, specs = _prepare_feishu_player_cases("典型玩家案例｜R73：合成案例。")
+        blocks = [
+            {"block_id": "card", "parent_id": "doc", "children": ["label", "case"],
+             "callout": {"emoji_id": "speech_balloon"}},
+            {"block_id": "label", "parent_id": "card", **feishu._text_block("典型玩家案例")},
+            {"block_id": "case", "parent_id": "card", **feishu._text_block("**R73**：合成案例。")},
+        ]
+        with patch.object(feishu, "_list_doc_blocks", AsyncMock(return_value=blocks)), \
+             patch.object(feishu, "_replace_report_blocks", AsyncMock()) as replace:
+            self.assertTrue(await feishu._wrap_player_cases_as_callout(AsyncMock(), {}, "doc", specs))
+        replace.assert_not_awaited()
 
     async def test_import_passes_case_styles_before_navigation_and_ownership(self):
         from app.integrations import feishu_client as client_module
@@ -528,17 +646,17 @@ class PlayerCaseExportTests(unittest.IsolatedAsyncioTestCase):
         client.get.return_value = _FakeResponse({"code": 0, "data": {"result": {"job_status": 0, "token": "doc", "type": "docx", "url": "synthetic-url"}}})
         async def styles(*args, **kwargs):
             calls.append('styles')
-            self.assertEqual(kwargs['player_case_texts'], ['case'])
+            self.assertEqual(kwargs['player_case_specs'], ['case'])
         async def navigation(*args):
             calls.append('navigation')
         with patch.object(client_module, "_app_access_token", new=AsyncMock(return_value="synthetic")), patch.object(client_module.httpx, "AsyncClient", return_value=client), patch.object(client_module, "apply_report_styles", new=styles), patch.object(client_module, "apply_block_navigation", new=navigation):
-            await client_module.create_doc_via_bot('合成报告', '正文', 'synthetic-owner', apply_report_format=True, player_case_texts=['case'], block_navigation={"nodes": []})
+            await client_module.create_doc_via_bot('合成报告', '正文', 'synthetic-owner', apply_report_format=True, player_case_specs=['case'], block_navigation={"nodes": []})
         self.assertEqual(calls, ['styles', 'navigation', 'owner'])
 
     async def test_style_timeout_is_best_effort_and_does_not_retry_per_case(self):
         from app.integrations import feishu_client as client_module
-        with patch.object(client_module, "_app_access_token", new=AsyncMock(return_value="synthetic")), patch.object(client_module, "_apply_player_case_styles", new=AsyncMock(side_effect=TimeoutError("secret"))) as apply, patch.object(client_module, "_replace_report_divider", new=AsyncMock(return_value=True)), patch.object(client_module, "_list_doc_blocks", new=AsyncMock(return_value=[])), patch.object(client_module, "runtime_log") as log:
-            self.assertFalse(await client_module.apply_report_styles("doc", player_case_texts=["case"]))
+        with patch.object(client_module, "_app_access_token", new=AsyncMock(return_value="synthetic")), patch.object(client_module, "_wrap_player_cases_as_callout", new=AsyncMock(side_effect=TimeoutError("secret"))) as apply, patch.object(client_module, "_replace_report_divider", new=AsyncMock(return_value=True)), patch.object(client_module, "_list_doc_blocks", new=AsyncMock(return_value=[])), patch.object(client_module, "runtime_log") as log:
+            self.assertFalse(await client_module.apply_report_styles("doc", player_case_specs=["case"]))
         apply.assert_awaited_once()
         self.assertNotIn("secret", repr(log.call_args_list))
 

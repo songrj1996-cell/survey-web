@@ -812,7 +812,7 @@ class PlayerCaseVersionExportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("R99", current["report_md"])
                 with patch.object(export_service.feishu_export, "create_doc_via_bot", new=AsyncMock(return_value=("url", "doc", "docx"))) as create:
                     await export_service._export_to_feishu(login={}, **current)
-                self.assertEqual("player_case_texts" in create.call_args.kwargs, version == 1)
+                self.assertEqual("player_case_specs" in create.call_args.kwargs, version == 1)
                 self.assertTrue(create.call_args.args[1].endswith(current["evidence_md"]))
         self.assertEqual(source, before)
 
@@ -840,7 +840,7 @@ class PlayerCaseVersionExportTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(export_service.feishu_export, "create_doc_via_bot", new=AsyncMock(return_value=("url", "doc", "docx"))) as create:
                     await export_service._export_to_feishu(login={}, **payload)
                 self.assertEqual(create.call_args.args[1], _prep_feishu_export_md(prepare_report_markdown(source, scope), mode=payload["mode"]))
-                self.assertNotIn("player_case_texts", create.call_args.kwargs)
+                self.assertNotIn("player_case_specs", create.call_args.kwargs)
 
     def test_invalid_scope_empty_body_and_missing_version_keep_errors(self):
         from app.services.export_service import prepare_feishu_export_data

@@ -181,151 +181,253 @@ def _drop_first_h1(md: str) -> str:
 
 
 class _CasePlainText(HTMLParser):
-    """Flatten case formatting only; retain visible text and link destinations."""
-
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.parts = []
-        self.links = []
-        self.lists = []
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag in {"p", "blockquote", "li", "br", *{f"h{i}" for i in range(1, 7)}}:
-            self.parts.append("\n")
-        if tag in {"ol", "ul"}:
-            self.lists.append([tag, int(attrs.get("start", "1"))])
-        if tag == "li" and self.lists:
-            kind, number = self.lists[-1]
-            self.parts.append(f"{number}. " if kind == "ol" else "- ")
-            self.lists[-1][1] += 1
-        if tag == "a":
-            self.links.append((attrs.get("href", ""), len(self.parts)))
-        if tag == "img":
-            self.parts.append(attrs.get("alt", ""))
-            if attrs.get("src"):
-                self.parts.append(f" ({attrs['src']})")
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self.links:
-            href, start = self.links.pop()
-            if href and href != "".join(self.parts[start:]):
-                self.parts.append(f" ({href})")
-        if tag in {"ol", "ul"} and self.lists:
-            self.lists.pop()
-        if tag in {"p", "li", "blockquote", *{f"h{i}" for i in range(1, 7)}}:
-            self.parts.append("\n")
+        self.parts: list[str] = []
 
     def handle_data(self, data):
         self.parts.append(data)
 
+    def handle_starttag(self, tag, attrs):
+        if tag == "br":
+            self.parts.append(" ")
+
 
 def _case_plain_text(md: str) -> str:
     parser = _CasePlainText()
-    parser.feed(markdown_lib.markdown(md, extensions=["fenced_code", "tables"]))
-    return re.sub(r"\n{3,}", "\n\n", "".join(parser.parts)).strip()
+    parser.feed(markdown_lib.markdown(md))
+    return " ".join("".join(parser.parts).split())
 
 
-def _case_label_kind(text: str) -> str:
-    if re.fullmatch(r"典型玩家案例\s*[:：]?", text.strip()):
-        return "label"
-    if re.match(r"^典型玩家案例\s*(?:[:：｜|]\s*\S|\n\s*R\d+)", text.strip()):
-        return "inline"
-    return ""
+_CASE_LABEL = "典型玩家案例"
+_CASE_PERSON = re.compile(r"^R[0-9]+(?:\s*[:：｜|]|\s*(?:号)?玩家|\s+)", re.IGNORECASE)
+_CASE_FOLLOW_UP = re.compile(
+    r"^(?:该玩家|这位玩家|这名玩家)\s*(?:(?:也|还|又|进一步|特别|另外|再次)\s*)*"
+    r"(?:说|解释|说明|补充|提到|表示|指出|强调|回忆|描述|反馈|分享)"
+)
+_CASE_EXAMPLE_LEAD = re.compile(r"(?:例如|比如|如下|举例)\s*[:：]$")
+_CASE_ANALYSIS = re.compile(
+    r"^(?:(?:(?:从|由)\s*)?(?:这个|该|本|这一)(?:玩家)?案例|总体(?:而言|来看)|综上|"
+    r"本节小结|(?:小结|分析|结论|建议)\s*[:：])"
+)
+_CASE_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*(?:\s+#+)?\s*$")
+_CASE_FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
+_CASE_LIST_ITEM = re.compile(r"^([ \t]*)([-+*]|\d+[.)])[ \t]+(.+)$")
+_CASE_INLINE_LABEL = re.compile(r"(?=(?:\*\*|__)?典型玩家案例(?:\*\*|__)?\s*[:：｜|]\s*(?:\*\*|__)?R[0-9]+)")
+_CASE_PROTECTED_INLINE = re.compile(r'\x60+[^\x60]*\x60+|\[[^\]\n]+\]\([^\n]*?\)|“[^”]*”|「[^」]*」|‘[^’]*’|『[^』]*』|"[^"\n]*"')
+_CASE_TABLE_DIVIDER = re.compile(r"^ {0,3}\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$")
 
 
-def _player_case_markdown(md: str) -> tuple[str, list[str]]:
-    """Wrap only explicit, bounded case blocks; never infer cases from IDs alone.
+def _case_inline_body(raw: str) -> str:
+    """Remove the label while keeping formatting on the player's side."""
+    raw = raw.strip()
+    match = re.match(r"^(\*\*|__)?典型玩家案例[ \t]*(\*\*|__)?[ \t]*(?:[:：｜|]|\r?\n)\s*", raw)
+    if not match:
+        return ""
+    opening, close_label = match.groups()
+    body = raw[match.end():]
+    if opening and not close_label:
+        if body.startswith(opening):
+            return body[len(opening):].lstrip()
+        if opening in body:
+            return opening + body
+    return body
 
-    Label-only blocks consume adjacent R-number paragraphs or all-player lists.
-    Ordinary analysis, headings, fences, quotes and tables terminate a case.
-    """
+
+def _feishu_case_blocks(md: str) -> list[tuple[int, int, str, str]]:
+    """Identify root Markdown blocks without reserializing surrounding material."""
     lines = md.splitlines(keepends=True)
     offsets = [0]
     for line in lines:
         offsets.append(offsets[-1] + len(line))
-    heading = re.compile(r"^ {0,3}#{1,6}\s+")
-    item = re.compile(r"^(?:[-+*]|\d+[.)])\s+")
-    fence = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+    def table_start(index: int) -> bool:
+        return index + 1 < len(lines) and bool(_CASE_TABLE_DIVIDER.fullmatch(lines[index + 1]))
+
     blocks = []
     i = 0
     while i < len(lines):
-        if not lines[i].strip():
+        line = lines[i]
+        if not line.strip():
             i += 1
             continue
         start = i
-        opening = fence.match(lines[i])
-        kind = "paragraph"
+        opening = _CASE_FENCE.match(line)
         if opening:
-            kind = "code"
+            kind = "other"
             i += 1
-            closing = re.compile(r"^ {0,3}" + re.escape(opening[1][0]) + "{" + str(len(opening[1])) + r",}\s*$")
             while i < len(lines):
-                current = lines[i]
+                closing = _CASE_FENCE.match(lines[i])
                 i += 1
-                if closing.match(current):
+                if closing and closing[1].startswith(opening[1]) and not closing[2].strip():
                     break
+        elif line.lstrip().startswith("<!--"):
+            kind = "other"
+            i += 1
+            while "-->" not in lines[i - 1] and i < len(lines):
+                i += 1
+        elif _CASE_HEADING.match(line):
+            kind = "heading"
+            i += 1
         elif i + 1 < len(lines) and re.fullmatch(r" {0,3}(?:=+|-+)\s*", lines[i + 1]):
             kind = "heading"
             i += 2
-        elif heading.match(lines[i]):
-            kind = "heading"
+        elif table_start(i) or line.lstrip().startswith("|"):
+            kind = "other"
             i += 1
-        elif item.match(lines[i]):
+            while i < len(lines) and lines[i].strip() and "|" in lines[i]:
+                i += 1
+        elif (item := _CASE_LIST_ITEM.match(line)) and len(item[1]) <= 3 and "\t" not in item[1]:
             kind = "list"
+            marker = item[2][-1]
+            indent = len(item[1])
             i += 1
             while i < len(lines):
-                if item.match(lines[i]) or re.match(r"^[ \t]+\S", lines[i]):
+                next_item = _CASE_LIST_ITEM.match(lines[i])
+                if next_item and len(next_item[1]) <= indent and next_item[2][-1] != marker:
+                    break
+                if next_item or re.match(r"^[ \t]+\S", lines[i]):
                     i += 1
-                elif not lines[i].strip() and i + 1 < len(lines) and (item.match(lines[i + 1]) or re.match(r"^[ \t]+\S", lines[i + 1])):
+                elif not lines[i].strip() and i + 1 < len(lines):
+                    following = _CASE_LIST_ITEM.match(lines[i + 1])
+                    if following and len(following[1]) <= indent and following[2][-1] != marker:
+                        break
+                    if not following and not re.match(r"^[ \t]+\S", lines[i + 1]):
+                        break
                     i += 1
                 else:
                     break
         else:
+            kind = "other" if line.startswith(("    ", "\t")) or line.lstrip().startswith(">") else "paragraph"
             i += 1
-            while i < len(lines) and lines[i].strip() and not (heading.match(lines[i]) or item.match(lines[i]) or fence.match(lines[i])):
+            while i < len(lines) and lines[i].strip() and not (
+                _CASE_HEADING.match(lines[i]) or _CASE_LIST_ITEM.match(lines[i]) or _CASE_FENCE.match(lines[i])
+                or kind == "paragraph" and lines[i].lstrip().startswith((">", "|", "<!--"))
+                or table_start(i)
+            ):
                 i += 1
-        raw = "".join(lines[start:i]).rstrip("\r\n")
-        if kind == "paragraph" and raw.startswith(("    ", "\t", ">", "|", "<!--")):
-            kind = "other"
-        blocks.append((offsets[start], offsets[i], kind, raw))
+        raw = md[offsets[start]:offsets[i]].rstrip("\r\n")
+        paragraph = 0
+        if kind == "paragraph" and _CASE_LABEL in raw:
+            protected = [match.span() for match in _CASE_PROTECTED_INLINE.finditer(raw)]
+            for label in _CASE_INLINE_LABEL.finditer(raw):
+                pos = label.start()
+                preceding = raw[:pos].rstrip(" \t")
+                if not preceding or preceding[-1] not in "。！？!?」”’）)":
+                    continue
+                if any(left <= pos < right for left, right in protected):
+                    continue
+                blocks.append((offsets[start] + paragraph, offsets[start] + pos, kind, raw[paragraph:pos].rstrip()))
+                paragraph = pos
+        blocks.append((offsets[start] + paragraph, offsets[i], kind, raw[paragraph:]))
+    return blocks
 
-    def player_body(block):
-        _, _, kind, raw = block
-        if kind == "paragraph":
-            return bool(re.match(r"^R\d+(?:\s*[:：]|\s*玩家|\s+)", _case_plain_text(raw)))
-        if kind == "list":
-            entries = [item.sub("", line) for line in raw.splitlines() if item.match(line)]
-            return bool(entries) and all(re.match(r"^R\d+(?:\s*[:：]|\s*玩家|\s+)", _case_plain_text(entry)) for entry in entries)
-        return False
 
-    output, texts, cursor = [], [], 0
+def _case_list_entries(raw: str) -> tuple[list[dict], list[str]]:
+    """Describe root list items and retain nested text for boundary checks."""
+    roots, items = [], []
+    root_indent = len(_CASE_LIST_ITEM.match(raw.splitlines()[0])[1])
+    root_lines: list[str] = []
+    root_kind = ""
+    at_root = True
+    for line in raw.splitlines():
+        item = _CASE_LIST_ITEM.match(line)
+        if item:
+            items.append(_case_plain_text(item[3]))
+            at_root = len(item[1]) <= root_indent
+            if at_root:
+                if root_lines:
+                    roots.append({"kind": root_kind, "plain": _case_plain_text("\n".join(root_lines))})
+                root_kind = "ordered" if item[2][0].isdigit() else "bullet"
+                root_lines = [item[3]]
+        elif root_lines and line.strip():
+            continuation = line.strip()
+            if at_root:
+                root_lines.append(continuation)
+            items.append(_case_plain_text(continuation))
+    if root_lines:
+        roots.append({"kind": root_kind, "plain": _case_plain_text("\n".join(root_lines))})
+    return roots, items
+
+
+def _prepare_feishu_player_cases(md: str, *, quote_body: bool = False) -> tuple[str, list[dict]]:
+    """Keep readable Markdown fallbacks and describe the imported case roots."""
+    blocks = _feishu_case_blocks(md)
+    output, specs, cursor = [], [], 0
+    heading = ""
+    in_core = False
     i = 0
     while i < len(blocks):
         start, end, kind, raw = blocks[i]
-        label = _case_label_kind(_case_plain_text(raw)) if kind in {"paragraph", "heading"} and "典型玩家案例" in raw else ""
-        if not label:
+        plain = _case_plain_text(raw) if kind == "heading" or kind == "paragraph" and _CASE_LABEL in raw else ""
+        if kind == "heading" and plain == "原文附录":
+            break
+        label_only = bool(re.fullmatch(r"典型玩家案例\s*[:：]?", plain))
+        inline = _case_inline_body(raw) if kind == "paragraph" and plain.startswith(_CASE_LABEL) else ""
+        if inline and not _CASE_PERSON.match(_case_plain_text(inline)):
+            inline = ""
+        if not label_only and not inline:
+            if kind == "heading":
+                atx = _CASE_HEADING.match(raw)
+                if not atx or len(atx[1]) in (1, 2):
+                    in_core = bool(_FEISHU_CORE_TITLE.fullmatch(plain))
+                if not atx or len(atx[1]) <= 3:
+                    heading = plain
             i += 1
             continue
+
+        body = [inline] if inline else []
+        entries = [{"kind": "text", "plain": _case_plain_text(inline)}] if inline else []
+        expects_examples = bool(inline and _CASE_EXAMPLE_LEAD.search(entries[0]["plain"]))
         j = i + 1
-        while j < len(blocks) and player_body(blocks[j]):
-            end = blocks[j][1]
+        while j < len(blocks):
+            _, block_end, block_kind, content = blocks[j]
+            if block_kind == "paragraph":
+                text = _case_plain_text(content)
+                if not (_CASE_PERSON.match(text) or body and _CASE_FOLLOW_UP.match(text)):
+                    break
+                entries.append({"kind": "text", "plain": text})
+                expects_examples = bool(_CASE_EXAMPLE_LEAD.search(text))
+            elif block_kind == "list":
+                roots, items = _case_list_entries(content)
+                players = all(_CASE_PERSON.match(item["plain"]) for item in roots)
+                examples = expects_examples and all(
+                    item and not (_CASE_PERSON.match(item) or item.startswith(_CASE_LABEL) or _CASE_ANALYSIS.match(item))
+                    for item in items
+                )
+                if not (players or examples):
+                    break
+                entries.extend(roots)
+                expects_examples = False
+            else:
+                break
+            body.append(content)
+            end = block_end
             j += 1
-        if label == "label" and j == i + 1:
+        if not body:
             i += 1
             continue
-        text = _case_plain_text(md[start:end])
-        text = re.sub(r"^(典型玩家案例[ \t]*[:：｜|])[ \t]*(?=\S)", r"\1\n", text)
-        delimiter = "`" * max(3, 1 + max((len(m[0]) for m in re.finditer(r"`+", text)), default=0))
-        output.extend((md[cursor:start], f"{delimiter}text\n{text}\n{delimiter}\n"))
-        texts.append(text)
+        prefix = md[cursor:start]
+        if prefix and not prefix.endswith(("\n\n", "\r\n\r\n")):
+            prefix = prefix.rstrip() + "\n\n"
+        output.extend((prefix, f"**{_CASE_LABEL}**\n\n"))
+        if quote_body:
+            body = ["\n".join(f"> {line.strip()}" if line.strip() else ">" for line in part.splitlines()) for part in body]
+        output.append("\n\n".join(body))
+        if end < len(md):
+            output.append("\n" if md[end:].startswith(("\n", "\r\n")) else "\n\n")
+        elif md.endswith(("\n", "\r")):
+            output.append("\n")
+        if not in_core:
+            specs.append({"heading": heading, "blocks": [{"kind": "text", "plain": _CASE_LABEL}, *entries]})
         cursor = end
         i = j
     output.append(md[cursor:])
-    return "".join(output), texts
+    return "".join(output), specs
 
 
 _FEISHU_SAMPLE_NOTE_RE = re.compile(r"^本次调研共收集\s*\d+\s*份有效(?:回复|回答)")
+_FEISHU_BACKGROUND_TITLE = re.compile(r"^(?:[一二三四五六七八九十\d]+[、.．)）]\s*)?调研背景$")
 _FEISHU_CORE_TITLE = re.compile(r"^(?:[一二三四五六七八九十\d]+[、.．)）]\s*)?核心结论$")
 _FEISHU_DETAIL_DIVIDER = re.compile(r"^(?:-{3,}\s*)?以下为详细信息，各位可以按需查看(?:\s*-{3,})?$")
 _FEISHU_TOPIC_EXCLUDED = re.compile(
@@ -378,7 +480,11 @@ def _feishu_section_ranges(lines: list[str]) -> tuple[list[tuple[int, int, str, 
             if title == "原文附录":
                 literal.update(range(i, len(lines)))
                 break
-            kind = "background" if title == "调研背景" else "core" if _FEISHU_CORE_TITLE.fullmatch(title) else "chapter"
+            kind = "chapter"
+            if _FEISHU_BACKGROUND_TITLE.fullmatch(title):
+                kind = "background"
+            elif _FEISHU_CORE_TITLE.fullmatch(title):
+                kind = "core"
             section = (i, title, kind)
     if section:
         start, title, kind = section
@@ -414,6 +520,14 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
     new_notes = list(dict.fromkeys(note for note in notes.values() if note not in background_notes.values()))
     section_kinds = {
         i: kind for start, end, _, kind in sections for i in range(start + 1, end)
+    }
+    topic_boundaries = {
+        i: end
+        for start, end, _, kind in sections
+        if kind == "chapter" and not any(
+            j not in literal and re.match(r"^ {0,3}###[ \t]+", lines[j]) for j in range(start + 1, end)
+        )
+        for i in range(start + 1, end)
     }
     output: list[str] = []
     disclaimer_texts = {
@@ -466,12 +580,18 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
         if part_heading and kind != "core":
             output.append(f"{part_heading.group(1)} {part_heading.group(2).strip()}")
             continue
-        if kind == "chapter":
+        if i in topic_boundaries:
             topic = re.fullmatch(r" {0,3}\*\*([^*\n]{2,40})\*\*[ \t]*", line)
-            if topic and not _FEISHU_TOPIC_EXCLUDED.match(topic[1].strip()):
-                following = next((lines[j].strip() for j in range(i + 1, len(lines)) if lines[j].strip()), "")
-                if not _FEISHU_STATS_LINE.match(following):
-                    output.append(f"### {topic[1].strip()}")
+            if topic:
+                title = topic[1].strip()
+                following = next((part.strip() for part in lines[i + 1:topic_boundaries[i]] if part.strip()), "")
+                if not (
+                    _FEISHU_TOPIC_EXCLUDED.match(title)
+                    or re.search(r"[。！？!?]$", title)
+                    or re.match(r"^(?:[（(][一二三四五六七八九十\d]+[)）]|分歧[一二三四五六七八九十\d]+\s*[:：])", title)
+                    or _FEISHU_STATS_LINE.match(following)
+                ):
+                    output.append(f"### {title}")
                     continue
         output.append(line)
     if insert_at == len(lines) and new_notes:
@@ -511,9 +631,9 @@ def _extract_feishu_callout_sections(md: str, *, player_cases: bool = False) -> 
             continue
         spec = {"title": title, "kind": kind, "lines": body, "occurrence": 1}
         if kind == "core" and player_cases:
-            formatted, texts = _player_case_markdown("\n".join(body))
-            if texts:
-                spec.update(lines=formatted.splitlines(), code_blocks=texts)
+            formatted, cases = _prepare_feishu_player_cases("\n".join(body), quote_body=True)
+            if cases:
+                spec.update(lines=formatted.splitlines(), player_cases=True)
         result.append(spec)
     return result
 
