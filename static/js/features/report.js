@@ -342,6 +342,9 @@ const REPORT_GENERATION_PHASES = {
   finalize: [REPORT_PHASE_LABELS.finalize, '核对统计引用并保存'],
   audit: ['继续核验', '沿用原版本的正文与已保存进度'],
   saveAudit: ['保存核验结果', '将结果更新到原报告版本'],
+  partialValidate: ['校验基础版本', '确认选定题目或章节'],
+  partialWriter: ['重写目标章节', '保留其他章节正文'],
+  partialSave: ['保存新版本', '基础版本仍可查看'],
 };
 
 function _createReportTaskProgress({mode, sampleCount, statsPending, auditResume, options, returnToReport}) {
@@ -525,9 +528,9 @@ function _visibleReportNotices(progress) {
   };
 }
 
-function _renderReportGenerationDetails(progress) {
-  const usage = state.sessionReport.reportLlmUsage;
-  const running = state.sessionReport.running && !progress.endedAt;
+function _renderReportGenerationDetails(progress, report = state.sessionReport) {
+  const usage = report.reportLlmUsage;
+  const running = report.running && !progress.endedAt;
   const summary = _reportUsageSummaryTexts(usage, {running});
   const {notices, affectedThemeQuestions} = _visibleReportNotices(progress);
   const onlyRetrying = notices.length > 0 && notices.every(notice => notice.status === 'retrying');
@@ -586,21 +589,23 @@ function _renderReportGenerationDetails(progress) {
   body.innerHTML = capacity + modelUsage + noticeSection;
 }
 
-function _renderReportGenerationClock(progress) {
+function _renderReportGenerationClock(progress, error = state.sessionReport.error) {
   const elapsed = _formatReportWaitTime((progress.endedAt ?? Date.now()) - progress.startedAt);
-  const label = state.sessionReport.error ? '中断于' : (progress.hasPreview || progress.completed ? '已耗时' : '已等待');
+  const label = error ? '中断于' : (progress.hasPreview || progress.completed || progress.backgroundJob ? '已耗时' : '已等待');
   $('report-generation-elapsed').textContent = `${label} ${elapsed}`;
 }
 
-function renderReportGeneration(progress) {
-  const error = state.sessionReport.error;
-  const track = _reportGenerationTrack(progress);
+function renderReportGeneration(progress, report = state.sessionReport) {
+  const error = report.error;
+  const job = progress.backgroundJob;
+  const track = progress.backgroundTrack || _reportGenerationTrack(progress);
   const {keys, index} = track;
   const card = $('report-generation-card');
   card.dataset.state = error ? 'interrupted' : progress.completed ? 'completed' : progress.hasPreview ? 'streaming' : 'running';
 
   let title = progress.message || REPORT_GENERATION_PHASES[keys[index]][0];
-  if (progress.statsPending) title = '正在计算统计数据';
+  if (job) title = job.phase_title || title;
+  else if (progress.statsPending) title = '正在计算统计数据';
   else if (progress.mode === 'quick' && !progress.auditResume && index === 0) {
     title = progress.hasPreview ? '正在流式输出报告正文' : 'AI 正在整份撰写报告初稿';
   } else if (!progress.message && keys[index] === 'shortWriter') {
@@ -609,14 +614,14 @@ function renderReportGeneration(progress) {
   $('report-stream-status-title').textContent = error ? `报告生成中断：${error}`
     : progress.completed ? '报告已生成并保存' : title;
   $('report-stream-status-meta').textContent = error
-    ? '点击右上角「重新生成报告」可重新开始。'
-    : progress.completed ? '' : progress.mode === 'quick' && index === 0
+    ? (job && !progress.canRetry ? '可以从原分析或历史报告重新发起。' : '点击右上角「重新生成报告」可重新开始。')
+    : progress.completed ? '' : job?.phase_meta || (progress.mode === 'quick' && index === 0
       ? '写作完成后将自动进行量表校验。'
-      : '已生成的正文会显示在下方。';
-  _renderReportGenerationClock(progress);
+      : '已生成的正文会显示在下方。');
+  _renderReportGenerationClock(progress, error);
   $('report-stream-count').textContent = error ? '已中断'
     : `第 ${index + 1} / ${keys.length} ${keys.length === 4 ? '阶段' : '步'}`;
-  progress.percent = Math.max(progress.percent, _reportProgressPercent(progress, track));
+  progress.percent = job ? job.progress : Math.max(progress.percent, _reportProgressPercent(progress, track));
   $('report-generation-progress').setAttribute('aria-valuenow', String(progress.percent));
   $('report-generation-progress-bar').style.width = `${progress.percent}%`;
 
@@ -624,13 +629,14 @@ function renderReportGeneration(progress) {
   cancel.hidden = Boolean(error) || progress.completed;
   cancel.disabled = progress.stopRequested;
   cancel.textContent = progress.stopRequested ? '正在停止…' : progress.auditResume ? '停止核验' : '停止生成';
-  $('btn-report-retry').hidden = !error || progress.auditResume;
+  $('btn-report-retry').hidden = !error || progress.auditResume || (job && !progress.canRetry);
+  if ($('btn-report-job-new-analysis')) $('btn-report-job-new-analysis').hidden = !job;
   _renderReportPhaseTrack(progress, track, Boolean(error));
-  _renderReportGenerationDetails(progress);
+  _renderReportGenerationDetails(progress, report);
 }
 
-function _renderReportGenerationPreview() {
-  const {generationProgress: progress, stream, error} = state.sessionReport;
+function _renderReportGenerationPreview(report = state.sessionReport) {
+  const {generationProgress: progress, stream, error} = report;
   const content = $('report-stream-content');
   $('report-preview-skeleton').hidden = Boolean(error) || progress.hasPreview || progress.completed;
   $('report-preview-status').textContent = error
@@ -1023,6 +1029,7 @@ async function runStats(options = {}, retry = null) {
   const auditResume = !!options.resumeAudit && !!viewedReport.reportAudit;
   if (auditResume && viewedReport.reportMode === 'quick') return runQuickAudit(options.auditScope);
   if (!retry && options.regenerate && viewedReport.reportMode === 'quick' && !await ensureQuickRegenerationAllowed()) return false;
+  if (!options.resumeAudit && window.ReportJobs) return window.ReportJobs.startReport(options);
   const returnToReport = retry ? retry.returnToReport
     : (options.regenerate || options.resumeAudit) && (viewedReport.reportMode === 'quick' || viewedReport.reportAudit)
       ? {viewMode:state.viewMode, historyId:state.historyId, sessionId:state.sessionId, reportMode:state.reportMode,
@@ -1264,6 +1271,10 @@ async function runStats(options = {}, retry = null) {
 }
 
 $('btn-report-retry')?.addEventListener('click', () => {
+  if (window.ReportJobs?.watching()) {
+    window.ReportJobs.retry();
+    return;
+  }
   const progress = state.sessionReport.generationProgress;
   if (state.sessionReport.running || !state.sessionReport.error || !progress) return;
   runStats(progress.options, progress);
@@ -2835,87 +2846,34 @@ async function startPartialRerun() {
     showToast('请选择要重做的题目或 Part', 'info');
     return;
   }
-  const { historyId, baseVersion, detail } = partialRerunContext;
+  const { historyId, baseVersion } = partialRerunContext;
   const instruction = String($('report-partial-rerun-instruction')?.value || '').trim();
-  let doneEvent = null;
+  const fields = ['btn-report-partial-rerun-start', 'btn-report-partial-rerun-cancel',
+    'btn-report-partial-rerun-close', 'report-partial-rerun-type',
+    'report-partial-rerun-target', 'report-partial-rerun-instruction'];
   partialRerunRunning = true;
+  fields.forEach(id => { $(id).disabled = true; });
   $('report-partial-rerun-progress').hidden = false;
-  $('report-partial-rerun-progress-title').textContent = `基于 V${baseVersion} 局部重做`;
-  $('report-partial-rerun-progress-message').textContent = '正在校验基础版本与数据指纹…';
-  $('btn-report-partial-rerun-start').disabled = true;
-  $('btn-report-partial-rerun-cancel').disabled = true;
-  $('btn-report-partial-rerun-close').disabled = true;
-  $('report-partial-rerun-type').disabled = true;
-  $('report-partial-rerun-target').disabled = true;
-  $('report-partial-rerun-instruction').disabled = true;
+  $('report-partial-rerun-progress-title').textContent = '正在启动后台任务';
+  $('report-partial-rerun-progress-message').textContent = `将基于 V${baseVersion} 处理所选范围`;
   updateReportActionAvailability();
+  let job;
   try {
-    await consumeSSEPost(
-      `/api/history/${encodeURIComponent(historyId)}/partial-rerun`,
-      {
-        base_version: baseVersion,
-        target_type: type,
-        target_key: key,
-        instruction,
-      },
-      ev => {
-        if (ev.type === 'partial_rerun_progress') {
-          $('report-partial-rerun-progress-title').textContent = `步骤 ${ev.phase_index || 1}/${ev.phase_total || 5}`;
-          $('report-partial-rerun-progress-message').textContent = ev.message || '正在局部重做';
-        } else if (ev.type === 'partial_rerun_done') {
-          doneEvent = ev;
-          const details = ev.rerun_details || {};
-          const seconds = Number(details.elapsed_seconds || 0);
-          $('report-partial-rerun-progress-title').textContent = `V${ev.version} 已生成`;
-          $('report-partial-rerun-progress-message').textContent = [
-            `重做 ${details.target_label || '目标范围'}`,
-            `更新 ${(details.changed_sections || []).join('、')}`,
-            seconds ? `耗时 ${formatReportDuration(seconds)}` : '',
-            '未执行整份报告重跑',
-          ].filter(Boolean).join('；');
-        }
-      },
-    );
-    if (!doneEvent) throw new Error('局部重做连接结束，但没有收到新版本确认');
-    state.viewMode = 'history';
-    state.historyId = historyId;
-    state.historyReport.id = historyId;
-    state.historyReport.reportNo = detail.report_no || '';
-    state.historyReport.createdAt = detail.created_at || '';
-    state.historyReport.mode = detail.mode || 'survey';
-    syncReportVersionMeta(state.historyReport, {
-      ...doneEvent,
-      versions: doneEvent.versions || [],
-      version: doneEvent.version,
-      selected_version: doneEvent.version,
+    job = await window.ReportJobs.startPartial({
+      history_id: historyId, base_version: baseVersion, target_type: type, target_key: key, instruction,
     });
-    await loadHistoryReportVersion(doneEvent.version);
-    const details = doneEvent.rerun_details || {};
-    showToast(
-      `V${doneEvent.version} 已生成：只重做 ${details.target_label || '所选范围'}，未整份重跑`,
-      'success',
-      8000,
-    );
-    partialRerunRunning = false;
-    closePartialRerunModal();
-    if (typeof refreshHistoryEntryAfterGeneration === 'function') {
-      refreshHistoryEntryAfterGeneration(historyId).catch(error => {
-        console.warn('[partial-rerun] Refresh history failed:', error);
-      });
-    }
   } catch (error) {
-    $('report-partial-rerun-progress-title').textContent = '局部重做失败';
-    $('report-partial-rerun-progress-message').textContent = `${error.message}；基础版本未被覆盖。`;
-    showToast(`局部重做失败：${error.message}`, 'error', 8000);
+    $('report-partial-rerun-progress-title').textContent = '未能启动局部重做';
+    $('report-partial-rerun-progress-message').textContent = error.message;
+    showToast(error.message, 'error', 8000);
   } finally {
     partialRerunRunning = false;
-    $('btn-report-partial-rerun-start').disabled = false;
-    $('btn-report-partial-rerun-cancel').disabled = false;
-    $('btn-report-partial-rerun-close').disabled = false;
-    $('report-partial-rerun-type').disabled = false;
-    $('report-partial-rerun-target').disabled = false;
-    $('report-partial-rerun-instruction').disabled = false;
+    fields.forEach(id => { $(id).disabled = false; });
     updateReportActionAvailability();
+  }
+  if (job) {
+    closePartialRerunModal();
+    await window.ReportJobs.watch(job.job_id);
   }
 }
 
@@ -3102,6 +3060,7 @@ async function refreshFeishuStatus() {
       : '登录飞书';
   }
   applyPermGating();
+  window.ReportJobs?.syncAccess();
   if (typeof window.syncProfileFromFeishuStatus === 'function') {
     window.syncProfileFromFeishuStatus(state.feishu);
   }
@@ -3424,6 +3383,10 @@ async function requestReportStop(progress) {
 }
 
 $('btn-report-cancel').addEventListener('click', () => {
+  if (window.ReportJobs?.watching()) {
+    window.ReportJobs.cancelWatched();
+    return;
+  }
   const progress = state.sessionReport.generationProgress;
   if (!state.sessionReport.running || progress.stopRequested) return;
   progress.stopRequested = true;

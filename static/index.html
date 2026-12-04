@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=93" />
+  <link rel="stylesheet" href="/static/style.css?v=94" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
   <link rel="stylesheet" href="/static/report-sources.css?v=2" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
@@ -140,6 +140,7 @@
             <path d="M12 7v5l4 2" />
           </svg>
           <span>历史记录</span>
+          <span class="report-jobs-badge" id="report-jobs-badge" hidden></span>
         </button>
 
         <!-- 设置 -->
@@ -168,6 +169,11 @@
 
     <!-- Main -->
     <main class="main">
+      <section class="report-jobs-bar" id="report-jobs-bar" aria-label="后台报告任务" hidden>
+        <strong id="report-jobs-count"></strong>
+        <div class="report-jobs-tabs" id="report-jobs-tabs"></div>
+        <button class="btn btn--ghost" id="btn-report-jobs-history" type="button">历史 / 管理任务</button>
+      </section>
       <section class="panel panel--hidden workflow-panel" id="group-tasks-panel" aria-label="质量标注任务"></section>
       <section class="panel panel--hidden workflow-panel" id="roster-sources-panel" aria-label="名单来源"></section>
       <section class="panel panel--hidden workflow-panel" id="reward-batches-panel" aria-label="奖励整理"></section>
@@ -511,8 +517,11 @@
             <h1 class="panel__title" id="report-generation-title">生成分析报告</h1>
             <p class="panel__desc" id="report-generation-description" data-uitext="panel_report_desc">章节完成并校验后将自动展示。</p>
           </div>
-          <button class="btn btn--ghost" type="button" id="btn-report-cancel">停止生成</button>
-          <button class="btn btn--primary" type="button" id="btn-report-retry" hidden>重新生成报告</button>
+          <div class="report-generation-actions">
+            <button class="btn btn--ghost" type="button" id="btn-report-cancel">停止生成</button>
+            <button class="btn btn--ghost" type="button" id="btn-report-job-new-analysis" hidden>+ 新建其他分析（当前留后台）</button>
+            <button class="btn btn--primary" type="button" id="btn-report-retry" hidden>重新生成报告</button>
+          </div>
         </div>
 
         <section class="report-generation-card" id="report-generation-card" aria-label="生成状态">
@@ -2191,7 +2200,7 @@
             placeholder="例如：重点总结玩家对概念排名原因中的决策标准，并保留少数反对意见"></textarea>
         </label>
         <div class="report-partial-rerun-warning">
-          第一阶段使用 SSE：请保持当前页面打开。刷新、关页或断线可能中断任务；失败不会覆盖基础版本。
+          局部重做在后台运行，完成后自动归档为新版本，基础版本会保留。
         </div>
         <div class="report-partial-rerun-progress" id="report-partial-rerun-progress" hidden>
           <div class="spinner"></div>
@@ -2209,6 +2218,7 @@
   </div>
 
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
+  <div class="report-jobs-notifications" id="report-jobs-notifications" aria-live="polite"></div>
 
 <dialog class="qe-editor" id="report-sources-dialog" aria-labelledby="report-sources-title"><div class="qe-editor-head"><div><h2 id="report-sources-title">回答原文</h2><p id="report-sources-context" class="qe-hint"></p></div><button class="btn btn--ghost" type="button" id="report-sources-close">关闭</button></div><form class="report-source-search" id="report-sources-search"><select id="report-sources-question" aria-label="筛选题目"><option value="">全部题目</option></select><input id="report-sources-query" aria-label="搜索回答原文" placeholder="搜索回答原文" /><button class="btn btn--ghost" type="submit">搜索</button></form><div class="qe-editor-body" id="report-sources-list" role="status"></div><div class="qe-editor-actions"><span id="report-sources-page"></span><button class="btn btn--ghost" id="report-sources-prev" type="button">上一页</button><button class="btn btn--ghost" id="report-sources-next" type="button">下一页</button></div></dialog>
 <dialog class="qe-editor" id="report-regenerate-dialog" aria-labelledby="report-regenerate-title"><div class="qe-editor-head"><h2 id="report-regenerate-title">生成新版本</h2><button class="btn btn--ghost" type="button" id="report-regenerate-close">关闭</button></div><div class="qe-editor-body"><p id="report-regenerate-base"></p><label class="qe-editor-field">补充要求（选填）<textarea id="report-regenerate-instruction" rows="4"></textarea></label></div><div class="qe-editor-actions"><button class="btn btn--primary" type="button" id="report-regenerate-start">重新生成</button></div></dialog>
@@ -2221,18 +2231,19 @@
   <script src="/static/js/features/survey-entry.js?v=12"></script>
   <script src="/static/js/features/questionnaire-sources.js?v=6"></script>
   <script src="/static/js/features/report-postwrite-review.js?v=11"></script>
-  <script src="/static/js/features/report.js?v=70"></script>
+  <script src="/static/js/features/report.js?v=71"></script>
   <script src="/static/js/features/profile.js?v=2"></script>
   <script src="/static/js/features/model-settings.js?v=5"></script>
   <script src="/static/js/features/settings.js?v=46"></script>
-  <script src="/static/js/features/history.js?v=40"></script>
+  <script src="/static/js/features/history.js?v=41"></script>
   <script src="/static/js/features/interview.js?v=10"></script>
   <script src="/static/js/features/interview-v2.js?v=7"></script>
   <script src="/static/js/features/reward-roster.js?v=5"></script>
   <script src="/static/js/features/group-tasks.js?v=23"></script>
   <script src="/static/js/features/roster-sources.js?v=7"></script>
   <script src="/static/js/features/reward-batches.js?v=10"></script>
-  <script src="/static/js/features/nav.js?v=46"></script>
+  <script src="/static/js/features/report-jobs.js?v=1"></script>
+  <script src="/static/js/features/nav.js?v=47"></script>
   <script src="/static/js/features/comment.js?v=29"></script>
 <script src="/static/js/features/annotate.js?v=46"></script>
 <script src="/static/js/features/annotate_review.js?v=3"></script>

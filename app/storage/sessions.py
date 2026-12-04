@@ -74,6 +74,11 @@ def save_session(sid: str, sess: dict) -> None:
     _write_session(sid, sess)
 
 
+def touch_session(sid: str) -> None:
+    """Renew an existing session's idle timestamp without rewriting its data."""
+    os.utime(_session_path(sid), None)
+
+
 def _write_session(sid: str, sess: dict) -> None:
     _SESSION_DIR.mkdir(parents=True, exist_ok=True)
     p = _session_path(sid)

@@ -23,6 +23,7 @@ let historyEntryLoadSerial = 0;
 function openHistoryDrawer() {
   openDrawer('history-drawer');
   loadHistory();
+  window.ReportJobs?.refresh();
 }
 
 $('btn-open-history').addEventListener('click', openHistoryDrawer);
@@ -33,7 +34,8 @@ function visibleHistoryItems(list) {
 
 async function loadHistory() {
   const body = $('history-body');
-  body.innerHTML = `<div class="hist-empty"><div class="spinner" style="margin:0 auto"></div></div>`;
+  body.innerHTML = `<div id="history-report-jobs"></div><div class="hist-empty"><div class="spinner" style="margin:0 auto"></div></div>`;
+  window.ReportJobs?.renderHistory();
   try {
     const resp = await fetch('/api/history');
     const list = await resp.json();
@@ -41,7 +43,8 @@ async function loadHistory() {
     historyState.all = visibleHistoryItems(list);
     renderHistoryPanel();
   } catch (e) {
-    body.innerHTML = `<div class="hist-empty">加载历史失败：${esc(e.message)}</div>`;
+    body.innerHTML = `<div id="history-report-jobs"></div><div class="hist-empty">加载历史失败：${esc(e.message)}</div>`;
+    window.ReportJobs?.renderHistory();
   }
 }
 
@@ -96,10 +99,11 @@ function renderHistoryPanel() {
   const body = $('history-body');
   const list = visibleHistoryItems(historyState.all);
   if (!list.length) {
-    body.innerHTML = `<div class="hist-empty">
+    body.innerHTML = `<div id="history-report-jobs"></div><div class="hist-empty">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
         暂无历史记录，生成报告后会自动保存最近 20 份
       </div>`;
+    window.ReportJobs?.renderHistory();
     return;
   }
 
@@ -117,6 +121,7 @@ function renderHistoryPanel() {
       ${canFilterSurveys ? renderHistorySurveyFilters() : ''}
       ${selectedGroup ? renderHistoryGroupBanner(selectedGroup[0].source_group_label, filtered) : ''}
     </div>
+    <div id="history-report-jobs"></div>
     ${filtered.length
       ? canFilterSurveys && historyState.view === 'grouped'
         ? renderHistoryGroups(filtered)
@@ -125,6 +130,7 @@ function renderHistoryPanel() {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
           没有符合筛选条件的历史记录
         </div>`}`;
+  window.ReportJobs?.renderHistory();
 }
 
 function renderHistoryFilters(count, total) {
@@ -551,20 +557,20 @@ $('history-body').addEventListener('click', async e => {
   await openHistoryEntry(id);
 });
 
-async function openHistoryEntry(id, version = null) {
+async function openHistoryEntry(id, version = null, { when = null, quiet = false } = {}) {
   if (state.qaLoading || state.reportVersionLoading) {
     showToast('当前操作完成后才能切换历史报告', 'info');
     return;
   }
   const requestId = ++historyEntryLoadSerial;
-  state.historyLoading = true;
+  if (!when) state.historyLoading = true;
   updateReportVersionUi();
   applyQAAvailability();
   try {
     const url = `/api/history/${encodeURIComponent(id)}`;
     const resp = await fetch(version == null ? url : `${url}?version=${encodeURIComponent(version)}`);
     const entry = await resp.json();
-    if (requestId !== historyEntryLoadSerial) return;
+    if (requestId !== historyEntryLoadSerial || (when && !when())) return;
     if (!resp.ok) throw new Error(entry.detail || '加载失败');
     if (state.qaLoading || state.reportVersionLoading) {
       showToast('当前操作完成后才能切换历史报告', 'info');
@@ -579,6 +585,7 @@ async function openHistoryEntry(id, version = null) {
     applyQAAvailability();
 
     if (entry.mode === 'interview') {
+      window.ReportJobs?.detach();
       closeDrawer('history-drawer');
       ivLoadHistoryEntry(entry);
       return;
@@ -607,6 +614,11 @@ async function openHistoryEntry(id, version = null) {
       return;
     }
 
+    if (currentMode !== 'survey') {
+      await switchMode('survey');
+      if (currentMode !== 'survey' || requestId !== historyEntryLoadSerial || (when && !when())) return;
+    }
+    window.ReportJobs?.detach();
     saveActiveReportUi();
     state.viewMode = 'history';
     state.historyId = id;
@@ -642,11 +654,10 @@ async function openHistoryEntry(id, version = null) {
     state.historyReport.qaHtml = '';
     state.historyReport.feishuLinkHtml = '';
 
-    // 切回问卷/报告模式：隐藏可能残留的评论分析/标注面板，避免与报告工作区叠加显示
-    switchMode('survey');
     closeDrawer('history-drawer');
     renderReportWorkspace(entry.report_md, { preserveQa: true });
-    showToast('已载入历史报告', 'success');
+    if (!quiet) showToast('已载入历史报告', 'success');
+    return true;
   } catch (err) {
     if (requestId === historyEntryLoadSerial) {
       showToast(`载入失败：${err.message}`, 'error');

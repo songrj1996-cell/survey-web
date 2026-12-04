@@ -4757,7 +4757,7 @@ def validate_plan_confirm_ready(session_id: str) -> None:
         raise HTTPException(status_code=400, detail="会话状态丢失，请重新上传文件")
 
 
-def validate_report_ready(session_id: str) -> bool:
+def validate_report_ready(session_id: str, *, allow_bound_api_key: bool = False) -> bool:
     """校验报告生成前置条件，返回 use_large_mode 供 router 选择正确的 analyst key。"""
     sess = get_session(session_id)
     if is_retired_quick_report(sess):
@@ -4774,7 +4774,7 @@ def validate_report_ready(session_id: str) -> bool:
         return False
     if not all([sess.get("plan"), sess.get("rows"), sess.get("stats_md")]):
         raise HTTPException(status_code=400, detail="请先完成统计计算")
-    if not LLM_API_KEY:
+    if not LLM_API_KEY and not (allow_bound_api_key and current_llm_api_key()):
         raise HTTPException(status_code=500, detail="未配置 LLM_API_KEY")
     if not has_task_model(business_model_key("report", sess), (LLM_REPORT_MODEL,)):
         raise HTTPException(status_code=500, detail="未配置 LLM_REPORT_MODEL")

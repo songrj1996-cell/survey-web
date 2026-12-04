@@ -1,0 +1,471 @@
+/* Detached report jobs share Step 4 with the existing foreground audit flow. */
+window.ReportJobs = (() => {
+  const endpoint = '/api/report-jobs';
+  const watchKey = 'watchingJobId';
+  const seenKey = 'survey-report-job-notifications';
+  const jobs = new Map();
+  const requests = new Map();
+  const completing = new Set();
+  const failures = {failed: '生成失败', interrupted: '服务中断', cancelled: '已停止'};
+  let watched = null;
+  let stream = null;
+  let watchingRequest = 0;
+  let enabled = false;
+  let restored = false;
+  let listRequest = null;
+  let changes = 0;
+  let startingReport = false;
+  let progressView = null;
+  let cachedPreview = null;
+
+  function readSession(key) {
+    try { return sessionStorage.getItem(key); } catch { return null; }
+  }
+
+  function writeSession(key, value) {
+    try {
+      if (value === null) sessionStorage.removeItem(key);
+      else sessionStorage.setItem(key, value);
+    } catch { /* Storage can be unavailable in some browser contexts. */ }
+  }
+
+  function readSeen() {
+    try {
+      const items = JSON.parse(localStorage.getItem(seenKey) || '[]');
+      return Array.isArray(items) ? items : [];
+    } catch { return []; }
+  }
+  const seen = new Set(readSeen());
+
+  async function api(path = '', method = 'GET', body) {
+    const response = await fetch(endpoint + path, {
+      method, cache: 'no-store',
+      ...(body ? {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {}),
+    });
+    if (response.status === 204) return null;
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const detail = data.detail;
+      throw new Error(typeof detail === 'string' ? detail : detail?.message || '后台任务请求失败，请重试');
+    }
+    return data;
+  }
+
+  const kindLabel = job => job.type === 'partial_rerun'
+    ? '局部重做 · 基于 V' + job.base_version
+    : reportModeLabel(job.report_mode);
+  const duration = job => formatReportDuration(job.finished_at
+    ? job.elapsed_seconds : Math.max(0, Math.floor(Date.now() / 1000 - job.started_at))) || '0 秒';
+
+  function clockMarkup(job) {
+    return '<span data-report-job-clock="' + esc(job.job_id) + '">' + esc(duration(job)) + '</span>';
+  }
+
+  function setMarkup(node, markup) {
+    if (!node || node.reportJobsMarkup === markup) return;
+    const action = node.contains(document.activeElement) ? document.activeElement : null;
+    node.reportJobsMarkup = markup;
+    node.innerHTML = markup;
+    if (action?.dataset.jobAction) {
+      [...node.querySelectorAll('[data-job-action]')].find(button =>
+        button.dataset.jobAction === action.dataset.jobAction
+        && button.dataset.jobId === action.dataset.jobId)?.focus({preventScroll: true});
+    }
+  }
+
+  function renderGlobal() {
+    const running = [...jobs.values()].filter(job => job.status === 'running');
+    const count = running.length;
+    const bar = $('report-jobs-bar');
+    bar.hidden = !jobs.size;
+    bar.classList.toggle('report-jobs-bar--archive', !count);
+    $('report-jobs-badge').hidden = !count;
+    $('report-jobs-count').textContent = '后台生成中 (' + count + ')';
+    $('report-jobs-badge').textContent = count + ' 运行中';
+    setMarkup($('report-jobs-tabs'), running.map(job => {
+      const viewing = watched?.job_id === job.job_id;
+      return '<button type="button" class="report-jobs-tab" data-job-action="watch" data-job-id="' + esc(job.job_id)
+        + '" aria-pressed="' + viewing + '"><strong title="' + esc(job.title) + '">' + esc(job.title)
+        + '</strong><span>' + esc(kindLabel(job)) + '</span><span>' + esc(job.progress ? job.progress + '%' : job.phase_title)
+        + '</span>' + clockMarkup(job)
+        + (viewing ? '<span class="report-jobs-current">当前查看</span>' : '') + '</button>';
+    }).join(''));
+    renderHistory();
+  }
+
+  function renderHistory() {
+    const container = $('history-report-jobs');
+    if (!container) return;
+    const visible = [...jobs.values()].filter(job => job.status !== 'completed');
+    const count = visible.filter(job => job.status === 'running').length;
+    const action = (name, label, job, disabled = false) => '<button type="button" class="btn btn--ghost" data-job-action="'
+      + name + '" data-job-id="' + esc(job.job_id) + '"' + (disabled ? ' disabled' : '') + '>' + label + '</button>';
+    setMarkup(container, visible.length ? '<section class="history-report-jobs"><h3>后台生成中（' + count
+      + ' / 2）</h3>' + visible.map(job => {
+        const running = job.status === 'running';
+        const status = running ? '后台生成中' : failures[job.status];
+        return '<article class="report-job-card" data-status="' + job.status + '"><div class="report-job-card__top">'
+          + '<span class="report-job-card__status">' + esc(status) + '</span><span>' + esc(kindLabel(job))
+          + '</span><span>已耗时 ' + clockMarkup(job) + '</span></div>'
+          + '<strong>' + esc(job.title) + '</strong><p>' + esc(running ? job.phase_meta || job.phase_title : job.error || status) + '</p>'
+          + (running ? '<progress max="100" value="' + job.progress + '" aria-label="生成进度"></progress>' : '')
+          + '<div class="report-job-card__actions">' + (running
+            ? action('watch', '查看实时进度', job) + action('cancel', job.cancel_requested ? '正在停止…' : '停止生成', job, job.cancel_requested)
+            : action('remove', '移除', job)) + '</div></article>';
+      }).join('') + '</section>' : '');
+  }
+
+  function rememberSeen(jobId) {
+    seen.add(jobId);
+    try { localStorage.setItem(seenKey, JSON.stringify([...new Set([...readSeen(), ...seen])].slice(-100))); }
+    catch { /* Notifications can still be dismissed in this tab. */ }
+  }
+
+  function notify(job) {
+    const card = document.createElement('section');
+    card.className = 'report-job-notification';
+    card.innerHTML = '<strong>报告已完成</strong><p>'
+      + esc([job.result_report_no, job.title, duration(job)].filter(Boolean).join(' · '))
+      + '</p><div class="report-job-card__actions"><button type="button" class="btn btn--primary">立即查看报告</button>'
+      + '<button type="button" class="btn btn--ghost">稍后在历史看</button></div>';
+    const [open, dismiss] = card.querySelectorAll('button');
+    open.addEventListener('click', async () => {
+      open.disabled = true;
+      if (await openHistoryEntry(job.result_history_id, job.result_version, {quiet: true})) card.remove();
+      else open.disabled = false;
+    });
+    dismiss.addEventListener('click', () => card.remove());
+    $('report-jobs-notifications').prepend(card);
+  }
+
+  async function complete(job) {
+    const id = job.job_id;
+    if (seen.has(id) || completing.has(id) || readSeen().includes(id)) return;
+    completing.add(id);
+    try {
+      if (job.result_history_id) refreshHistoryEntryAfterGeneration(job.result_history_id).catch(() => {});
+      const stillWatching = () => watched?.job_id === id && currentMode === 'survey' && state.viewStep === 4
+        && !state.historyLoading && !document.querySelector('.drawer--open, dialog[open], .modal-shell:not([hidden])');
+      if (stillWatching()) {
+        if (await openHistoryEntry(job.result_history_id, job.result_version, {when: stillWatching, quiet: true})) {
+          rememberSeen(id);
+          return;
+        }
+      }
+      notify(job);
+      rememberSeen(id);
+    } finally {
+      completing.delete(id);
+    }
+  }
+
+  function backgroundTrack(job) {
+    let keys;
+    let phase;
+    if (job.type === 'partial_rerun') {
+      keys = ['partialValidate', 'themes', 'synthesis', 'partialWriter', 'partialSave'];
+      phase = keys[job.phase_index - 1];
+    } else if (job.report_mode === 'quick') {
+      keys = ['quickWriter', 'comparison'];
+      phase = ['comparison', 'finalize'].includes(job.phase) ? 'comparison' : 'quickWriter';
+    } else if (job.phase_details?.themes || job.phase_details?.synthesis || ['themes', 'synthesis'].includes(job.phase)) {
+      keys = ['stats', ...REPORT_PHASE_ORDER];
+      phase = job.phase;
+    } else {
+      keys = ['stats', 'shortWriter'];
+      phase = !job.phase || job.phase === 'stats' ? 'stats' : 'shortWriter';
+    }
+    return {keys, index: Math.max(0, keys.indexOf(phase))};
+  }
+
+  function renderWatched() {
+    if (!watched || state.viewStep !== 4 || currentMode !== 'survey') return;
+    const job = watched;
+    const progress = _createReportTaskProgress({mode: job.report_mode, sampleCount: 0, statsPending: false});
+    Object.values(job.phase_details || {}).forEach(event => _applyAnalysisProgress(progress, event));
+    Object.assign(progress, {
+      backgroundJob: job, backgroundTrack: backgroundTrack(job),
+      startedAt: job.started_at * 1000, endedAt: job.finished_at ? job.finished_at * 1000 : null,
+      completed: job.status === 'completed', stopRequested: job.cancel_requested,
+      hasPreview: Boolean(watched.preview_md?.trim()), canRetry: requests.has(job.job_id),
+    });
+    const report = {
+      generationProgress: progress, stream: watched.preview_md || '',
+      running: job.status === 'running', reportLlmUsage: normalizeReportLlmUsage(job.llm_usage),
+      error: failures[job.status] ? job.error || failures[job.status] : '',
+    };
+    progressView = report;
+    $('report-generation-title').textContent = job.title + ' · ' + kindLabel(job);
+    $('report-generation-description').textContent = job.status === 'running'
+      ? '后台持续运行中：可切换去做质量标注、查看历史记录、新建其他问卷，或刷新/关闭页面，完成后将自动归档。'
+      : job.status === 'completed' ? '报告已归档，可在历史记录中查看。' : '已生成的预览保留在下方。';
+    renderReportGeneration(progress, report);
+    if (cachedPreview?.stream !== report.stream || cachedPreview?.error !== report.error
+        || cachedPreview?.running !== report.running) {
+      _renderReportGenerationPreview(report);
+      cachedPreview = report;
+    }
+  }
+
+  function closeStream() {
+    stream?.close();
+    stream = null;
+  }
+
+  function detach() {
+    watchingRequest++;
+    closeStream();
+    if (!watched) return;
+    watched = null;
+    progressView = null;
+    cachedPreview = null;
+    writeSession(watchKey, null);
+    $('btn-report-job-new-analysis').hidden = true;
+    renderGlobal();
+  }
+
+  function showCurrent() {
+    if (!watched) return;
+    clearTransientSelection();
+    state.viewStep = 4;
+    panels.forEach((panel, index) => {
+      panel.classList.toggle('panel--hidden', index !== 3);
+      panel.classList.remove('panel--readonly');
+    });
+    renderStepBars();
+    $('step-bar-4')?.querySelector('[data-survey-step="4"]')?.removeAttribute('disabled');
+    document.querySelector('.main').scrollTo({top: 0, behavior: 'auto'});
+    renderWatched();
+  }
+
+  function acceptSummary(job) {
+    const prior = jobs.get(job.job_id);
+    if (!prior || job.revision >= prior.revision) jobs.set(job.job_id, job);
+  }
+
+  function consume(id) {
+    closeStream();
+    const connection = new EventSource(endpoint + '/' + encodeURIComponent(id) + '/events');
+    stream = connection;
+    connection.onmessage = event => {
+      if (stream !== connection || watched?.job_id !== id) return;
+      let data;
+      try { data = JSON.parse(event.data); } catch { return; }
+      if (!data.job || data.job.revision < watched.revision) return;
+      if (data.type === 'job_snapshot') {
+        watched = data.job;
+      } else if (data.type === 'job_update' && data.job.revision > watched.revision) {
+        const {preview_delta, phase_detail, ...update} = data.job;
+        watched = {...watched, ...update};
+        if (phase_detail) watched.phase_details = {...watched.phase_details, ...phase_detail};
+        if (preview_delta) watched.preview_md = (watched.preview_md || '') + preview_delta;
+      }
+      const {preview_md, llm_usage, phase_details, ...summary} = watched;
+      acceptSummary(summary);
+      renderWatched();
+      renderGlobal();
+      if (watched.status !== 'running') {
+        closeStream();
+        if (watched.status === 'completed') complete(watched);
+      }
+    };
+  }
+
+  async function watch(id) {
+    if (reportInteractionBusy()) {
+      showToast('当前报告操作尚未完成，请稍候再切换', 'info');
+      return;
+    }
+    const lookup = ++watchingRequest;
+    const priorMode = currentMode;
+    const priorStep = state.viewStep;
+    try {
+      const detail = await api('/' + encodeURIComponent(id));
+      if (lookup !== watchingRequest || priorMode !== currentMode || priorStep !== state.viewStep) return;
+      if (currentMode !== 'survey') {
+        await switchMode('survey');
+        if (currentMode !== 'survey') return;
+      }
+      closeDrawer('history-drawer');
+      watched = detail;
+      cachedPreview = null;
+      $('report-generation-details').open = false;
+      writeSession(watchKey, id);
+      showCurrent();
+      renderGlobal();
+      if (detail.status === 'running') consume(id);
+      else if (detail.status === 'completed') complete(detail);
+    } catch (error) {
+      showToast(error.message, 'error');
+    }
+  }
+
+  async function refresh() {
+    if (!enabled) return;
+    if (listRequest) return listRequest;
+    const started = changes;
+    listRequest = (async () => {
+      try {
+        const list = await api();
+        if (!enabled || started !== changes) return;
+        const ids = new Set(list.map(job => job.job_id));
+        for (const id of jobs.keys()) if (!ids.has(id)) jobs.delete(id);
+        list.forEach(acceptSummary);
+        renderGlobal();
+        if (!restored) {
+          restored = true;
+          const resumeId = readSession(watchKey);
+          if (jobs.get(resumeId)?.status === 'running' && currentMode === 'survey' && state.viewStep === 1) {
+            await watch(resumeId);
+          } else if (!watched) writeSession(watchKey, null);
+        }
+        for (const job of jobs.values()) {
+          if (watched?.job_id === job.job_id && watched.status === 'running' && job.status !== 'running') {
+            // Recover a terminal state after a network drop even if the SSE never reconnects.
+            const detail = await api('/' + encodeURIComponent(job.job_id)).catch(() => null);
+            if (detail && watched?.job_id === job.job_id) {
+              watched = detail;
+              closeStream();
+              renderWatched();
+            }
+          }
+          if (job.status === 'completed') complete(job);
+        }
+      } catch { /* The next poll retries transient failures. */ }
+    })().finally(() => { listRequest = null; });
+    return listRequest;
+  }
+
+  async function start(path, body) {
+    const job = await api(path, 'POST', body);
+    changes++;
+    requests.set(job.job_id, {path, body});
+    acceptSummary(job);
+    renderGlobal();
+    return job;
+  }
+
+  async function startReport(options) {
+    if (startingReport) return false;
+    const sessionId = options.regenerate && options.historyId ? options.historyId : state.sessionId;
+    if (!sessionId) {
+      showToast('当前分析任务已失效，请重新上传文件', 'error');
+      return false;
+    }
+    const origin = [currentMode, state.viewStep, state.sessionId, state.viewMode, state.historyId];
+    const request = {
+      session_id: sessionId,
+      generation_kind: options.regenerate ? 'regenerate' : 'initial',
+      base_version: toFiniteVersion(options.baseVersion) || null,
+      instruction: String(options.instruction ?? ''),
+      ...(options.regenerate && options.historyId ? {history_id: options.historyId} : {}),
+    };
+    startingReport = true;
+    try {
+      const job = await start('/start', request);
+      if ([currentMode, state.viewStep, state.sessionId, state.viewMode, state.historyId]
+          .every((value, index) => value === origin[index])) await watch(job.job_id);
+      return true;
+    } catch (error) {
+      showToast(error.message, 'error', 7000);
+      return false;
+    } finally {
+      startingReport = false;
+    }
+  }
+
+  async function retry() {
+    const id = watched?.job_id;
+    const request = requests.get(id);
+    if (!request || startingReport) return;
+    startingReport = true;
+    try {
+      const job = await start(request.path, request.body);
+      if (watched?.job_id === id) await watch(job.job_id);
+    } catch (error) {
+      showToast(error.message, 'error');
+    } finally {
+      startingReport = false;
+    }
+  }
+
+  async function manage(action, id) {
+    try {
+      if (action === 'watch') {
+        await watch(id);
+      } else if (action === 'cancel') {
+        const job = await api('/' + encodeURIComponent(id) + '/cancel', 'POST');
+        changes++;
+        acceptSummary(job);
+        if (watched?.job_id === id) {
+          // Keep the SSE revision so preceding preview deltas can still be applied.
+          watched.cancel_requested = job.cancel_requested || job.status !== 'running';
+          renderWatched();
+        }
+        renderGlobal();
+      } else if (action === 'remove') {
+        await api('/' + encodeURIComponent(id), 'DELETE');
+        changes++;
+        jobs.delete(id);
+        if (watched?.job_id === id) {
+          detach();
+          setViewStep(state.currentStep);
+        } else renderGlobal();
+      }
+    } catch (error) {
+      showToast(error.message, 'error');
+    }
+  }
+
+  function syncAccess() {
+    const allowed = PlatformPermissions.allowed('survey');
+    if (!allowed) {
+      enabled = false;
+      changes++;
+      detach();
+      jobs.clear();
+      requests.clear();
+      $('report-jobs-notifications').replaceChildren();
+      renderGlobal();
+      restored = false;
+      return;
+    }
+    enabled = true;
+    refresh();
+  }
+
+  $('btn-report-jobs-history').addEventListener('click', openHistoryDrawer);
+  $('btn-report-job-new-analysis').addEventListener('click', () => {
+    if (surveyEntryBusy()) {
+      showToast('当前上传或分析设置正在处理，请稍候', 'info');
+      return;
+    }
+    resetSurveyAnalysis();
+  });
+  for (const container of [$('report-jobs-tabs'), $('history-body')]) {
+    container.addEventListener('click', event => {
+      const button = event.target.closest('[data-job-action]');
+      if (button) manage(button.dataset.jobAction, button.dataset.jobId);
+    });
+  }
+  document.addEventListener('survey-step-rendered', () => {
+    if (state.viewStep !== 4) detach();
+  });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  window.setInterval(() => { if (!document.hidden) refresh(); }, 4000);
+  window.setInterval(() => {
+    document.querySelectorAll('[data-report-job-clock]').forEach(node => {
+      const job = jobs.get(node.dataset.reportJobClock);
+      if (job) node.textContent = duration(job);
+    });
+    if (progressView && watched?.status === 'running') {
+      _renderReportGenerationClock(progressView.generationProgress, progressView.error);
+    }
+  }, 1000);
+
+  return {
+    startReport, startPartial: body => start('/partial-rerun', body),
+    watch, watching: () => Boolean(watched), detach, showCurrent,
+    renderHistory, refresh, syncAccess, retry, cancelWatched: () => manage('cancel', watched.job_id),
+  };
+})();

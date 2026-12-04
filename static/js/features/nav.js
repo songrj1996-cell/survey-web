@@ -27,6 +27,12 @@ $('btn-restart').addEventListener('click', () => {
     showToast('已重置，请重新上传文件', 'info');
     return;
   }
+  resetSurveyAnalysis();
+  showToast('已重置，请重新上传文件', 'info');
+});
+
+function resetSurveyAnalysis() {
+  window.ReportJobs?.detach();
   if (typeof saveContextDraft === 'function') saveContextDraft();
   state.sessionId = null;
   state.columns = null;
@@ -83,8 +89,7 @@ $('btn-restart').addEventListener('click', () => {
   // 回到统一上传入口
   state.mode = null;
   goStep(1);
-  showToast('已重置，请重新上传文件', 'info');
-});
+}
 
 // Questionnaire imports are managed by survey-entry.js.
 
@@ -129,6 +134,7 @@ async function switchMode(mode, {home=false,rewardBatchId=null}={}) {
     showToast('当前报告操作尚未完成，请稍候再切换功能', 'info', 5000);
     return;
   }
+  if (leavingPage) window.ReportJobs?.detach();
   currentMode = mode;
   const isSurvey = mode === 'survey';
   const isInterview = mode === 'interview';
@@ -159,7 +165,8 @@ async function switchMode(mode, {home=false,rewardBatchId=null}={}) {
   $('nav-roster')?.classList.toggle('nav-item--active', mode === 'roster');
   $('btn-restart').style.display = ['annotate','reward','roster'].includes(mode) ? 'none' : '';
   if (isSurvey) {
-    goStep(state.currentStep);
+    if (!window.ReportJobs?.watching()) goStep(state.currentStep);
+    else window.ReportJobs.showCurrent();
   } else if (isInterview) {
     ivGoStep(ivState.currentStep);
   } else if (isAnnotate) {

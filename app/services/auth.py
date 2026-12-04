@@ -4,6 +4,8 @@
 纯判断逻辑（_whitelist_match / _is_admin / _login_denied_reason 等）仍在 core/security。
 """
 import time
+from dataclasses import dataclass
+from types import SimpleNamespace
 
 from fastapi import HTTPException, Request
 
@@ -22,6 +24,25 @@ from app.storage.whitelist import _load_whitelist
 
 _REQUEST_LOGIN_CACHE_ATTR = "_survey_web_login_candidate"
 _REQUEST_LOGIN_MISSING = object()
+
+
+@dataclass(frozen=True)
+class _BackgroundJobRequest:
+    """Internal request snapshot created after the normal HTTP checks."""
+
+    login: dict | None
+    client_ip: str
+
+    @property
+    def client(self):
+        return SimpleNamespace(host=self.client_ip)
+
+    @property
+    def headers(self):
+        return {}
+
+    async def is_disconnected(self):
+        return False
 
 
 def _request_login_candidate(request: Request) -> tuple[str, dict | None]:
@@ -48,8 +69,10 @@ def _login_for_request_logging(request: Request) -> dict | None:
     return login
 
 
-async def _current_login(request: Request) -> dict | None:
+async def _current_login(request: Request | _BackgroundJobRequest) -> dict | None:
     """从 cookie 取登录态；token 临过期则尝试刷新。返回 None 表示未登录。"""
+    if isinstance(request, _BackgroundJobRequest):
+        return request.login
     sid, login = _request_login_candidate(request)
     if not login:
         return None

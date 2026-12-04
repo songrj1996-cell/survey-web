@@ -3,12 +3,16 @@
 业务编排、SSE 流程、session 推进、历史落库全部在 services/survey_service。
 跑数表(crosstab)模式复用本组的 plan/stats/report/qa 流程，仅上传入口在 routers/crosstab。
 """
+from contextlib import aclosing
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from app.services.survey_service import has_session_model
 from app.core.llm_context import bind_llm_api_key
+from app.core.responses import sse_event
 
 from app.core.config import (
+    COOKIE_NAME,
     LLM_COLUMN_MODEL,
     LLM_PLANNER_MODEL,
 )
@@ -26,6 +30,8 @@ from app.schemas.requests import (
 )
 from app.services.audit import audit_log
 from app.services.auth import _current_login
+from app.schemas.report_jobs import StartPartialRerunJobRequest, StartReportJobRequest
+from app.services import report_jobs
 from app.services.llm_credentials import (
     require_request_llm_api_key,
     stream_with_llm_api_key,
@@ -443,3 +449,84 @@ async def history_qa(req: HistoryQARequest, request: Request):
         ),
         media_type="text/event-stream",
     )
+
+
+# Existing survey endpoints retain their legacy access dependencies. Jobs have
+# their own strict owner check, including for admins and users with read access.
+survey_router = router
+router = APIRouter()
+router.include_router(survey_router)
+
+
+@router.post("/api/report-jobs/start", status_code=202)
+async def start_report_job(req: StartReportJobRequest, request: Request):
+    login = await _current_login(request)
+    job = report_jobs.start_report_job(
+        req, login, client_ip=request.client.host if request.client else "",
+        cookies=(request.cookies.get(COOKIE_NAME, ""),),
+    )
+    await audit_log(request, "survey", "启动后台生成报告", metadata={"job_id": job["job_id"]})
+    return job
+
+
+@router.post("/api/report-jobs/partial-rerun", status_code=202)
+async def start_partial_rerun_job(req: StartPartialRerunJobRequest, request: Request):
+    login = await _current_login(request)
+    job = report_jobs.start_partial_rerun_job(
+        req, login, client_ip=request.client.host if request.client else "",
+        cookies=(request.cookies.get(COOKIE_NAME, ""),),
+    )
+    await audit_log(request, "survey", "启动后台局部重做", metadata={"job_id": job["job_id"]})
+    return job
+
+
+@router.get("/api/report-jobs")
+async def list_report_jobs(request: Request):
+    return report_jobs.list_user_report_jobs(await _current_login(request))
+
+
+@router.get("/api/report-jobs/{job_id}")
+async def get_report_job(job_id: str, request: Request):
+    return report_jobs.get_user_report_job(job_id, await _current_login(request))
+
+
+@router.get("/api/report-jobs/{job_id}/events")
+async def get_report_job_events(job_id: str, request: Request):
+    login = await _current_login(request)
+    report_jobs.get_user_report_job(job_id, login)
+
+    async def events():
+        async with aclosing(report_jobs.report_job_events(job_id, login)) as subscription:
+            async for event in subscription:
+                yield sse_event(event)
+
+    return _ReportJobEventResponse(
+        events(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+class _ReportJobEventResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        # A disconnect can arrive while Starlette sends a chunk, while the
+        # iterator is suspended at yield. Always release the subscription.
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.body_iterator.aclose()
+
+
+@router.post("/api/report-jobs/{job_id}/cancel")
+async def cancel_report_job(job_id: str, request: Request):
+    result = report_jobs.cancel_report_job(job_id, await _current_login(request))
+    await audit_log(
+        request, "survey", "请求停止后台生成报告",
+        metadata={"job_id": job_id, "status": result["status"], "cancel_requested": result["cancel_requested"]},
+    )
+    return result
+
+
+@router.delete("/api/report-jobs/{job_id}", status_code=204)
+async def delete_report_job(job_id: str, request: Request):
+    report_jobs.delete_report_job(job_id, await _current_login(request))
+    await audit_log(request, "survey", "移除后台报告任务提示", metadata={"job_id": job_id})

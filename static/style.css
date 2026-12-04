@@ -2377,6 +2377,242 @@ body {
   gap: 12px;
 }
 
+.report-generation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.report-jobs-bar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 0 16px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-act);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 4px 12px rgb(15 23 42 / 10%);
+  font-size: 12px;
+}
+
+.report-jobs-bar[hidden],
+.report-jobs-bar--archive,
+.report-jobs-badge[hidden] {
+  display: none;
+}
+
+.report-jobs-bar > strong,
+.report-job-card__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+}
+
+.report-jobs-bar > strong::before,
+.report-jobs-badge::before,
+.report-job-card[data-status="running"] .report-job-card__status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: report-jobs-pulse 2s infinite;
+}
+
+@keyframes report-jobs-pulse {
+  50% { box-shadow: 0 0 0 4px var(--accent-glow); }
+}
+
+.report-jobs-tabs {
+  flex: 1 1 320px;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.report-jobs-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-2);
+  background: var(--surface-2);
+  font: inherit;
+  cursor: pointer;
+}
+
+.report-jobs-tab > strong {
+  max-width: 13rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.report-jobs-tab > span {
+  flex: none;
+  white-space: nowrap;
+}
+
+.report-jobs-tab[aria-pressed="true"],
+.report-jobs-tab:hover {
+  border-color: var(--border-act);
+  background: var(--accent-soft);
+}
+
+.report-jobs-current,
+.report-jobs-badge {
+  padding: 1px 5px;
+  border-radius: 999px;
+  color: #fff;
+  background: #6d42c7;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.report-jobs-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.report-jobs-badge::before {
+  width: 5px;
+  height: 5px;
+  background: currentColor;
+}
+
+.sidebar--collapsed #btn-open-history {
+  position: relative;
+}
+
+.sidebar--collapsed #btn-open-history .report-jobs-badge:not([hidden]) {
+  position: absolute;
+  right: 5px;
+  top: 5px;
+  display: inline-flex;
+  width: 9px;
+  height: 9px;
+  padding: 0;
+  font-size: 0;
+  justify-content: center;
+}
+
+.report-jobs-bar .btn,
+.report-job-card__actions .btn {
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.history-report-jobs {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 16px;
+}
+
+.history-report-jobs h3 {
+  font-size: 13px;
+  margin: 0;
+}
+
+.report-job-card,
+.report-job-notification {
+  display: grid;
+  gap: 7px;
+  border: 1px solid var(--border-act);
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.report-job-card[data-status="failed"],
+.report-job-card[data-status="interrupted"],
+.report-job-card[data-status="cancelled"] {
+  border-color: var(--border);
+}
+
+.report-job-card__top,
+.report-job-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.report-job-card__top,
+.report-job-card p,
+.report-job-notification p {
+  color: var(--text-2);
+  font-size: 12px;
+  margin: 0;
+}
+
+.report-job-card progress {
+  width: 100%;
+  height: 7px;
+  accent-color: var(--accent);
+}
+
+.report-jobs-notifications {
+  position: fixed;
+  z-index: 120;
+  top: 14px;
+  right: 14px;
+  display: grid;
+  gap: 8px;
+  width: min(340px, calc(100% - 28px));
+  max-height: 65dvh;
+  overflow: auto;
+  pointer-events: none;
+}
+
+.report-job-notification {
+  box-shadow: 0 8px 22px rgb(15 23 42 / 14%);
+}
+
+.report-job-notification button {
+  pointer-events: auto;
+}
+
+@media (max-width: 640px) {
+  .report-jobs-bar--archive:not([hidden]) { display: flex; justify-content: flex-end; }
+  .report-jobs-bar--archive > strong,
+  .report-jobs-bar--archive > .report-jobs-tabs { display: none; }
+  .report-jobs-tabs { order: 3; flex-basis: 100%; }
+  .report-jobs-bar > .btn { margin-left: auto; }
+  .report-jobs-tab { width: 100%; }
+  .report-jobs-tab > strong { flex: 1 1 0; }
+  .report-generation-heading:has(#btn-report-job-new-analysis:not([hidden])) { flex-wrap: wrap; }
+  .report-generation-actions { justify-content: flex-start; }
+  .report-jobs-bar--archive:not([hidden]) ~ #panel-5 { margin-top: 0; }
+}
+
+.report-jobs-bar:not([hidden], .report-jobs-bar--archive) ~ #panel-5 {
+  margin-top: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .report-jobs-bar > strong::before,
+  .report-jobs-badge::before,
+  .report-job-card[data-status="running"] .report-job-card__status::before { animation: none; }
+}
+
 .report-generation-heading .panel__desc {
   font-size: 12px;
 }
