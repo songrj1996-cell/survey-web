@@ -18,8 +18,8 @@ from pydantic import ValidationError
 from app.core import config, security
 from app.core.llm_model_registry import environment_defaults, check_configuration, fingerprint, estimate_candidate_capacity
 from app.integrations import llm_model_catalog_client as client
-from app.routers import settings_api
-from app.schemas.llm_model_catalog_sync import ManualPriceRequest, SyncDocument
+from app.routers import admin, settings_api
+from app.schemas.llm_model_catalog_sync import ManualPriceRequest, SyncDocument, SyncScheduleRequest
 from app.schemas.llm_model_settings import PublishModelSettingsRequest, CheckModelSettingsRequest
 from app.services import auth, llm_model_catalog_sync as sync, llm_model_settings as settings
 from app.storage import llm_model_catalog_sync as store, llm_model_settings as model_store, sessions
@@ -440,19 +440,138 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             result = await sync.synchronize_catalog()
         self.assertEqual(result["sync"]["models"]["existing"]["price"], 7)
 
-    async def test_disabled_lifespan_and_restart_schedule(self):
-        with patch.object(config, "LLM_MODEL_CATALOG_SYNC_ENABLED", False), patch.object(sync, "_worker", AsyncMock()) as worker:
+    async def test_legacy_schedule_falls_back_per_field_without_rewriting_file(self):
+        stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        path = Path(config.LLM_MODEL_CATALOG_SYNC_FILE)
+        old = json.dumps({"last_attempt_at": stamp.isoformat(), "last_status": "success"})
+        path.write_text(old, encoding="utf-8")
+        with patch.object(config, "LLM_MODEL_CATALOG_SYNC_ENABLED", True), \
+                patch.object(config, "LLM_MODEL_CATALOG_SYNC_INTERVAL_HOURS", 72):
+            summary = sync.catalog_sync_status_summary()
+            self.assertTrue(summary["enabled"])
+            self.assertEqual(summary["source"], "env")
+            self.assertEqual(summary["interval_hours"], 72)
+            self.assertEqual(summary["next_attempt_at"], (stamp + timedelta(hours=72)).isoformat())
+            self.assertEqual(sync.effective_schedule({"schedule": {"enabled": False}}),
+                             {"enabled": False, "interval_hours": 72, "source": "ui"})
+            self.assertEqual(sync.effective_schedule({"schedule": {"interval_hours": 24}}),
+                             {"enabled": True, "interval_hours": 24, "source": "ui"})
+        self.assertEqual(path.read_text(encoding="utf-8"), old)
+
+    async def test_schedule_routes_permissions_validation_and_price_summary(self):
+        app = FastAPI()
+        app.include_router(settings_api.router)
+        app.include_router(admin.router)
+        login = {"email": "admin@example.test", "name": "测试管理员"}
+        original_models = Path(config.LLM_MODEL_SETTINGS_FILE).read_bytes()
+        stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        sync_path = Path(config.LLM_MODEL_CATALOG_SYNC_FILE)
+        sync_path.write_text(json.dumps({"last_attempt_at": stamp.isoformat(),
+                                         "last_success_at": stamp.isoformat(), "last_status": "success"}), encoding="utf-8")
+        schedule = {"enabled": True, "interval_hours": 24}
+        schedule_url = "/api/model-settings/sync/schedule"
+        with patch.object(security, "FEISHU_ADMIN_EMAILS", {login["email"]}), \
+                patch.object(auth, "_current_login", AsyncMock(side_effect=lambda _: login)), \
+                patch.object(auth, "_get_user_perms", return_value=["platform"]), \
+                patch.object(settings_api, "audit_log", AsyncMock()) as audit:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+                for invalid in ({"interval_hours": 5}, {"interval_hours": 8761}, {"interval_hours": "24"},
+                                {"interval_hours": True}, {"enabled": 1}, {"extra": True}):
+                    self.assertEqual((await http.put(schedule_url, json={**schedule, **invalid})).status_code, 422)
+                saved = await http.put(schedule_url, json=schedule)
+                self.assertEqual(saved.status_code, 200, saved.text)
+                summary = saved.json()
+                self.assertEqual(summary["source"], "ui")
+                self.assertEqual(summary["next_attempt_at"], (stamp + timedelta(hours=24)).isoformat())
+                persisted = store.read_document()["schedule"]
+                self.assertEqual(persisted["enabled"], True)
+                self.assertEqual(persisted["interval_hours"], 24)
+                self.assertEqual(persisted["updated_by"], "测试管理员")
+                self.assertIsNotNone(datetime.fromisoformat(persisted["updated_at"]).tzinfo)
+                self.assertEqual(Path(config.LLM_MODEL_SETTINGS_FILE).read_bytes(), original_models)
+                state = (await http.get("/api/model-settings")).json()
+                self.assertEqual(state["version"], 1)
+                self.assertEqual({key: state["sync"][key] for key in summary}, summary)
+                self.assertEqual((await http.get("/api/app-settings")).json()["model_catalog_sync"], summary)
+                overview_url = "/api/admin/llm-cost-overview"
+                overview = await http.get(overview_url)
+                self.assertEqual(overview.status_code, 200, overview.text)
+                self.assertEqual(overview.json()["catalog_sync"], summary)
+
+                sync_path.write_text("{bad json", encoding="utf-8")
+                overview = await http.get(overview_url)
+                self.assertEqual(overview.status_code, 200, overview.text)
+                degraded = overview.json()["catalog_sync"]
+                self.assertEqual(degraded["source"], "env")
+                self.assertIsNone(degraded["next_attempt_at"])
+                self.assertTrue(degraded["last_error"])
+                self.assertTrue(degraded["auto_blocked_reason"])
+                self.assertEqual((await http.put(schedule_url, json=schedule)).status_code, 503)
+                self.assertEqual(sync_path.read_text(encoding="utf-8"), "{bad json")
+
+                login = {"email": "member@example.test", "name": "普通成员"}
+                member = await http.get("/api/app-settings")
+                self.assertEqual(member.status_code, 200, member.text)
+                self.assertNotIn("model_catalog_sync", member.json())
+                self.assertEqual((await http.put(schedule_url, json=schedule)).status_code, 403)
+        audit.assert_awaited_once()
+        self.assertEqual(audit.call_args.args[2], "修改模型自动同步设置")
+
+    async def test_disabled_lifespan_wakes_on_enable_and_stays_quiet_after_disable(self):
+        completed = asyncio.Event()
+        run_sync = sync.synchronize_catalog
+
+        async def synchronize(*args):
+            result = await run_sync(*args)
+            completed.set()
+            return result
+
+        async def fetch():
+            # A schedule save can overlap a fetch. Completion must keep the new schedule.
+            await sync.update_sync_schedule(SyncScheduleRequest(enabled=False, interval_hours=72), "测试管理员")
+            return client.parse_catalog({"data": [upstream()]})
+
+        with patch.object(config, "LLM_MODEL_CATALOG_SYNC_ENABLED", False), \
+                patch.object(sync, "synchronize_catalog", synchronize), \
+                patch.object(sync, "fetch_catalog", AsyncMock(side_effect=fetch)) as mocked_fetch:
             async with sync.catalog_sync_lifespan(None):
-                pass
-            worker.assert_not_called()
+                await asyncio.sleep(.03)
+                mocked_fetch.assert_not_called()
+                await sync.update_sync_schedule(SyncScheduleRequest(enabled=True, interval_hours=24), "测试管理员")
+                await asyncio.wait_for(completed.wait(), timeout=5)
+                await asyncio.sleep(.03)
+                mocked_fetch.assert_awaited_once()
+                summary = sync.catalog_sync_status_summary()
+                self.assertEqual(summary["source"], "ui")
+                self.assertFalse(summary["enabled"])
+                self.assertEqual(summary["interval_hours"], 72)
+                self.assertIsNone(summary["next_attempt_at"])
+
+    async def test_enabling_while_at_v0_keeps_automatic_sync_blocked(self):
+        Path(config.LLM_MODEL_SETTINGS_FILE).unlink()
+        checked = asyncio.Event()
+        with patch.object(config, "LLM_MODEL_CATALOG_SYNC_ENABLED", False), \
+                patch.object(sync, "fetch_catalog", AsyncMock()) as fetch, \
+                patch.object(sync, "runtime_log", side_effect=lambda *args, **kwargs: checked.set()):
+            async with sync.catalog_sync_lifespan(None):
+                summary = await sync.update_sync_schedule(SyncScheduleRequest(enabled=True, interval_hours=24), "测试管理员")
+                await asyncio.wait_for(checked.wait(), timeout=5)
+                self.assertTrue(summary["auto_blocked_reason"])
+                self.assertIsNone(summary["next_attempt_at"])
+                self.assertIsNone(summary["last_attempt_at"])
+                fetch.assert_not_called()
+
+    async def test_restart_respects_persisted_refresh_and_failure_retry(self):
         await self.run_sync()
-        with patch.object(config, "LLM_MODEL_CATALOG_SYNC_ENABLED", True), patch.object(sync, "fetch_catalog", AsyncMock(side_effect=AssertionError("Must not sync after restart"))) as fetch:
+        await sync.update_sync_schedule(SyncScheduleRequest(enabled=True, interval_hours=24), "测试管理员")
+        with patch.object(config, "LLM_MODEL_CATALOG_SYNC_ENABLED", False), \
+                patch.object(sync, "fetch_catalog", AsyncMock(side_effect=AssertionError("Must not sync after restart"))) as fetch:
             for _ in range(2):
                 async with sync.catalog_sync_lifespan(None):
                     await asyncio.sleep(.03)
             fetch.assert_not_called()
         current = datetime.now(timezone.utc)
-        failed = {"last_attempt_at": current.isoformat(), "last_status": "failed"}
+        failed = {"last_attempt_at": current.isoformat(), "last_status": "failed", "schedule": {"interval_hours": 24}}
         self.assertEqual(sync.next_attempt(failed), current + timedelta(hours=6))
 
     async def test_v0_auto_skip_does_not_write_then_manual_initialization_allows_due_weekly_sync(self):
@@ -460,7 +579,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         stop = asyncio.Event()
         with patch.object(config, "LLM_MODEL_CATALOG_SYNC_ENABLED", True), patch.object(sync, "fetch_catalog", AsyncMock()) as fetch, \
                 patch.object(sync, "runtime_log", side_effect=lambda *args, **kwargs: stop.set()) as log:
-            await sync._worker(stop)
+            await sync._worker(stop, asyncio.Event())
             fetch.assert_not_called()
             self.assertIn("尚未保存模型配置，自动同步已跳过", log.call_args.args[2])
             state = await settings.get_model_settings()
@@ -476,9 +595,11 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         async def fetch_after_manual():
             stop.set()
             return client.parse_catalog({"data": [upstream(identifier)]})
-        with patch.object(sync, "now", return_value=datetime.now(timezone.utc)+timedelta(hours=169)), \
+        with patch.object(config, "LLM_MODEL_CATALOG_SYNC_ENABLED", True), \
+                patch.object(config, "LLM_MODEL_CATALOG_SYNC_INTERVAL_HOURS", 168), \
+                patch.object(sync, "now", return_value=datetime.now(timezone.utc)+timedelta(hours=169)), \
                 patch.object(sync, "fetch_catalog", fetch_after_manual):
-            await sync._worker(stop)
+            await sync._worker(stop, asyncio.Event())
         self.assertEqual(store.read_document()["last_trigger"], "weekly")
         self.assertEqual(store.read_document()["last_status"], "no_change")
 
@@ -492,10 +613,11 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         async def fetch():
             stop.set()
             return client.parse_catalog({"data": [upstream()]})
-        with patch.object(sync, "fetch_catalog", fetch):
-            await sync._worker(stop)
+        with patch.object(config, "LLM_MODEL_CATALOG_SYNC_ENABLED", True), \
+                patch.object(sync, "fetch_catalog", fetch):
+            await sync._worker(stop, asyncio.Event())
         document = model_store.read_document()
-        self.assertEqual(document["current"]["actor_name"], "系统同步（每周）")
+        self.assertEqual(document["current"]["actor_name"], "系统自动同步")
         self.assertEqual(store.read_document()["last_trigger"], "weekly")
         self.assertGreater(sync.next_attempt(store.read_document()), stamp+timedelta(hours=167))
 

@@ -92,8 +92,22 @@ class SyncReport(Metadata):
     finished_at: Stamp = ""
 
 
+class SyncSchedule(Metadata):
+    enabled: StrictBool | None = None
+    interval_hours: Annotated[StrictInt, Field(ge=6, le=8760)] | None = None
+    updated_at: Stamp = ""
+    updated_by: Annotated[str, Field(max_length=100)] = ""
+
+
+class SyncScheduleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool
+    interval_hours: Annotated[StrictInt, Field(ge=6, le=8760)]
+
+
 class SyncDocument(Metadata):
     schema_version: Literal[1] = 1
+    schedule: SyncSchedule = Field(default_factory=SyncSchedule)
     source_url: Annotated[str, Field(max_length=2000)] = ""
     last_attempt_at: Stamp | None = None
     last_success_at: Stamp | None = None

@@ -42,6 +42,7 @@ window.AdminCostPanel = (() => {
     const node = panel();
     node.innerHTML = `
       <div class="admin-cost">
+        <section id="admin-cost-catalog-sync" class="cost-catalog-sync" aria-label="模型价格同步状态" hidden></section>
         <div class="admin-cost-controls">
           <div class="profile-periods" role="group" aria-label="费用统计周期">
             <button type="button" data-cost-period="7d" aria-pressed="false">近 7 天</button>
@@ -69,6 +70,10 @@ window.AdminCostPanel = (() => {
       void load();
     });
     $('admin-cost-retry').addEventListener('click', () => void load());
+    $('admin-cost-catalog-sync').addEventListener('click', event => {
+      const target = event.target.closest('[data-cost-sync-tab]')?.dataset.costSyncTab;
+      if (target) void window.switchSettingsTab(target, target === 'models' ? {showCatalog: true} : undefined);
+    });
   }
 
   function renderBudget(rows) {
@@ -132,7 +137,30 @@ window.AdminCostPanel = (() => {
     updateBudget();
   }
 
+  function renderCatalogSync(sync) {
+    const bar = $('admin-cost-catalog-sync');
+    bar.hidden = !sync;
+    if (!sync) return;
+    const {timeLabel, syncScheduleLabel} = window.ModelSettings;
+    const failed = sync.last_status === 'failed';
+    const warning = failed || !sync.last_attempt_at || !!sync.last_error;
+    bar.classList.toggle('catalog-sync-warning', warning);
+    bar.innerHTML = `<div class="catalog-sync-row">
+      <div class="cost-catalog-sync-status">
+        <strong>模型价格最近刷新：<span class="cost-catalog-sync-time">${esc(timeLabel(sync.last_attempt_at || sync.last_success_at, '尚未同步'))}</span></strong>
+        <span>${esc(syncScheduleLabel(sync))}</span>
+      </div>
+      <div class="catalog-sync-actions">
+        ${window.PlatformPermissions.canOpenTab('system') ? '<button type="button" class="btn btn--ghost" data-cost-sync-tab="system">调整同步频率</button>' : ''}
+        ${window.PlatformPermissions.canOpenTab('models') ? '<button type="button" class="btn btn--ghost" data-cost-sync-tab="models">立即同步</button>' : ''}
+      </div>
+    </div>
+    ${warning ? `<p class="catalog-sync-note catalog-sync-warning-text">${failed ? '最近一次同步失败 · ' : ''}
+      上次同步成功：${esc(timeLabel(sync.last_success_at, '尚无记录'))}</p>` : ''}`;
+  }
+
   function render(data) {
+    renderCatalogSync(data.catalog_sync);
     const {money, amount, hasAmount} = window.UsageCost;
     const {summary, by_action: actions, by_model: models} = data;
     const results = $('admin-cost-results');
@@ -197,6 +225,7 @@ window.AdminCostPanel = (() => {
     });
     $('admin-cost-export').href = `${endpoint}/export.csv?${params}`;
     $('admin-cost-results').replaceChildren();
+    $('admin-cost-catalog-sync').hidden = true;
     status.hidden = false;
     status.textContent = '正在读取费用统计…';
     retry.hidden = true;

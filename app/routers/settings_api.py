@@ -2,11 +2,13 @@
 
 读写逻辑全部在 services/settings_service。
 """
+import asyncio
 from datetime import datetime
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 
 from app.core.responses import _make_download_response
+from app.core.security import _is_admin
 from app.core.text import _short_text
 from app.schemas.requests import (
     AppSettingsPatch,
@@ -17,8 +19,10 @@ from app.schemas.requests import (
     UiTextUpdateRequest,
 )
 from app.services.audit import audit_log
-from app.schemas.llm_model_catalog_sync import ManualPriceRequest
-from app.services.llm_model_catalog_sync import synchronize_catalog, update_manual_price
+from app.schemas.llm_model_catalog_sync import ManualPriceRequest, SyncScheduleRequest
+from app.services.llm_model_catalog_sync import (
+    catalog_sync_status_summary, synchronize_catalog, update_manual_price, update_sync_schedule,
+)
 from app.services.auth import _require_feature, _require_admin
 from app.schemas.llm_model_settings import (
     CheckModelSettingsRequest, ImportModelSettingsRequest, PublishModelSettingsRequest, RestoreModelSettingsRequest,
@@ -81,6 +85,15 @@ async def synchronize_model_catalog_endpoint(request: Request):
     login = await _require_admin(request)
     result = await synchronize_catalog((login or {}).get("name") or "管理员")
     await audit_log(request, "settings", "同步模型目录", f"同步完成；当前配置 v{result['version']}")
+    return result
+
+
+@router.put("/api/model-settings/sync/schedule")
+async def update_sync_schedule_endpoint(req: SyncScheduleRequest, request: Request):
+    login = await _require_admin(request)
+    result = await update_sync_schedule(req, (login or {}).get("name") or "管理员")
+    state = "开启" if req.enabled else "关闭"
+    await audit_log(request, "settings", "修改模型自动同步设置", f"{state}；间隔 {req.interval_hours} 小时")
     return result
 
 
@@ -169,7 +182,10 @@ async def update_ui_text_endpoint(key: str, req: UiTextUpdateRequest, request: R
 @router.get("/api/app-settings")
 async def get_app_settings_endpoint(request: Request):
     login = await _require_settings_access(request)
-    return get_app_settings(login)
+    result = get_app_settings(login)
+    if _is_admin(login):
+        result["model_catalog_sync"] = await asyncio.to_thread(catalog_sync_status_summary)
+    return result
 
 
 @router.patch("/api/group-management/preferences")

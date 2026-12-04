@@ -1,4 +1,4 @@
-"""Catalog-only publication, metadata display and persistent weekly scheduling."""
+"""Catalog-only publication, metadata display and persistent automatic scheduling."""
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
@@ -11,7 +11,7 @@ from app.core import config
 from app.core.llm_model_registry import active_model_configuration, check_configuration, fingerprint, task_catalog
 from app.core.runtime_logging import runtime_log, bind_runtime_operator, reset_runtime_operator
 from app.integrations.llm_model_catalog_client import CatalogClientError, capacity_values, fetch_catalog
-from app.schemas.llm_model_catalog_sync import SyncDocument, SyncReport, SyncedModel
+from app.schemas.llm_model_catalog_sync import SyncDocument, SyncReport, SyncScheduleRequest, SyncedModel
 from app.schemas.llm_model_settings import ModelConfiguration
 from app.storage import llm_model_catalog_sync as storage
 from app.storage import llm_model_settings as model_storage
@@ -19,6 +19,9 @@ from app.services import llm_model_settings as settings
 
 _sync_lock = threading.Lock()
 _write_failure = None
+_worker_wakeup: asyncio.Event | None = None
+_NOT_INITIALIZED = "尚未保存模型配置，自动同步已跳过；请管理员先手动同步一次"
+_SYNC_UNREADABLE = "同步信息暂时无法读取，模型配置仍可使用"
 
 
 def now():
@@ -44,21 +47,94 @@ def _date(value):
         return None
 
 
+def effective_schedule(document) -> dict:
+    schedule = document.get("schedule", {})
+    enabled = schedule.get("enabled")
+    interval = schedule.get("interval_hours")
+    return {
+        "enabled": config.LLM_MODEL_CATALOG_SYNC_ENABLED if enabled is None else enabled,
+        "interval_hours": config.LLM_MODEL_CATALOG_SYNC_INTERVAL_HOURS if interval is None else interval,
+        "source": "env" if enabled is None and interval is None else "ui",
+    }
+
+
 def next_attempt(document):
     attempted = _date(document.get("last_attempt_at"))
-    hours = 6 if document.get("last_status") == "failed" else config.LLM_MODEL_CATALOG_SYNC_INTERVAL_HOURS
-    return attempted + timedelta(hours=hours) if attempted else None
+    if attempted is None:
+        return None
+    hours = 6 if document.get("last_status") == "failed" else effective_schedule(document)["interval_hours"]
+    with suppress(OverflowError):
+        return attempted + timedelta(hours=hours)
+    return None
 
 
-def sync_view(configuration, version):
-    global _write_failure
+def _status_document():
+    blocked_reason = ""
     try:
         document = storage.read_document()
     except storage.CatalogStorageError:
         document = SyncDocument().model_dump()
-        document["last_error"] = "同步信息暂时无法读取，模型配置仍可使用"
-    if _write_failure and _write_failure[0] == config.LLM_MODEL_CATALOG_SYNC_FILE:
-        document.update(_write_failure[1])
+        document["last_error"] = _SYNC_UNREADABLE
+        blocked_reason = "自动同步暂时停用，请联系管理员检查同步记录"
+    failure = _write_failure
+    if failure and failure[0] == config.LLM_MODEL_CATALOG_SYNC_FILE:
+        document.update(failure[1])
+    return document, blocked_reason
+
+
+def _status_summary(document, blocked_reason):
+    schedule = effective_schedule(document)
+    due = next_attempt(document) if schedule["enabled"] and not blocked_reason else None
+    return {
+        **schedule,
+        **{key: document[key] for key in ("last_attempt_at", "last_success_at", "last_status", "last_error")},
+        "next_attempt_at": due.isoformat() if due else None,
+        "auto_blocked_reason": blocked_reason,
+    }
+
+
+def catalog_sync_status_summary() -> dict:
+    document, blocked_reason = _status_document()
+    if not blocked_reason:
+        try:
+            saved = settings._validated_document(model_storage.read_document())
+            if saved is None:
+                blocked_reason = _NOT_INITIALIZED
+        except model_storage.ModelSettingsStorageError:
+            blocked_reason = "模型配置无法读取，自动同步已跳过"
+    return _status_summary(document, blocked_reason)
+
+
+def _wakeup_worker():
+    wakeup = _worker_wakeup
+    if wakeup is not None:
+        wakeup.set()
+
+
+async def update_sync_schedule(request: SyncScheduleRequest, actor_name: str) -> dict:
+    def update(document):
+        document["schedule"] = {
+            **request.model_dump(),
+            "updated_at": now().isoformat(timespec="seconds"),
+            "updated_by": actor_name[:100],
+        }
+        return document
+    try:
+        await _io(storage.update_document, update)
+    except asyncio.CancelledError:
+        # A cancelled request may have finished the atomic write.
+        _wakeup_worker()
+        raise
+    except storage.CatalogStorageError as exc:
+        raise HTTPException(status_code=503, detail="自动同步设置保存失败，请重新加载核对；原设置未覆盖") from exc
+    _wakeup_worker()
+    return await _io(catalog_sync_status_summary)
+
+
+def sync_view(configuration, version):
+    document, blocked_reason = _status_document()
+    if version == 0 and not blocked_reason:
+        blocked_reason = _NOT_INITIALIZED
     definitions = {m["id"]: m for m in configuration["models"]}
     metadata = {}
     for identifier, entry in document["models"].items():
@@ -75,12 +151,7 @@ def sync_view(configuration, version):
             "input_capabilities": interface["input_capabilities"],
             "differs": [key for key, value in values.items() if value is not None and definition.get(key) != value],
         }
-    due = next_attempt(document)
-    return {"enabled": config.LLM_MODEL_CATALOG_SYNC_ENABLED,
-            "interval_hours": config.LLM_MODEL_CATALOG_SYNC_INTERVAL_HOURS,
-            **{key: document[key] for key in ("last_attempt_at", "last_success_at", "last_status", "last_error", "last_report")},
-            "next_attempt_at": due.isoformat() if due else None, "models": metadata,
-            "auto_blocked_reason": "尚未保存模型配置，自动同步已跳过；请管理员先手动同步一次" if version == 0 else ""}
+    return {**_status_summary(document, blocked_reason), "last_report": document["last_report"], "models": metadata}
 
 
 def _calculate(configuration, previous, interfaces, invalid, stamp):
@@ -279,35 +350,44 @@ async def update_manual_price(model_id, request):
     return await settings.get_model_settings()
 
 
-async def _worker(stop):
+async def _worker(stop, wakeup):
     while not stop.is_set():
+        # Clear before reading so a save during this iteration interrupts the next wait.
+        wakeup.clear()
+        delay = 3600
         try:
-            _, _, version, _ = settings._state(await _io(model_storage.read_document))
-            if version == 0:
-                runtime_log("模型目录同步", "info", "尚未保存模型配置，自动同步已跳过；请管理员先手动同步一次")
-            else:
-                document = await _io(storage.read_document)
-                due = next_attempt(document)
-                if due is None or now() >= due:
-                    await synchronize_catalog("系统同步（每周）", "weekly")
+            document = await _io(storage.read_document)
+            if effective_schedule(document)["enabled"]:
+                saved = settings._validated_document(await _io(model_storage.read_document))
+                if saved is None:
+                    runtime_log("模型目录同步", "info", _NOT_INITIALIZED)
+                elif not wakeup.is_set():
+                    due = next_attempt(document)
+                    current = now()
+                    if due is None or current >= due:
+                        # Keep the stored trigger value readable by older versions.
+                        await synchronize_catalog("系统自动同步", "weekly")
+                    else:
+                        delay = min(delay, (due - current).total_seconds())
         except Exception:
             runtime_log("模型目录同步", "warning", "自动同步本轮未完成，将根据持久化时间重试")
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=3600)
-        except TimeoutError:
-            pass
+        if not stop.is_set():
+            with suppress(TimeoutError):
+                await asyncio.wait_for(wakeup.wait(), timeout=delay)
 
 
 @asynccontextmanager
 async def catalog_sync_lifespan(app):
-    if not config.LLM_MODEL_CATALOG_SYNC_ENABLED:
-        yield
-        return
+    global _worker_wakeup
     stop = asyncio.Event()
-    task = asyncio.create_task(_worker(stop), name="model-catalog-sync")
+    wakeup = asyncio.Event()
+    _worker_wakeup = wakeup
+    task = asyncio.create_task(_worker(stop, wakeup), name="model-catalog-sync")
     try:
         yield
     finally:
+        if _worker_wakeup is wakeup:
+            _worker_wakeup = None
         stop.set()
         task.cancel()
         with suppress(asyncio.CancelledError):

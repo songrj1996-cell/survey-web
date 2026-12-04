@@ -57,7 +57,7 @@ document.addEventListener('keydown', async e => {
 const STAB_LOADERS = {
   prompts: () => loadPrompts(true),
   glossary: () => loadGlossary(true),
-  models: () => window.ModelSettings.load(),
+  models: options => window.ModelSettings.load(options),
   functions: () => loadSystemSettings('functions'),
   system: loadSystemSettings,
   perms: loadPermsTab,
@@ -70,7 +70,7 @@ const SETTINGS_PAGES = {
   prompts: ['提示词管理', '维护各业务环节的提示词，核对修改内容与版本历史。'],
   glossary: ['术语库', '统一专有名词、译名和别名，支持维护与批量导入。'],
   functions: ['功能设置', '控制业务入口和处理流程；具体生效范围以各项说明为准。'],
-  system: ['平台设置', '管理个人使用偏好；当前查看范围仅对当前管理员账号生效。'],
+  system: ['平台设置', '管理模型目录自动同步与个人查看范围。'],
   perms: ['成员与权限', '维护成员状态和功能授权，核对权限变更记录。'],
   audit: ['操作日志', '查询操作记录，核对时间、结果及失败说明。'],
   usage_cost: ['全平台费用与预算概览', '按接口平均单价（USD）估算，不代表最终账单。'],
@@ -101,7 +101,7 @@ async function modelSettingsMayClose() {
 }
 
 
-async function switchSettingsTab(name) {
+async function switchSettingsTab(name, options) {
   if (!STAB_LOADERS[name] || !PlatformPermissions.canOpenTab(name)) return false;
   if (window.membersHasDraft?.() && !await window.membersMayLeave()) return;
   document.querySelectorAll('.settings-nav__item').forEach(el => {
@@ -123,7 +123,7 @@ async function switchSettingsTab(name) {
   try { localStorage.setItem(SETTINGS_LAST_TAB, name); } catch {}
   if (name !== 'prompts') closePromptEditor();
   syncModelSettingsDraftDot();
-  await STAB_LOADERS[name]();
+  await STAB_LOADERS[name](options);
   return true;
 }
 
@@ -1917,6 +1917,94 @@ window.addEventListener('storage', event => {
   }
 });
 
+function catalogSyncTimes(sync) {
+  const {timeLabel} = window.ModelSettings;
+  let next = timeLabel(sync.next_attempt_at, '下一轮后台检查');
+  if (!sync.enabled) next = '自动同步已关闭';
+  else if (sync.auto_blocked_reason) next = '暂未安排';
+  const times = [
+    ['最近一次刷新', timeLabel(sync.last_attempt_at, '尚未同步')],
+    ['上次同步成功', timeLabel(sync.last_success_at, '尚无记录')],
+    ['下次预计自动刷新', next],
+  ];
+  const notes = [sync.auto_blocked_reason, sync.last_error].filter(Boolean);
+  return `<dl class="catalog-sync-times">
+    ${times.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join('')}
+  </dl>
+  ${notes.length ? `<p class="catalog-sync-note catalog-sync-warning-text">${esc(notes.join('；'))}</p>` : ''}`;
+}
+
+function catalogSyncSettings(sync) {
+  const options = [24, 72, 168, 12];
+  if (!options.includes(sync.interval_hours)) options.push(sync.interval_hours);
+  return `<section class="uitext-card catalog-sync-card" aria-labelledby="catalog-sync-title">
+    <div class="catalog-sync-row">
+      <h3 class="uitext-card__label" id="catalog-sync-title">模型目录与价格 · 自动同步</h3>
+      <button type="button" class="btn btn--ghost" id="catalog-sync-view-report">前往模型管理查看同步报告</button>
+    </div>
+    <form id="catalog-sync-form" class="catalog-sync-form">
+      <label class="setting-toggle">
+        <input type="checkbox" name="enabled" ${sync.enabled ? 'checked' : ''}>
+        <span>开启定时自动同步</span>
+      </label>
+      <label>刷新频率
+        <select name="interval_hours" ${sync.enabled ? '' : 'disabled'}>
+          ${options.map(hours => `<option value="${esc(hours)}" ${sync.interval_hours === hours ? 'selected' : ''}>
+            ${esc(window.ModelSettings.syncFrequencyLabel(hours))}${hours === 24 ? ' · 推荐' : ''}
+          </option>`).join('')}
+        </select>
+      </label>
+      <button class="btn btn--primary" type="submit">保存设置</button>
+    </form>
+    <p class="catalog-sync-note" id="catalog-sync-feedback" role="status" hidden></p>
+    <div id="catalog-sync-times">${catalogSyncTimes(sync)}</div>
+  </section>`;
+}
+
+function bindCatalogSyncSettings(body) {
+  const form = body.querySelector('#catalog-sync-form');
+  const enabled = form.elements.enabled;
+  const interval = form.elements.interval_hours;
+  const save = form.querySelector('button[type="submit"]');
+  const feedback = body.querySelector('#catalog-sync-feedback');
+  const times = body.querySelector('#catalog-sync-times');
+  const writable = PlatformPermissions.canUse('platform');
+
+  enabled.disabled = save.disabled = !writable;
+  interval.disabled = !writable || !enabled.checked;
+  enabled.addEventListener('change', () => {
+    interval.disabled = !enabled.checked;
+    feedback.hidden = true;
+  });
+  interval.addEventListener('change', () => { feedback.hidden = true; });
+  body.querySelector('#catalog-sync-view-report').addEventListener('click', () => {
+    void switchSettingsTab('models', {showCatalog: true, showSyncReport: true});
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    const schedule = {enabled: enabled.checked, interval_hours: Number(interval.value)};
+    enabled.disabled = interval.disabled = save.disabled = true;
+    feedback.hidden = false;
+    feedback.classList.remove('catalog-sync-warning-text');
+    feedback.textContent = '正在保存自动同步设置…';
+    try {
+      const sync = await window.workflowRequest('/api/model-settings/sync/schedule', {method: 'PUT', body: schedule});
+      enabled.checked = sync.enabled;
+      interval.value = String(sync.interval_hours);
+      times.innerHTML = catalogSyncTimes(sync);
+      window.ModelSettings.applySyncStatus(sync);
+      feedback.textContent = sync.enabled ? '自动同步设置已保存并生效。' : '自动同步已关闭。';
+    } catch (error) {
+      feedback.classList.add('catalog-sync-warning-text');
+      feedback.textContent = `保存自动同步设置失败：${error.message}。可重试或重新打开页面核对。`;
+    } finally {
+      enabled.disabled = save.disabled = false;
+      interval.disabled = !enabled.checked;
+    }
+  });
+}
+
 async function loadSystemSettings(section = 'system') {
   const body = $(section === 'functions' ? 'stab-content-functions' : 'stab-content-system');
   body.innerHTML = `<div class="hist-empty"><div class="spinner" style="margin:0 auto"></div></div>`;
@@ -1957,6 +2045,10 @@ async function loadSystemSettings(section = 'system') {
         </label>
       </div>` : '<div class="hist-empty">当前账号没有可调整的平台偏好。</div>';
     if (!PlatformPermissions.canUse('platform')) body.querySelectorAll('input').forEach(el=>el.disabled=true);
+    if (section === 'system' && data.model_catalog_sync) {
+      body.insertAdjacentHTML('beforeend', catalogSyncSettings(data.model_catalog_sync));
+      bindCatalogSyncSettings(body);
+    }
   } catch (e) {
     body.innerHTML = `<div class="hist-empty">加载${section === 'functions' ? '功能设置' : '平台设置'}失败：${esc(e.message)}</div>`;
   }

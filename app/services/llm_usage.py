@@ -17,6 +17,7 @@ from app.core import config
 from app.core.llm_model_registry import task_catalog
 from app.core.security import _visible_to_owner
 from app.services import llm_cost
+from app.services.llm_model_catalog_sync import catalog_sync_status_summary
 from app.services.report_runtime_logging import log_model_attempt, model_attempt_details
 from app.storage.llm_usage import UsageStorageError, load_llm_usage, mutate_llm_usage
 from app.storage.sessions import get_session
@@ -615,6 +616,7 @@ def get_admin_llm_cost_overview(*, period="30d", category="") -> dict:
     samples = _budget_samples(records)
     return {
         "period": period, "category": category,
+        "catalog_sync": catalog_sync_status_summary(),
         "summary": {
             "currency": "USD", "total_cost_usd": totals["estimated_cost_usd"],
             "cost_incomplete": totals["cost_incomplete"],

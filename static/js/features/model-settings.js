@@ -25,9 +25,28 @@ window.ModelSettings = (() => {
   const model = id => draft.models.find(m => m.id === id);
   const current = () => draft.tasks[task];
   const button = (label, attrs = '', primary = false, disabled = false) => `<button type="button" class="btn ${primary?'btn--primary':'btn--ghost'}" ${attrs} ${disabled?'disabled':''}>${label}</button>`;
-  function timeLabel(value) {
-    const date = value ? new Date(value) : new Date(NaN);
-    return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'medium'}).format(date) + ' +08:00' : '时间未记录';
+  const beijingTime = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium',
+  });
+  const syncFrequencies = {12: '每 12 小时', 24: '每天一次', 72: '每 3 天', 168: '每周一次'};
+
+  function timeLabel(value, missing = '时间未记录') {
+    if (!value) return missing;
+    const timestamp = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : value + 'Z';
+    const date = new Date(timestamp);
+    return Number.isFinite(date.getTime()) ? beijingTime.format(date) + '（北京时间）' : missing;
+  }
+
+  function syncFrequencyLabel(hours) {
+    return syncFrequencies[hours] || '每 ' + hours + ' 小时';
+  }
+
+  function syncScheduleLabel(sync) {
+    return sync.enabled ? '自动同步已开启 · ' + syncFrequencyLabel(sync.interval_hours) : '自动同步已关闭';
+  }
+
+  function applySyncStatus(summary) {
+    if (saved) saved.sync = {...saved.sync, ...summary};
   }
   async function request(path, body, method) {
     let response;
@@ -49,9 +68,13 @@ window.ModelSettings = (() => {
     review = null; editor = null; restoredFrom = null; conflict = false; merges = [];
     importedDraft = null;
   }
-  async function load() {
+  async function load({showCatalog = false, showSyncReport = false} = {}) {
     root = document.getElementById('model-settings-root');
     if (!root) return;
+    if (showCatalog) {
+      tab = 'models';
+      syncReportOpen = showSyncReport;
+    }
     if (saved && hasDraft()) { render(); return; }
     if (loading) return loading;
     root.innerHTML = '<p class="model-settings-loading" role="status">正在读取模型配置…</p>';
@@ -455,20 +478,28 @@ window.ModelSettings = (() => {
   }
   function syncBar() {
     const sync = saved.sync || {};
-    const [status,color] = ({success:['同步成功','green'], no_change:['无配置变化','green'], failed:['同步失败','red']})[sync.last_status] || ['尚未同步','gray'];
-    const next = sync.enabled ? (sync.auto_blocked_reason ? '等待管理员手动初始化' : sync.next_attempt_at ? timeLabel(sync.next_attempt_at) : '下一轮后台检查') : '自动同步未开启';
+    const [status, color] = ({
+      success: ['同步成功', 'green'], no_change: ['无配置变化', 'green'], failed: ['最近一次同步失败', 'red'],
+    })[sync.last_status] || ['尚未同步', 'gray'];
+    const blocked = saved.version === 0 && sync.enabled ? '等待管理员手动初始化' : '';
+    const explanation = [blocked, sync.auto_blocked_reason, sync.last_error].filter(Boolean);
+    if (sync.last_status === 'failed' || explanation.length) {
+      explanation.push('上次成功：' + timeLabel(sync.last_success_at, '尚无记录'));
+    }
+    const syncDisabled = hasDraft() || conflict || merges.length > 0;
     return `<section class="ms-sync-bar" aria-label="模型同步状态">
-      <div class="model-settings-title"><div class="ms-sync-status">${dot(color)}<strong>${status}</strong>
-        <span>上次成功：${html(sync.last_success_at ? timeLabel(sync.last_success_at) : '尚无记录')}</span>
-        <span>自动同步：${sync.enabled ? '已开启' : '已关闭'} · 间隔 ${html(sync.interval_hours || 168)} 小时</span>
-        <span>下次预计：${html(next)}</span></div>
-        ${button('立即同步','data-ms="sync"',true,hasDraft()||conflict||merges.length>0)}
+      <div class="catalog-sync-row">
+        <div class="ms-sync-status">${dot(color)}<strong>${status}</strong>
+          <span>${html(syncScheduleLabel(sync))}</span>
+        </div>
+        <div class="catalog-sync-actions">
+          ${button('调整自动同步', 'data-ms="adjust-sync"')}
+          ${button('立即同步', 'data-ms="sync"' + (syncDisabled ? ' title="请先处理模型配置草稿或冲突"' : ''), true, syncDisabled)}
+        </div>
       </div>
-      ${sync.auto_blocked_reason ? `<p class="ms-warning">${html(sync.auto_blocked_reason)}</p>` : ''}
-      ${sync.last_error ? `<p class="ms-warning">${html(sync.last_error)}</p>` : ''}
-      ${hasDraft() ? '<p class="model-settings-muted">请先保存或撤销草稿，再立即同步。</p>' : ''}
+      ${explanation.length ? '<p class="catalog-sync-note ms-warning">' + html(explanation.join('；')) + '</p>' : ''}
       ${syncReport(sync.last_report)}
-      </section>`;
+    </section>`;
   }
   function catalogEntries() {
     const query = catalogQuery.trim().toLowerCase();
@@ -707,13 +738,17 @@ window.ModelSettings = (() => {
     ];
     root.innerHTML = `<section class="model-settings">
       <header class="model-settings-title">
-        <div><h2>模型管理</h2><p class="model-settings-muted">配置发布后用于新任务，进行中及恢复的任务沿用原配置。未核实的模型不能新选，接口未提供的容量可留空。</p></div>
+        <h2>模型管理</h2>
+        <span class="ms-catalog-updated">最近更新：${html(timeLabel(saved.sync?.last_attempt_at || saved.sync?.last_success_at, '尚未同步'))}</span>
+      </header>
+      <div class="ms-configuration-tools">
+        <p class="model-settings-muted">配置发布后用于新任务，进行中及恢复的任务沿用原配置。未核实的模型不能新选，接口未提供的容量可留空。</p>
         <div class="ms-transfer-actions">
           <span class="ms-version-chip">${saved.version ? `最新保存 v${html(saved.version)}` : '环境默认值'}</span>
           ${button('导出配置','data-ms="open-export"')}
           ${button('导入配置','data-ms="open-import"'+(importBlocked()?' title="请先保存或撤销当前草稿，再导入配置"':''),false,importBlocked())}
         </div>
-      </header>
+      </div>
       ${editor || review ? '' : `<p class="model-settings-status" role="status" aria-live="polite">${html(busy ? '正在处理配置，请稍候…' : message)}</p>`}
       <div class="model-settings-tabs" role="tablist" aria-label="模型管理页面">
         ${tabs.map(([key,label,badge]) => `<button type="button" id="ms-tab-${key}" role="tab" aria-label="${label}" aria-controls="ms-panel" aria-selected="${tab === key}" tabindex="${tab === key ? 0 : -1}" data-ms-tab="${key}">${label}<span aria-hidden="true">${badge}</span></button>`).join('')}
@@ -818,9 +853,18 @@ window.ModelSettings = (() => {
       return action(async()=>{const result=await request('/versions/'+Number(b.dataset.msRestore)+'/restore',{expected_revision:saved.revision});draft=result.configuration;restoredFrom=result.restored_from;review=null;message=result.message;});
     }
     switch(b.dataset.ms){
+      case 'adjust-sync': return window.switchSettingsTab('system');
       case 'sync':if(hasDraft())return;return action(async()=>{
         if(!await window.workflowConfirm('将从内部模型接口读取模型信息；有变化会直接发布新的配置版本，新任务使用新值，进行中任务不受影响','同步模型目录'))return;
-        const response=await request('/sync',{});accept(response);syncReportOpen=false;showZeroSyncCats=false;message='模型目录同步完成，请核对同步报告。';
+        try {
+          accept(await request('/sync', {}));
+        } catch (syncError) {
+          // The server may have recorded an attempt even if the request failed.
+          const latest = await request('').catch(() => null);
+          if (latest) saved.sync = latest.sync;
+          throw syncError;
+        }
+        syncReportOpen=false;showZeroSyncCats=false;message='模型目录同步完成，请核对同步报告。';
       });
       case 'save-price':{
         const value=root.querySelector('#ms-price-value').value,noteValue=root.querySelector('#ms-price-note').value;
@@ -947,5 +991,5 @@ window.ModelSettings = (() => {
   document.addEventListener('click',e=>{if(picker&&!e.target.closest('.ms-picker'))closePicker();});
   document.addEventListener('focusin',e=>{if(picker&&!e.target.closest('.ms-picker'))closePicker();});
   window.addEventListener('beforeunload',e=>{if(hasDraft()){e.preventDefault();e.returnValue='';}});
-  return {load,hasDraft};
+  return {load, hasDraft, timeLabel, syncFrequencyLabel, syncScheduleLabel, applySyncStatus};
 })();
