@@ -423,7 +423,7 @@ test('review uses the wider responsive right-side layout and has a local-only mo
   assert.match(css, /max-width: 900px/);
   assert.match(html, /\/static\/style\.css\?v=\d+"/);
   assert.match(html, /report-postwrite-review\.js\?v=11"/);
-  assert.match(html, /features\/report\.js\?v=70/);
+  assert.match(html, /features\/report\.js\?v=71/);
   assert.ok(html.indexOf('report-postwrite-review.js') < html.indexOf('features/report.js'));
 });
 

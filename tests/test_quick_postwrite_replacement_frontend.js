@@ -24,6 +24,8 @@ const insightId = 'synthetic-insight';
 const duplicateId = 'synthetic-quick-duplicate';
 const linkedHistoryId = 'synthetic-history';
 const insightMd = '# 合成观点洞察\n\n## 体验观察\n\n合成标准报告正文。';
+const completedInsight = '# 合成当前报告\n\n## 调研背景\n\n合成研究背景。\n\n## 核心结论\n\n*本次调研共收集 109 份有效回复。合成样本说明。*\n\n### 总体判断\n\n合成当前结论。';
+const legacyInsight = '# 合成历史报告\n\n## 核心结论\n\n> 本次调研共收集 99 份有效回复。\n\n合成标准报告正文。';
 const insightVersion = {version: 1, kind: 'initial', report_mode: 'insight', report_status: 'complete'};
 const insightPlan = {
   columns: [{index: 1, role: 'open_text', name: '体验'}],
@@ -526,9 +528,37 @@ async function verifyReportGeneration(context, origin) {
       await page.screenshot({animations:'disabled', path:path.join(run, `step4-${width}-${large ? 'large' : 'standard'}.png`)});
       stream.send(standard('finalize', '核对引用并保存'));
       await page.locator('#report-stream-count').getByText(large ? '第 4 / 4 阶段' : '第 2 / 2 步').waitFor();
-      stream.send({...reportDone, report_mode:mode});
+      await page.evaluate(() => openHistoryEntry('synthetic-step4-history'));
+      await page.locator('#report-content').getByText('合成标准报告正文。').waitFor();
+      assert.equal(await page.locator('#btn-report-postwrite-review').evaluate(button =>
+        button.hidden && getComputedStyle(button).display === 'none'), true);
+      assert.equal(await page.locator('#report-content h2 + .core-sample-note + .core-summary-box').count(), 1);
+      await page.evaluate(() => setViewStep(4));
+      assert.deepEqual(await page.evaluate(() => [state.viewMode, state.historyId]), ['session', null]);
+      if (large) await page.evaluate(() => { state.viewMode = 'history'; });
+      stream.send({...reportDone, report_mode:mode, report_md:completedInsight});
       stream.close();
-      await page.locator('#panel-5 #report-content').getByText('合成标准报告正文。').waitFor();
+      await page.locator('#panel-5 #report-content').getByText('合成当前结论。').waitFor();
+      assert.deepEqual(await page.evaluate(() => [state.viewMode, state.currentStep, state.viewStep]), ['session', 5, 5]);
+      const note = page.locator('#report-content .core-sample-note--under-bg');
+      assert.equal(await note.count(), 1);
+      assert.deepEqual(await note.evaluate(element => {
+        const heading = element.nextElementSibling;
+        const box = heading.nextElementSibling;
+        const style = getComputedStyle(element);
+        return [heading.textContent, heading.parentElement.id, box.classList.contains('core-summary-box'),
+          style.fontSize, style.fontStyle, style.borderTopStyle,
+          getComputedStyle(box.firstElementChild).marginTop];
+      }), ['核心结论', 'report-content', true, '12.5px', 'italic', 'solid', '0px']);
+      if (!large) {
+        await page.locator('#report-content').screenshot({
+          animations: 'disabled', path: path.join(run, 'report-opening-' + width + '.png'),
+        });
+      }
+      await page.evaluate(() => openHistoryEntry('synthetic-step4-history'));
+      await page.locator('#report-content').getByText('合成标准报告正文。').waitFor();
+      await page.evaluate(() => { setViewStep(4); setViewStep(5); });
+      await page.locator('#report-content').getByText('合成当前结论。').waitFor();
       await page.close();
     }
   }
@@ -564,7 +594,7 @@ async function main() {
       }
       if (url.origin !== origin) return route.abort('blockedbyclient');
       if (url.pathname === '/api/history/synthetic-step4-history') {
-        return json(route, {mode:'survey', report_md:insightMd, report_mode:'insight', version:1});
+        return json(route, {mode:'survey', report_md:legacyInsight, report_mode:'insight', version:1});
       }
       if (/^\/api\/(stats|report)\/synthetic-step4-/.test(url.pathname)) return route.continue();
       if (!url.pathname.startsWith('/api/')) return route.continue();
@@ -801,7 +831,8 @@ async function main() {
     const content = page.locator('#report-content');
     const tools = '.report-audit-group-tools';
     const core = content.locator('.core-summary-box');
-    assert.equal(await core.locator('h2').innerText(), '三、核心结论');
+    assert.equal(await content.locator(':scope > h2').filter({hasText:'三、核心结论'}).innerText(), '三、核心结论');
+    assert.equal(await core.locator('h2').count(), 0);
     assert.equal(await core.locator(tools).count(), 3);
     assert.equal(await core.locator('p').filter({hasText:'独立编号主观点'}).locator(':scope > ' + tools).count(), 1);
     assert.equal(await core.locator('ol > li').filter({hasText:'有序列表主观点'}).locator(tools).count(), 1);
