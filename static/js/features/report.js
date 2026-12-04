@@ -100,6 +100,10 @@ function normalizeReportLlmUsage(raw) {
       usage_missing_call_count: _normalizeReportUsageNumber(source.usage_missing_call_count),
       active_calls: _normalizeReportUsageNumber(source.active_calls),
       active_models: _normalizeReportActiveModels(source.active_models),
+      model_usage: source.model_usage,
+      estimated_cost_usd: source.estimated_cost_usd ?? null,
+      cost_status: source.cost_status,
+      cost_incomplete: source.cost_incomplete === true,
     };
   };
   const phases = {};
@@ -282,8 +286,17 @@ function renderReportLlmUsage({ progressState = null, running = false } = {}) {
   const toolbarVisible = hasReport || Boolean(usageState) || running;
   popover.hidden = !toolbarVisible;
   if (!toolbarVisible) setReportLlmPopoverOpen(false);
-  toolbarTotal.textContent = summary.total || REPORT_LLM_LEGACY_TEXT;
-  toolbarNote.textContent = summary.note;
+  const totals = usageState?.totals;
+  const versionCost = summary.legacy || !totals?.cost_status
+    ? (running ? '估算待统计' : '历史未分拆')
+    : window.UsageCost?.task(totals, {noCalls: !totals.call_count}) || '—';
+  toolbarTotal.textContent = `当前版本阶段消耗（${versionCost}）`;
+  toolbarNote.textContent = [summary.total, summary.note].filter(Boolean).join(' · ');
+  const badge = $('report-cost-badge');
+  if (badge) {
+    badge.textContent = versionCost;
+    badge.hidden = !hasReport || running;
+  }
   const quick = ctx?.reportMode === 'quick';
   const phases = quick ? ['writing', 'audit'] : REPORT_PHASE_ORDER;
   toolbarPhases.innerHTML = phases.map(phase => {
@@ -319,6 +332,9 @@ function renderReportLlmUsage({ progressState = null, running = false } = {}) {
       { running: running && state.viewMode === 'session', hasReport },
     );
     const detailLines = _reportUsagePhaseDetailLines(phaseUsage, meta);
+    if (hasPhaseData && phaseUsage?.cost_status && window.UsageCost) {
+      detailLines.push('估算费用 ' + window.UsageCost.task(phaseUsage));
+    }
     return `
       <div class="${className}">
         <strong>${esc(phaseLabel)}</strong>
@@ -2562,6 +2578,43 @@ $('btn-report-history')?.addEventListener('click', () => {
   loadHistory();
 });
 $('btn-report-back-session')?.addEventListener('click', () => switchReportContext('session'));
+let reportRelatedCostRequest;
+
+async function loadReportRelatedCost() {
+  const panel = $('report-related-cost');
+  const id = activeReportId();
+  if (!panel || !id || !window.UsageCost) return;
+  const history = state.viewMode === 'history';
+  const url = `/api/report/${encodeURIComponent(id)}/usage-summary${history ? '?' + new URLSearchParams({history_id: id}) : ''}`;
+  const controller = new AbortController();
+  reportRelatedCostRequest?.abort();
+  reportRelatedCostRequest = controller;
+  panel.hidden = false;
+  panel.textContent = '正在读取报告关联费用…';
+  try {
+    const response = await fetch(url, {cache: 'no-store', signal: controller.signal});
+    if (response.status === 401) {
+      if (reportRelatedCostRequest === controller) panel.textContent = '登录后可查看当前账号在这份报告上的费用。';
+      return;
+    }
+    if (!response.ok) throw new Error('读取报告关联费用失败');
+    const summary = await response.json();
+    if (reportRelatedCostRequest !== controller || id !== activeReportId() || history !== (state.viewMode === 'history')) return;
+    const labels = {prep: '前置规划', generation: '报告产出', audit: '原意核验', qa: '报告追问', translate: '证据翻译'};
+    const display = bucket => bucket?.task_count
+      ? window.UsageCost.amount(bucket.estimated_cost_usd, bucket.cost_incomplete)
+      : '暂无记录';
+    panel.innerHTML = `<div class="report-related-cost__total"><strong>当前账号累计关联费用</strong><strong>${esc(display(summary))}</strong></div>
+      <p class="report-related-cost__scope">含多版本产出/核验/追问等关联任务</p>
+      <dl>${Object.entries(labels).map(([key, label]) => `<div><dt>${label}</dt><dd>${esc(display(summary.buckets?.[key]))}</dd></div>`).join('')}</dl>
+      <p>按接口平均单价（USD）估算，不代表最终账单。${summary.has_legacy_estimates ? ' 含按当前均价反算的历史参考费用。' : ''}${summary.cost_incomplete ? ' 部分费用或用量待补全。' : ''}</p>`;
+  } catch (error) {
+    if (reportRelatedCostRequest === controller && error.name !== 'AbortError') {
+      panel.textContent = '暂时无法读取关联费用，重新打开可重试。';
+    }
+  }
+}
+
 function setReportLlmPopoverOpen(open) {
   const popover = $('report-llm-popover');
   const trigger = $('btn-report-llm-usage');
@@ -2571,6 +2624,14 @@ function setReportLlmPopoverOpen(open) {
   popover.classList.toggle('report-llm-popover--open', nextOpen);
   trigger.setAttribute('aria-expanded', String(nextOpen));
   panel.hidden = !nextOpen;
+  if (nextOpen) {
+    void loadReportRelatedCost();
+  } else {
+    reportRelatedCostRequest?.abort();
+    reportRelatedCostRequest = null;
+    const cost = $('report-related-cost');
+    if (cost) cost.hidden = true;
+  }
 }
 
 $('btn-report-llm-usage')?.addEventListener('click', e => {

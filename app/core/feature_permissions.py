@@ -20,6 +20,8 @@ FEATURE_TREE = [
          "tabs": ["functions", "system"], "admin_tabs": ["system"]},
         {"key": "members", "label": "成员与权限", "tab": "perms", "admin_only": True},
         {"key": "audit", "label": "操作日志", "tab": "audit", "view_only": True},
+        {"key": "usage_cost", "label": "费用与预算", "tab": "usage_cost",
+         "admin_only": True, "allow_local_read": True},
     ]},
 ]
 ALL_PERMS = [item["key"] for group in FEATURE_TREE for item in group["children"]]
@@ -55,4 +57,5 @@ def permission_levels(user: dict) -> dict[str, str]:
     # Ordinary whitelist entries can never create administrators.
     levels.pop("members", None)
     levels.pop("model_settings", None)
+    levels.pop("usage_cost", None)
     return levels

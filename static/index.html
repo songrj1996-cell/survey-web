@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=93" />
+  <link rel="stylesheet" href="/static/style.css?v=95" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
   <link rel="stylesheet" href="/static/report-sources.css?v=2" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
@@ -633,14 +633,15 @@
                   <rect x="11" y="7" width="3" height="9" rx="1" />
                   <rect x="16" y="4" width="3" height="12" rx="1" />
                 </svg>
-                模型用量
+                模型用量 <span class="report-cost-badge" id="report-cost-badge" hidden></span>
               </button>
               <div class="report-toolbar__llm" id="report-toolbar-llm" role="region" aria-label="当前报告模型用量" hidden>
                 <div class="report-toolbar__llm-head">
-                  <strong id="report-toolbar-llm-total">该版本未记录模型/token用量</strong>
+                  <strong id="report-toolbar-llm-total">当前版本阶段消耗（历史未分拆）</strong>
                   <span id="report-toolbar-llm-note"></span>
                 </div>
                 <div class="report-toolbar__llm-phases" id="report-toolbar-llm-phases"></div>
+                <section class="report-related-cost" id="report-related-cost" aria-live="polite" hidden></section>
               </div>
             </div>
             <div class="export-dropdown" id="export-dropdown">
@@ -1878,6 +1879,10 @@
                 <svg class="settings-nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8m-8 5h8m-8 5h5"/></svg>
                 <span>操作日志</span>
               </button>
+              <button type="button" class="settings-nav__item" id="stab-usage_cost-nav" data-stab="usage_cost" data-label="费用与预算" aria-label="费用与预算" title="费用与预算" style="display:none">
+                <svg class="settings-nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19h16M7 15v-3m5 3V8m5 7V4"/></svg>
+                <span>费用与预算</span>
+              </button>
             </section>
           </nav>
           <!-- 右内容 -->
@@ -1908,6 +1913,7 @@
                 <div class="spinner" style="margin:0 auto"></div>
               </div>
             </div>
+            <div id="stab-content-usage_cost" data-settings-panel style="display:none"></div>
             <div id="stab-content-audit" data-settings-panel style="display:none">
               <div class="hist-empty">
                 <div class="spinner" style="margin:0 auto"></div>
@@ -2079,7 +2085,8 @@
             </div>
           </div>
 
-          <div class="profile-usage-summary" aria-live="polite">
+          <div class="profile-usage-summary profile-usage-summary--cost" aria-live="polite">
+            <div class="profile-usage-card usage-cost-card"><span>估算总费用（美元 · 均价）</span><strong id="profile-usage-cost">—</strong><span id="profile-usage-cost-detail"></span></div>
             <div class="profile-usage-card"><span>总 Token</span><strong id="profile-usage-total">—</strong></div>
             <div class="profile-usage-card"><span>输入 Token</span><strong id="profile-usage-input">—</strong></div>
             <div class="profile-usage-card"><span>输出 Token</span><strong id="profile-usage-output">—</strong></div>
@@ -2089,6 +2096,10 @@
           <div class="profile-usage-incomplete" id="profile-usage-incomplete" hidden></div>
 
           <div class="profile-usage-controls">
+            <div class="profile-periods profile-usage-views" role="group" aria-label="用量查看方式">
+              <button class="is-active" type="button" data-profile-usage-view="task" aria-pressed="true">按单次任务查看</button>
+              <button type="button" data-profile-usage-view="report" aria-pressed="false">按报告/项目汇总</button>
+            </div>
             <label>
               <span>任务类型</span>
               <select id="profile-usage-category">
@@ -2215,16 +2226,17 @@
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.0/marked.min.js"></script>
   <!-- app.js 已按业务线拆分;顺序固定:core 最先,各 feature 居中(均含原顺序的初始化代码) -->
   <script src="/static/js/core/core.js?v=42"></script>
-  <script src="/static/js/core/feature-permissions.js?v=5"></script>
+  <script src="/static/js/core/feature-permissions.js?v=6"></script>
   <script src="/static/js/features/report-sources.js?v=1"></script>
   <script src="/static/js/features/survey.js?v=47"></script>
   <script src="/static/js/features/survey-entry.js?v=12"></script>
   <script src="/static/js/features/questionnaire-sources.js?v=6"></script>
   <script src="/static/js/features/report-postwrite-review.js?v=11"></script>
-  <script src="/static/js/features/report.js?v=70"></script>
-  <script src="/static/js/features/profile.js?v=2"></script>
+  <script src="/static/js/features/admin-cost.js?v=2"></script>
+  <script src="/static/js/features/report.js?v=72"></script>
+  <script src="/static/js/features/profile.js?v=4"></script>
   <script src="/static/js/features/model-settings.js?v=5"></script>
-  <script src="/static/js/features/settings.js?v=46"></script>
+  <script src="/static/js/features/settings.js?v=47"></script>
   <script src="/static/js/features/history.js?v=40"></script>
   <script src="/static/js/features/interview.js?v=10"></script>
   <script src="/static/js/features/interview-v2.js?v=7"></script>

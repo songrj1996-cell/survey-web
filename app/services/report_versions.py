@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import datetime
 import re
 
+from app.services import llm_cost
 from app.services.llm_model_settings import record_model_snapshot
 from app.core.config import MAX_REPORT_VERSIONS
 from app.services.report_modes import is_retired_quick_report, MODE_SNAPSHOT_FIELDS, MODE_OBJECT_FIELDS
@@ -433,6 +434,10 @@ def _merge_completion_usage(previous: dict, current: dict) -> dict:
         for key in ("models_used", "fallback_models_used"):
             value[key] = list(dict.fromkeys([*(left.get(key) or []), *(right.get(key) or [])]))
         value.update(active_calls=0, active_models={})
+        model_usage = llm_cost.merge_model_usage(left.get("model_usage", {}), right.get("model_usage", {}))
+        unknown_usage = any(side.get("cost_incomplete") or (side.get("call_count") and not side.get("model_usage"))
+                            for side in (left, right))
+        llm_cost.apply_phase_cost(value, model_usage, extra_incomplete=unknown_usage)
         return value
     if previous and current:
         result["totals"] = merge(previous.get("totals", {}), current.get("totals", {}))

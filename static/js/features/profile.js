@@ -21,7 +21,10 @@ const profileState = {
     period: '30d',
     category: '',
     status: '',
+    view: 'task',
     records: [],
+    reportGroups: [],
+    request: null,
     summary: null,
     nextOffset: null,
     generatedAt: '',
@@ -79,6 +82,29 @@ function profileUsageTokenText(record) {
   return `${missing ? '≥ ' : ''}${total.toLocaleString('zh-CN')} token`;
 }
 
+function renderProfileModelCosts(record) {
+  const cost = record.cost_summary;
+  const rows = record.model_usage_breakdown;
+  if (!rows?.length) {
+    if (cost?.cost_status === 'legacy_multi') return '<p class="profile-usage-cost-note">这条历史记录只有合计 Token，无法按各模型均价估算费用。</p>';
+    if (cost?.cost_status === 'legacy_single') return '<p class="profile-usage-cost-note">按当前均价反算，仅供参考。</p>';
+    return '';
+  }
+  return `<div class="usage-cost-table-wrap profile-usage-model-table" tabindex="0" role="region" aria-label="按模型拆分的费用明细">
+    <table class="usage-cost-table">
+      <thead><tr><th>模型</th><th>环节</th><th>备用</th><th>调用</th><th>输入 Token</th><th>输出 Token</th><th>冻结均价</th><th>小计</th></tr></thead>
+      <tbody>${rows.map(row => {
+        const price = window.UsageCost.hasAmount(row.unit_price_usd)
+          ? `${window.UsageCost.money(row.unit_price_usd)} / ${profileUsageNumber(row.price_unit_tokens).toLocaleString('zh-CN')} Token`
+          : (row.estimated_cost_usd == null ? '缺单价' : '多种均价');
+        return `<tr><th scope="row">${esc(row.model || '未知模型')}</th><td>${esc(row.model_task_label || row.model_task_key || '—')}</td>
+          <td>${row.fallback ? '是' : '—'}</td><td>${profileUsageNumber(row.call_count)}</td>
+          <td>${profileUsageNumber(row.input_tokens).toLocaleString('zh-CN')}</td><td>${profileUsageNumber(row.output_tokens).toLocaleString('zh-CN')}</td>
+          <td>${esc(price)}</td><td>${esc(window.UsageCost.amount(row.estimated_cost_usd, row.cost_incomplete))}</td></tr>`;
+      }).join('')}</tbody>
+    </table></div>`;
+}
+
 function renderProfileUsage() {
   const usage = profileState.usage;
   const summary = usage.summary || {};
@@ -92,14 +118,21 @@ function renderProfileUsage() {
   $('profile-usage-output').textContent = profileUsageNumber(summary.output_tokens).toLocaleString('zh-CN');
   $('profile-usage-tasks').textContent = profileUsageNumber(summary.task_count).toLocaleString('zh-CN');
 
+  const cost = window.UsageCost;
+  $('profile-usage-cost').textContent = usage.summary ? cost.amount(summary.estimated_cost_usd, summary.cost_incomplete) : '—';
+  $('profile-usage-cost-detail').textContent = usage.summary && summary.priced_task_count != null
+    ? `${profileUsageNumber(summary.priced_task_count)} / ${profileUsageNumber(summary.task_count)} 个任务有费用估算` : '';
   const incomplete = $('profile-usage-incomplete');
-  incomplete.hidden = !missing;
-  incomplete.textContent = missing
-    ? `其中 ${missing.toLocaleString('zh-CN')} 次模型调用没有返回完整 usage，以上 Token 为已记录到的最低值。`
-    : '';
+  const notes = [];
+  if (missing) notes.push(`${missing.toLocaleString('zh-CN')} 次调用用量未完整返回。`);
+  if (summary.unpriced_task_count) notes.push(`${summary.unpriced_task_count} 个任务暂无费用估算。`);
+  if (summary.has_legacy_estimates) notes.push('总额含按当前均价反算的历史参考费用。');
+  incomplete.hidden = notes.length === 0;
+  incomplete.textContent = notes.join(' ');
 
-  const records = Array.isArray(usage.records) ? usage.records : [];
-  $('profile-usage-list').innerHTML = records.map(record => {
+  const byReport = usage.view === 'report';
+  const records = byReport ? usage.reportGroups : usage.records;
+  const renderRecord = record => {
     const category = PROFILE_USAGE_CATEGORY_LABELS[record.category] || '其他';
     const status = PROFILE_USAGE_STATUS_LABELS[record.status] || '未知';
     const title = record.title
@@ -122,7 +155,10 @@ function renderProfileUsage() {
             <strong title="${esc(title)}">${esc(title)}</strong>
             <span>${esc(category)}</span>
           </span>
-          <span class="profile-usage-record__tokens">${esc(profileUsageTokenText(record))}</span>
+          <span class="profile-usage-record__tokens profile-usage-record__cost">
+            <strong>${esc(cost.task(record.cost_summary, {noCalls: !record.call_count}))}</strong>
+            <small>${esc(profileUsageTokenText(record))}</small>
+          </span>
           <span class="profile-usage-status profile-usage-status--${esc(record.status || 'failed')}">${esc(status)}</span>
         </summary>
         <div class="profile-usage-record__details">
@@ -132,10 +168,19 @@ function renderProfileUsage() {
           <div class="profile-usage-detail"><span>输入 Token</span><strong>${profileUsageNumber(record.input_tokens).toLocaleString('zh-CN')}</strong></div>
           <div class="profile-usage-detail"><span>输出 Token</span><strong>${profileUsageNumber(record.output_tokens).toLocaleString('zh-CN')}</strong></div>
           <div class="profile-usage-detail"><span>缺失 usage</span><strong>${profileUsageNumber(record.usage_missing_call_count).toLocaleString('zh-CN')} 次</strong></div>
+          ${renderProfileModelCosts(record)}
           ${historyAction ? `<div class="profile-usage-record__actions">${historyAction}</div>` : ''}
         </div>
       </details>`;
-  }).join('');
+  };
+  $('profile-usage-list').innerHTML = (byReport ? records.map(group => `
+    <details class="profile-usage-group">
+      <summary><strong>${esc(group.title || group.records[0]?.action || 'AI 任务')}</strong>
+        <span>${esc(PROFILE_USAGE_CATEGORY_LABELS[group.category] || '其他')} · ${profileUsageNumber(group.task_count)} 次任务</span>
+        <span class="profile-usage-group__cost">${esc(cost.amount(group.estimated_cost_usd, group.cost_incomplete))}</span>
+      </summary>
+      <div class="profile-usage-group__records">${group.records.map(renderRecord).join('')}</div>
+    </details>`) : records.map(renderRecord)).join('');
 
   const empty = $('profile-usage-empty');
   empty.hidden = usage.loading || records.length > 0;
@@ -151,11 +196,17 @@ function renderProfileUsage() {
 
 async function loadProfileUsage({ reset = true } = {}) {
   const usage = profileState.usage;
-  if (usage.loading) return;
+  if (usage.loading && !reset) return;
+  usage.request?.abort();
+  const controller = new AbortController();
+  usage.request = controller;
   usage.loading = true;
   if (reset) {
     usage.records = [];
+    usage.reportGroups = [];
     usage.nextOffset = null;
+    usage.summary = null;
+    usage.generatedAt = '';
   }
   usage.error = '';
   renderProfileUsage();
@@ -163,26 +214,34 @@ async function loadProfileUsage({ reset = true } = {}) {
     period: usage.period,
     offset: String(reset ? 0 : (usage.nextOffset || 0)),
     limit: '20',
+    group_by: usage.view,
   });
   if (usage.category) params.set('category', usage.category);
   if (usage.status) params.set('status', usage.status);
   try {
-    const response = await fetch(`/api/profile/llm-usage?${params}`, { cache: 'no-store' });
+    const response = await fetch(`/api/profile/llm-usage?${params}`, { cache: 'no-store', signal: controller.signal });
     const data = await response.json().catch(() => ({}));
+    if (usage.request !== controller) return;
     if (!response.ok) throw new Error(profileErrorMessage(data, '读取用量记录失败'));
     usage.records = reset
       ? (data.records || [])
       : [...usage.records, ...(data.records || [])];
+    usage.reportGroups = reset
+      ? (data.report_groups || [])
+      : [...usage.reportGroups, ...(data.report_groups || [])];
     usage.summary = data.summary || {};
     usage.nextOffset = data.next_offset ?? null;
     usage.generatedAt = data.generated_at || new Date().toISOString();
     usage.loaded = true;
   } catch (error) {
+    if (usage.request !== controller || error.name === 'AbortError') return;
     usage.error = error.message || '读取用量记录失败';
     showToast(error.message || '读取用量记录失败', 'error');
   } finally {
-    usage.loading = false;
-    renderProfileUsage();
+    if (usage.request === controller) {
+      usage.loading = false;
+      renderProfileUsage();
+    }
   }
 }
 
@@ -406,6 +465,19 @@ document.querySelectorAll('[data-profile-period]').forEach(button => {
       item.classList.toggle('is-active', item === button);
     });
     loadProfileUsage().catch(() => {});
+  });
+});
+
+document.querySelectorAll('[data-profile-usage-view]').forEach(button => {
+  button.addEventListener('click', () => {
+    const view = button.dataset.profileUsageView;
+    if (profileState.usage.view === view) return;
+    profileState.usage.view = view;
+    document.querySelectorAll('[data-profile-usage-view]').forEach(item => {
+      item.classList.toggle('is-active', item === button);
+      item.setAttribute('aria-pressed', String(item === button));
+    });
+    void loadProfileUsage();
   });
 });
 

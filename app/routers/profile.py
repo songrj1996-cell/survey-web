@@ -1,4 +1,6 @@
 """个人中心：当前账号信息与个人 LLM Key 管理。"""
+from typing import Annotated
+
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.schemas.requests import UserLlmKeyUpdateRequest
@@ -41,6 +43,7 @@ async def get_profile_llm_usage(
     status: str = Query("", pattern="^(|running|completed|failed|cancelled)$"),
     offset: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    group_by: Annotated[str, Query(pattern="^(task|report)$")] = "task",
 ):
     login = await _profile_login(request)
     try:
@@ -51,6 +54,7 @@ async def get_profile_llm_usage(
             status=status,
             offset=offset,
             limit=limit,
+            **({"group_by": group_by} if group_by == "report" else {}),
         )
     except UsageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

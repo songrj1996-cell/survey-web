@@ -47,6 +47,7 @@ from app.core.parsing import _parse_file
 from app.core.llm_context import current_llm_api_key
 from app.core.responses import sse_event
 from app.core.runtime_logging import runtime_log
+from app.services import llm_cost
 from app.services.report_runtime_logging import log_survey_stream, report_log_phase, report_log_failure, report_log_run
 from app.core.security import (
     _assign_session_owner,
@@ -322,6 +323,7 @@ class _ReportLLMUsageTracker:
         self._closed_call_ids: dict[str, set[str]] = {
             phase: set() for phase in phases
         }
+        self._model_usage = {phase: {} for phase in phases}
         self._legacy_call_sequence = 0
         self._changed = asyncio.Event()
 
@@ -420,8 +422,13 @@ class _ReportLLMUsageTracker:
             if "usage_complete" not in event and status == "completed":
                 # 兼容现有测试桩/调用方；正式客户端始终显式提供完整性标记。
                 usage_complete = usage_values is not None
-            if usage_values is None or not usage_complete:
+            incomplete = usage_values is None or not usage_complete
+            if incomplete:
                 phase_usage["usage_missing_call_count"] += 1
+            model = attempted_model or started_model or response_model
+            llm_cost.add_attempt_usage(self._model_usage[phase], (model, response_model),
+                                       model=model, response_model=response_model,
+                                       usage=usage if usage_values is not None else None, incomplete=incomplete)
             self._changed.set()
 
         return _record
@@ -455,6 +462,8 @@ class _ReportLLMUsageTracker:
                     ):
                         phase_usage["fallback_models_used"].append(attempted_model)
                 phase_usage["usage_missing_call_count"] += 1
+                llm_cost.add_attempt_usage(self._model_usage[phase], (attempted_model, ""),
+                                           model=attempted_model, incomplete=True)
                 closed_call_ids.add(call_id)
                 active_attempts.pop(call_id, None)
                 changed = True
@@ -474,7 +483,10 @@ class _ReportLLMUsageTracker:
     def snapshot(self) -> dict:
         phases = deepcopy(self._phases)
         totals = _empty_report_llm_phase()
+        prices = llm_cost.catalog_prices() if any(self._model_usage.values()) else {}
         for phase, phase_usage in phases.items():
+            model_usage = llm_cost.price_attempt_groups(self._model_usage[phase].values(), prices)
+            llm_cost.apply_phase_cost(phase_usage, model_usage)
             for key in (
                 "input_tokens",
                 "output_tokens",
@@ -493,6 +505,8 @@ class _ReportLLMUsageTracker:
                 totals["active_models"][model] = (
                     int(totals["active_models"].get(model) or 0) + int(count or 0)
                 )
+        model_usage = llm_cost.merge_model_usage(*(usage["model_usage"] for usage in phases.values()))
+        llm_cost.apply_phase_cost(totals, model_usage)
         return {
             "schema_version": 1,
             "phases": phases,

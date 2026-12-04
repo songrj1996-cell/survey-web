@@ -1,15 +1,22 @@
 """个人 LLM 任务用量记录、聚合与查询。"""
 from __future__ import annotations
 
+import csv
 import hashlib
-from copy import deepcopy
+import io
 import math
+import re
+from collections import defaultdict
+from copy import deepcopy
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.core import config
+from app.core.llm_model_registry import task_catalog
 from app.core.security import _visible_to_owner
+from app.services import llm_cost
 from app.services.report_runtime_logging import log_model_attempt, model_attempt_details
 from app.storage.llm_usage import UsageStorageError, load_llm_usage, mutate_llm_usage
 from app.storage.sessions import get_session
@@ -18,6 +25,7 @@ from app.storage.sessions import get_session
 _ALLOWED_PERIODS = {"7d", "30d", "all"}
 _ALLOWED_CATEGORIES = {"survey", "comment", "interview", "annotate", "other"}
 _ALLOWED_STATUSES = {"running", "completed", "failed", "cancelled"}
+_MODEL_TASK_LABELS = {task["key"]: task["label"] for task in task_catalog()}
 
 
 class UsageUnavailableError(RuntimeError):
@@ -97,6 +105,8 @@ class LLMUsageRecorder:
         self._closed_calls: set[str] = set()
         self._finished = False
         self._model_setting_calls = {}
+        self._open_cost_attempts = {}
+        self._cost_usage = {}
         self._model_log_state = {}
         self._record = {
             "id": self.record_id,
@@ -118,6 +128,8 @@ class LLMUsageRecorder:
             "usage_reported_call_count": 0,
             "usage_missing_call_count": 0,
             "model_settings_used": [],
+            "model_usage_breakdown": [],
+            "cost_summary": llm_cost.cost_summary([]),
         }
         self._insert()
 
@@ -169,6 +181,9 @@ class LLMUsageRecorder:
                     event.get("response_model") or event.get("model"),
                 )
             if status not in {"completed", "failed"}:
+                if call_id not in self._closed_calls:
+                    self._open_cost_attempts[call_id] = (event, details)
+                self._record["cost_summary"] = {**self._record["cost_summary"], "cost_incomplete": True}
                 self._record["updated_at"] = _iso_now()
                 self._persist()
                 return
@@ -187,10 +202,32 @@ class LLMUsageRecorder:
                     usage.get("total_tokens")
                 )
                 self._record["usage_reported_call_count"] += 1
-            if not isinstance(usage, dict) or not event.get("usage_complete"):
+            incomplete = not isinstance(usage, dict) or not event.get("usage_complete")
+            if incomplete:
                 self._record["usage_missing_call_count"] += 1
+            started, started_details = self._open_cost_attempts.pop(call_id, ({}, {}))
+            self._remember_cost_attempt({**started, **event}, {**started_details, **details},
+                                        usage if isinstance(usage, dict) else None, incomplete)
+            self._refresh_cost()
             self._record["updated_at"] = _iso_now()
             self._persist()
+
+    def _remember_cost_attempt(self, event, details, usage, incomplete):
+        model = _clean_text(event.get("model") or event.get("requested_model"), 100)
+        alias = _clean_text(event.get("response_model"), 100)
+        task_key = _clean_text(event.get("model_task_key") or details.get("model_task_key"), 100)
+        fallback = bool(event.get("fallback") or details.get("fallback"))
+        llm_cost.add_attempt_usage(self._cost_usage, (model or alias, task_key, fallback, alias),
+                                   model=model or alias, response_model=alias, usage=usage, incomplete=incomplete,
+                                   model_task_key=task_key, fallback=fallback)
+
+    def _refresh_cost(self):
+        prices = llm_cost.catalog_prices() if self._cost_usage else {}
+        rows = llm_cost.price_attempt_groups(self._cost_usage.values(), prices, task=True)
+        self._record["model_usage_breakdown"] = list(rows.values())
+        self._record["cost_summary"] = llm_cost.cost_summary(
+            rows.values(), extra_incomplete=bool(self._open_cost_attempts),
+        )
 
     def _remember_model_settings(self, call_id, status, event, details):
         if not details:
@@ -238,6 +275,11 @@ class LLMUsageRecorder:
             if self._finished:
                 return
             self._finished = True
+            for event, details in self._open_cost_attempts.values():
+                self._remember_cost_attempt(event, details, None, True)
+                self._record["usage_missing_call_count"] += 1
+            self._open_cost_attempts.clear()
+            self._refresh_cost()
             now = _iso_now()
             self._record["status"] = resolved
             self._record["updated_at"] = now
@@ -281,8 +323,14 @@ def _parse_timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _public_record(record: dict) -> dict:
+def _public_record(record: dict, prices: dict | None = None) -> dict:
+    breakdown, cost = llm_cost.record_cost(record, llm_cost.catalog_prices() if prices is None else prices)
     return {
+        "model_usage_breakdown": [
+            {**row, "model_task_label": _MODEL_TASK_LABELS.get(_clean_text(row.get("model_task_key"), 100), "")}
+            for row in breakdown if isinstance(row, dict)
+        ],
+        "cost_summary": cost,
         "id": _clean_text(record.get("id"), 100),
         "category": _clean_text(record.get("category"), 40) or "other",
         "action": _clean_text(record.get("action")) or "AI 任务",
@@ -350,6 +398,7 @@ def get_user_llm_usage(
     status: str = "",
     offset: int = 0,
     limit: int = 20,
+    group_by: str = "task",
 ) -> dict:
     owner_id = _owner_id(login)
     if not owner_id:
@@ -360,22 +409,10 @@ def get_user_llm_usage(
     safe_offset = max(0, int(offset or 0))
     safe_limit = min(100, max(1, int(limit or 20)))
 
-    try:
-        owners = load_llm_usage()
-    except UsageStorageError as exc:
-        raise UsageUnavailableError("暂时无法读取用量记录，请稍后重试；这不代表没有用量") from exc
-    records = [_public_record(item) for item in owners.get(owner_id, [])]
-    cutoff = None
-    if selected_period != "all":
-        days = 7 if selected_period == "7d" else 30
-        cutoff = _utc_now() - timedelta(days=days)
-    period_records = [
-        item for item in records
-        if cutoff is None
-        or ((_parse_timestamp(item.get("started_at")) or datetime.min.replace(
-            tzinfo=timezone.utc
-        )) >= cutoff)
-    ]
+    prices = llm_cost.catalog_prices()
+    records = _owners().get(owner_id, [])
+    cutoff = _usage_cutoff(selected_period)
+    period_records = [_public_record(item, prices) for item in records if _within_period(item, cutoff)]
     period_records.sort(
         key=lambda item: _parse_timestamp(item.get("started_at"))
         or datetime.min.replace(tzinfo=timezone.utc),
@@ -383,7 +420,7 @@ def get_user_llm_usage(
     )
 
     summary = {
-        "task_count": len(period_records),
+        **_aggregate_cost(period_records),
         "input_tokens": sum(item["input_tokens"] for item in period_records),
         "output_tokens": sum(item["output_tokens"] for item in period_records),
         "total_tokens": sum(item["total_tokens"] for item in period_records),
@@ -397,15 +434,211 @@ def get_user_llm_usage(
         if (not selected_category or item["category"] == selected_category)
         and (not selected_status or item["status"] == selected_status)
     ]
-    page = filtered[safe_offset:safe_offset + safe_limit]
+    by_report = group_by == "report"
+    items = _report_groups(records, filtered) if by_report else filtered
+    page = items[safe_offset:safe_offset + safe_limit]
     next_offset = safe_offset + len(page)
     return {
         "period": selected_period,
         "category": selected_category,
         "status": selected_status,
         "summary": summary,
-        "records": page,
+        "records": [] if by_report else page,
         "total_records": len(filtered),
-        "next_offset": next_offset if next_offset < len(filtered) else None,
+        "next_offset": next_offset if next_offset < len(items) else None,
+        **({"report_groups": page} if by_report else {}),
         "generated_at": _iso_now(),
     }
+
+
+_REPORT_ACTIONS = {
+    "题型识别": "prep", "方案规划": "prep", "方案调整": "prep",
+    "报告生成": "generation", "重新生成报告": "generation", "继续核验": "audit",
+    "报告追问": "qa", "历史报告追问": "qa", "证据翻译": "translate",
+}
+_PUBLIC_ACTIONS = {
+    "survey": set(_REPORT_ACTIONS),
+    "comment": {"评论分析"},
+    "annotate": {"上传翻译与识别", "AI 作答识别", "回答质量识别", "上传列名翻译",
+                 "质量标注后台任务", "识别任务公告"},
+    "interview": {"访谈报告生成", "访谈报告修订", "访谈报告批量修订", "V2 玩家档案生成",
+                  "V2 跨玩家分析", "V2 访谈报告生成", "V2 报告单章节重生成",
+                  "V2 单玩家档案重跑", "V2 单模块分析重跑", "V2 报告章节重审"},
+    "other": {"API Key 连接验证", "AI 任务"},
+}
+_PUBLIC_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
+
+
+def _owners() -> dict:
+    try:
+        return load_llm_usage()
+    except UsageStorageError as exc:
+        raise UsageUnavailableError("暂时无法读取用量记录，请稍后重试；这不代表没有用量") from exc
+
+
+def _usage_cutoff(period: str) -> datetime | None:
+    return None if period == "all" else _utc_now() - timedelta(days=7 if period == "7d" else 30)
+
+
+def _within_period(record: dict, cutoff: datetime | None) -> bool:
+    if cutoff is None:
+        return True
+    started = _parse_timestamp(record.get("started_at"))
+    return started is not None and started >= cutoff
+
+
+def _aggregate_cost(records: list) -> dict:
+    costs = [record["cost_summary"] for record in records]
+    priced = sum(cost.get("estimated_cost_usd") is not None for cost in costs)
+    total = llm_cost.sum_costs(cost.get("estimated_cost_usd") for cost in costs)
+    return {
+        "currency": "USD",
+        "estimated_cost_usd": total if records else 0.0,
+        "cost_incomplete": any(cost.get("cost_incomplete") for cost in costs)
+        or any(record.get("status") == "running" for record in records),
+        "has_legacy_estimates": any(cost.get("cost_status") == "legacy_single" for cost in costs),
+        "task_count": len(records),
+        "priced_task_count": priced,
+        "unpriced_task_count": len(records) - priced,
+    }
+
+
+def _report_aliases(records: list) -> dict:
+    aliases = defaultdict(set)
+    for record in records:
+        reference, history = record.get("reference_id"), record.get("history_id")
+        if reference and history and reference != history:
+            aliases[(record.get("category"), reference)].add(history)
+    return aliases
+
+
+def _canonical_history(record: dict, aliases: dict) -> str:
+    reference, history = record.get("reference_id") or "", record.get("history_id") or ""
+    if history and history != reference:
+        return history
+    known = aliases.get((record.get("category"), reference), set())
+    return next(iter(known)) if len(known) == 1 else history
+
+
+def _report_groups(all_records: list, filtered: list) -> list:
+    aliases = _report_aliases(all_records)
+    groups = {}
+    for record in filtered:
+        category, reference = record["category"], record["reference_id"]
+        history = _canonical_history(record, aliases)
+        key = (category, history or reference or record["id"])
+        group = groups.setdefault(key, {"title": "", "category": category, "history_id": history, "records": []})
+        group["records"].append(record)
+        group["title"] = group["title"] or record["title"]
+    return [{**group, **_aggregate_cost(group["records"])} for group in groups.values()]
+
+
+def get_report_related_usage_summary(login: dict | None, *, session_id="", history_id="") -> dict:
+    owner = _owner_id(login)
+    owner_records = _owners().get(owner, [])
+    aliases = _report_aliases(owner_records)
+    related = []
+    target_id = history_id or session_id
+    if not history_id:
+        known = aliases.get(("survey", session_id), set())
+        if len(known) == 1:
+            target_id = next(iter(known))
+    prices = llm_cost.catalog_prices()
+    for item in owner_records:
+        if item.get("category") != "survey" or item.get("action") not in _REPORT_ACTIONS:
+            continue
+        item_id = _canonical_history(item, aliases) or item.get("reference_id")
+        if target_id and item_id == target_id:
+            related.append(_public_record(item, prices))
+    buckets = {key: [] for key in ("prep", "generation", "audit", "qa", "translate")}
+    for record in related:
+        buckets[_REPORT_ACTIONS[record["action"]]].append(record)
+    return {**_aggregate_cost(related), "buckets": {key: _aggregate_cost(items) for key, items in buckets.items()}}
+
+
+def _budget_samples(records: list) -> list:
+    return [cost["estimated_cost_usd"] for item in records
+            if item["status"] == "completed" and (cost := item["cost_summary"]).get("cost_status") == "estimated"
+            and not cost.get("cost_incomplete") and cost.get("estimated_cost_usd") is not None]
+
+
+def get_admin_llm_cost_overview(*, period="30d", category="") -> dict:
+    cutoff = _usage_cutoff(period)
+    prices = llm_cost.catalog_prices()
+    active_users = 0
+    actions = defaultdict(list)
+    models = defaultdict(list)
+    records = []
+    for owner_records in _owners().values():
+        active = False
+        for item in owner_records:
+            if not _within_period(item, cutoff) or (category and item.get("category") != category):
+                continue
+            active = True
+            record = _public_record(item, prices)
+            records.append(record)
+            business = record["category"] if record["category"] in _ALLOWED_CATEGORIES else "other"
+            action = record["action"] if record["action"] in _PUBLIC_ACTIONS[business] else "其他 AI 任务"
+            actions[business, action].append(record)
+            for row in record["model_usage_breakdown"]:
+                model = row.get("model") or ""
+                name = model if isinstance(model, str) and _PUBLIC_MODEL_ID.fullmatch(model) else "未知模型"
+                models[name].append(row)
+        active_users += int(active)
+    by_action = []
+    for (business, action), items in sorted(actions.items()):
+        samples = _budget_samples(items)
+        totals = _aggregate_cost(items)
+        by_action.append({
+            "category": business, "action": action, "count": len(items), "complete_count": len(samples),
+            "total_cost_usd": totals["estimated_cost_usd"],
+            "cost_incomplete": totals["cost_incomplete"],
+            "has_legacy_estimates": totals["has_legacy_estimates"],
+            **llm_cost.cost_distribution(samples),
+        })
+    by_model = []
+    for model, rows in models.items():
+        price, _ = prices.get(model, (None, None))
+        by_model.append({
+            "model": model, "current_unit_price_usd": price,
+            "price_unit_tokens": config.LLM_PRICE_UNIT_TOKENS,
+            "total_tokens": sum(_token_value(row.get("total_tokens")) for row in rows),
+            "total_cost_usd": llm_cost.sum_costs(row.get("estimated_cost_usd") for row in rows),
+        })
+    model_total = llm_cost.sum_costs(row["total_cost_usd"] for row in by_model)
+    for row in by_model:
+        amount = row["total_cost_usd"]
+        row["share_pct"] = round(100 * amount / model_total, 2) if amount is not None and model_total else None
+    by_model.sort(key=lambda row: (-(row["total_cost_usd"] or 0), row["model"]))
+    totals = _aggregate_cost(records)
+    samples = _budget_samples(records)
+    return {
+        "period": period, "category": category,
+        "summary": {
+            "currency": "USD", "total_cost_usd": totals["estimated_cost_usd"],
+            "cost_incomplete": totals["cost_incomplete"],
+            "has_legacy_estimates": totals["has_legacy_estimates"],
+            "total_tasks": len(records), "complete_priced_tasks": len(samples),
+            "avg_cost_per_task_usd": llm_cost.cost_distribution(samples)["avg_usd"],
+            "active_user_count": active_users,
+        },
+        "by_action": by_action, "by_model": by_model,
+    }
+
+
+def _csv_cell(value):
+    if isinstance(value, str) and value.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+def export_admin_llm_cost_csv(*, period="30d", category="") -> str:
+    fields = ("category", "action", "count", "complete_count", "total_cost_usd",
+              "avg_usd", "p50_usd", "p90_usd", "max_usd", "cost_incomplete", "has_legacy_estimates")
+    output = io.StringIO()
+    output.write("\ufeff")
+    writer = csv.writer(output)
+    writer.writerow(fields)
+    for row in get_admin_llm_cost_overview(period=period, category=category)["by_action"]:
+        writer.writerow(_csv_cell(row[key]) for key in fields)
+    return output.getvalue()

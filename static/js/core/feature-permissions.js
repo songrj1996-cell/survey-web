@@ -1,19 +1,21 @@
 // Server-supplied permission catalog is the single source for menu and checkbox labels.
 window.PlatformPermissions = (() => {
-  let catalog = [], levels = {}, settingsVisible = false, isAdmin = false;
+  let catalog = [], levels = {}, settingsVisible = false, isAdmin = false, isLocal = false;
   const allowed = key => Object.prototype.hasOwnProperty.call(levels, key);
   const canUse = key => levels[key] === 'use';
   const tabs = feature => feature.tabs || (feature.tab ? [feature.tab] : []);
   const featureForTab = name => catalog.flatMap(group => group.children).find(feature => tabs(feature).includes(name));
   const canOpenTab = name => {
     const feature = featureForTab(name);
-    return !!feature && allowed(feature.key) && (!feature.admin_only || isAdmin)
+    if (!feature || !allowed(feature.key)) return false;
+    return (!feature.admin_only || isAdmin || (isLocal && feature.allow_local_read === true))
       && (!(feature.admin_tabs || []).includes(name) || isAdmin);
   };
   function apply(identity) {
     catalog = identity.feature_catalog || [];
     levels = identity.permission_levels || Object.fromEntries((identity.perms || []).map(key => [key, 'use']));
     isAdmin = identity.is_admin === true;
+    isLocal = identity.login_required === false;
     const navigation = document.querySelector('.sidebar__nav');
     settingsVisible = false;
     document.querySelectorAll('.settings-nav__item[data-stab]').forEach(tab => { tab.style.display = 'none'; });
