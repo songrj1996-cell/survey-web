@@ -85,7 +85,7 @@ const input = {
 };
 const summary = {version: 1, kind: 'initial', report_mode: 'quick', report_status: 'partial'};
 const events = [], steps = [], errors = [];
-let failed = false, translations = 0, googleAvailable = false;
+let failed = false, googleAvailable = false;
 const familiesPath = '/api/questionnaire-sources/google-forms/families';
 const localEntryId = 'synthetic-local-entry';
 const externalEntryId = 'synthetic-crosstab-entry';
@@ -536,10 +536,13 @@ async function verifyReportGeneration(context, origin) {
       await page.evaluate(() => setViewStep(4));
       assert.deepEqual(await page.evaluate(() => [state.viewMode, state.historyId]), ['session', null]);
       if (large) await page.evaluate(() => { state.viewMode = 'history'; });
-      stream.send({...reportDone, report_mode:mode, report_md:completedInsight});
+      stream.send({...reportDone, report_mode:mode, report_md:completedInsight, input_snapshot:{source_questions:input.source_questions}});
       stream.close();
       await page.locator('#panel-5 #report-content').getByText('合成当前结论。').waitFor();
       assert.deepEqual(await page.evaluate(() => [state.viewMode, state.currentStep, state.viewStep]), ['session', 5, 5]);
+      assert.equal(await page.getByRole('button', {name:'查看回答原文'}).count(), 0);
+      assert.equal(await page.locator('#report-toolbar .report-toolbar__title').isVisible(), true);
+      assert.equal(await page.locator('#report-toc-list a').filter({hasText: /^核心结论$/}).count(), 1);
       const note = page.locator('#report-content .core-sample-note--under-bg');
       assert.equal(await note.count(), 1);
       assert.deepEqual(await note.evaluate(element => {
@@ -721,19 +724,7 @@ async function main() {
               registered_candidate_ids: [...completed], completed_claim_ids: [...completed], checked_claims: completed.size,
               checkpoint:{registry:{claims}, calls:[writerCall, ...auditCalls]}}}]);
       }
-      if (url.pathname === report + '/sources') {
-        const matching = sources.filter(item => (!url.searchParams.get('question_key') || item.question_key === url.searchParams.get('question_key'))
-          && item.text.toLowerCase().includes((url.searchParams.get('q') || '').toLowerCase()));
-        return json(route, {total: matching.length, items: matching, offset: 0, limit: 50});
-      }
-      if (url.pathname === report + '/sources/translate') {
-        translations += 1;
-        const request = req.postDataJSON();
-        return json(route, {version: request.version, items: request.response_ids.map(response_id => ({
-          ...sources.find(item => item.response_id === response_id), response_id, translation_status: translations === 1 ? 'failed' : 'complete',
-          translation_zh: translations === 1 ? '' : '合成译文',
-        }))});
-      }
+
       if (url.pathname === '/api/analysis-settings/' + id) {
         return json(route, {mode: 'standard', report_mode: 'quick', stats_source: 'python'});
       }
@@ -819,19 +810,10 @@ async function main() {
       Object.keys(contextFields).map(key => [key, '合成 ' + key])));
     steps.push('Quick plan focus, outline, revision, confirmation and writer retry without separate stats');
 
-    await page.getByRole('button', {name: '查看回答原文'}).click();
-    const drawer = page.getByRole('dialog', {name: '回答原文'});
-    await drawer.waitFor();
-    await drawer.getByText('Synthetic answer', {exact: true}).waitFor();
-    await drawer.getByText('A-147', {exact: true}).waitFor();
-    await drawer.locator('article').filter({hasText: 'Synthetic answer'}).getByRole('button', {name: '重试翻译'}).click();
-    await drawer.getByText('合成译文', {exact: true}).waitFor();
-    await drawer.getByRole('combobox', {name: '筛选题目'}).selectOption('2');
-    await drawer.getByText('偏好一', {exact: true}).waitFor();
-    assert(events.some(event => event.path.endsWith('/sources') && /version=1.*question_key=2/.test(event.query)));
-    await page.keyboard.press('Escape');
-    assert.equal(await drawer.isVisible(), false);
-    steps.push('Selected-version sources, player fields, translation retry, filter and Escape');
+    assert.equal(await page.getByRole('button', {name: '查看回答原文'}).count(), 0);
+    assert.equal(await page.locator('#report-toolbar .report-toolbar__title').isVisible(), true);
+    assert.equal(await page.locator('#report-toc-list a').filter({hasText: /^三、核心结论$/}).count(), 1);
+    steps.push('Report preview renders title and outline without a source button');
 
     const content = page.locator('#report-content');
     const tools = '.report-audit-group-tools';

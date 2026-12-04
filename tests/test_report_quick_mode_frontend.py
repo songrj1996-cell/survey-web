@@ -23,23 +23,22 @@ class QuickReportFrontendTests(unittest.TestCase):
         self.assertNotIn('evidence_catalog', SOURCES)
 
 
-    def test_all_new_dialog_elements_exist_before_feature_scripts(self):
+    def test_html_ids_are_unique(self):
         ids = []
         class Parser(HTMLParser):
             def handle_starttag(self, tag, attrs):
                 value = dict(attrs).get('id')
                 if value: ids.append(value)
         Parser().feed(HTML)
-        for node_id in set(re.findall(r"\$\('([^']+)'\)", SOURCES)):
-            self.assertEqual(ids.count(node_id), 1, node_id)
-            self.assertLess(HTML.index('id="'+node_id+'"'), HTML.index('/static/js/features/report-sources.js'))
-        self.assertEqual(len(ids), len(set(ids)), 'duplicate ids break dialog and source routing')
+        self.assertEqual(len(ids), len(set(ids)), 'duplicate ids break dialog routing')
 
 
-    def test_export_and_sources_use_selected_snapshot(self):
-        self.assertIn('activeVersionNumber(ctx)', SOURCES)
-        self.assertIn("params.set('history_id',context.historyId)", SOURCES)
-        self.assertIn('text.textContent = item.text', SOURCES)
+    def test_preview_omits_source_controls_and_keeps_export_urls(self):
+        for node in ('report-evidence-tools', 'report-sources-dialog'):
+            self.assertNotIn(f'id="{node}"', HTML)
+        self.assertNotIn('查看回答原文', HTML + SOURCES + REPORT)
+        self.assertNotIn('renderReportSourcesToolbar', REPORT)
+        self.assertIn('function reportExportUrl(', SOURCES)
         self.assertIn("target.searchParams.set('scope', scope === 'evidence' ? 'evidence' : 'body')", SOURCES)
         self.assertNotIn("new Blob([state.reportMd", REPORT)
         self.assertIn('reportExportUrl(`/api/export/${type}${history}/', REPORT)
@@ -57,7 +56,7 @@ const sandbox={state,window:{location:{origin:'http://localhost',href:''}},locat
  navigator:{clipboard:{writeText:async()=>{}}},refreshFeishuStatus:async()=>{},
  fetch:async(url,options)=>{calls.push({url,method:options.method});return {ok:true,json:async()=>({url:'https://example.test/document'})};}};
 vm.createContext(sandbox);
-vm.runInContext(quick.slice(quick.indexOf('function reportExportUrl('),quick.indexOf('let reportSourceContext')),sandbox);
+vm.runInContext(quick,sandbox);
 vm.runInContext(report.slice(report.indexOf('function downloadReportFile('),report.indexOf('// ── 飞书登录状态')),sandbox);
 vm.runInContext(report.slice(report.indexOf('async function exportFeishu('),report.indexOf('function showFeishuLink(')),sandbox);
 (async()=>{
@@ -68,7 +67,8 @@ for(const format of ['pdf','word','md'])for(const scope of ['body','evidence']) 
 }
 await sandbox.exportFeishu('evidence');assert.equal(calls.length,0);assert(sandbox.window.location.href.startsWith('/api/feishu/login?'));
 state.feishu.logged_in=true;
-await sandbox.exportFeishu('evidence');assert.deepEqual(calls,[{url:'/api/export/feishu-history/history-a?version=3&scope=evidence',method:'POST'}]);
+for(const scope of ['body','evidence']) await sandbox.exportFeishu(scope);
+assert.deepEqual(calls,['body','evidence'].map(scope=>({url:'/api/export/feishu-history/history-a?version=3&scope='+scope,method:'POST'})));
 console.log('All formats preserve explicit scope, selected version and Feishu login');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """

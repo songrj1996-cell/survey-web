@@ -2540,7 +2540,6 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   applyPostwritePlayerCases(reportContent, ctx);
   removeLegacyStatsChartPayloads();
   enhanceReportTables();
-  renderReportSourcesToolbar(ctx);
   renderPostwriteAudit(ctx);
   renderQuickAuditProgress();
   buildTOC();
