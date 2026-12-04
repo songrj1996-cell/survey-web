@@ -175,6 +175,17 @@ function goStep(n) {
 
 function setViewStep(n) {
   if (n > state.currentStep) return;
+  if (n <= 4 && state.viewMode === 'history') {
+    saveActiveReportUi();
+    state.viewMode = 'session';
+    state.historyId = null;
+    updateReportContextSwitch();
+  }
+  if (n === 5 && state.viewMode === 'session' && state.sessionReport.reportMd
+    && $('report-content')?.dataset.viewMode === 'history') {
+    showReport(state.sessionReport.reportMd, { notify: false });
+    return;
+  }
   clearTransientSelection();
   state.viewStep = n;
   panels.forEach((p, i) => {

@@ -1229,7 +1229,8 @@ async function runStats(options = {}, retry = null) {
           state.sessionReport.versionInstructions[doneVersion] = note;
           state.sessionReport.lastVersionInstruction = note;
         }
-        if (state.viewMode === 'session') {
+        if (state.viewMode === 'session' || !panels[3].classList.contains('panel--hidden')) {
+          state.viewMode = 'session';
           state.historyId = null;
           showReport(ev.report_md, { notify: !isLinkedRerun });
         } else {
@@ -1350,22 +1351,33 @@ function applyCoreHighlight() {
     break;
   }
   if (coreH2) {
-    let note = coreH2.nextElementSibling;
-    if (note && ['P', 'BLOCKQUOTE'].includes(note.tagName) && sampleCountPattern.test(note.textContent.trim())) {
+    const first = coreH2.nextElementSibling;
+    const quotedParagraph = first?.tagName === 'BLOCKQUOTE' && first.children.length === 1
+      && first.children[0].tagName === 'P';
+    let note = null;
+    if ((first?.tagName === 'P' || quotedParagraph) && sampleCountPattern.test(first.textContent.trim())) {
+      note = quotedParagraph ? first.children[0] : first;
       // 旧引用格式只拆除单段样本附注的外框，保留段落中的链接等原有节点。
-      if (note.tagName === 'BLOCKQUOTE' && note.children.length === 1 && note.children[0].tagName === 'P') {
-        const paragraph = note.children[0];
-        note.parentNode.insertBefore(paragraph, note);
-        note.remove();
-        note = paragraph;
+      if (quotedParagraph) {
+        first.parentNode.insertBefore(note, first);
+        first.remove();
       }
-      if (note.tagName === 'P') {
-        note.classList.add('core-sample-note');
-        note.style.fontStyle = 'italic';
+      note.classList.add('core-sample-note');
+      const background = Array.from(coreH2.parentElement.children)
+        .find(element => element.tagName === 'H2' && element.textContent.trim() === '调研背景');
+      if (background) {
+        let end = background;
+        while (end.nextElementSibling && !['H1', 'H2'].includes(end.nextElementSibling.tagName)
+          && !isDetailDivider(end.nextElementSibling)) {
+          end = end.nextElementSibling;
+        }
+        end.after(note);
+        note.classList.add('core-sample-note--under-bg');
       }
     }
-    const toWrap = [coreH2];
+    const toWrap = [];
     let el = coreH2.nextElementSibling;
+    if (el && el === note) el = el.nextElementSibling;
     while (el && el.tagName !== 'H1' && el.tagName !== 'H2') {
       if (isDetailDivider(el)) break;
       if (el.tagName === 'H3') {
@@ -2500,6 +2512,7 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   }
 
   const reportContent = $('report-content');
+  reportContent.dataset.viewMode = state.viewMode;
   try {
     reportContent.innerHTML = renderMarkdown(prepareReportMarkdownForPreview(md));
   } catch (error) {
@@ -2562,6 +2575,15 @@ function switchReportContext(mode) {
     state.viewMode = 'history';
     state.historyId = state.historyReport.id;
     renderReportWorkspace(state.historyReport.reportMd, { preserveQa: true });
+    return;
+  }
+  const sessionJob = window.ReportJobs?.currentSessionJob();
+  if (!state.sessionReport.generationProgress && sessionJob?.status === 'running') {
+    void window.ReportJobs.watch(sessionJob.job_id, {resumeSession: true});
+    return;
+  }
+  if (!state.sessionReport.reportMd && sessionJob?.status === 'completed' && sessionJob.result_version) {
+    void loadSessionReportVersion(sessionJob.result_version).catch(error => showToast(error.message, 'error'));
     return;
   }
   state.viewMode = 'session';

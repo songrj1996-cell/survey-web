@@ -271,7 +271,7 @@ window.ReportJobs = (() => {
     };
   }
 
-  async function watch(id) {
+  async function watch(id, { resumeSession = false } = {}) {
     if (reportInteractionBusy()) {
       showToast('当前报告操作尚未完成，请稍候再切换', 'info');
       return;
@@ -287,6 +287,10 @@ window.ReportJobs = (() => {
         if (currentMode !== 'survey') return;
       }
       closeDrawer('history-drawer');
+      if (resumeSession) {
+        state.viewMode = 'session';
+        state.historyId = null;
+      }
       watched = detail;
       cachedPreview = null;
       $('report-generation-details').open = false;
@@ -298,6 +302,17 @@ window.ReportJobs = (() => {
     } catch (error) {
       showToast(error.message, 'error');
     }
+  }
+
+  function currentSessionJob() {
+    if (!state.sessionId) return null;
+    let latest = null;
+    for (const job of jobs.values()) {
+      if (job.type === 'report' && job.session_id === state.sessionId
+          && ['running', 'completed'].includes(job.status)
+          && (!latest || job.started_at > latest.started_at)) latest = job;
+    }
+    return latest;
   }
 
   async function refresh() {
@@ -465,7 +480,7 @@ window.ReportJobs = (() => {
 
   return {
     startReport, startPartial: body => start('/partial-rerun', body),
-    watch, watching: () => Boolean(watched), detach, showCurrent,
+    watch, currentSessionJob, watching: () => Boolean(watched), detach, showCurrent,
     renderHistory, refresh, syncAccess, retry, cancelWatched: () => manage('cancel', watched.job_id),
   };
 })();

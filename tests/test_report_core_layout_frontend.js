@@ -32,6 +32,8 @@ class Element {
     if (!this.parentNode) return null;
     return this.parentNode.children[this.parentNode.children.indexOf(this) + 1] || null;
   }
+  get parentElement() { return this.parentNode; }
+  after(child) { this.parentNode.insertBefore(child, this.nextElementSibling); }
   appendChild(child) { return this.insertBefore(child, null); }
   remove() {
     if (!this.parentNode) return;
@@ -70,7 +72,7 @@ class Element {
   }
 }
 
-function fixture(title, existingNote = null) {
+function fixture(title, existingNote = null, {withBackground = true} = {}) {
   const root = new Element('main');
   const background = new Element('h2', '调研背景');
   const heading = new Element('h2', title);
@@ -79,7 +81,7 @@ function fixture(title, existingNote = null) {
   const emphasis = new Element('strong', '判断依据与引用保持不变。');
   body.appendChild(emphasis);
   const detail = new Element('h2', 'Part 1 图标评价');
-  const nodes = [background, heading, existingNote, judgement, body, detail].filter(Boolean);
+  const nodes = [withBackground && background, heading, existingNote, judgement, body, detail].filter(Boolean);
   nodes.forEach(node => root.appendChild(node));
   const context = vm.createContext({
     $: id => id === 'report-content' ? root : null,
@@ -92,18 +94,21 @@ function fixture(title, existingNote = null) {
 
 const screenshotNote = '基于60份有效样本，Part 2 开放建议以57名有效回答玩家为分母';
 
-test('screenshot heading becomes a plain heading plus a complete note inside the original highlight', () => {
+test('legacy heading keeps its title outside the box and moves the complete note to the background', () => {
   const f = fixture(`核心结论（${screenshotNote}）`);
   const originalBody = f.body.textContent;
   f.apply();
   const boxes = f.root.querySelectorAll('.core-summary-box');
   assert.equal(boxes.length, 1);
   assert.equal(f.heading.textContent, '核心结论');
-  assert.equal(f.heading.nextElementSibling.tagName, 'P');
-  assert.equal(f.heading.nextElementSibling.style.fontStyle, 'italic');
+  const note = f.background.nextElementSibling;
+  assert.equal(note.tagName, 'P');
+  assert.equal(note.matches('.core-sample-note--under-bg'), true);
   assert.equal(f.root.querySelectorAll('blockquote').length, 0);
-  assert.equal(f.heading.nextElementSibling.textContent, screenshotNote);
-  assert.equal(f.heading.parentNode, boxes[0]);
+  assert.equal(note.textContent, screenshotNote);
+  assert.equal(note.nextElementSibling, f.heading);
+  assert.equal(f.heading.parentNode, f.root);
+  assert.equal(f.heading.nextElementSibling, boxes[0]);
   assert.equal(f.body.parentNode, boxes[0]);
   assert.equal(f.body.textContent, originalBody);
   assert.equal(f.emphasis.parentNode, f.body);
@@ -120,7 +125,7 @@ test('a normal heading and italic sample note retain their nodes on repeated enh
   const f = fixture('核心结论', note);
   f.apply();
   f.apply();
-  assert.equal(f.heading.nextElementSibling, note);
+  assert.equal(f.background.nextElementSibling, note);
   assert.equal(italic.parentNode, note);
   assert.equal(f.root.querySelectorAll('blockquote').length, 0);
   assert.equal(f.root.querySelectorAll('.core-summary-box').length, 1);
@@ -145,7 +150,7 @@ for (const note of ['样本数：60', '有效样本量=60', 'N=60', '60份有效
     const f = fixture(`核心结论 (${note})`);
     f.apply();
     assert.equal(f.heading.textContent, '核心结论');
-    assert.equal(f.heading.nextElementSibling.textContent, note);
+    assert.equal(f.background.nextElementSibling.textContent, note);
   });
 }
 
@@ -167,8 +172,8 @@ for (const tag of ['p', 'blockquote']) {
     if (tag === 'blockquote') original.appendChild(note);
     const f = fixture(`核心结论（${screenshotNote}）`, original);
     f.apply();
-    assert.equal(f.heading.nextElementSibling, note);
-    assert.equal(note.style.fontStyle, 'italic');
+    assert.equal(f.background.nextElementSibling, note);
+    assert.equal(note.matches('.core-sample-note'), true);
     assert.equal(f.root.querySelectorAll('blockquote').length, 0);
     assert.equal(f.root.textContent.split(screenshotNote).length - 1, 1);
   });
@@ -178,9 +183,9 @@ test('notes are inserted as text and never interpreted as HTML', () => {
   const note = '样本数：60，口径含 <img src=x onerror=alert(1)> & 其他说明';
   const f = fixture(`核心结论（${note}）`);
   f.apply();
-  assert.equal(f.heading.nextElementSibling.tagName, 'P');
-  assert.equal(f.heading.nextElementSibling.style.fontStyle, 'italic');
-  assert.equal(f.heading.nextElementSibling.textContent, note);
+  assert.equal(f.background.nextElementSibling.tagName, 'P');
+  assert.equal(f.background.nextElementSibling.matches('.core-sample-note'), true);
+  assert.equal(f.background.nextElementSibling.textContent, note);
   assert.equal(f.root.querySelectorAll('img').length, 0);
 });
 
@@ -200,8 +205,8 @@ test('an existing sample quote becomes an italic paragraph without losing links'
   const f = fixture('核心结论', quote);
   f.apply();
   f.apply();
-  assert.equal(f.heading.nextElementSibling, paragraph);
-  assert.equal(paragraph.style.fontStyle, 'italic');
+  assert.equal(f.background.nextElementSibling, paragraph);
+  assert.equal(paragraph.matches('.core-sample-note'), true);
   assert.equal(link.parentNode, paragraph);
   assert.equal(f.root.querySelectorAll('blockquote').length, 0);
 });
@@ -213,8 +218,17 @@ test('unrelated quotes and multi-paragraph evidence blocks keep their original s
     if (sampleFirst) quote.appendChild(new Element('p', '另一段独立证据。'));
     const f = fixture('核心结论', quote);
     f.apply();
-    assert.equal(f.heading.nextElementSibling, quote);
+    assert.equal(quote.parentNode, f.heading.nextElementSibling);
     assert.equal(f.root.querySelectorAll('blockquote').length, 1);
     assert.equal(f.root.querySelectorAll('.core-sample-note').length, 0);
   }
+});
+
+test('without a background the sample note stays between the heading and the conclusion box', () => {
+  const note = new Element('p', '本次调研共收集 109 份有效回复。长说明继续保留。');
+  const f = fixture('核心结论', note, {withBackground: false});
+  f.apply();
+  assert.equal(f.heading.nextElementSibling, note);
+  assert.equal(note.matches('.core-sample-note--under-bg'), false);
+  assert.equal(note.nextElementSibling.matches('.core-summary-box'), true);
 });

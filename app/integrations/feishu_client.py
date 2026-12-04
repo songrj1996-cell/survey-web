@@ -442,8 +442,7 @@ async def create_doc_as_user(title: str, content: str, user_token: str) -> tuple
 
 
 # ── 报告飞书样式（best-effort）─────────────────────────────────
-# Feishu docx block_type: 2=text, 4=heading2, 12=bullet, 13=ordered,
-# 15=quote, 19=callout。颜色枚举：2=橙色，6=紫色。
+# 飞书 Docx v1 的块类型和颜色枚举。
 _BT_TEXT = 2
 _BT_HEADING2 = 4
 _BT_BULLET = 12
@@ -451,11 +450,24 @@ _BT_ORDERED = 13
 _BT_CODE = 14
 _BT_QUOTE = 15
 _BT_CALLOUT = 19
+_BT_DIVIDER = 22
+_BT_TABLE = 31
 _FONT_ORANGE = 2
+_FONT_BLUE = 5
 _FONT_PURPLE = 6
-_CALLOUT_LIGHT_ORANGE = 2
+_FONT_GRAY = 7
+_REPORT_CALLOUT_STYLES = {
+    "background": {"background_color": 7, "border_color": 7, "emoji_id": "clipboard"},
+    "core": {"background_color": 6, "border_color": 6, "emoji_id": "pushpin"},
+    "summary": {"background_color": 5, "border_color": 5, "emoji_id": "bookmark_tabs"},
+}
 _HEADING_KEYS = tuple(f"heading{i}" for i in range(1, 10))
 _DETAIL_DIVIDER_TEXT = "以下为详细信息，各位可以按需查看"
+_DETAIL_DIVIDER_RE = re.compile(rf"^(?:-{{3,}}\s*)?{_DETAIL_DIVIDER_TEXT}(?:\s*-{{3,}})?$")
+_SAMPLE_NOTE_RE = re.compile(r"^本次调研共收集\s*\d+\s*份有效(?:回复|回答)")
+_SUMMARY_TITLE_RE = re.compile(r"^(?:本节总结|本章总结|章节总结|本部分总结)\s*[:：]?$")
+_LIST_KEYS = ("bullet", "ordered")
+_TEXT_BLOCK_KEYS = (*_HEADING_KEYS, "text", *_LIST_KEYS, "quote")
 
 
 def _text_element(content: str, **style) -> dict:
@@ -543,8 +555,12 @@ def _clean_core_group_title(title: str) -> str:
     return clean.strip() or str(title or "").strip()
 
 
+def _is_sample_note(text: str) -> bool:
+    return bool(_SAMPLE_NOTE_RE.match(text.strip().removeprefix(">").lstrip().lstrip("*").lstrip()))
+
+
 def _core_callout_children(lines: list[str], *, code_blocks: list[str] | None = None) -> list[dict]:
-    """核心结论不进入目录；用富文本标题、引用和视觉缩进保留阅读层级。"""
+    """用富文本子标题、引用和视觉缩进保留核心结论框内的阅读层级。"""
     children: list[dict] = []
     remaining = iter(lines)
     for raw in remaining:
@@ -571,7 +587,7 @@ def _core_callout_children(lines: list[str], *, code_blocks: list[str] | None = 
             continue
         if re.match(r"^##\s+核心结论\s*$", text):
             continue
-        if re.match(r"^>?\s*本次调研共收集\s+\d+\s+份有效(?:回复|回答)", text):
+        if _is_sample_note(text):
             continue
         heading = re.match(r"^#{1,6}\s+(.+?)\s*$", text)
         if heading:
@@ -606,16 +622,8 @@ def _core_callout_children(lines: list[str], *, code_blocks: list[str] | None = 
     return children
 
 
-def _divider_block(content: str) -> dict:
-    return _text_block(
-        content,
-        element_style={"bold": True, "text_color": _FONT_ORANGE},
-        block_style={"align": 2},
-    )
-
-
 def _block_text(block: dict) -> str:
-    for key in (*_HEADING_KEYS, "text", "bullet", "ordered", "quote"):
+    for key in _TEXT_BLOCK_KEYS:
         data = block.get(key)
         if isinstance(data, dict):
             return "".join(e.get("text_run", {}).get("content", "") for e in data.get("elements", []))
@@ -642,6 +650,8 @@ async def _list_doc_blocks(client: httpx.AsyncClient, headers: dict, doc_token: 
         )
         r = resp.json()
         if r.get("code") != 0:
+            runtime_log("飞书导出", "warning", "读取文档块失败，相关样式或跳转设置已跳过",
+                        code=r.get("code"))
             return []
         blocks.extend(r["data"]["items"])
         page_token = r["data"].get("page_token") or ""
@@ -651,6 +661,10 @@ async def _list_doc_blocks(client: httpx.AsyncClient, headers: dict, doc_token: 
 
 
 def _root_doc_blocks(blocks: list[dict], doc_token: str) -> list[dict]:
+    by_id = {block["block_id"]: block for block in blocks}
+    children = by_id.get(doc_token, {}).get("children")
+    if children is not None and all(child in by_id for child in children):
+        return [by_id[child] for child in children]
     root = [block for block in blocks if block.get("parent_id") == doc_token]
     return root or [block for block in blocks if block.get("block_id") != doc_token]
 
@@ -1038,6 +1052,83 @@ async def update_navigation_blocks(doc_token: str, revision: int, updates: list[
     return count
 
 
+def _report_body_roots(blocks: list[dict], doc_token: str) -> list[dict]:
+    roots = _root_doc_blocks(blocks, doc_token)
+    end = next((i for i, block in enumerate(roots)
+                if _heading_level(block) and _block_text(block).strip() == "原文附录"), len(roots))
+    return roots[:end]
+
+
+async def _replace_report_blocks(
+    client, headers: dict, doc_token: str, index: int, originals: list[dict],
+    *, children: list[dict] | None = None, descendants: list[dict] | None = None,
+) -> bool:
+    """Insert the complete replacement before deleting the original root blocks."""
+    base = f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/{doc_token}"
+    if descendants:
+        path = "descendant"
+        payload = {"index": index, "children_id": [descendants[0]["block_id"]], "descendants": descendants}
+        count = 1
+    else:
+        path = "children"
+        payload = {"index": index, "children": children}
+        count = len(children)
+    result = await _doc_edit(client, "POST", f"{base}/{path}", headers, payload)
+    if result.get("code") != 0:
+        return False
+
+    created = [block["block_id"] for block in result.get("data", {}).get("children", [])]
+    if len(created) != count:
+        return False
+    delete_url = f"{base}/children/batch_delete"
+    try:
+        result = await _doc_edit(client, "DELETE", delete_url, headers, {
+            "start_index": index + count, "end_index": index + count + len(originals),
+        })
+        if result.get("code") == 0:
+            return True
+    except httpx.HTTPError:
+        # A timeout can mean the delete already succeeded. Verify before rolling back.
+        pass
+
+    original_ids = [block["block_id"] for block in originals]
+    roots = _root_doc_blocks(await _list_doc_blocks(client, headers, doc_token), doc_token)
+    ids = [block["block_id"] for block in roots]
+    if created and not set(original_ids).intersection(ids) and all(block_id in ids for block_id in created):
+        return True
+    if ids[index:index + count + len(original_ids)] == created + original_ids:
+        await _doc_edit(client, "DELETE", delete_url, headers, {"start_index": index, "end_index": index + count})
+    return False
+
+
+def _callout_descendants(kind: str, children: list[dict]) -> list[dict]:
+    """Give the complete callout tree temporary IDs for one native create call."""
+    descendants = []
+
+    def add(block):
+        block_id = f"report_{len(descendants)}"
+        payload = {**block, "block_id": block_id}
+        descendants.append(payload)
+        payload["children"] = [add(child) for child in block.get("children", [])]
+        return block_id
+
+    add({"block_type": _BT_CALLOUT, "callout": _REPORT_CALLOUT_STYLES[kind], "children": children})
+    return descendants
+
+
+def _background_callout_children(blocks: list[dict]) -> list[dict]:
+    children = []
+    for block in blocks:
+        key = next((key for key in ("text", "bullet", "ordered", "quote") if key in block), None)
+        if not key or block.get("children"):
+            return []
+        child = deepcopy(block[key])
+        if _is_sample_note(_block_text(block)):
+            child["elements"] = _style_text_elements(child["elements"], {"italic": True, "text_color": _FONT_GRAY})
+        children.append({"block_type": block.get("block_type", _BT_TEXT), key: child})
+    return children
+
+
 async def _replace_section_with_callout(
     client: httpx.AsyncClient,
     headers: dict,
@@ -1046,100 +1137,43 @@ async def _replace_section_with_callout(
     lines: list[str],
     occurrence: int = 1,
     code_blocks: list[str] | None = None,
+    *,
+    kind: str = "core",
 ) -> bool:
-    all_blocks = await _list_doc_blocks(client, headers, doc_token)
-    blocks = _root_doc_blocks(all_blocks, doc_token)
-    if not blocks:
+    blocks = _report_body_roots(await _list_doc_blocks(client, headers, doc_token), doc_token)
+    matches = [i for i, block in enumerate(blocks)
+               if _heading_level(block) and _block_text(block).strip() == title]
+    if len(matches) < occurrence:
         return False
-
-    start = -1
-    start_level = 0
-    seen = 0
-    for i, block in enumerate(blocks):
-        level = _heading_level(block)
-        if level and _block_text(block).strip() == title:
-            seen += 1
-            if seen == occurrence:
-                start = i
-                start_level = level
-                break
-    if start < 0:
+    start = matches[occurrence - 1]
+    level = _heading_level(blocks[start])
+    end = next((i for i in range(start + 1, len(blocks))
+                if 0 < _heading_level(blocks[i]) <= level
+                or _DETAIL_DIVIDER_RE.fullmatch(_block_text(blocks[i]).strip())), len(blocks))
+    index = start + 1
+    if kind == "core":
+        while index < end and _is_sample_note(_block_text(blocks[index])):
+            index += 1
+    originals = blocks[index:end]
+    if not originals:
         return False
-
-    end = len(blocks)
-    for j in range(start + 1, len(blocks)):
-        level = _heading_level(blocks[j])
-        if _DETAIL_DIVIDER_TEXT in _block_text(blocks[j]):
-            end = j
-            break
-        if level and level <= start_level:
-            end = j
-            break
-
-    insert_index = start + 1
-    if insert_index < end and re.match(
-        r"^本次调研共收集\s+\d+\s+份有效(?:回复|回答)",
-        _block_text(blocks[insert_index]).strip(),
-    ):
-        insert_index += 1
-    original = blocks[insert_index:end]
-    if not original:
-        return False
-    original_ids = [block["block_id"] for block in original]
-    root_id = doc_token
-    contiguous = [block["block_id"] for block in blocks[insert_index:end]] == original_ids
-
-    result = await _doc_edit(
-        client,
-        "POST",
-        f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/{root_id}/children",
-        headers,
-        {
-            "index": insert_index,
-            "children": [{
-                "block_type": _BT_CALLOUT,
-                "callout": {
-                    "background_color": _CALLOUT_LIGHT_ORANGE,
-                    "border_color": _FONT_ORANGE,
-                },
-            }],
-        },
-    )
-    if result.get("code") != 0:
-        return False
-    callout_id = result["data"]["children"][0]["block_id"]
-
-    children = _core_callout_children(lines, code_blocks=code_blocks)
+    if kind == "background":
+        children = _background_callout_children(originals)
+    else:
+        # Keep the Markdown import if the section contains a block we cannot rebuild.
+        if any(not any(k in block for k in (*_TEXT_BLOCK_KEYS, "code", "divider", "quote_container"))
+               for block in originals):
+            return False
+        children = _core_callout_children(lines, code_blocks=code_blocks)
     if not children:
         return False
-    created = 0
-    for offset in range(0, len(children), 40):
-        chunk = children[offset:offset + 40]
-        result = await _doc_edit(
-            client,
-            "POST",
-            f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/{callout_id}/children",
-            headers,
-            {"index": created, "children": chunk},
-        )
-        if result.get("code") != 0:
-            return False
-        created += len(chunk)
-
-    if contiguous:
-        result = await _doc_edit(
-            client,
-            "DELETE",
-            f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/{root_id}/children/batch_delete",
-            headers,
-            {"start_index": insert_index + 1, "end_index": end + 1},
-        )
-        return result.get("code") == 0
-    return False
+    return await _replace_report_blocks(
+        client, headers, doc_token, index, originals, descendants=_callout_descendants(kind, children),
+    )
 
 
 async def apply_callout_sections(doc_token: str, sections: list[dict]) -> bool:
-    """把指定标题段落转为飞书高亮块。best-effort，失败不影响文档可用。"""
+    """Apply opening callouts independently while the imported body remains available."""
     if not sections:
         return False
     try:
@@ -1149,53 +1183,252 @@ async def apply_callout_sections(doc_token: str, sections: list[dict]) -> bool:
         changed = False
         async with httpx.AsyncClient(timeout=15) as client:
             for section in reversed(sections):
-                changed = await _replace_section_with_callout(
-                    client,
-                    headers,
-                    doc_token,
-                    section.get("title", ""),
-                    section.get("lines", []),
-                    max(1, int(section.get("occurrence") or 1)),
-                    **({"code_blocks": section["code_blocks"]} if section.get("code_blocks") else {}),
-                ) or changed
+                kind = section.get("kind", "core")
+                label = "调研背景" if kind == "background" else "核心结论"
+                try:
+                    applied = await _replace_section_with_callout(
+                        client, headers, doc_token, section.get("title", ""), section.get("lines", []),
+                        max(1, int(section.get("occurrence") or 1)), section.get("code_blocks"), kind=kind,
+                    )
+                    changed = applied or changed
+                    if applied:
+                        continue
+                    runtime_log("飞书导出", "warning", f"{label}卡片未能应用，已保留导入的正文")
+                except Exception as exc:
+                    runtime_log("飞书导出", "warning", f"{label}卡片设置失败，已保留导入的正文",
+                                error_type=type(exc).__name__)
         return changed
-    except Exception as e:
-        runtime_log(
-            "飞书导出", "warning",
-            "文档重点提示样式应用失败，正文内容仍已保留",
-            error=e,
-        )
+    except Exception as exc:
+        runtime_log("飞书导出", "warning", "无法设置报告开头的卡片，已保留导入的正文",
+                    error_type=type(exc).__name__)
         return False
 
 
-async def _replace_report_divider(
-    client: httpx.AsyncClient,
-    headers: dict,
-    doc_token: str,
-) -> bool:
-    blocks = _root_doc_blocks(await _list_doc_blocks(client, headers, doc_token), doc_token)
+async def _replace_report_divider(client: httpx.AsyncClient, headers: dict, doc_token: str) -> bool:
+    blocks = _report_body_roots(await _list_doc_blocks(client, headers, doc_token), doc_token)
     for index, block in enumerate(blocks):
-        content = _block_text(block).strip()
-        if _DETAIL_DIVIDER_TEXT not in content:
+        if "text" not in block or not _DETAIL_DIVIDER_RE.fullmatch(_block_text(block).strip()):
             continue
-        result = await _doc_edit(
-            client,
-            "POST",
-            f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/{doc_token}/children",
-            headers,
-            {"index": index, "children": [_divider_block(content)]},
-        )
-        if result.get("code") != 0:
+        if index > 0 and index + 1 < len(blocks) and all(
+            item.get("block_type") == _BT_DIVIDER for item in (blocks[index - 1], blocks[index + 1])
+        ):
+            return True
+        divider = {"block_type": _BT_DIVIDER, "divider": {}}
+        hint = _text_block(_DETAIL_DIVIDER_TEXT, element_style={"text_color": _FONT_GRAY}, block_style={"align": 2})
+        if not await _replace_report_blocks(client, headers, doc_token, index, [block], children=[divider, hint, divider]):
+            runtime_log("飞书导出", "warning", "详情分割线设置失败，文档仍可查看")
             return False
-        result = await _doc_edit(
-            client,
-            "DELETE",
-            f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/{doc_token}/children/batch_delete",
-            headers,
-            {"start_index": index + 1, "end_index": index + 2},
-        )
-        return result.get("code") == 0
+        return True
     return False
+
+
+def _summary_list_block(block: dict, by_id: dict) -> dict:
+    key = next(key for key in _LIST_KEYS if key in block)
+    return {
+        "block_type": _BT_ORDERED if key == "ordered" else _BT_BULLET,
+        key: block[key],
+        "children": [_summary_list_block(by_id[child], by_id) for child in block.get("children", [])],
+    }
+
+
+async def _wrap_chapter_summaries_as_callout(client, headers: dict, doc_token: str) -> bool:
+    all_blocks = await _list_doc_blocks(client, headers, doc_token)
+    roots = _report_body_roots(all_blocks, doc_token)
+    by_id = {block["block_id"]: block for block in all_blocks}
+    ok = True
+    for index in range(len(roots) - 2, -1, -1):
+        block = roots[index]
+        title = _block_text(block).strip()
+        if "text" not in block or block.get("children") or not _SUMMARY_TITLE_RE.fullmatch(title):
+            continue
+        end = index + 1
+        while end < len(roots) and any(key in roots[end] for key in _LIST_KEYS):
+            end += 1
+        if end == index + 1:
+            continue
+        try:
+            children = [_text_block(title, element_style={"bold": True, "text_color": _FONT_BLUE})]
+            children.extend(_summary_list_block(item, by_id) for item in roots[index + 1:end])
+            if await _replace_report_blocks(
+                client, headers, doc_token, index, roots[index:end],
+                descendants=_callout_descendants("summary", children),
+            ):
+                continue
+            runtime_log("飞书导出", "warning", "有一处章节总结卡片设置失败，文档仍可查看")
+        except Exception as exc:
+            runtime_log("飞书导出", "warning", "有一处章节总结卡片设置失败，文档仍可查看",
+                        error_type=type(exc).__name__)
+        ok = False
+    return ok
+
+
+def _style_text_elements(
+    elements: list[dict], style: dict, *, prefix_length: int | None = None, prefix_style: dict | None = None,
+) -> list[dict]:
+    """Apply styles to the existing runs, splitting only at the style boundary."""
+    updated = []
+    remaining = prefix_length or 0
+    for element in elements:
+        run = element.get("text_run")
+        if not run:
+            updated.append(element)
+            continue
+        content = run["content"]
+        existing = run.get("text_element_style", {})
+        cut = min(len(content), remaining)
+        if cut:
+            updated.append({**element, "text_run": {**run, "content": content[:cut],
+                            "text_element_style": {**existing, **style, **(prefix_style or {})}}})
+            remaining -= cut
+            if cut == len(content):
+                continue
+        after_style = {**existing, **style}
+        after = {**run, "content": content[cut:]}
+        if after_style:
+            after["text_element_style"] = after_style
+        updated.append({**element, "text_run": after})
+    return updated
+
+
+def _text_elements_update(block: dict, elements: list[dict], updated: list[dict]) -> dict | None:
+    if updated != elements:
+        return {"block_id": block["block_id"], "update_text_elements": {"elements": updated}}
+    return None
+
+
+async def _batch_report_updates(client, headers: dict, doc_token: str, requests: list[dict], label: str) -> bool:
+    url = f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/batch_update"
+    ok = True
+    for offset in range(0, len(requests), 50):
+        try:
+            result = await _doc_edit(client, "PATCH", url, headers, {"requests": requests[offset:offset + 50]})
+            if result.get("code") == 0:
+                continue
+            runtime_log("飞书导出", "warning", f"部分{label}设置未完成，文档仍可查看", code=result.get("code"))
+        except Exception as exc:
+            runtime_log("飞书导出", "warning", f"部分{label}设置未完成，文档仍可查看",
+                        error_type=type(exc).__name__)
+        ok = False
+    return ok
+
+
+def _apply_semantic_text_styles(block: dict) -> dict | None:
+    key = next((name for name in ("text", *_LIST_KEYS) if name in block), None)
+    if not key:
+        return None
+    elements = block[key].get("elements", [])
+    text = _block_text(block)
+    stripped = text.lstrip()
+    label = re.match(r"(观点|分析推断|提及情况|跨题提及情况|相关具体信息引用)\s*[:：]", stripped)
+    if not label:
+        return None
+    role = label[1]
+    if role == "观点":
+        updated = _style_text_elements(elements, {"bold": True, "text_color": _FONT_PURPLE})
+    elif role == "分析推断":
+        heading_length = len(text.split("\n", 1)[0])
+        bold_length = 0
+        for element in elements:
+            run = element.get("text_run", {})
+            content = run.get("content", "")
+            if content.strip() and not run.get("text_element_style", {}).get("bold"):
+                break
+            bold_length += len(content)
+        if bold_length >= len(text) - len(stripped) + label.end():
+            heading_length = min(heading_length, bold_length)
+        updated = _style_text_elements(elements, {}, prefix_length=heading_length,
+                                       prefix_style={"bold": True, "text_color": _FONT_ORANGE})
+    elif role == "相关具体信息引用":
+        updated = _style_text_elements(elements, {"text_color": _FONT_GRAY})
+    elif key in _LIST_KEYS:
+        updated = _style_text_elements(elements, {"text_color": _FONT_ORANGE},
+                                       prefix_length=len(text) - len(stripped) + label.end(),
+                                       prefix_style={"bold": True})
+    else:
+        return None
+    return _text_elements_update(block, elements, updated)
+
+
+_REPORT_TABLE_WIDTHS = (
+    (3, {"玩家id", "中文翻译"}, (136, 106, 518)),
+    (4, {"问题类型", "待确认问题"}, (106, 213, 137, 304)),
+    (5, {"子项", "均值"}, (304, 114, 114, 114, 114)),
+    (3, {"频数", "占比"}, (426, 167, 167)),
+)
+
+
+def _report_body_blocks(blocks: list[dict], doc_token: str) -> list[dict]:
+    roots = _report_body_roots(blocks, doc_token)
+    by_id = {block["block_id"]: block for block in blocks}
+    children = {}
+    for block in blocks:
+        children.setdefault(block.get("parent_id"), []).append(block)
+    result = []
+
+    def visit(block):
+        result.append(block)
+        for child in block.get("children") or ():
+            if child in by_id:
+                visit(by_id[child])
+        if "children" not in block:
+            for child in children.get(block["block_id"], []):
+                visit(child)
+
+    for block in roots:
+        visit(block)
+    return result
+
+
+async def _apply_table_styles(client, headers: dict, doc_token: str, blocks: list[dict]) -> bool:
+    by_id = {block["block_id"]: block for block in blocks}
+    children = {}
+    for block in blocks:
+        children.setdefault(block.get("parent_id"), []).append(block)
+    headers_to_enable, bold_updates, widths_by_column = [], [], {}
+
+    def property_update(block_id, **properties):
+        return {"block_id": block_id, "update_table_property": properties}
+
+    for block in blocks:
+        if block.get("block_type") != _BT_TABLE:
+            continue
+        table = block["table"]
+        props = table.get("property", {})
+        columns = props.get("column_size", 0)
+        table_id = block["block_id"]
+        if not props.get("header_row"):
+            headers_to_enable.append(property_update(table_id, header_row=True))
+        cells = table.get("cells") or block.get("children") or []
+        cell_headers = []
+        for cell_id in cells[:columns]:
+            cell = by_id.get(cell_id, {})
+            entries = [by_id[child] for child in cell.get("children", []) if child in by_id]
+            cell_blocks = entries or children.get(cell_id, [])
+            cell_headers.append(re.sub(r"\s+", "", "".join(_block_text(item) for item in cell_blocks)).casefold())
+            for item in cell_blocks:
+                key = next((key for key in _TEXT_BLOCK_KEYS if key in item), None)
+                if key:
+                    elements = item[key].get("elements", [])
+                    update = _text_elements_update(item, elements, _style_text_elements(elements, {"bold": True}))
+                    if update:
+                        bold_updates.append(update)
+
+        for count, expected, widths in _REPORT_TABLE_WIDTHS:
+            if columns != count or not expected.issubset(cell_headers):
+                continue
+            existing = props.get("column_width") or []
+            for column, width in enumerate(widths):
+                if column >= len(existing) or existing[column] != width:
+                    widths_by_column.setdefault(column, []).append(property_update(
+                        table_id, column_index=column, column_width=width,
+                    ))
+            break
+
+    ok = await _batch_report_updates(client, headers, doc_token, bold_updates, "表头加粗")
+    ok = await _batch_report_updates(client, headers, doc_token, headers_to_enable, "表头高亮") and ok
+    for requests in widths_by_column.values():
+        ok = await _batch_report_updates(client, headers, doc_token, requests, "表格列宽") and ok
+    return ok
 
 
 async def _apply_player_case_styles(client, headers: dict, doc_token: str, texts: list[str]) -> bool:
@@ -1239,21 +1472,42 @@ async def apply_report_styles(doc_token: str, *, player_case_texts: list[str] | 
             "Content-Type": "application/json; charset=utf-8",
         }
         async with httpx.AsyncClient(timeout=20) as client:
-            cases = True
+            ok = True
+            steps = [
+                ("详情分割线", _replace_report_divider, ()),
+                ("章节总结卡片", _wrap_chapter_summaries_as_callout, ()),
+            ]
             if player_case_texts:
+                steps.append(("典型玩家案例格式", _apply_player_case_styles, (player_case_texts,)))
+            for label, apply, args in steps:
                 try:
-                    cases = await _apply_player_case_styles(client, headers, doc_token, player_case_texts)
+                    changed = await apply(client, headers, doc_token, *args)
+                    if apply is not _replace_report_divider:
+                        ok = changed and ok
                 except Exception as exc:
-                    runtime_log("飞书导出", "warning", "典型玩家案例格式设置失败，正文已保留，请检查文档格式",
+                    ok = False
+                    runtime_log("飞书导出", "warning", f"{label}设置失败，文档仍可查看",
                                 error_type=type(exc).__name__)
-                    cases = False
-            divider = await _replace_report_divider(client, headers, doc_token)
-            return cases if player_case_texts else divider
+
+            blocks = _report_body_blocks(await _list_doc_blocks(client, headers, doc_token), doc_token)
+            try:
+                semantic_updates = [update for block in blocks if (update := _apply_semantic_text_styles(block))]
+                ok = await _batch_report_updates(client, headers, doc_token, semantic_updates, "报告正文颜色") and ok
+            except Exception as exc:
+                ok = False
+                runtime_log("飞书导出", "warning", "报告正文颜色设置失败，文档仍可查看",
+                            error_type=type(exc).__name__)
+            try:
+                return await _apply_table_styles(client, headers, doc_token, blocks) and ok
+            except Exception as exc:
+                runtime_log("飞书导出", "warning", "表格样式设置失败，文档仍可查看",
+                            error_type=type(exc).__name__)
+                return False
     except Exception as exc:
         runtime_log(
             "飞书导出", "warning",
             "报告样式应用失败，正文内容仍已保留",
-            error=exc,
+            error_type=type(exc).__name__,
         )
         return False
 
