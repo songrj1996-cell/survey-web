@@ -168,17 +168,6 @@ def _prep_export_md(md: str, mode: str = "") -> str:
     )
 
 
-def _extract_core_lines(md: str) -> list[str]:
-    """取出 <!--CORE_START-->..<!--CORE_END--> 之间的内容行（供飞书高亮块用）。"""
-    if not md or CORE_START not in md:
-        return []
-    try:
-        seg = md.split(CORE_START, 1)[1].split(CORE_END, 1)[0]
-    except IndexError:
-        return []
-    return [ln for ln in seg.split("\n") if ln.strip()]
-
-
 def _drop_first_h1(md: str) -> str:
     """飞书文档标题栏已展示 title，正文导入前去掉首个 H1，避免重复标题。"""
     lines = md.split("\n")
@@ -189,30 +178,6 @@ def _drop_first_h1(md: str) -> str:
                 del lines[i]
             return "\n".join(lines).lstrip()
     return md
-
-
-def _drop_all_h1(md: str) -> str:
-    """Remove all top-level Markdown headings before Feishu import."""
-    lines = md.split("\n")
-    kept: list[str] = []
-    i = 0
-    in_fence = False
-    while i < len(lines):
-        line = lines[i]
-        stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            in_fence = not in_fence
-            kept.append(line)
-            i += 1
-            continue
-        if not in_fence and re.match(r"^\s{0,3}#(?!#)\s+", line):
-            i += 1
-            while i < len(lines) and not lines[i].strip():
-                i += 1
-            continue
-        kept.append(line)
-        i += 1
-    return "\n".join(kept).lstrip()
 
 
 class _CasePlainText(HTMLParser):
@@ -360,56 +325,132 @@ def _player_case_markdown(md: str) -> tuple[str, list[str]]:
     return "".join(output), texts
 
 
-def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool = True) -> str:
-    """准备飞书专用 Markdown，不影响网页、Word、PDF 或 Markdown 下载。
+_FEISHU_SAMPLE_NOTE_RE = re.compile(r"^本次调研共收集\s*\d+\s*份有效(?:回复|回答)")
+_FEISHU_CORE_TITLE = re.compile(r"^(?:[一二三四五六七八九十\d]+[、.．)）]\s*)?核心结论$")
+_FEISHU_DETAIL_DIVIDER = re.compile(r"^(?:-{3,}\s*)?以下为详细信息，各位可以按需查看(?:\s*-{3,})?$")
+_FEISHU_TOPIC_EXCLUDED = re.compile(
+    r"^(?:(?:本节总结|本章总结|章节总结|本部分总结)\s*[:：]?$|"
+    r"(?:观点|分析推断)\s*[:：]|相关具体信息引用|提及情况|跨题提及情况|典型玩家案例)"
+)
+_FEISHU_STATS_LINE = re.compile(
+    r"^(?:[|>]|[-*+]\s*(?:\*\*)?(?:均值|平均值|中位数|标准差|样本量|有效样本量|频数|占比)(?:\*\*)?\s*[:：])"
+)
 
-    飞书文档标题栏已经展示 H1，因此正文移除所有 H1；免责声明使用斜体引用，
-    核心结论的样本量单独使用引用，核心结论内部标题降为普通加粗文本，详细章节
-    则保留标题层级但去掉 ``Part X`` 这类实现性序号。
-    """
+
+def _strip_sample_note_markup(line: str) -> str:
+    text = line.strip().removeprefix(">").strip()
+    for marker in ("**", "*"):
+        if len(text) > len(marker) * 2 and text.startswith(marker) and text.endswith(marker):
+            return text[len(marker):-len(marker)].strip()
+    return text
+
+
+def _is_sample_note_line(line: str) -> bool:
+    return bool(_FEISHU_SAMPLE_NOTE_RE.match(_strip_sample_note_markup(line)))
+
+
+def _feishu_section_ranges(lines: list[str]) -> tuple[list[tuple[int, int, str, str]], set[int]]:
+    """Find top-level body sections and protect literal lines inside fenced blocks."""
+    sections, literal = [], set()
+    section = None
+    fence = ""
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            literal.add(i)
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        if marker:
+            fence = marker[1]
+            literal.add(i)
+            continue
+        heading = re.match(r"^ {0,3}(#{1,2})[ \t]+(.+?)\s*$", line)
+        if not (heading or stripped in (CORE_START, CORE_END) or _FEISHU_DETAIL_DIVIDER.fullmatch(stripped)):
+            continue
+        if section:
+            start, title, kind = section
+            sections.append((start, i, title, kind))
+            section = None
+        if heading and heading[1] == "##":
+            title = heading[2]
+            if title == "原文附录":
+                literal.update(range(i, len(lines)))
+                break
+            kind = "background" if title == "调研背景" else "core" if _FEISHU_CORE_TITLE.fullmatch(title) else "chapter"
+            section = (i, title, kind)
+    if section:
+        start, title, kind = section
+        sections.append((start, len(lines), title, kind))
+    return sections, literal
+
+
+def _feishu_sample_notes(lines: list[str], start: int, end: int, literal: set[int]) -> dict[int, str]:
+    return {
+        i: _strip_sample_note_markup(lines[i])
+        for i in range(start + 1, end)
+        if i not in literal and _is_sample_note_line(lines[i])
+    }
+
+
+def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool = True) -> str:
+    """Prepare Feishu headings, opening sections and sample notes for import."""
     if not md:
         return md
 
     prepared = _inject_disclaimer(md, mode=mode) if include_disclaimer else md
-    has_core_markers = CORE_START in prepared and CORE_END in prepared
-    in_core = False
+    lines = prepared.splitlines()
+    sections, literal = _feishu_section_ranges(lines)
+    background = next((section for section in sections if section[3] == "background"), None)
+    core = next((section for section in sections if section[3] == "core"), None)
+    notes = _feishu_sample_notes(lines, core[0], core[1], literal) if core else {}
+    insert_at = None
+    if notes:
+        insert_at = background[1] if background else core[0] + 1
+        while background and insert_at > background[0] + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+    background_notes = _feishu_sample_notes(lines, background[0], background[1], literal) if background else {}
+    new_notes = list(dict.fromkeys(note for note in notes.values() if note not in background_notes.values()))
+    section_kinds = {
+        i: kind for start, end, _, kind in sections for i in range(start + 1, end)
+    }
     output: list[str] = []
     disclaimer_texts = {
         REPORT_DISCLAIMER.removeprefix("> ").strip(),
         QUALITATIVE_DISCLAIMER.removeprefix("> ").strip(),
         COMMENT_DISCLAIMER.removeprefix("> ").strip(),
     }
-    sample_re = re.compile(r"^\s*>?\s*(本次调研共收集\s+\d+\s+份有效(?:回复|回答)。?)\s*$")
     part_heading_re = re.compile(
         r"^(#{2,6})\s+Part\s*\d+\s*[:：.、-]?\s*(.+?)\s*$",
         re.IGNORECASE,
     )
 
-    for line in prepared.splitlines():
+    for i, line in enumerate(lines):
+        if i == insert_at and new_notes:
+            for note in new_notes:
+                output.extend(("", f"*{note}*"))
+            if line.strip():
+                output.append("")
+        if i in literal:
+            output.append(line)
+            continue
         stripped = line.strip()
-        if stripped == CORE_START:
-            in_core = True
+        if stripped in (CORE_START, CORE_END) or i in notes:
             continue
-        if stripped == CORE_END:
-            in_core = False
+        if re.match(r"^ {0,3}#\s+", line):
             continue
-
-        if not has_core_markers:
-            if re.match(r"^##\s+核心结论\s*$", stripped):
-                in_core = True
-            elif in_core and re.match(r"^##\s+", stripped):
-                in_core = False
+        if i in background_notes:
+            output.append(f"*{background_notes[i]}*")
+            continue
 
         quote_text = stripped.removeprefix(">").strip()
         if quote_text in disclaimer_texts:
             output.append(f"> *{quote_text}*")
             continue
 
-        if in_core:
-            sample_match = sample_re.match(stripped)
-            if sample_match:
-                output.append(f"> {sample_match.group(1)}")
-                continue
+        kind = section_kinds.get(i)
+        if kind == "core":
             if stripped == "---":
                 continue
             heading = re.match(r"^#{3,6}\s+(.+?)\s*$", stripped)
@@ -422,12 +463,20 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
                 continue
 
         part_heading = part_heading_re.match(stripped)
-        if part_heading and not in_core:
+        if part_heading and kind != "core":
             output.append(f"{part_heading.group(1)} {part_heading.group(2).strip()}")
             continue
+        if kind == "chapter":
+            topic = re.fullmatch(r" {0,3}\*\*([^*\n]{2,40})\*\*[ \t]*", line)
+            if topic and not _FEISHU_TOPIC_EXCLUDED.match(topic[1].strip()):
+                following = next((lines[j].strip() for j in range(i + 1, len(lines)) if lines[j].strip()), "")
+                if not _FEISHU_STATS_LINE.match(following):
+                    output.append(f"### {topic[1].strip()}")
+                    continue
         output.append(line)
-
-    return _drop_all_h1("\n".join(output))
+    if insert_at == len(lines) and new_notes:
+        output.extend(["", *(f"*{note}*" for note in new_notes)])
+    return "\n".join(output).lstrip("\n")
 
 
 def _clean_core_group_title(title: str) -> str:
@@ -443,44 +492,30 @@ def _clean_core_group_title(title: str) -> str:
 
 
 def _extract_feishu_callout_sections(md: str, *, player_cases: bool = False) -> list[dict]:
-    """提取核心结论正文，供导入后替换为飞书高亮块。
-
-    样本量保留在高亮块外，因此这里不返回核心标题和样本量行；章节内的普通
-    ``本节总结`` 不属于用户要求的核心结论高亮范围，也不会被转换。
-    """
-    core_lines = _extract_core_lines(md)
-    if player_cases and CORE_START in md and CORE_END in md:
-        core_lines = md.split(CORE_START, 1)[1].split(CORE_END, 1)[0].splitlines()
-    if not core_lines:
-        lines = md.splitlines()
-        start = next(
-            (i for i, line in enumerate(lines) if re.match(r"^##\s+核心结论\s*$", line.strip())),
-            -1,
-        )
-        if start >= 0:
-            end = len(lines)
-            for i in range(start + 1, len(lines)):
-                if re.match(r"^##\s+", lines[i].strip()):
-                    end = i
-                    break
-            core_lines = [line for line in lines[start:end] if player_cases or line.strip()]
-    if not core_lines:
-        return []
-
-    sample_re = re.compile(r"^\s*>?\s*本次调研共收集\s+\d+\s+份有效(?:回复|回答)。?\s*$")
-    body = [
-        line
-        for line in core_lines
-        if not re.match(r"^##\s+核心结论\s*$", line.strip())
-        and not sample_re.match(line.strip())
-    ]
-    if not any(line.strip() and line.strip() != "---" for line in body):
-        return []
-    if player_cases:
-        formatted, texts = _player_case_markdown("\n".join(body))
-        if texts:
-            return [{"title": "核心结论", "lines": formatted.splitlines(), "occurrence": 1, "code_blocks": texts}]
-    return [{"title": "核心结论", "lines": body, "occurrence": 1}]
+    """Keep opening headings in the outline and specify each callout's body."""
+    lines = md.splitlines()
+    sections, literal = _feishu_section_ranges(lines)
+    core = next((section for section in sections if section[3] == "core"), None)
+    notes = _feishu_sample_notes(lines, core[0], core[1], literal) if core else {}
+    result = []
+    for kind in ("background", "core"):
+        section = next((section for section in sections if section[3] == kind), None)
+        if not section:
+            continue
+        start, end, title, _ = section
+        body = [lines[i] for i in range(start + 1, end) if i not in notes]
+        if kind == "background":
+            existing = _feishu_sample_notes(lines, start, end, literal)
+            body.extend(f"*{note}*" for note in dict.fromkeys(notes.values()) if note not in existing.values())
+        if not any(line.strip() and line.strip() != "---" for line in body):
+            continue
+        spec = {"title": title, "kind": kind, "lines": body, "occurrence": 1}
+        if kind == "core" and player_cases:
+            formatted, texts = _player_case_markdown("\n".join(body))
+            if texts:
+                spec.update(lines=formatted.splitlines(), code_blocks=texts)
+        result.append(spec)
+    return result
 
 
 def _add_formatted_run(paragraph, text: str):
