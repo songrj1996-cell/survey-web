@@ -399,7 +399,7 @@ def _completion(record, event, login):
         "progress": 100,
         "phase_title": "报告已生成并归档",
         "phase_meta": "",
-        "llm_usage": event.get("report_llm_usage") or record.get("llm_usage") or version.get("report_llm_usage"),
+        "llm_usage": event.get("report_llm_usage") or version.get("report_llm_usage") or record.get("llm_usage"),
     }
 
 
@@ -413,9 +413,10 @@ async def _engine_events(active, request, api_key, options):
     record = active.record
     session_id = record["session_id"]
     history_id = record["target_history_id"]
-    partial = record["type"] == Kind.PARTIAL_RERUN
-    if partial:
-        engine = survey_service.partial_report_rerun_stream(history_id, request, **options)
+    partial_usage = None
+    if record["type"] == Kind.PARTIAL_RERUN:
+        partial_usage = survey_service._ReportLLMUsageTracker()
+        engine = survey_service.partial_report_rerun_stream(history_id, request, usage_tracker=partial_usage, **options)
         action = "后台局部重做报告"
     else:
         if options["generation_kind"] == "initial":
@@ -431,6 +432,8 @@ async def _engine_events(active, request, api_key, options):
     )
     async with aclosing(stream):
         async for frame in stream:
+            if partial_usage and partial_usage.consume_change():
+                yield {"type": "report_llm_status", "report_llm_usage": partial_usage.snapshot()}
             for line in frame.split("\n"):
                 if line.startswith("data:"):
                     yield json.loads(line[5:])

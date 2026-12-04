@@ -8,7 +8,6 @@ from contextlib import aclosing
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from app.services.survey_service import has_session_model
-from app.core.llm_context import bind_llm_api_key
 from app.core.responses import sse_event
 
 from app.core.config import (
@@ -34,8 +33,10 @@ from app.schemas.report_jobs import StartPartialRerunJobRequest, StartReportJobR
 from app.services import report_jobs
 from app.services.llm_credentials import (
     require_request_llm_api_key,
+    run_with_llm_api_key,
     stream_with_llm_api_key,
 )
+from app.services.llm_usage import UsageUnavailableError, get_report_related_usage_summary
 from app.services.session_access import require_session_request_access
 from app.services.survey_service import (
     apply_analysis_preset_to_session,
@@ -385,9 +386,24 @@ async def report_sources(session_id: str, request: Request, version: int | None 
 async def translate_report_sources_route(session_id: str, req: ReportSourceTranslationRequest, request: Request):
     login = await _current_login(request)
     api_key = await require_request_llm_api_key(request)
-    with bind_llm_api_key(api_key):
-        return await translate_report_sources(session_id, version=req.version,
-            response_ids=req.response_ids, history_id=req.history_id or "", login=login)
+    return await run_with_llm_api_key(
+        translate_report_sources(session_id, version=req.version, response_ids=req.response_ids,
+                                 history_id=req.history_id or "", login=login),
+        api_key, request=request, category="survey", action="证据翻译",
+        reference_id=session_id, history_id=req.history_id or session_id,
+    )
+
+
+@router.get("/api/report/{session_id}/usage-summary")
+async def report_usage_summary(session_id: str, request: Request, history_id: str = ""):
+    # The shared route dependency verifies the selected history or session and its feature permission.
+    login = await _current_login(request)
+    if not login:
+        raise HTTPException(401, "请先登录飞书")
+    try:
+        return get_report_related_usage_summary(login, session_id=session_id, history_id=history_id)
+    except UsageUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @router.delete("/api/report/{session_id}/versions/{version}")

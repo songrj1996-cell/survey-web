@@ -82,10 +82,10 @@ uvicorn.run(make_settings_navigation_ui_app(),host='127.0.0.1',port=${port},log_
     });
     await page.goto(base);
     await page.locator('#model-settings-root .model-settings').waitFor();
-    assert.deepEqual(await visible(), ['models','prompts','glossary','functions','system','perms','audit']);
-    assert.equal(await nav.locator('button[data-stab] svg').count(), 7);
+    assert.deepEqual(await visible(), ['models','prompts','glossary','functions','system','perms','audit','usage_cost']);
+    assert.equal(await nav.locator('button[data-stab] svg').count(), 8);
     assert.equal(await page.locator('[data-stab="texts"],#stab-content-texts').count(), 0);
-    report.checks.push('两大分组、七菜单、完整图标、默认有效页面、文案编辑入口已移除');
+    report.checks.push('两大分组、八菜单、完整图标、默认有效页面、文案编辑入口已移除');
 
     const functionToggle = '#setting-google-forms-entry';
     await select('functions', functionToggle);

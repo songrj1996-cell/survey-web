@@ -61,6 +61,7 @@ const STAB_LOADERS = {
   system: loadSystemSettings,
   perms: loadPermsTab,
   audit: loadAuditLogsTab,
+  usage_cost: () => window.AdminCostPanel.load(),
 };
 
 const SETTINGS_PAGES = {
@@ -71,6 +72,7 @@ const SETTINGS_PAGES = {
   system: ['平台设置', '管理个人使用偏好；当前查看范围仅对当前管理员账号生效。'],
   perms: ['成员与权限', '维护成员状态和功能授权，核对权限变更记录。'],
   audit: ['操作日志', '查询操作记录，核对时间、结果及失败说明。'],
+  usage_cost: ['全平台费用与预算概览', '按接口平均单价（USD）估算，不代表最终账单。'],
 };
 const SETTINGS_LAST_TAB = 'settings-last-tab';
 

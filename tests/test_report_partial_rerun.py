@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 from fastapi import HTTPException
 
@@ -361,7 +362,10 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(repair=repair):
                 await self._assert_target_rerun(repair=repair, insight=True)
 
-    async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False, repair=""):
+    async def test_background_partial_rerun_archives_usage_from_each_phase(self):
+        await self._assert_target_rerun(track_usage=True)
+
+    async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False, repair="", track_usage=False):
         entry = _entry()
         base = entry["report_versions"][0]
         if insight:
@@ -383,7 +387,19 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
         )
         mention = "- **提及情况：** 1名玩家提及，占本题2名有效回答玩家的50.0%。"
 
+        def emit_usage(options):
+            callback = options.get("on_attempt_event")
+            if not track_usage or not callback:
+                return
+            attempt = {"model": "writer-test", "call_id": uuid4().hex}
+            callback({**attempt, "status": "started"})
+            callback({
+                **attempt, "status": "completed", "usage_complete": True,
+                "usage": {"input_tokens": 85000, "output_tokens": 15000, "total_tokens": 100000},
+            })
+
         async def fake_batch(*args, **kwargs):
+            emit_usage(kwargs)
             scopes = kwargs.get("_scopes_override") or []
             captured["scope_keys"] = [str(scope[0]) for scope in scopes]
             yield ("analysis_metrics", {"scope_count": 1, "elapsed_seconds": 3.5})
@@ -399,10 +415,12 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 yield ("result", {"2": _theme("2", 2, 1, "概念评价", "新决策标准")})
 
         async def fake_viewpoints(themes, *_args, **_kwargs):
+            emit_usage(_kwargs)
             captured["synthesis_scopes"] = set(themes)
             yield ("result", [])
 
         async def fake_completion(messages, **_kwargs):
+            emit_usage(_kwargs)
             last = next(
                 message["content"]
                 for message in reversed(messages)
@@ -467,6 +485,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             patch.object(survey_service, "append_partial_rerun_to_history", fake_commit),
             patch.object(survey_service, "audit_log", AsyncMock()),
             patch.object(survey_service, "runtime_log") as runtime_log,
+            patch.object(survey_service.llm_cost, "catalog_prices", return_value={"writer-test": (8, "manual")}),
         ):
             events = []
             async for raw in survey_service.partial_report_rerun_stream(
@@ -476,6 +495,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 target_type="question",
                 target_key="2",
                 instruction="强调决策标准",
+                usage_tracker=survey_service._ReportLLMUsageTracker() if track_usage else None,
             ):
                 payload = str(raw).split("data: ", 1)[-1].strip()
                 events.append(json.loads(payload))
@@ -526,5 +546,14 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             details["changed_sections"],
             ["Part 1 概念评价", "核心结论", "行动建议"],
         )
-        self.assertFalse(details["token_usage"]["available"])
+        self.assertEqual(details["token_usage"]["available"], track_usage)
+        if track_usage:
+            usage = snapshot["report_llm_usage"]
+            self.assertEqual(
+                [usage["phases"][phase]["estimated_cost_usd"] for phase in ("themes", "synthesis", "writing")],
+                [0.8, 0.8, 4.0],
+            )
+            self.assertEqual(usage["totals"]["estimated_cost_usd"], 5.6)
+        else:
+            self.assertNotIn("report_llm_usage", snapshot)
         self.assertEqual(events[-1]["type"], "partial_rerun_done")

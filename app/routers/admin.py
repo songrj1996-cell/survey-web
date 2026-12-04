@@ -2,13 +2,15 @@
 
 白名单读写在 services/admin_users，审计日志过滤在 services/admin_audit。
 """
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from app.schemas.requests import AdminUserPatch, AdminUserRequest
 from app.services.admin_audit import query_audit_logs
 from app.services.admin_users import add_whitelist_user, delete_whitelist_user, update_whitelist_user
 from app.services.audit import audit_log
 from app.services.auth import _admin_user_rows, _require_admin, _require_feature
+from app.services.llm_usage import UsageUnavailableError, export_admin_llm_cost_csv, get_admin_llm_cost_overview
+from app.core import config
 from app.core.feature_permissions import feature_catalog
 from app.core.runtime_logging import runtime_log
 
@@ -32,6 +34,41 @@ async def admin_audit_logs(
 ):
     await _require_feature(request, "audit", action="read")
     return query_audit_logs(start, end, user, feature, limit)
+
+
+async def _require_cost_admin(request: Request):
+    # Only these read-only endpoints are available in the local no-login mode.
+    if config.FEISHU_LOGIN_REQUIRED:
+        await _require_admin(request)
+
+
+@router.get("/api/admin/llm-cost-overview")
+async def admin_llm_cost_overview(
+    request: Request,
+    period: str = Query("30d", pattern="^(7d|30d|all)$"),
+    category: str = Query("", pattern="^(|survey|comment|interview|annotate|other)$"),
+):
+    await _require_cost_admin(request)
+    try:
+        return get_admin_llm_cost_overview(period=period, category=category)
+    except UsageUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@router.get("/api/admin/llm-cost-overview/export.csv")
+async def admin_llm_cost_export(
+    request: Request,
+    period: str = Query("30d", pattern="^(7d|30d|all)$"),
+    category: str = Query("", pattern="^(|survey|comment|interview|annotate|other)$"),
+):
+    await _require_cost_admin(request)
+    try:
+        content = export_admin_llm_cost_csv(period=period, category=category)
+    except UsageUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return Response(content, media_type="text/csv; charset=utf-8", headers={
+        "Content-Disposition": 'attachment; filename="llm-cost-overview.csv"',
+    })
 
 
 @router.post("/api/admin/users")
