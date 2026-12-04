@@ -124,7 +124,7 @@ const rrPanels = [1, 2, 3, 4].map(n => $(`rr-panel-${n}`));
 
 let currentMode = 'survey'; // 'survey' | 'interview' | 'annotate' | 'comment' | 'reward'
 
-async function switchMode(mode, {home=false,rewardBatchId=null}={}) {
+async function switchMode(mode, {home=false,rewardBatchId=null,fromSurveyNav=false}={}) {
   const leavingPage=mode!==currentMode||home||Boolean(rewardBatchId);
   if (leavingPage && window.rosterHasDraft?.() && !await window.rosterMayLeave()) return;
   if (leavingPage && window.groupWorkflowHasDraft?.() && !await window.groupWorkflowMayLeave()) return;
@@ -165,8 +165,14 @@ async function switchMode(mode, {home=false,rewardBatchId=null}={}) {
   $('nav-roster')?.classList.toggle('nav-item--active', mode === 'roster');
   $('btn-restart').style.display = ['annotate','reward','roster'].includes(mode) ? 'none' : '';
   if (isSurvey) {
-    if (!window.ReportJobs?.watching()) goStep(state.currentStep);
-    else window.ReportJobs.showCurrent();
+    if (window.ReportJobs?.watching()) {
+      window.ReportJobs.showCurrent();
+    } else if (fromSurveyNav && window.ReportJobs?.currentSessionJob()) {
+      // Opening a history report also switches modes and must retain its return context.
+      resetSurveyAnalysis();
+    } else {
+      goStep(state.currentStep);
+    }
   } else if (isInterview) {
     ivGoStep(ivState.currentStep);
   } else if (isAnnotate) {
@@ -182,7 +188,7 @@ async function switchMode(mode, {home=false,rewardBatchId=null}={}) {
 }
 
 // 一级导航点击
-$('nav-header-survey').addEventListener('click', () => switchMode('survey'));
+$('nav-header-survey').addEventListener('click', () => switchMode('survey', {fromSurveyNav: true}));
 $('nav-header-interview').addEventListener('click', () => switchMode('interview'));
 $('nav-header-annotate').addEventListener('click', () => switchMode('annotate',{home:true}));
 $('nav-header-comment').addEventListener('click', () => switchMode('comment'));

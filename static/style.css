@@ -664,7 +664,10 @@ body {
 .main {
   flex: 1;
   overflow-y: auto;
-  padding: 28px 32px;
+  --main-padding-block: 28px;
+  --main-padding-inline: 32px;
+  --report-toolbar-inset: 33px; /* Toolbar margin + border + padding. */
+  padding: var(--main-padding-block) var(--main-padding-inline);
   display: flex;
   flex-direction: column;
 }
@@ -2385,6 +2388,7 @@ body {
 }
 
 .report-jobs-bar {
+  --report-job-complete: var(--green);
   position: sticky;
   top: 0;
   z-index: 30;
@@ -2400,6 +2404,10 @@ body {
   background: var(--surface);
   box-shadow: 0 4px 12px rgb(15 23 42 / 10%);
   font-size: 12px;
+}
+
+[data-theme="light"] .report-jobs-bar {
+  --report-job-complete: #15803d;
 }
 
 .report-jobs-bar[hidden],
@@ -2425,6 +2433,11 @@ body {
   border-radius: 50%;
   background: var(--accent);
   animation: report-jobs-pulse 2s infinite;
+}
+
+.report-jobs-bar--completed > strong::before {
+  background: var(--report-job-complete);
+  animation: none;
 }
 
 @keyframes report-jobs-pulse {
@@ -2471,6 +2484,22 @@ body {
 .report-jobs-tab:hover {
   border-color: var(--border-act);
   background: var(--accent-soft);
+}
+
+.report-jobs-tab--completed {
+  color: var(--report-job-complete);
+  border-color: color-mix(in srgb, var(--report-job-complete) 32%, var(--border));
+  background: color-mix(in srgb, var(--report-job-complete) 8%, var(--surface));
+}
+
+.report-jobs-tab--completed:hover {
+  border-color: var(--report-job-complete);
+  background: color-mix(in srgb, var(--report-job-complete) 14%, var(--surface));
+}
+
+.report-jobs-tab--completed > span:first-child,
+.report-jobs-tab--completed > span:last-child {
+  font-weight: 600;
 }
 
 .report-jobs-current,
@@ -2596,15 +2625,42 @@ body {
   .report-jobs-bar--archive > .report-jobs-tabs { display: none; }
   .report-jobs-tabs { order: 3; flex-basis: 100%; }
   .report-jobs-bar > .btn { margin-left: auto; }
-  .report-jobs-tab { width: 100%; }
-  .report-jobs-tab > strong { flex: 1 1 0; }
+  .report-jobs-tab { width: 100%; flex-wrap: wrap; row-gap: 2px; }
+  .report-jobs-tab > strong { flex: 1 1 5em; min-width: 0; }
   .report-generation-heading:has(#btn-report-job-new-analysis:not([hidden])) { flex-wrap: wrap; }
   .report-generation-actions { justify-content: flex-start; }
-  .report-jobs-bar--archive:not([hidden]) ~ #panel-5 { margin-top: 0; }
+  .report-jobs-bar--archive:not([hidden]) ~ #panel-5:not(.panel--hidden) { margin-top: 0; }
+  .report-jobs-bar--archive:not([hidden]) ~ #panel-5 > #report-toolbar {
+    margin-top: 0;
+    border-top: 0;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
 }
 
-.report-jobs-bar:not([hidden], .report-jobs-bar--archive) ~ #panel-5 {
+.main:has(> #panel-5:not(.panel--hidden)) > .report-jobs-bar:not([hidden]) {
+  position: relative;
+  margin: calc(-1 * var(--main-padding-block)) calc(-1 * var(--main-padding-inline)) 0;
+  padding-inline: var(--report-toolbar-inset);
+  border-inline: 0;
+  border-top: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.main:has(> #panel-5:not(.panel--hidden)) > .report-jobs-bar > .btn {
+  margin-inline-start: auto;
+}
+
+.report-jobs-bar:not([hidden], .report-jobs-bar--archive) ~ #panel-5:not(.panel--hidden) {
   margin-top: 0;
+}
+
+.report-jobs-bar:not([hidden], .report-jobs-bar--archive) ~ #panel-5 > #report-toolbar {
+  margin-top: 0;
+  border-top: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -9635,7 +9691,7 @@ body {
   flex-direction: column;
   overflow: hidden;
   /* 抵消 .main 的 padding，toolbar+tabbar+内容区撑满 */
-  margin: -28px -32px -28px;
+  margin: calc(-1 * var(--main-padding-block)) calc(-1 * var(--main-padding-inline));
   padding: 0;
   gap: 0;
   background: var(--bg);
@@ -10191,7 +10247,9 @@ body {
   }
 
   .main {
-    padding: 18px;
+    --main-padding-block: 18px;
+    --main-padding-inline: 18px;
+    --report-toolbar-inset: 25px;
   }
 
   .analysis-type-picker {
@@ -10241,10 +10299,6 @@ body {
     padding: 0 18px;
   }
 
-  #panel-5 {
-    margin: -18px;
-  }
-
   .report-toolbar {
     margin: 10px 10px 0;
     padding: 10px 14px;
@@ -10267,11 +10321,8 @@ body {
   }
 
   .main {
-    padding: 14px;
-  }
-
-  #panel-5 {
-    margin: -14px;
+    --main-padding-block: 14px;
+    --main-padding-inline: 14px;
   }
 
   .report-toolbar {

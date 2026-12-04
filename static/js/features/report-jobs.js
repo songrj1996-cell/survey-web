@@ -2,10 +2,13 @@
 window.ReportJobs = (() => {
   const endpoint = '/api/report-jobs';
   const watchKey = 'watchingJobId';
-  const seenKey = 'survey-report-job-notifications';
+  const maxConcurrentJobs = 2;
+  const notifiedKey = 'survey-report-job-notifications';
+  const visitedKey = 'survey-report-job-visited';
+  const trackedRunningKey = 'survey-report-job-tracked-running';
   const jobs = new Map();
   const requests = new Map();
-  const completing = new Set();
+  const opening = new Set();
   const failures = {failed: '生成失败', interrupted: '服务中断', cancelled: '已停止'};
   let watched = null;
   let stream = null;
@@ -29,13 +32,22 @@ window.ReportJobs = (() => {
     } catch { /* Storage can be unavailable in some browser contexts. */ }
   }
 
-  function readSeen() {
+  function readJobIds(key) {
     try {
-      const items = JSON.parse(localStorage.getItem(seenKey) || '[]');
+      const items = JSON.parse(localStorage.getItem(key) || '[]');
       return Array.isArray(items) ? items : [];
     } catch { return []; }
   }
-  const seen = new Set(readSeen());
+
+  const notified = new Set(readJobIds(notifiedKey));
+  const visited = new Set(readJobIds(visitedKey));
+  const trackedRunning = new Set(readJobIds(trackedRunningKey));
+
+  function rememberJob(key, ids, jobId) {
+    ids.add(jobId);
+    try { localStorage.setItem(key, JSON.stringify([...new Set([...readJobIds(key), ...ids])])); }
+    catch { /* Keep the state in this tab if storage is unavailable. */ }
+  }
 
   async function api(path = '', method = 'GET', body) {
     const response = await fetch(endpoint + path, {
@@ -74,15 +86,27 @@ window.ReportJobs = (() => {
   }
 
   function renderGlobal() {
-    const running = [...jobs.values()].filter(job => job.status === 'running');
-    const count = running.length;
+    const summaries = [...jobs.values()];
+    const runningCount = summaries.filter(job => job.status === 'running').length;
+    const visible = summaries.filter(job => job.status === 'running'
+      || (job.status === 'completed' && trackedRunning.has(job.job_id) && !visited.has(job.job_id)));
+    const unreadCompletedCount = visible.length - runningCount;
     const bar = $('report-jobs-bar');
-    bar.hidden = !jobs.size;
-    bar.classList.toggle('report-jobs-bar--archive', !count);
-    $('report-jobs-badge').hidden = !count;
-    $('report-jobs-count').textContent = '后台生成中 (' + count + ')';
-    $('report-jobs-badge').textContent = count + ' 运行中';
-    setMarkup($('report-jobs-tabs'), running.map(job => {
+    const archiveOnly = !visible.length && summaries.some(job => failures[job.status]);
+    bar.hidden = !visible.length && !archiveOnly;
+    bar.classList.toggle('report-jobs-bar--archive', archiveOnly);
+    bar.classList.toggle('report-jobs-bar--completed', !runningCount && unreadCompletedCount > 0);
+    $('report-jobs-badge').hidden = !runningCount;
+    $('report-jobs-count').textContent = runningCount
+      ? '后台生成中 (' + runningCount + '/' + maxConcurrentJobs + ')'
+      : '后台已完成 (' + unreadCompletedCount + ')';
+    $('report-jobs-badge').textContent = runningCount + ' 运行中';
+    setMarkup($('report-jobs-tabs'), visible.map(job => {
+      if (job.status === 'completed') {
+        return '<button type="button" class="report-jobs-tab report-jobs-tab--completed" data-job-action="open" data-job-id="'
+          + esc(job.job_id) + '"><span aria-hidden="true">✓</span><strong title="' + esc(job.title) + '">'
+          + esc(job.title) + '</strong><span>' + esc(kindLabel(job)) + '</span><span>已完成 · 去查看</span></button>';
+      }
       const viewing = watched?.job_id === job.job_id;
       return '<button type="button" class="report-jobs-tab" data-job-action="watch" data-job-id="' + esc(job.job_id)
         + '" aria-pressed="' + viewing + '"><strong title="' + esc(job.title) + '">' + esc(job.title)
@@ -101,7 +125,7 @@ window.ReportJobs = (() => {
     const action = (name, label, job, disabled = false) => '<button type="button" class="btn btn--ghost" data-job-action="'
       + name + '" data-job-id="' + esc(job.job_id) + '"' + (disabled ? ' disabled' : '') + '>' + label + '</button>';
     setMarkup(container, visible.length ? '<section class="history-report-jobs"><h3>后台生成中（' + count
-      + ' / 2）</h3>' + visible.map(job => {
+      + ' / ' + maxConcurrentJobs + '）</h3>' + visible.map(job => {
         const running = job.status === 'running';
         const status = running ? '后台生成中' : failures[job.status];
         return '<article class="report-job-card" data-status="' + job.status + '"><div class="report-job-card__top">'
@@ -115,15 +139,29 @@ window.ReportJobs = (() => {
       }).join('') + '</section>' : '');
   }
 
-  function rememberSeen(jobId) {
-    seen.add(jobId);
-    try { localStorage.setItem(seenKey, JSON.stringify([...new Set([...readSeen(), ...seen])].slice(-100))); }
-    catch { /* Notifications can still be dismissed in this tab. */ }
+  function removeNotification(jobId) {
+    [...$('report-jobs-notifications').children].find(card => card.dataset.jobId === jobId)?.remove();
+  }
+
+  async function openCompleted(job, when = null) {
+    const id = job.job_id;
+    if (visited.has(id) || opening.has(id)) return false;
+    opening.add(id);
+    try {
+      if (!await openHistoryEntry(job.result_history_id, job.result_version, {when, quiet: true})) return false;
+      rememberJob(visitedKey, visited, id);
+      removeNotification(id);
+      renderGlobal();
+      return true;
+    } finally {
+      opening.delete(id);
+    }
   }
 
   function notify(job) {
     const card = document.createElement('section');
     card.className = 'report-job-notification';
+    card.dataset.jobId = job.job_id;
     card.innerHTML = '<strong>报告已完成</strong><p>'
       + esc([job.result_report_no, job.title, duration(job)].filter(Boolean).join(' · '))
       + '</p><div class="report-job-card__actions"><button type="button" class="btn btn--primary">立即查看报告</button>'
@@ -131,8 +169,7 @@ window.ReportJobs = (() => {
     const [open, dismiss] = card.querySelectorAll('button');
     open.addEventListener('click', async () => {
       open.disabled = true;
-      if (await openHistoryEntry(job.result_history_id, job.result_version, {quiet: true})) card.remove();
-      else open.disabled = false;
+      if (!await openCompleted(job)) open.disabled = false;
     });
     dismiss.addEventListener('click', () => card.remove());
     $('report-jobs-notifications').prepend(card);
@@ -140,23 +177,14 @@ window.ReportJobs = (() => {
 
   async function complete(job) {
     const id = job.job_id;
-    if (seen.has(id) || completing.has(id) || readSeen().includes(id)) return;
-    completing.add(id);
-    try {
-      if (job.result_history_id) refreshHistoryEntryAfterGeneration(job.result_history_id).catch(() => {});
-      const stillWatching = () => watched?.job_id === id && currentMode === 'survey' && state.viewStep === 4
-        && !state.historyLoading && !document.querySelector('.drawer--open, dialog[open], .modal-shell:not([hidden])');
-      if (stillWatching()) {
-        if (await openHistoryEntry(job.result_history_id, job.result_version, {when: stillWatching, quiet: true})) {
-          rememberSeen(id);
-          return;
-        }
-      }
-      notify(job);
-      rememberSeen(id);
-    } finally {
-      completing.delete(id);
-    }
+    if (!trackedRunning.has(id) || visited.has(id) || notified.has(id) || opening.has(id)) return;
+    if (job.result_history_id) refreshHistoryEntryAfterGeneration(job.result_history_id).catch(() => {});
+    const stillWatching = () => watched?.job_id === id && currentMode === 'survey' && state.viewStep === 4
+      && !state.historyLoading && !document.querySelector('.drawer--open, dialog[open], .modal-shell:not([hidden])');
+    if (stillWatching() && await openCompleted(job, stillWatching)) return;
+    if (!enabled || visited.has(id) || notified.has(id) || readJobIds(notifiedKey).includes(id)) return;
+    rememberJob(notifiedKey, notified, id);
+    notify(job);
   }
 
   function backgroundTrack(job) {
@@ -240,7 +268,15 @@ window.ReportJobs = (() => {
 
   function acceptSummary(job) {
     const prior = jobs.get(job.job_id);
-    if (!prior || job.revision >= prior.revision) jobs.set(job.job_id, job);
+    if (prior && job.revision < prior.revision) return;
+    jobs.set(job.job_id, job);
+    if (job.status === 'running' && !trackedRunning.has(job.job_id)) {
+      rememberJob(trackedRunningKey, trackedRunning, job.job_id);
+    }
+  }
+
+  function acceptDetail({preview_md, llm_usage, phase_details, ...summary}) {
+    acceptSummary(summary);
   }
 
   function consume(id) {
@@ -260,8 +296,7 @@ window.ReportJobs = (() => {
         if (phase_detail) watched.phase_details = {...watched.phase_details, ...phase_detail};
         if (preview_delta) watched.preview_md = (watched.preview_md || '') + preview_delta;
       }
-      const {preview_md, llm_usage, phase_details, ...summary} = watched;
-      acceptSummary(summary);
+      acceptDetail(watched);
       renderWatched();
       renderGlobal();
       if (watched.status !== 'running') {
@@ -292,6 +327,7 @@ window.ReportJobs = (() => {
         state.historyId = null;
       }
       watched = detail;
+      acceptDetail(detail);
       cachedPreview = null;
       $('report-generation-details').open = false;
       writeSession(watchKey, id);
@@ -408,6 +444,9 @@ window.ReportJobs = (() => {
     try {
       if (action === 'watch') {
         await watch(id);
+      } else if (action === 'open') {
+        const job = jobs.get(id);
+        if (job?.status === 'completed') await openCompleted(job);
       } else if (action === 'cancel') {
         const job = await api('/' + encodeURIComponent(id) + '/cancel', 'POST');
         changes++;
@@ -465,6 +504,19 @@ window.ReportJobs = (() => {
   }
   document.addEventListener('survey-step-rendered', () => {
     if (state.viewStep !== 4) detach();
+  });
+  window.addEventListener('storage', event => {
+    if (event.key === notifiedKey) {
+      readJobIds(notifiedKey).forEach(id => notified.add(id));
+    } else if (event.key === visitedKey) {
+      readJobIds(visitedKey).forEach(id => {
+        if (!visited.has(id)) removeNotification(id);
+        visited.add(id);
+      });
+      renderGlobal();
+    } else if (event.key === trackedRunningKey) {
+      readJobIds(trackedRunningKey).forEach(id => trackedRunning.add(id));
+    }
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   window.setInterval(() => { if (!document.hidden) refresh(); }, 4000);

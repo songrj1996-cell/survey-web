@@ -1,0 +1,351 @@
+// Chrome acceptance with the real page, local fixtures, and no external requests.
+// Run with the existing Playwright installation and REPORT_JOBS_TEST_MARKED
+// pointing to the marked@12.0.0 browser asset used by index.html.
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const {once} = require('node:events');
+const {chromium} = require('playwright');
+
+const staticRoot = path.resolve(__dirname, '../static');
+const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'survey-report-jobs-chrome-'));
+process.env.DATA_DIR = path.join(sandbox, 'data');
+fs.mkdirSync(process.env.DATA_DIR);
+process.chdir(sandbox);
+const markdownAsset = process.env.REPORT_JOBS_TEST_MARKED;
+assert(markdownAsset && fs.existsSync(markdownAsset), 'Provide the existing marked 12.0.0 browser asset');
+const errors = [];
+const now = Math.floor(Date.now() / 1000);
+const reports = {
+  history: {title: '合成历史报告', report_no: 'R-101'},
+  'session-1': {title: '合成任务一', report_no: 'R-102'},
+  'session-auto': {title: '合成自动打开报告', report_no: 'R-103'},
+  'session-reopen': {title: '合成关页期间完成报告', report_no: 'R-104'},
+};
+const jobs = new Map();
+const connections = new Map();
+const calls = [];
+let reportGate;
+
+function detail(id, version) {
+  return {
+    id, ...reports[id], mode: 'survey', report_mode: 'insight',
+    version, selected_version: version, active_report_version: version,
+    report_versions: [{version, kind: version === 1 ? 'initial' : 'partial_rerun'}],
+    version_count: version, max_versions: 5, can_generate_version: true,
+    created_at: '2026-01-01T00:00:00Z', filename: '合成问卷.xlsx',
+    report_md: '# ' + reports[id].title + '\n\n## 核心结论\n\n合成正文版本 ' + version,
+    partial_rerun: {available: true, questions: [{
+      scope_key: 'part0:q1', question_name: '体验题', part_title: '体验章节', response_count: 2,
+    }]},
+  };
+}
+
+function begin(id, sessionId, type = 'report') {
+  const job = {
+    job_id: id, type, session_id: sessionId, title: reports[sessionId].title,
+    status: 'running', report_mode: 'insight', started_at: now,
+    base_version: type === 'partial_rerun' ? 1 : null, revision: 1,
+    progress: 42, phase: 'writing', phase_title: '正在撰写', phase_index: 1, phase_total: 5,
+  };
+  jobs.set(id, job);
+  return job;
+}
+
+function finish(id, version) {
+  const running = jobs.get(id);
+  const job = {...running, status: 'completed', revision: running.revision + 1, progress: 100,
+    finished_at: now + 8, elapsed_seconds: 8, result_history_id: running.session_id,
+    result_version: version, result_report_no: reports[running.session_id].report_no};
+  jobs.set(id, job);
+  for (const res of connections.get(id) || []) writeEvent(res, job);
+}
+
+function writeEvent(response, job) {
+  response.write('data: ' + JSON.stringify({type: 'job_snapshot', job}) + '\n\n');
+}
+
+const server = http.createServer((req, res) => {
+  const {pathname} = new URL(req.url, 'http://localhost');
+  const stream = pathname.match(/^\/api\/report-jobs\/([^/]+)\/events$/);
+  if (stream) {
+    const id = stream[1];
+    res.writeHead(200, {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache'});
+    writeEvent(res, jobs.get(id));
+    const listeners = connections.get(id) || new Set();
+    connections.set(id, listeners);
+    listeners.add(res);
+    res.once('close', () => listeners.delete(res));
+    return;
+  }
+  const file = pathname === '/' ? 'index.html' : pathname === '/favicon.ico'
+    ? 'web-icon.jpg' : pathname.slice('/static/'.length);
+  const source = path.resolve(staticRoot, file);
+  if (!source.startsWith(staticRoot + path.sep) || !fs.existsSync(source)) {
+    res.writeHead(404).end();
+    return;
+  }
+  const types = {'.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.jpg': 'image/jpeg'};
+  res.writeHead(200, {'Content-Type': (types[path.extname(source)] || 'application/octet-stream') + '; charset=utf-8'});
+  fs.createReadStream(source).pipe(res);
+});
+
+async function routeFixtures(context, origin) {
+  await context.route('**/*', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const endpoint = url.pathname;
+    const json = value => route.fulfill({json: value});
+    if (url.hostname === 'cdn.jsdelivr.net' && endpoint === '/npm/marked@12.0.0/marked.min.js') {
+      return route.fulfill({path: markdownAsset, contentType: 'text/javascript'});
+    }
+    if (url.hostname === 'fonts.googleapis.com') {
+      return route.fulfill({contentType: 'text/css', body: ''});
+    }
+    if (url.origin !== origin) return route.abort('blockedbyclient');
+    if (!endpoint.startsWith('/api/') || endpoint.endsWith('/events')) return route.continue();
+    calls.push(endpoint + url.search);
+    if (endpoint === '/api/feishu/me') {
+      const features = ['survey', 'annotate', 'reward'];
+      return json({logged_in: true, permission_levels: Object.fromEntries(features.map(key => [key, 'use'])),
+        feature_catalog: [{key: 'work', label: '合成测试', children: features.map(key => ({key, label: key}))}]});
+    }
+    if (endpoint === '/api/plan/confirm') {
+      return route.fulfill({contentType: 'text/event-stream', body: 'data: {"type":"json","approved":true}\n\n'});
+    }
+    if (endpoint === '/api/report-jobs/start') {
+      const id = req.postDataJSON().session_id;
+      return json(begin(id, id));
+    }
+    if (endpoint === '/api/report-jobs/partial-rerun') {
+      const {history_id, base_version, target_key} = req.postDataJSON();
+      assert.deepEqual([history_id, base_version, target_key], ['history', 1, 'part0:q1']);
+      return json(begin('partial', history_id, 'partial_rerun'));
+    }
+    if (endpoint === '/api/report-jobs') return json([...jobs.values()]);
+    if (endpoint.startsWith('/api/report-jobs/')) return json(jobs.get(endpoint.split('/').at(-1)));
+    if (endpoint === '/api/history') return json([detail('history', 1)]);
+    const report = endpoint.match(/^\/api\/(?:history|report)\/([^/]+)$/);
+    if (report && reports[report[1]]) {
+      if (report[1] === 'session-1' && reportGate) await reportGate;
+      return json(detail(report[1], Number(url.searchParams.get('version')) || 1));
+    }
+    if (endpoint === '/api/group-tasks') return json({tasks: []});
+    if (endpoint === '/api/group-tasks/groups') return json({groups: []});
+    return json({});
+  });
+}
+
+async function trackPage(context, origin) {
+  const page = await context.newPage();
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+  const initialJobs = page.waitForResponse(response => response.url() === origin + '/api/report-jobs');
+  await page.goto(origin);
+  await initialJobs;
+  await page.evaluate(() => ReportJobs.refresh());
+  return page;
+}
+
+async function seedDraft(page, id, step) {
+  await page.evaluate(({id, step}) => {
+    state.sessionId = id;
+    state.planData = {columns: [], parts: [{name: '体验章节', column_indexes: []}]};
+    goStep(step);
+    if (step === 3) {
+      document.getElementById('plan-card').style.display = 'block';
+      document.getElementById('plan-thinking').style.display = 'none';
+      clearPlanInput();
+    }
+  }, {id, step});
+}
+
+async function expectCount(page, text) {
+  await page.waitForFunction(expected => document.getElementById('report-jobs-count').textContent === expected, text);
+}
+
+async function expectReport(page, id, version) {
+  await page.waitForFunction(({id, version}) => state.viewStep === 5 && state.historyId === id
+    && Number(state.historyReport.selectedVersion) === version, {id, version});
+  assert.match(await page.locator('#report-content').innerText(), new RegExp('合成正文版本 ' + version));
+}
+
+async function openHistory(page) {
+  await page.locator('#btn-report-jobs-history').click();
+  await page.locator('[data-hist-id="history"]').click();
+  await expectReport(page, 'history', 1);
+}
+
+async function expectReportLayout(page) {
+  await page.locator('#panel-5').evaluate(panel =>
+    Promise.all(panel.getAnimations().map(animation => animation.finished)));
+  for (const width of [1440, 901, 900, 641, 640, 390, 320]) {
+    await page.setViewportSize({width, height: 950});
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate(theme => applyTheme(theme), theme);
+      const bounds = await page.evaluate(() => {
+        const bar = document.getElementById('report-jobs-bar');
+        const panel = document.getElementById('panel-5');
+        const toolbar = document.getElementById('report-toolbar');
+        const main = document.querySelector('.main');
+        const rect = el => el.getBoundingClientRect();
+        const toolbarStyle = getComputedStyle(toolbar);
+        return {
+          edges: [rect(bar).left - rect(panel).left, rect(bar).right - rect(panel).right,
+            rect(bar).top - rect(main).top, rect(panel).top - rect(bar).bottom,
+            rect(toolbar).top - rect(bar).bottom],
+          inner: [rect(bar.firstElementChild).left - rect(toolbar).left
+            - parseFloat(toolbarStyle.paddingLeft) - parseFloat(toolbarStyle.borderLeftWidth),
+          rect(bar.lastElementChild).right - rect(toolbar).right
+            + parseFloat(toolbarStyle.paddingRight) + parseFloat(toolbarStyle.borderRightWidth)],
+          border: [getComputedStyle(bar).borderLeftWidth, getComputedStyle(bar).borderRightWidth,
+            getComputedStyle(bar).borderRadius, toolbarStyle.borderTopWidth],
+          overflow: [main.scrollWidth - main.clientWidth, bar.scrollWidth - bar.clientWidth,
+            ...[...bar.querySelectorAll('button')].map(button => button.scrollWidth - button.clientWidth)],
+        };
+      });
+      assert(bounds.edges.every(delta => Math.abs(delta) < 1), JSON.stringify({width, theme, bounds}));
+      // At narrow widths the management button flows to the right of the first row.
+      assert(bounds.inner.every(delta => Math.abs(delta) < 1), JSON.stringify({width, theme, bounds}));
+      assert.deepEqual(bounds.border, ['0px', '0px', '0px', '0px']);
+      assert(bounds.overflow.every(delta => delta <= 1), JSON.stringify({width, theme, bounds}));
+    }
+  }
+  await page.setViewportSize({width: 1440, height: 950});
+}
+
+async function main() {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  begin('old', 'history');
+  finish('old', 1);
+  const browser = await chromium.launch({channel: 'chrome', args: [
+    '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+  ]});
+  try {
+    const context = await browser.newContext({viewport: {width: 1440, height: 950}});
+    await routeFixtures(context, origin);
+    let page = await trackPage(context, origin);
+    const bar = () => page.locator('#report-jobs-bar');
+    const tab = id => page.locator('#report-jobs-tabs [data-job-id="' + id + '"]');
+    const card = id => page.locator('#report-jobs-notifications [data-job-id="' + id + '"]');
+    const surveyNav = () => page.locator('#nav-header-survey').click();
+    const annotateNav = () => page.locator('#nav-header-annotate').click();
+
+    assert(await bar().isHidden(), 'old completion should not populate a fresh browser');
+    assert.equal(await card('old').count(), 0);
+    await seedDraft(page, 'session-1', 3);
+    await page.locator('#btn-plan-ok').click();
+    await page.locator('#panel-4').waitFor();
+    await expectCount(page, '后台生成中 (1/2)');
+    await surveyNav();
+    assert(await page.locator('#panel-4').isVisible(), 'survey with a watched job stays on Step 4');
+    await openHistory(page);
+    await expectReportLayout(page);
+    await annotateNav();
+    await openHistory(page);
+    await page.locator('#btn-report-back-session').click();
+    await page.locator('#panel-4').waitFor();
+    assert.equal(await tab('session-1').getAttribute('aria-pressed'), 'true');
+    await openHistory(page);
+    await page.locator('#btn-report-partial-rerun').click();
+    await page.locator('#btn-report-partial-rerun-start').click();
+    await page.locator('#panel-4').waitFor();
+    await expectCount(page, '后台生成中 (2/2)');
+    assert.equal(await tab('partial').getAttribute('aria-pressed'), 'true');
+    await annotateNav();
+    assert(await page.locator('#group-tasks-panel').isVisible());
+    assert.equal(await bar().evaluate(el => getComputedStyle(el).borderRadius), '10px');
+
+    finish('session-1', 1);
+    await page.evaluate(() => ReportJobs.refresh());
+    await expectCount(page, '后台生成中 (1/2)');
+    assert.match(await tab('session-1').innerText(), /✓.*合成任务一.*观点洞察.*已完成 · 去查看/s);
+    await card('session-1').waitFor();
+    await surveyNav();
+    await page.locator('#qe-entry-picker').waitFor();
+    assert.equal(await page.evaluate(() => state.sessionId), null);
+    const {promise, resolve} = Promise.withResolvers();
+    reportGate = promise;
+    const opening = page.waitForRequest(req => req.url().endsWith('/api/history/session-1?version=1'));
+    await tab('session-1').click();
+    await opening;
+    assert(await tab('session-1').isVisible());
+    assert(await card('session-1').isVisible());
+    resolve();
+    await expectReport(page, 'session-1', 1);
+    assert.equal(await tab('session-1').count(), 0);
+    assert.equal(await card('session-1').count(), 0);
+    assert(await tab('partial').isVisible());
+
+    await annotateNav();
+    finish('partial', 2);
+    await page.evaluate(() => ReportJobs.refresh());
+    await expectCount(page, '后台已完成 (1)');
+    assert.equal(await page.locator('#report-jobs-count').evaluate(el => getComputedStyle(el, '::before').animationName), 'none');
+    assert.match(await tab('partial').innerText(), /局部重做 · 基于 V1/);
+    await card('partial').getByRole('button', {name:'立即查看报告'}).click();
+    await expectReport(page, 'history', 2);
+    assert.equal(await card('partial').count(), 0);
+    assert(await bar().isHidden());
+    assert(calls.includes('/api/history/history?version=2'));
+
+    for (const step of [2, 3]) {
+      await seedDraft(page, 'draft-' + step, step);
+      await page.evaluate(step => {
+        document.getElementById('plan-input').value = '合成草稿 ' + step;
+        state.columns = [{name: '尚未提交的题目'}];
+      }, step);
+      await annotateNav();
+      await surveyNav();
+      assert(await page.locator('#panel-' + step).isVisible());
+      assert.deepEqual(await page.evaluate(() => [state.sessionId, state.columns[0].name,
+        document.getElementById('plan-input').value]), ['draft-' + step, '尚未提交的题目', '合成草稿 ' + step]);
+    }
+
+    await seedDraft(page, 'session-auto', 3);
+    await page.locator('#btn-plan-ok').click();
+    await page.locator('#panel-4').waitFor();
+    finish('session-auto', 1);
+    await expectReport(page, 'session-auto', 1);
+    assert(await bar().isHidden(), 'a watched completion is marked visited after the automatic jump');
+    assert.equal(await card('session-auto').count(), 0);
+
+    await seedDraft(page, 'session-reopen', 3);
+    await page.locator('#btn-plan-ok').click();
+    await page.locator('#panel-4').waitFor();
+    await annotateNav();
+    await surveyNav();
+    await page.locator('#qe-entry-picker').waitFor();
+    assert.equal(await page.evaluate(() => state.sessionId), null);
+    await expectCount(page, '后台生成中 (1/2)');
+    await page.close();
+    finish('session-reopen', 1);
+    page = await trackPage(context, origin);
+    await expectCount(page, '后台已完成 (1)');
+    await card('session-reopen').getByRole('button', {name:'稍后在历史看'}).click();
+    assert(await tab('session-reopen').isVisible(), 'dismissing the notice leaves the completion unread');
+    await page.reload();
+    await expectCount(page, '后台已完成 (1)');
+    assert.equal(await card('session-reopen').count(), 0, 'the same notification does not pop up again');
+    await tab('session-reopen').click();
+    await expectReport(page, 'session-reopen', 1);
+    await page.reload();
+    await page.evaluate(() => ReportJobs.refresh());
+    assert(await bar().isHidden(), 'visited completion stays cleared after reload');
+    assert.deepEqual(errors, [], 'Chrome console errors or uncaught exceptions');
+    console.log('Chrome passed: report geometry (1440/901/900/641/640/390/320px, dark/light), 1/2 and 2/2, both completion links, Step 1 reset, Step 2/3 drafts, return to analysis, and closed-tab recovery.');
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => {
+  server.closeAllConnections();
+  server.close();
+});
