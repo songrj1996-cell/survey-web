@@ -79,6 +79,7 @@ test('genuine contradictions display original wording and Python facts without a
   assert.match(f.body(), /概念1的满意度均值最高/);
   assert.match(f.body(), /概念3 3.92/);
   assert.match(f.nodes['comparison-validation-counts'].text(), /修改 0/);
+  assert.equal(f.nodes['comparison-validation-counts'].text(), '异常 1 · 已修改 0 · 待确认 1');
 });
 
 test('switching selected version clears stale review content, including unsafe markup', () => {
@@ -94,4 +95,48 @@ test('switching selected version clears stale review content, including unsafe m
 test('existing successful and repaired records retain their labels', () => {
   assert.equal(fixture({status: 'passed', catalog_group_count: 1}).label(), '量表比较校验：通过');
   assert.equal(fixture({status: 'repaired', applied_count: 1}).label(), '量表比较校验：已修正 1');
+});
+
+test('passed comparison explains which scale groups and claims were checked', () => {
+  const f = fixture({status: 'passed', catalog_group_count: 2, checked_claim_count: 5, coverage: '量表均值比较'});
+  assert.equal(f.label(), '量表比较校验：通过');
+  assert.equal(f.nodes['comparison-validation-counts'].text(), '已核对 5 处 · 异常 0');
+  const rows = f.nodes['comparison-validation-body'].children;
+  assert.deepEqual(rows.map(row => row.children[0].textContent), ['校验范围', '校验结果']);
+  assert.match(f.body(), /识别出 2 组可比较量表，核对正文中的 5 处量表均值比较表述，未发现高低或排序矛盾/);
+});
+
+test('passed comparison with no matching claims explains the scan and its limits', () => {
+  const f = fixture({status: 'passed', catalog_group_count: 1, checked_claim_count: 0});
+  assert.equal(f.label(), '量表比较校验：通过');
+  assert.equal(f.nodes['comparison-validation-counts'].text(), '命中 0 处比较句 · 异常 0');
+  assert.match(f.body(), /已自动完成扫描（识别出 1 组可比较量表）/);
+  assert.match(f.body(), /未出现符合校验规则的量表均值比较句/);
+  assert.match(f.body(), /不代表其他人数、占比或排名结论已核验/);
+});
+
+test('passed historical record with no claim count does not imply zero matches', () => {
+  const f = fixture({status: 'passed', catalog_group_count: 1});
+  assert.equal(f.nodes['comparison-validation-counts'].text(), '异常 0 · 已修改 0 · 待确认 0');
+  assert.match(f.body(), /已完成自动校验，未发现需要修改的量表均值比较异常。/);
+});
+
+test('passed historical record with no comparable scale groups suppresses counts', () => {
+  const f = fixture({status: 'passed', catalog_group_count: 0}, false);
+  assert.equal(f.nodes['comparison-validation-status'].text(), '未发现可确定校验的量表比较');
+  assert.equal(f.nodes['comparison-validation-counts'].text(), '');
+  assert.match(f.body(), /覆盖说明/);
+  assert.doesNotMatch(f.body(), /发现 0|校验结果/);
+});
+
+test('review-needed comparison shows checked claims alongside issue counts', () => {
+  const f = fixture({status: 'needs_review', checked_claim_count: 4, detected_count: 1,
+    applied_count: 0, unresolved_count: 1});
+  assert.equal(f.nodes['comparison-validation-counts'].text(), '已核对 4 处 · 异常 1 · 已修改 0 · 待确认 1');
+});
+
+test('repaired comparison shows checked claims alongside repair counts', () => {
+  const f = fixture({status: 'repaired', checked_claim_count: 3, detected_count: 1,
+    applied_count: 1, unresolved_count: 0});
+  assert.equal(f.nodes['comparison-validation-counts'].text(), '已核对 3 处 · 异常 1 · 已修改 1 · 待确认 0');
 });
