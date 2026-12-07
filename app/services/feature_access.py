@@ -1,6 +1,8 @@
 """Feature and record access. Admin inspection never becomes owner mutation."""
-from fastapi import HTTPException, Request
+import asyncio
 import re
+
+from fastapi import HTTPException, Request
 
 from app.core import config
 from app.core.security import _history_owner_key, _is_admin, _owner_from_login
@@ -83,7 +85,8 @@ async def legacy_route_access(request: Request):
             history_id = history_id or body.get("history_id") or (body.get("id") if path == "/api/history-title" else None)
             session_id = session_id or body.get("session_id")
     if history_id:
-        entry = next((h for h in _load_history() if h.get("id") == history_id), None)
+        history = await asyncio.to_thread(_load_history)
+        entry = next((h for h in history if h.get("id") == history_id), None)
         if config.FEISHU_LOGIN_REQUIRED:
             require_record(entry, login, write=not read_only)
         elif not entry:

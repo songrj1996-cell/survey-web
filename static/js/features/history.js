@@ -13,12 +13,15 @@ const historyNarrowLayout = window.matchMedia('(max-width: 820px)');
 
 const historyState = {
   all: [],
+  loaded: false,
   filters: { ...HISTORY_DEFAULT_FILTERS },
   view: 'flat',
   openVersionCardId: null,
   collapsedGroups: new Set(),
 };
 let historyEntryLoadSerial = 0;
+let historyListRequestSerial = 0;
+let historyListLoadSerial = 0;
 
 function openHistoryDrawer() {
   openDrawer('history-drawer');
@@ -26,6 +29,8 @@ function openHistoryDrawer() {
   window.ReportJobs?.refresh();
 }
 
+// The initial document already contains a spinner for this drawer.
+$('history-body').querySelector(':scope > .hist-empty > .spinner')?.parentElement.remove();
 $('btn-open-history').addEventListener('click', openHistoryDrawer);
 
 function visibleHistoryItems(list) {
@@ -34,17 +39,31 @@ function visibleHistoryItems(list) {
 
 async function loadHistory() {
   const body = $('history-body');
-  body.innerHTML = `<div id="history-report-jobs"></div><div class="hist-empty"><div class="spinner" style="margin:0 auto"></div></div>`;
-  window.ReportJobs?.renderHistory();
+  const serial = ++historyListRequestSerial;
+  historyListLoadSerial = serial;
+  const spinnerTimer = historyState.loaded ? null : setTimeout(() => {
+    if (serial !== historyListLoadSerial || historyState.loaded) return;
+    body.innerHTML = `<div id="history-report-jobs"></div><div class="hist-empty"><div class="spinner" style="margin:0 auto"></div></div>`;
+    window.ReportJobs?.renderHistory();
+  }, 150);
   try {
     const resp = await fetch('/api/history');
     const list = await resp.json();
     if (!resp.ok) throw new Error((list && list.detail) || '加载失败');
+    if (serial !== historyListLoadSerial) return;
+    historyState.loaded = true;
     historyState.all = visibleHistoryItems(list);
     renderHistoryPanel();
   } catch (e) {
+    if (serial !== historyListLoadSerial) return;
+    if (historyState.loaded) {
+      showToast('刷新历史失败：' + e.message, 'error');
+      return;
+    }
     body.innerHTML = `<div id="history-report-jobs"></div><div class="hist-empty">加载历史失败：${esc(e.message)}</div>`;
     window.ReportJobs?.renderHistory();
+  } finally {
+    clearTimeout(spinnerTimer);
   }
 }
 
@@ -52,12 +71,17 @@ async function refreshHistoryEntryAfterGeneration(historyId) {
   const targetId = String(historyId || '').trim();
   if (!targetId) return null;
 
+  const serial = ++historyListRequestSerial;
   const listResp = await fetch('/api/history');
   const list = await listResp.json().catch(() => []);
   if (!listResp.ok) throw new Error((list && list.detail) || '刷新历史记录失败');
-  historyState.all = visibleHistoryItems(list);
+  if (serial >= historyListLoadSerial) {
+    historyListLoadSerial = serial;
+    historyState.loaded = true;
+    historyState.all = visibleHistoryItems(list);
+    if ($('history-drawer')?.classList.contains('drawer--open')) renderHistoryPanel();
+  }
   const summary = historyState.all.find(item => String(item.id) === targetId) || null;
-  if ($('history-drawer')?.classList.contains('drawer--open')) renderHistoryPanel();
 
   const isActiveTarget = state.viewMode === 'history'
     && String(state.historyReport.id || state.historyId || '') === targetId;

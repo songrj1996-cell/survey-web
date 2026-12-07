@@ -2,6 +2,7 @@
 
 纯工具（AUDIT_FEATURES / AUDIT_FEATURE_LABELS / _client_ip / _audit_user）仍在 core/audit。
 """
+import asyncio
 import uuid
 from datetime import datetime
 
@@ -49,6 +50,8 @@ async def audit_log(
 ) -> None:
     try:
         login = await _current_login(request) if request else None
-        _audit_log_from_login(request, login, feature, action, detail, status=status, metadata=metadata)
+        await asyncio.to_thread(
+            _audit_log_from_login, request, login, feature, action, detail, status=status, metadata=metadata
+        )
     except Exception as exc:
         runtime_log("审计记录", "warning", "收集操作记录失败，业务操作将继续", error=exc)

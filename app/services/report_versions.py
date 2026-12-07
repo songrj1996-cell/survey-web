@@ -44,7 +44,6 @@ _SUMMARY_FIELDS = (
     "created_at",
     "title",
     "rerun_details",
-    "report_style",
 )
 _IMMUTABLE_UPDATE_FIELDS = {
     "version",
@@ -100,12 +99,13 @@ def _snapshot_from(
     base_version=None,
     instruction=None,
     created_at=None,
+    materialize: bool = True,
 ) -> dict:
     if not isinstance(snapshot, dict):
         raise ValueError("报告版本快照必须是字典")
 
     fallback = fallback or {}
-    result = deepcopy(snapshot)
+    result = dict(snapshot)
     result["version"] = _version_number(
         snapshot.get("version") if version is None else version
     )
@@ -144,7 +144,7 @@ def _snapshot_from(
         qa_messages = []
     if not isinstance(qa_messages, list):
         raise ValueError("qa_messages 必须是列表")
-    result["qa_messages"] = deepcopy(qa_messages)
+    result["qa_messages"] = qa_messages
 
     comparison_validation = (
         snapshot["comparison_validation"]
@@ -155,7 +155,7 @@ def _snapshot_from(
         comparison_validation = {}
     if not isinstance(comparison_validation, dict):
         raise ValueError("comparison_validation 必须是对象")
-    result["comparison_validation"] = deepcopy(comparison_validation)
+    result["comparison_validation"] = comparison_validation
 
     for field in _OPTIONAL_OBJECT_SNAPSHOT_FIELDS:
         # Version-bound results belong to the snapshot that supplied the report body.
@@ -174,7 +174,7 @@ def _snapshot_from(
             continue
         if not isinstance(value, dict):
             raise ValueError(f"{field} 必须是对象")
-        result[field] = deepcopy(value)
+        result[field] = value
 
     if is_retired_quick_report({**fallback, **snapshot}):
         raise ValueError("旧版逐题快速报告已停用，请使用原始数据重新生成")
@@ -184,6 +184,13 @@ def _snapshot_from(
     )
     result["report_status"] = "partial" if snapshot.get("report_status", fallback.get("report_status")) == "partial" else "complete"
 
+    if not result["title"]:
+        result["title"] = _report_title(result["report_md"])
+    return _materialize_snapshot(result) if materialize else result
+
+
+def _materialize_snapshot(snapshot: dict) -> dict:
+    result = deepcopy(snapshot)
     audit = result.get("report_audit") or {}
     checkpoint = audit.get("checkpoint") or {}
     if (result["report_mode"] == "quick" and audit.get("status") == "partial"
@@ -192,8 +199,6 @@ def _snapshot_from(
         if selection_blocks != audit.get("selection_blocks"):
             audit["selection_blocks"] = deepcopy(selection_blocks)
 
-    if not result["title"]:
-        result["title"] = _report_title(result["report_md"])
     return result
 
 
@@ -203,41 +208,46 @@ def normalize_report_versions(source: dict) -> list[dict]:
     A legacy source with only ``report_md`` is projected as V1 in memory. The
     projection is intentionally not written back by this read helper.
     """
+    return [snapshot for snapshot, _ in _report_version_entries(source, materialize=True)]
+
+
+def _report_version_entries(source: dict, *, materialize: bool = False) -> list[tuple[dict, dict]]:
+    """Validate and order versions alongside their original display fields."""
     _require_source(source)
     raw_versions = source.get("report_versions")
     if raw_versions in (None, []):
         if not source.get("report_md"):
             return []
-        return [
-            _snapshot_from(
-                {
-                    "version": 1,
-                    "kind": "initial",
-                    "base_version": None,
-                    "instruction": "",
-                    "created_at": source.get("created_at", ""),
-                },
-                fallback=source,
-            )
-        ]
+        snapshot = _snapshot_from(
+            {
+                "version": 1,
+                "kind": "initial",
+                "base_version": None,
+                "instruction": "",
+                "created_at": source.get("created_at", ""),
+            },
+            fallback=source,
+            materialize=materialize,
+        )
+        return [(snapshot, source)]
     if not isinstance(raw_versions, list):
         raise ValueError("report_versions 必须是列表")
 
-    versions = [
-        _snapshot_from(item, fallback={"created_at": source.get("created_at", ""), "mode": source.get("mode")})
+    fallback = {"created_at": source.get("created_at", ""), "mode": source.get("mode")}
+    entries = [
+        (_snapshot_from(item, fallback=fallback, materialize=materialize), item)
         for item in raw_versions
     ]
-    versions.sort(key=lambda item: item["version"])
-    version_numbers = [item["version"] for item in versions]
-    if len(version_numbers) != len(set(version_numbers)):
-        raise ValueError("报告版本号不能重复")
+    entries.sort(key=lambda entry: entry[0]["version"])
 
     previous_version = None
-    for item in versions:
+    for item, _ in entries:
+        if item["version"] == previous_version:
+            raise ValueError("报告版本号不能重复")
         if item["kind"] == "regenerate" and item["base_version"] is None:
             item["base_version"] = previous_version
         previous_version = item["version"]
-    return versions
+    return entries
 
 
 def _active_version_number(source: dict, versions: list[dict]) -> int:
@@ -268,31 +278,38 @@ def _next_version_number(
 
 def resolve_report_version(source: dict, version=None) -> dict:
     """Resolve an explicit version, or the active version when omitted."""
-    versions = normalize_report_versions(source)
-    if not versions:
+    entries = _report_version_entries(source)
+    if not entries:
         raise ValueError("报告暂无可用版本")
     target = (
-        _active_version_number(source, versions)
+        _active_version_number(source, [snapshot for snapshot, _ in entries])
         if version is None
         else _version_number(version)
     )
-    for item in versions:
+    for item, _ in entries:
         if item["version"] == target:
-            return deepcopy(item)
+            return _materialize_snapshot(item)
     raise ValueError(f"报告版本 V{target} 不存在")
 
 
+def inspect_report_version_summaries(source: dict) -> list[tuple[dict, dict]]:
+    """Return isolated summaries paired with read-only original snapshots."""
+    return [
+        (
+            {
+                field: deepcopy(snapshot[field])
+                for field in _SUMMARY_FIELDS
+                if field in snapshot
+                and (field not in {"report_mode", "report_status"} or "input_snapshot" in snapshot)
+            },
+            raw,
+        )
+        for snapshot, raw in _report_version_entries(source)
+    ]
+
 def report_version_summaries(source: dict) -> list[dict]:
     """Return metadata safe for list/SSE responses without report bodies."""
-    return [
-        {
-            field: deepcopy(snapshot[field])
-            for field in _SUMMARY_FIELDS
-            if field in snapshot and field != "report_style"
-            and (field not in {"report_mode", "report_status"} or "input_snapshot" in snapshot)
-        }
-        for snapshot in normalize_report_versions(source)
-    ]
+    return [summary for summary, _ in inspect_report_version_summaries(source)]
 
 
 def _synced_state(

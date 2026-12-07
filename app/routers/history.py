@@ -2,6 +2,8 @@
 
 列表查询与详情在 services/history_service，改名在 services/report_history。
 """
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
@@ -27,7 +29,7 @@ router = APIRouter(dependencies=[Depends(legacy_route_access)])
 @router.get("/api/history")
 async def get_history(request: Request, mode: str = ""):
     login = await _current_login(request)
-    result = get_history_list(login, mode)
+    result = await asyncio.to_thread(get_history_list, login, mode)
     await audit_log(request, "report", "查看历史记录", f"历史报告数：{len(result)}")
     return result
 
@@ -40,7 +42,7 @@ async def get_history_item(
 ):
     login = await _current_login(request)
     try:
-        entry = get_history_entry(hist_id, login, version)
+        entry = await asyncio.to_thread(get_history_entry, hist_id, login, version)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if not entry:
