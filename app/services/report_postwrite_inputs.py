@@ -28,6 +28,15 @@ def freeze_inputs(source):
     if len(rows) < 2:
         raise ValueError("新报告需要原始问卷数据")
     columns = analysis_columns(source)
+    source_plan = source.get("plan")
+    plan = survey_plan.merge_confirmed_into_plan(deepcopy(source_plan or {"parts": []}), columns)
+    plan["branch_rules"] = deepcopy(source.get("branch_rules") or [])
+    if not plan.get("parts"):
+        plan["parts"] = [{"name": "客观统计", "column_indexes": [c["index"] for c in plan["columns"]]}]
+    kept_rows, summary = survey_stats.apply_sample_filter(rows, plan)
+    if summary["applied"] and not summary["kept_rows"]:
+        raise ValueError("全局样本筛选后没有可用答卷，请调整筛选条件或取消筛选。")
+    numbered_rows = list(zip(summary["kept_row_numbers"], kept_rows[1:]))
     selected = {question_key(c) for c in columns if question_type(c) not in {"id", "mlbbid", "ignore"}}
     questions, units, source_questions = [], [], []
     for ordinal, column in enumerate(source.get("confirmed_columns") or [], 1):
@@ -39,7 +48,7 @@ def freeze_inputs(source):
         if key not in selected:
             continue
         sources = []
-        for row_number, row in enumerate(rows[1:], 2):
+        for row_number, row in numbered_rows:
             for idx in indexes:
                 value = row[idx] if idx < len(row) else ""
                 if value is None or not str(value).strip():
@@ -52,17 +61,12 @@ def freeze_inputs(source):
                 units.append(unit)
                 sources.append({"response_id": ref, "source_id": unit["player"], "text": str(value), "profile": {}, "ids": {}})
         source_questions.append({"question_key": key, "question": title, "source_order": ordinal, "sources": sources})
-    source_plan = source.get("plan")
-    plan = survey_plan.merge_confirmed_into_plan(deepcopy(source_plan or {"parts": []}), columns)
-    plan["branch_rules"] = deepcopy(source.get("branch_rules") or [])
-    if not plan.get("parts"):
-        plan["parts"] = [{"name": "客观统计", "column_indexes": [c["index"] for c in plan["columns"]]}]
     markdown, _ = survey_stats.compute(rows, plan)
     stats = survey_stats.structured_tables(markdown)
     prepared = {**source, "stats_md": markdown, "stats_blocks": stats}
     frozen = freeze_report_inputs(prepared, questions=source_questions)
     packet = {"questions": questions, "source_units": units, "statistics_markdown": markdown, "statistics": stats,
-              "players": [f"P{n:05d}" for n in range(2, len(rows) + 1)],
+              "players": [f"P{n:05d}" for n in summary["kept_row_numbers"]],
               "research_task": deepcopy(source.get("qualitative_context") or {}), "plan": deepcopy(source_plan or {}),
               "branches": deepcopy(source.get("branch_rules") or [])}
     frozen.update(report_engine=ENGINE, postwrite_packet=packet, packet_fingerprint=fingerprint(packet))

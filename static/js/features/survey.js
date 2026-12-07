@@ -647,7 +647,7 @@ async function startPlan() {
             if (prepared.plan) {
               goStep(3);
               $('qe-plan-recovery').hidden = true;
-              showPlanCard(prepared.plan, prepared.headers);
+              showPlanCard(prepared.plan, prepared.headers, prepared.sample_filter_preview);
               return;
             }
           }
@@ -679,7 +679,7 @@ async function startPlan() {
       }
       if (ev.type === 'plan_ready') {
         state.planData = ev.plan;
-        showPlanCard(ev.plan, ev.headers);
+        showPlanCard(ev.plan, ev.headers, ev.sample_filter_preview);
       }
     });
   } catch (e) {
@@ -695,25 +695,25 @@ async function startPlan() {
 // ============================================================
 
 let planOpeningRequestSerial = 0;
-function showPlanCard(plan, headers) {
+let planSampleFilterPreview = null;
+
+function showPlanCard(plan, headers, sampleFilterPreview) {
   const openingSerial = ++planOpeningRequestSerial;
   const openingSessionId = state.sessionId;
   const openingOptions = loadReportStyleOptions();
   $('plan-thinking').style.display = 'none';
   $('plan-card').style.display = 'block';
-  $('plan-card-content').innerHTML = buildPlanHTML(plan, headers);
+  planSampleFilterPreview = sampleFilterPreview || null;
+  $('plan-card-content').innerHTML = buildPlanHTML(plan, headers, [], planSampleFilterPreview);
   $('plan-input').disabled = false;
   clearPlanInput();
-  // 确保按钮状态与输入框同步（修订后面板可能处于 disabled 残留）
-  $('btn-plan-ok').disabled = false;
-  $('btn-plan-revise').disabled = true;
   Promise.resolve(openingOptions).then(options => {
     if (!options || openingSerial !== planOpeningRequestSerial || openingSessionId !== state.sessionId) return;
-    $('plan-card-content').innerHTML = buildPlanHTML(plan, headers, options.postwrite_opening_sections);
+    $('plan-card-content').innerHTML = buildPlanHTML(plan, headers, options.postwrite_opening_sections, planSampleFilterPreview);
   });
 }
 
-function buildPlanHTML(plan, headers, openingSections = []) {
+function buildPlanHTML(plan, headers, openingSections = [], sampleFilterPreview = null) {
   let html = '';
   const fixedOpeningSections = Array.isArray(openingSections) ? openingSections : [];
 
@@ -889,6 +889,8 @@ function buildPlanHTML(plan, headers, openingSections = []) {
     }
   }
 
+  html += buildSampleFilterCard(plan.sample_filter, sampleFilterPreview);
+
   // 1. 报告章节大纲
   html += `<div class="plan-section">
     <div class="plan-section__title">
@@ -1021,10 +1023,65 @@ function buildPlanHTML(plan, headers, openingSections = []) {
 
 // ── Plan confirm ──
 
+function buildSampleFilterCard(rule, preview) {
+  if (!rule) return '';
+  const { kept_rows: kept, total_rows: total, excluded_rows: excluded, blank_rows: blank } = preview || {};
+  const missing = !Number.isInteger(kept);
+  const empty = kept === 0;
+  const low = kept > 0 && kept < 5;
+  const neutral = !missing && !empty && !low && excluded === 0;
+  const variant = missing || empty ? 'is-danger' : low ? 'is-warning' : neutral ? 'is-neutral' : '';
+  const details = (preview?.excluded_value_counts || [])
+    .map(({ value, count }) => `${value}（${count} 份）`).join('、');
+  const comparison = { gt: '>', gte: '≥', lt: '<', lte: '≤' }[rule.op];
+  const options = Array.isArray(rule.values) ? rule.values.join('、') : '';
+  const condition = comparison ? `${comparison} ${rule.value}`
+    : `${rule.op === 'in' ? '选中任一项' : '以下选项均未选'}：${options}`;
+  const title = missing ? '筛选份数暂不可用'
+    : empty ? '筛选后无可用样本，无法生成报告'
+    : low ? '筛选后剩余样本较少，请确认'
+    : neutral ? '规则已生效，当前无答卷被排除'
+    : '生效于全部统计、开放题与追问';
+  let meta = missing ? '' : `排除明细：${details || '无'}`;
+  let hint = '如需调整或取消该筛选规则，可直接在下方输入框提交修改意见。';
+  if (missing) {
+    hint = '请重新生成方案以核对筛选份数。';
+  } else if (empty) {
+    if (excluded > 0) meta = `排除明细：全部 ${excluded} 份有效答卷均未满足条件${details ? ` · ${details}` : ''}`;
+    hint = '已禁用“确认方案”按钮：请在下方输入修改意见调整阈值或取消全局样本筛选。';
+  } else if (low) {
+    hint = `注意：筛选后仅余 ${kept} 份有效样本，结论仅能作个案参考；如非预期请在下方放宽条件。`;
+  } else if (neutral) {
+    meta += ` · 全部 ${kept} 份有效答卷均进入后续分析`;
+    hint = '若预期应排除部分样本，请检查筛选列取值格式或在下方调整规则。';
+  } else {
+    meta += ` · 后续所有 Part 统计与开放题观点基于纳入的 ${kept} 份答卷`;
+  }
+  if (blank) meta += ` · 全空答卷 ${blank} 份`;
+
+  return `<section class="plan-sample-filter-card ${variant}" aria-label="全局样本筛选">
+    <div class="plan-sample-filter-card__head">
+      <div class="plan-sample-filter-card__title">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+        全局样本筛选（${title}）
+      </div>
+      ${missing ? '' : `<div class="plan-sample-filter-card__metrics">
+        <span class="plan-sample-filter-pill plan-sample-filter-pill--${neutral ? 'muted' : 'accent'}">${low ? '仅纳入' : '纳入'} ${kept} / ${total} 份</span>
+        <span class="plan-sample-filter-pill plan-sample-filter-pill--muted">${excluded ? '已排除' : '排除'} ${excluded} 份</span>
+      </div>`}
+    </div>
+    <div class="plan-sample-filter-card__rule">筛选条件：${preview?.column_name ? `${esc(preview.column_name)} ${esc(condition)}（${esc(rule.description)}）` : esc(rule.description)}</div>
+    ${meta ? `<div class="plan-sample-filter-card__meta">${esc(meta)}</div>` : ''}
+    <div class="plan-sample-filter-card__hint">${hint}</div>
+  </section>`;
+}
+
 function syncPlanActionButtons() {
-  const hasText = !!($('plan-input').value || '').trim();
-  $('btn-plan-ok').disabled = hasText;
-  $('btn-plan-revise').disabled = !hasText;
+  const input = $('plan-input');
+  const hasText = !!(input.value || '').trim();
+  const filterBlocksApproval = !!state.planData?.sample_filter && !(planSampleFilterPreview?.kept_rows > 0);
+  $('btn-plan-ok').disabled = input.disabled || hasText || filterBlocksApproval;
+  $('btn-plan-revise').disabled = input.disabled || !hasText;
 }
 
 function clearPlanInput() {
@@ -1036,7 +1093,7 @@ function clearPlanInput() {
 }
 
 $('btn-plan-ok').addEventListener('click', () => {
-  if (($('plan-input').value || '').trim()) return;
+  if ($('btn-plan-ok').disabled || ($('plan-input').value || '').trim()) return;
   confirmPlan('ok');
 });
 $('btn-plan-revise').addEventListener('click', () => {
@@ -1067,6 +1124,7 @@ async function confirmPlan(text) {
     let approvalWarning = '';
     let newPlan = null;
     let newHeaders = null;
+    let newSampleFilterPreview = null;
 
     if (text.toLowerCase() === 'ok') {
       $('plan-thinking').style.display = 'flex';
@@ -1093,6 +1151,7 @@ async function confirmPlan(text) {
         if (ev.type === 'plan_ready') {
           newPlan = ev.plan;
           newHeaders = ev.headers;
+          newSampleFilterPreview = ev.sample_filter_preview;
         }
         if (ev.type === 'json' && ev.approved) {
           approved = true;
@@ -1102,7 +1161,7 @@ async function confirmPlan(text) {
 
       if (newPlan) {
         state.planData = newPlan;
-        showPlanCard(newPlan, newHeaders);
+        showPlanCard(newPlan, newHeaders, newSampleFilterPreview);
         showToast('方案已修订，请再次确认', 'success');
         return;
       }
@@ -1131,6 +1190,7 @@ async function confirmPlan(text) {
         if (ev.type === 'plan_ready') {
           newPlan = ev.plan;
           newHeaders = ev.headers;
+          newSampleFilterPreview = ev.sample_filter_preview;
         }
         if (ev.type === 'json' && ev.approved) {
           approved = true;
@@ -1139,7 +1199,7 @@ async function confirmPlan(text) {
 
       if (newPlan) {
         state.planData = newPlan;
-        showPlanCard(newPlan, newHeaders);
+        showPlanCard(newPlan, newHeaders, newSampleFilterPreview);
         showToast('方案已修订，请再次确认', 'success');
         return;
       }

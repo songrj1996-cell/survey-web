@@ -956,6 +956,56 @@ class DirectSurveyPlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不要沿用现有 Part", revision_query)
         self.assertIn("案例仅作证据", revision_query)
 
+    async def test_sample_filter_contract_and_preview_for_planning_revision_and_cancellation(self):
+        initial = json.loads(_plan_json())
+        initial["sample_filter"] = {"column_index": 2, "op": "gte", "value": 2, "description": "仅纳入满意度至少为 2 的答卷"}
+        revised = deepcopy(initial)
+        revised["sample_filter"]["value"] = 6
+        revise_text = "改成只纳入满意度至少为 6 的答卷"
+        cancel_text = "取消全局样本筛选，分析所有有效答卷"
+        session = {
+            "rows": [["段位", "主玩位置", "满意度"]] + [["神话", "坦克", "5"] for _ in range(44)]
+                    + [["神话", "坦克", "0"] for _ in range(4)],
+            "confirmed_columns": [
+                {"index": 0, "name": "段位", "role": "single_choice", "use_as_profile": True},
+                {"index": 1, "name": "主玩位置", "role": "single_choice", "use_as_profile": True},
+                {"index": 2, "name": "满意度", "role": "scale", "scale_min": 0, "scale_max": 5},
+            ],
+            "qualitative_context": {"analysis_approach": "满意度小于 2 的答卷不纳入考量"},
+        }
+        collect = AsyncMock(side_effect=[
+            (json.dumps(initial), "model"), (json.dumps(revised), "model"), (_plan_json(), "model"),
+        ])
+        with (
+            patch.object(survey_service, "get_session", return_value=session),
+            patch.object(survey_service, "save_session"),
+            patch.object(survey_service, "audit_log", new=AsyncMock()),
+            patch.object(survey_service, "collect_chat_completion", new=collect),
+            patch.object(survey_service, "_get_survey_planner_system_prompt", return_value="自定义提示词"),
+        ):
+            streams = (
+                survey_service.plan_stream("sid", object()),
+                survey_service.plan_revision_stream("sid", revise_text, object()),
+                survey_service.plan_revision_stream("sid", cancel_text, object()),
+            )
+            ready = []
+            for stream in streams:
+                ready.append(next(json.loads(event.removeprefix("data: ")) for event in
+                                  [event async for event in stream] if '"type": "plan_ready"' in event))
+        self.assertIn("sample_filter", DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT)
+        for call in collect.await_args_list:
+            system, user = call.args[0][:2]
+            self.assertIn("自定义提示词", system["content"])
+            self.assertIn("<protected_sample_filter_contract>", system["content"])
+            self.assertIn("<protected_sample_filter_contract>", user["content"])
+        self.assertEqual(ready[0]["sample_filter_preview"]["kept_rows"], 44)
+        self.assertEqual(ready[0]["sample_filter_preview"]["excluded_rows"], 4)
+        self.assertNotIn("kept_row_numbers", ready[0]["sample_filter_preview"])
+        self.assertNotIn("sample_filter_preview", ready[0]["plan"])
+        self.assertEqual(ready[1]["sample_filter_preview"]["kept_rows"], 0)
+        self.assertNotIn("sample_filter_preview", ready[2])
+        self.assertNotIn("sample_filter", session["plan"])
+
     async def test_quick_planning_and_revision_use_cloud_scope_and_focus_at_500_and_501(self):
         for size in (500, 501):
             with self.subTest(size=size):

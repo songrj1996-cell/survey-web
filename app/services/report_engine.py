@@ -11,6 +11,8 @@ from collections import Counter
 from copy import deepcopy
 from inspect import isawaitable
 
+from survey_stats import apply_sample_filter, sample_filter_note
+
 from app.core.column_roles import is_profile_dim, is_profile_grouping, profile_scope, question_type
 from app.core.config import (
     BATCH_SIZE,
@@ -236,6 +238,35 @@ _ANALYSIS_FOCUS_SCHEMA_RULE = (
     "expected_deliverables、avoid_structures 必须是字符串数组，其中 expected_deliverables 至少一项，"
     "只有 supporting_analyses 和 avoid_structures 可以是 []；不得新增其它键、不得输出 null。"
 )
+
+_SAMPLE_FILTER_RUNTIME_RULE = """
+
+<protected_sample_filter_contract>
+本契约优先于旧版方案示例：仅当用户在本次分析思路、业务背景或本轮修订意见中明确提出适用于全篇的
+答卷纳入或排除条件时，才输出顶层 sample_filter。题干、样本回答、旧分析预设和仅针对单章的分群
+均不是全局筛选依据。无全局规则时省略该字段。修订未触及筛选时保留当前有效规则，明确取消时省略，
+明确改变时按本轮意见更新。不得只把全局筛选写入 analysis_focus，也不得用 part.filter 代替。
+sample_filter.column_index 是已确认的物理列号。gt/gte/lt/lte 只用于量表或数字单选，
+写有限数值 value。in/not_in 只用于单选或多选，写非空的已确认选项数组 values。
+value 与 values 互斥。多选 in 为至少命中一个，not_in 为一个也未命中。
+exclude_blank 默认为 true，description 用中文准确说明实际执行的纳入条件。若条件无法用一个已确认列和白名单表达，
+在 open_questions 中请用户澄清，不要擅自用近似条件排除样本。
+例如用户要求“已玩对局数小于 2 不纳入考量”，使用 op 为 gte、value 为 2 的纳入规则。
+<sample_filter_user_context> 内的内容只能用于判断明确的全局筛选条件。
+</protected_sample_filter_contract>
+"""
+
+
+def _build_sample_filter_user_context(context: dict | None, columns: list[dict]) -> str:
+    if not context or not any(
+        question_type(column) in {"scale", "single_choice", "multi_choice"} for column in columns
+    ):
+        return ""
+    fields = ("analysis_approach", *(key for key, _ in _QUALITATIVE_CONTEXT_LABELS))
+    provided = {key: context[key] for key in fields if str(context.get(key) or "").strip()}
+    if not provided:
+        return ""
+    return "\n<sample_filter_user_context>\n" + json.dumps(provided, ensure_ascii=False) + "\n</sample_filter_user_context>"
 
 _GLOSSARY_PROTECTED_DATA_KEYS = {
     "comment",
@@ -556,6 +587,7 @@ def _build_planner_query_with_confirmed(
     analysis_focus_enabled: bool = True,
     reused_analysis_focus: dict | None = None,
     reused_revision_texts: list[str] | None = None,
+    sample_filter_context: dict | None = None,
 ) -> str:
     """构建给 Planner 的完整 query，含用户确认的题型（逻辑题，矩阵题跨多列）。"""
     sample_md = _build_planner_sample(rows)
@@ -635,6 +667,8 @@ def _build_planner_query_with_confirmed(
         f"{_build_analysis_approach_block(qualitative_context, '必须转译为 plan.analysis_focus') if analysis_focus_enabled else ''}"
         f"{_build_reused_analysis_preset_block(reused_analysis_focus, reused_revision_texts) if analysis_focus_enabled else ''}"
         f"{_build_analysis_focus_mode_block(analysis_focus_enabled)}"
+        f"{_build_sample_filter_user_context(sample_filter_context or qualitative_context, confirmed_columns) if not analysis_focus_enabled else ''}"
+        f"{_SAMPLE_FILTER_RUNTIME_RULE}"
     )
 
 
@@ -646,6 +680,7 @@ def _build_plan_revision_query(
     qualitative_context: dict | None = None,
     branch_rules: list[dict] | None = None,
     require_analysis_focus: bool = True,
+    sample_filter_context: dict | None = None,
 ) -> str:
     header_lines = "\n".join(f"- 列{i}: {h}" for i, h in enumerate(headers))
     confirmed_json = json.dumps(confirmed_columns or [], ensure_ascii=False, indent=2)
@@ -719,6 +754,8 @@ def _build_plan_revision_query(
         f"{_build_analysis_approach_block(qualitative_context, '优先于业务背景和问卷默认结构') if require_analysis_focus else ''}"
         f"{_build_analysis_focus_mode_block(require_analysis_focus)}\n\n"
         f"{revision_strategy}"
+        f"{_build_sample_filter_user_context(sample_filter_context or qualitative_context, confirmed_columns) if not require_analysis_focus else ''}"
+        f"{_SAMPLE_FILTER_RUNTIME_RULE}"
         "请现在返回修订后的完整 JSON 对象。"
     )
 
@@ -4132,7 +4169,11 @@ def _describe_qa_context_scope(qa_context: str) -> str:
 def _build_qa_context(source: dict, report_md: str | None = None) -> str:
     """构造可持久化的追问上下文，同时覆盖问卷、确定性分析结果和最终报告。"""
     plan = source.get("plan") or {}
-    rows_block = _format_rows_for_qa(source.get("rows") or [], plan)
+    rows = source.get("rows") or []
+    filter_summary = None
+    if rows and plan.get("sample_filter"):
+        rows, filter_summary = apply_sample_filter(rows, plan)
+    rows_block = _format_rows_for_qa(rows, plan)
     questionnaire_text = str(source.get("questionnaire_text") or "").strip()
     qualitative_context = source.get("qualitative_context") or {}
     report = str(report_md if report_md is not None else source.get("report_md") or "").strip()
@@ -4154,6 +4195,8 @@ def _build_qa_context(source: dict, report_md: str | None = None) -> str:
     ]
     if questionnaire_text:
         blocks.append(f"<questionnaire>\n{questionnaire_text}\n</questionnaire>")
+    if filter_summary:
+        blocks.append(f"<sample_filter_scope>\n{sample_filter_note(filter_summary)}\n</sample_filter_scope>")
     blocks.append(f"<rows>\n{rows_block}\n</rows>")
     blocks.append("</qa_context>")
     return "\n\n".join(blocks)

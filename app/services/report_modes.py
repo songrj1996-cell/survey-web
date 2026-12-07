@@ -94,6 +94,9 @@ def collect_source_questions(source: dict) -> list[dict]:
     plan = {"columns": survey_plan.expand_confirmed_to_columns(collection_columns), "parts": [],
             "branch_rules": deepcopy(source.get("branch_rules") or [])}
     rows = source.get("rows") or []
+    source_plan = source.get("plan") or {}
+    if source_plan.get("sample_filter"):
+        rows, _ = survey_stats.apply_sample_filter(rows, source_plan)
     pools = survey_stats.collect_open_text(rows, plan, include_choice_other=True)
     # Display original cells, not normalized profile aliases or reformatted IDs.
     # Keep the original collection above for source_id stability in old versions.
@@ -214,6 +217,7 @@ def enrich_source_metadata(snapshot: dict, owner_source: dict | None) -> dict:
         return result
     candidate_input = {"rows": rows, "confirmed_columns": deepcopy(frozen["confirmed_columns"]),
                        "selected_question_keys": deepcopy(frozen.get("selected_question_keys")),
+                       "plan": deepcopy(frozen.get("plan")),
                        "branch_rules": deepcopy(frozen.get("branch_rules") or [])}
     try:
         candidates = collect_source_questions(candidate_input)

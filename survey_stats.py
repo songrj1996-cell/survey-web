@@ -36,8 +36,11 @@ from __future__ import annotations
 
 import re as _re
 import statistics
+from decimal import Decimal, InvalidOperation
+from html import escape
 from math import isfinite
 from collections import Counter
+from operator import gt, ge, lt, le
 from typing import Any, Callable
 
 from app.core.column_roles import is_profile_dim, is_profile_grouping, question_type
@@ -127,6 +130,128 @@ def _choice_norm_options(
 # ============================================================================
 
 
+SAMPLE_NUMERIC_OPERATORS = {"gt": gt, "gte": ge, "lt": lt, "lte": le}
+SAMPLE_OPTION_OPERATORS = {"in", "not_in"}
+_SAMPLE_NUMBER = _re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def parse_sample_number(value: str) -> Decimal | None:
+    """Accept a whole numeric cell, including decimals and scientific notation."""
+    if not _SAMPLE_NUMBER.fullmatch(value):
+        return None
+    try:
+        return Decimal(value)
+    except InvalidOperation:
+        return None
+
+
+def apply_sample_filter(rows: list[list], plan: dict) -> tuple[list[list], dict]:
+    """Apply a validated plan without changing the original rows or their positions."""
+    rule = plan.get("sample_filter")
+    total = max(0, len(rows) - 1)
+    if not rule:
+        blank = sum(all(_is_blank(cell) for cell in row) for row in rows[1:])
+        return rows, {
+            "applied": False, "total_rows": total, "blank_rows": blank,
+            "kept_rows": total - blank, "excluded_rows": 0,
+            "excluded_value_counts": [], "kept_row_numbers": list(range(2, total + 2)),
+        }
+
+    index = rule["column_index"]
+    column = next(col for col in plan["columns"] if col["index"] == index)
+    normalize = _make_normalizer(column.get("value_aliases"))
+    operation = rule["op"]
+    exclude_blank = rule.get("exclude_blank", True)
+    compare = SAMPLE_NUMERIC_OPERATORS.get(operation)
+    if compare is None and operation not in SAMPLE_OPTION_OPERATORS:
+        raise ValueError("不支持的全局样本筛选操作符")
+
+    if compare is not None:
+        threshold = Decimal(str(rule["value"]))
+
+        def matches(raw: str) -> bool:
+            number = parse_sample_number(normalize(raw).strip())
+            return number is not None and compare(number, threshold)
+    else:
+        allowed = {normalize(option).strip().casefold() for option in rule["values"]}
+        multi = question_type(column) == "multi_choice"
+        options = column.get("options") or []
+        delimiter = column.get("delimiter") or ","
+        if multi and not column.get("delimiter"):
+            delimiter = _guess_delimiter(_column_values(rows[1:], index))
+
+        def normalize_option(value: str) -> str:
+            return normalize(value).strip().casefold()
+
+        def matches(raw: str) -> bool:
+            choices = (_split_by_vocab(raw, options, delimiter, normalize_option)
+                       if multi else [normalize_option(raw)])
+            overlaps = not allowed.isdisjoint(choices)
+            return overlaps if operation == "in" else not overlaps
+
+    filtered = rows[:1]
+    kept_row_numbers = []
+    excluded_values = Counter()
+    blank = 0
+    for number, row in enumerate(rows[1:], 2):
+        if all(_is_blank(cell) for cell in row):
+            blank += 1
+            continue
+        cell = row[index] if index < len(row) else None
+        raw = _format_cell(cell).strip()
+        empty = _is_blank(cell)
+        keep = not exclude_blank if empty else matches(raw)
+        if keep:
+            filtered.append(row)
+            kept_row_numbers.append(number)
+        else:
+            excluded_values["（空值）" if empty else raw] += 1
+
+    return filtered, {
+        "applied": True, "total_rows": total, "blank_rows": blank,
+        "kept_rows": len(kept_row_numbers), "excluded_rows": sum(excluded_values.values()),
+        "column_index": index, "column_name": column.get("name") or _safe_header(rows[0] if rows else [], index),
+        "op": operation, "exclude_blank": exclude_blank, "description": rule["description"],
+        **({"value": rule["value"]} if compare is not None else {"values": list(rule["values"])}),
+        "excluded_value_counts": [{"value": value, "count": count} for value, count in excluded_values.most_common()],
+        "kept_row_numbers": kept_row_numbers,
+    }
+
+
+def sample_filter_note(summary: dict) -> str:
+    details = "、".join(
+        f"{escape(_md_escape(item['value']), quote=False)}={item['count']}人"
+        for item in summary["excluded_value_counts"]
+    )
+    rule = escape(_md_escape(summary["description"]), quote=False)
+    return (
+        f"原始样本: {summary['total_rows']}, 规则排除: {summary['excluded_rows']} 条"
+        f"（{rule}" + (f"；排除明细：{details}" if details else "") + "）"
+        + (f", 全空被排除: {summary['blank_rows']} 条" if summary["blank_rows"] else "")
+        + f", 有效样本: {summary['kept_rows']}"
+    )
+
+
+def _sample_statistics_body(rows: list[list], plan: dict) -> list[list]:
+    """Use confirmed numeric aliases in statistics as well as in row eligibility."""
+    body = rows[1:]
+    rule = plan.get("sample_filter")
+    if not rule:
+        return body
+    index = rule["column_index"]
+    column = next(col for col in plan["columns"] if col["index"] == index)
+    if question_type(column) != "scale" or not column.get("value_aliases"):
+        return body
+    normalize = _make_normalizer(column["value_aliases"])
+    for position, row in enumerate(body):
+        if index < len(row) and not _is_blank(row[index]):
+            raw = _format_cell(row[index]).strip()
+            canonical = normalize(raw).strip()
+            if canonical != raw:
+                body[position] = [*row[:index], canonical, *row[index + 1:]]
+    return body
+
+
 def compute(
     rows: list[list], plan: dict
 ) -> tuple[str, dict[int, list[dict]]]:
@@ -135,12 +260,12 @@ def compute(
     rows[0] 是表头，rows[1:] 是数据。
     open_text 返回结构：{col_index: [{"ids":{...}, "profile":{...}, "text":...}, ...]}
     """
-    if not rows:
+    rows, filter_summary = apply_sample_filter(rows, plan)
+    if not rows and not filter_summary["applied"]:
         return "<metadata>总样本: 0</metadata>\n\n（表格为空）", {}
 
-    headers = rows[0]
-    body = rows[1:]
-    total = len(body)
+    headers = rows[0] if rows else []
+    body = _sample_statistics_body(rows, plan)
 
     cols_by_index: dict[int, dict] = {c["index"]: c for c in plan["columns"]}
     profile_cols_label = [c for c in plan["columns"] if is_profile_dim(c)]
@@ -157,13 +282,15 @@ def compute(
     md_parts: list[str] = []
 
     # 顶部 metadata
-    blank_count = sum(1 for r in body if all(_is_blank(c) for c in r))
-    valid = total - blank_count
-    md_parts.append(
-        f"<metadata>总样本: {total}, 有效样本: {valid}"
-        + (f", 全空被排除: {blank_count} 条" if blank_count else "")
-        + "</metadata>"
-    )
+    blank_count = filter_summary["blank_rows"]
+    if filter_summary["applied"]:
+        md_parts.append(f"<metadata>{sample_filter_note(filter_summary)}</metadata>")
+    else:
+        md_parts.append(
+            f"<metadata>总样本: {filter_summary['total_rows']}, 有效样本: {filter_summary['kept_rows']}"
+            + (f", 全空被排除: {blank_count} 条" if blank_count else "")
+            + "</metadata>"
+        )
     md_parts.append("")
 
     # 画像维度概览（让 LLM 在报告开头直接引用）
@@ -211,6 +338,9 @@ def compute(
             if section:
                 md_parts.append(section)
                 md_parts.append("")
+                if col_idx == filter_summary.get("column_index"):
+                    md_parts.append(f"全局样本筛选：{sample_filter_note(filter_summary)}。")
+                    md_parts.append("")
 
     # 开放题数据池：每条原文带 ids + profile
     open_text: dict[int, list[dict]] = {}
@@ -237,6 +367,8 @@ def collect_open_text(rows: list[list], plan: dict, *, include_choice_other: boo
     只需把开放题原文按列收集好（结构与 compute() 返回的 open_text 完全一致），
     交给大样本聚类引擎处理。快速总结可显式包含已启用的选择题 Other 原文；默认保持原行为。
     """
+    if plan.get("sample_filter"):
+        rows, _ = apply_sample_filter(rows, plan)
     if not rows:
         return {}
     headers = rows[0]
@@ -285,9 +417,11 @@ def _filter_rows_for_part(
 
 def build_scale_distribution_catalog(rows: list[list], plan: dict) -> list[dict]:
     """Aggregate the same part-scoped scale responses used in the statistics tables."""
+    if plan.get("sample_filter"):
+        rows, _ = apply_sample_filter(rows, plan)
     if not rows:
         return []
-    headers, body = rows[0], rows[1:]
+    headers, body = rows[0], _sample_statistics_body(rows, plan)
     columns = {col["index"]: col for col in plan.get("columns", [])}
     catalog = []
     for part in plan.get("parts") or []:
@@ -1685,8 +1819,10 @@ def build_comparison_fact_catalog(rows: list[list], plan: dict) -> list[dict]:
     """从原始行与分析方案构造可确定比较的量表均值事实。"""
     if not rows or len(rows) <= 1 or not isinstance(plan, dict):
         return []
+    if plan.get("sample_filter"):
+        rows, _ = apply_sample_filter(rows, plan)
     headers = rows[0]
-    body = rows[1:]
+    body = _sample_statistics_body(rows, plan)
     scale_columns = [
         column
         for column in (plan.get("columns") or [])

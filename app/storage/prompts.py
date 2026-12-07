@@ -1,6 +1,7 @@
 """storage/prompts:可配置提示词目录的读取、迁移与原子写入。"""
 from contextlib import contextmanager
 from copy import deepcopy
+from hashlib import sha256
 import json
 import os
 import tempfile
@@ -135,7 +136,7 @@ DEFAULT_PROMPTS: dict = {
         order=30,
         kind="system",
         current=DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT,
-        version=7,
+        version=8,
     ),
     "crosstab_planner_system": _prompt(
         "crosstab_planner_system",
@@ -513,7 +514,7 @@ def _sync_entry(entry: dict, default: dict) -> bool:
     stored_version = _version_number(entry.get("version"))
     default_version = _version_number(default.get("version"))
     if stored_version < default_version:
-        # Writer upgrades preserve custom content even when it has no edit history.
+        # Prompt upgrades preserve custom content even when it has no edit history.
         previous_default = None
         if default["key"] == "postwrite_writer_system":
             previous_default = DEFAULT_POSTWRITE_WRITER_V1
@@ -521,7 +522,15 @@ def _sync_entry(entry: dict, default: dict) -> bool:
             "report_writer_system", "writer_requirements", "large_sample_writer_requirements",
         }:
             previous_default = default["current"].removesuffix(REPORT_WRITER_READER_FACING_REQUIREMENT)
-        if not entry.get("history") and (previous_default is None or entry["current"] == previous_default):
+        current = entry["current"]
+        known_previous_default = previous_default is None or current == previous_default
+        if default["key"] == "survey_planner_system" and stored_version == 7:
+            known_previous_default = (
+                isinstance(current, str)
+                and sha256(current.encode("utf-8")).hexdigest()
+                == "ebb8d4a559698a5b0ece8d05e4a32befada621d2e7d235217d46e36a97b835f7"
+            )
+        if not entry.get("history") and known_previous_default:
             entry["current"] = default["current"]
         entry["version"] = default_version
         dirty = True

@@ -826,6 +826,10 @@ DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT = """\
     {"profile_index": 0, "question_index": 1}
   ],
   "open_questions": ["需要用户确认的问题"],
+  "sample_filter": {
+    "column_index": 1, "op": "gte", "value": 2, "exclude_blank": true,
+    "description": "仅纳入已玩对局数至少为 2 的答卷"
+  },
   "analysis_focus": {
     "core_question": "报告需要回答的核心问题",
     "report_organization": "结论与正文采用的组织主线",
@@ -844,6 +848,11 @@ DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT = """\
   matrix_row 表示矩阵归属；同一矩阵的所有列必须整体放入同一个 part。
 - filter 是可选字段。只有需要按某道已确认的 single_choice 题的不同选项分别成章时才使用；
   column_index 必须指向该 single_choice 列，allowed_options 只能使用其已确认的标准选项。
+- sample_filter 是独立于 part.filter 的可选全局样本规则。仅当用户明确要求对整份报告纳入或排除某类答卷时输出。
+  gt/gte/lt/lte 使用数值 value，适用于 scale 或数字单选。in/not_in 使用非空字符串数组 values，
+  适用于单选或多选，只能使用确认选项。多选 in 表示任一选项命中，not_in 表示所有选项均未命中。
+  value 与 values 互斥，exclude_blank 默认为 true，description 必须为非空中文说明。
+  明确有全局规则时必须结构化输出，不能只写进 analysis_focus 或用 part.filter 替代。没有规则时省略字段。
 - single_choice / multi_choice / scale / matrix_scale / matrix_single / matrix_multi /
   open_text 必须至少出现在一个 part 的 column_indexes 中。通常只能出现一次；只有多个 Part 分别带有同一
   single_choice 筛选列、且 allowed_options 互不重叠时，才允许复用同一组题目列。
@@ -857,7 +866,7 @@ DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT = """\
 - profile_index 只能引用 use_as_profile=true 且 profile_scope=analysis 的列；question_index 必须引用参与分析的
   业务题目列，且不得指向任何 use_as_profile=true 的列，禁止生成“画像 × 画像”；不要用矩阵题子项做 cross_tabs。
 - 只有用户消息包含 `<analysis_focus_mode>enabled</analysis_focus_mode>` 时才允许输出 analysis_focus；
-  若标记为 disabled，必须忽略 analysis_approach，并从输出 JSON 中省略 analysis_focus。
+  标记为 disabled 时省略 analysis_focus。专供样本筛选的用户输入仍可用于 sample_filter。
 - 在 analysis_focus 已启用的前提下，初次生成方案时必须输出 analysis_focus。未填写分析方式也未使用预设时，
   根据本次问卷题目和已提供的调研背景制定分析重点；没有背景时仅从问卷可支持的问题推导，不得编造业务目标。
   analysis_focus 必须完整包含

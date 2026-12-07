@@ -105,6 +105,8 @@ def build_partial_rerun_source(sess: dict) -> dict | None:
         "file_sha256": str(sess.get("file_sha256") or ""),
         "questionnaire_sha256": str(sess.get("questionnaire_sha256") or ""),
     }
+    if plan.get("sample_filter"):
+        source_payload["sample_filter"] = deepcopy(plan["sample_filter"])
     comparison_catalog = []
     if sess.get("rows"):
         try:
@@ -214,6 +216,7 @@ def partial_rerun_capability(entry: dict, snapshot: dict) -> dict:
         or plan_fingerprint != source.get("plan_fingerprint")
         or plan_fingerprint != artifacts.get("plan_fingerprint")
         or source.get("source_fingerprint") != artifacts.get("source_fingerprint")
+        or source.get("sample_filter") != plan.get("sample_filter")
     ):
         return {**unavailable, "reason": "报告的数据或分析方案指纹不一致，已拒绝套用旧产物。"}
 

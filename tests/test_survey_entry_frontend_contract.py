@@ -108,6 +108,9 @@ class SurveyEntryFrontendContractTests(unittest.TestCase):
             self.assertEqual(nodes[node_id][0], "textarea")
         self.assertIn("补充调研背景（选填）", HTML)
         self.assertIn('for="ctx-analysis-approach">期望的分析思路</label>', HTML)
+        placeholder = nodes["ctx-analysis-approach"][1]["placeholder"]
+        self.assertIn("已玩对局数小于 2 不纳入考量", placeholder)
+        self.assertIn("自动排除不符合条件的答卷", placeholder)
 
     def test_compact_settings_do_not_replace_analysis_thinking(self):
         self.assertLess(HTML.index('id="qe-plan-settings"'), HTML.index('id="plan-card-content"'))
@@ -180,7 +183,11 @@ const sandbox = {
   selectedReportStyle: () => 'full', lockReportStyleSelection() {},
   syncPlanActionButtons() {}, _updateProgressStatus() {}, showToast() {},
   showBlockingFlowError: (...args) => errors.push(args),
-  showPlanCard: (...args) => rendered.push(args),
+  showPlanCard: (...args) => {
+    rendered.push(args);
+    element('plan-input').disabled = false;
+    element('btn-plan-ok').disabled = false;
+  },
   runStats: async () => { statsCalls++; },
   consumeSSEPost: async (url, body, onEvent) => {
     requests.push({url, body});

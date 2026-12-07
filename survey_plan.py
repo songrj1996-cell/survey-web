@@ -15,7 +15,12 @@ from __future__ import annotations
 import json
 import re
 from copy import deepcopy
+from math import isfinite
 from typing import Any
+
+from survey_stats import (
+    SAMPLE_NUMERIC_OPERATORS, SAMPLE_OPTION_OPERATORS, _make_normalizer, parse_sample_number,
+)
 
 from app.core.column_roles import (
     is_profile_dim,
@@ -66,6 +71,8 @@ def parse_plan_from_llm(
     *,
     require_analysis_focus: bool = False,
     ignore_analysis_focus: bool = False,
+    ignore_sample_filter: bool = False,
+    confirmed_columns: list[dict] | None = None,
 ) -> tuple[dict | None, str | None]:
     """从 LLM 回复抽 JSON plan。返回 (plan, error_msg)。
 
@@ -87,6 +94,8 @@ def parse_plan_from_llm(
 
     if ignore_analysis_focus:
         data.pop("analysis_focus", None)
+    if ignore_sample_filter:
+        data.pop("sample_filter", None)
 
     columns = data.get("columns")
     cross_tabs = data.get("cross_tabs")
@@ -109,6 +118,10 @@ def parse_plan_from_llm(
         data,
         header_count,
         require_analysis_focus=require_analysis_focus,
+        sample_filter_columns=(
+            {c["index"]: c for c in _expand_plan_columns(data, confirmed_columns)}
+            if confirmed_columns and "sample_filter" in data else None
+        ),
     )
     if err:
         return None, err
@@ -260,11 +273,66 @@ def _validate_analysis_focus(data: dict, *, required: bool) -> str | None:
     return None
 
 
+def _validate_sample_filter(data: dict, cols_by_index: dict[int, dict]) -> str | None:
+    if "sample_filter" not in data:
+        return None
+    rule = data["sample_filter"]
+    if not isinstance(rule, dict):
+        return "sample_filter must be an object"
+    index = rule.get("column_index")
+    if type(index) is not int or index not in cols_by_index:
+        return "sample_filter must reference an existing column"
+    column = cols_by_index[index]
+    role = question_type(column)
+    op = rule.get("op")
+    if not isinstance(op, str) or op not in SAMPLE_NUMERIC_OPERATORS and op not in SAMPLE_OPTION_OPERATORS:
+        return "sample_filter.op is invalid"
+    if not isinstance(rule.get("exclude_blank", True), bool):
+        return "sample_filter.exclude_blank must be boolean"
+    description = rule.get("description")
+    if not isinstance(description, str) or not re.search(r"[\u3400-\u9fff]", description):
+        return "sample_filter.description must be a non-empty Chinese explanation"
+
+    normalize = _make_normalizer(column.get("value_aliases"))
+    if op in SAMPLE_NUMERIC_OPERATORS:
+        value = rule.get("value")
+        if "values" in rule or not (type(value) is int or type(value) is float and isfinite(value)):
+            return "sample_filter numeric operation requires a finite numeric value and no values"
+        if role not in {"scale", "single_choice"}:
+            return "sample_filter numeric operation requires a scale or numeric single_choice column"
+        options = column.get("options")
+        if role == "single_choice" and options and not any(
+            parse_sample_number(normalize(str(option)).strip()) is not None for option in options
+        ):
+            return "sample_filter numeric operation requires numeric single_choice options"
+    else:
+        values = rule.get("values")
+        if "value" in rule or not isinstance(values, list) or not values or any(
+            not isinstance(value, str) or not value.strip() for value in values
+        ):
+            return "sample_filter option operation requires non-empty string values and no value"
+        if role not in {"single_choice", "multi_choice"}:
+            return "sample_filter option operation requires a single_choice or multi_choice column"
+        declared = {}
+        for option in column.get("options") or []:
+            if isinstance(option, str) and option.strip():
+                canonical = normalize(option).strip()
+                declared[canonical.casefold()] = canonical
+        keys = [normalize(value).strip().casefold() for value in values]
+        if any(key not in declared for key in keys):
+            return "sample_filter references unknown options"
+        rule["values"] = list(dict.fromkeys(declared[key] for key in keys))
+    rule.setdefault("exclude_blank", True)
+    rule["description"] = description.strip()
+    return None
+
+
 def _validate_plan(
     data: dict,
     header_count: int,
     *,
     require_analysis_focus: bool = False,
+    sample_filter_columns: dict[int, dict] | None = None,
 ) -> str | None:
     """schema 校验。返回 None=通过，否则返回错误描述。"""
     focus_error = _validate_analysis_focus(
@@ -326,6 +394,11 @@ def _validate_plan(
     if not isinstance(parts, list) or not parts:
         return "parts missing or empty"
     cols_by_index = {c["index"]: c for c in cols}
+    sample_filter_error = _validate_sample_filter(
+        data, cols_by_index if sample_filter_columns is None else sample_filter_columns,
+    )
+    if sample_filter_error:
+        return sample_filter_error
     part_index_filters: dict[int, list[tuple[int, frozenset[str]] | None]] = {}
     filter_parent_indexes: set[int] = set()
     # id / ignore 不参与章节统计，允许不在任何 part 里；其他角色必须至少归到一个 part。
@@ -805,7 +878,9 @@ def parse_columns_from_llm(
     return questions, None
 
 
-def expand_confirmed_to_columns(confirmed: list[dict]) -> list[dict]:
+def expand_confirmed_to_columns(
+    confirmed: list[dict], *, sample_filter_index: int | None = None,
+) -> list[dict]:
     """把「逻辑题」列表展开成 plan["columns"] 那样的「每原始列一条」列表。
 
     矩阵题按 column_indexes/rows 一一展开成多条 matrix_* 列，并打上
@@ -873,8 +948,7 @@ def expand_confirmed_to_columns(confirmed: list[dict]) -> list[dict]:
             if role == "scale":
                 col["min"] = normalized.get("scale_min")
                 col["max"] = normalized.get("scale_max")
-            # single_choice / multi_choice 都可带同义归并
-            if aliases and role in ("single_choice", "multi_choice"):
+            if aliases and (role in ("single_choice", "multi_choice") or (role == "scale" and idx == sample_filter_index)):
                 col["value_aliases"] = aliases
             if role in ("single_choice", "multi_choice") and isinstance(normalized.get("other_text"), dict):
                 col["other_text"] = dict(normalized["other_text"])
@@ -882,11 +956,20 @@ def expand_confirmed_to_columns(confirmed: list[dict]) -> list[dict]:
     return out
 
 
+def _expand_plan_columns(plan: dict, confirmed: list[dict]) -> list[dict]:
+    rule = plan.get("sample_filter")
+    index = rule.get("column_index") if isinstance(rule, dict) else None
+    return expand_confirmed_to_columns(confirmed, sample_filter_index=index)
+
+
 def merge_confirmed_into_plan(plan: dict, confirmed: list[dict]) -> dict:
     """用用户确认的「逻辑题」覆盖 planner 输出的 plan["columns"]（权威），
     并修补 parts，使矩阵题的所有成员列都归到同一个 part。原地修改并返回 plan。
     """
-    new_cols = expand_confirmed_to_columns(confirmed)
+    new_cols = _expand_plan_columns(plan, confirmed)
+    if _validate_sample_filter(plan, {c["index"]: c for c in new_cols}):
+        plan.pop("sample_filter", None)
+        new_cols = expand_confirmed_to_columns(confirmed)
     plan["columns"] = new_cols
     valid_idx = {c["index"] for c in new_cols if question_type(c) not in NON_STAT_ROLES}
 
@@ -960,7 +1043,7 @@ def validate_manual_plan(plan: dict, confirmed: list[dict], header_count: int) -
     if not isinstance(plan, dict):
         raise ValueError("分析方案必须是对象")
     result = deepcopy(plan)
-    result["columns"] = expand_confirmed_to_columns(confirmed)
+    result["columns"] = _expand_plan_columns(result, confirmed)
     error = _validate_plan(result, header_count)
     if error:
         raise ValueError("分析方案无效：" + error)
