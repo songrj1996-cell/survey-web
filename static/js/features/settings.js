@@ -158,10 +158,13 @@ document.querySelectorAll('.settings-nav__item[data-stab]').forEach(el => {
   const toggleBtn = $('btn-sidebar-toggle');
   if (!sidebar || !toggleBtn) return;
   const STORAGE_KEY = 'sidebar-collapsed';
-  if (localStorage.getItem(STORAGE_KEY) === '1') sidebar.classList.add('sidebar--collapsed');
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === '1') sidebar.classList.add('sidebar--collapsed');
+  } catch {}
   toggleBtn.addEventListener('click', () => {
     const collapsed = sidebar.classList.toggle('sidebar--collapsed');
-    localStorage.setItem(STORAGE_KEY, collapsed ? '1' : '0');
+    try { localStorage.setItem(STORAGE_KEY, collapsed ? '1' : '0'); } catch {}
+    window.dispatchEvent(new CustomEvent('survey:sidebar-toggled', { detail: { collapsed } }));
   });
 })();
 

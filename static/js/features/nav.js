@@ -224,7 +224,9 @@ function updateQAPanelButtons() {
     wideBtn.title = side.classList.contains('qa-side--wide') ? '缩小追问面板' : '展开追问面板';
   }
   if (collapseBtn) {
-    collapseBtn.title = side.classList.contains('qa-side--collapsed') ? '展开追问面板' : '收起追问面板';
+    const collapsed = side.classList.contains('qa-side--collapsed');
+    collapseBtn.title = collapsed ? '展开追问面板' : '收起追问面板';
+    collapseBtn.setAttribute('aria-expanded', String(!collapsed));
   }
   syncReportResizer();
 }
@@ -250,38 +252,58 @@ if (btnQaCollapse) {
     updateQAPanelButtons();
   });
 }
+// Keep this breakpoint aligned with the bottom-docked report layout in style.css.
+const reportDockedBottom = window.matchMedia('(max-width: 900px), (max-aspect-ratio: 1/1) and (max-width: 1280px)');
+
 function initializeReportResizer() {
   const divider = $('report-resizer');
   const side = $('qa-side');
   if (!divider || !side) return () => {};
   const layout = divider.parentElement;
   const pill = divider.querySelector('.report-resizer__pill');
-  const stacked = window.matchMedia('(max-width: 900px)');
-  const minQa = 260;
-  const minReport = 360;
-  const dividerWidth = 12;
-  let preferredWidth = null;
+  const dividerSize = 12;
+  const horizontal = { dimension: 'width', position: 'clientX', extent: 'clientWidth',
+    minQa: 260, minReport: 360, growKey: 'ArrowLeft', shrinkKey: 'ArrowRight', preferred: null };
+  const vertical = { dimension: 'height', position: 'clientY', extent: 'clientHeight',
+    minQa: 180, minReport: 220, growKey: 'ArrowUp', shrinkKey: 'ArrowDown', preferred: null };
+  let split = reportDockedBottom.matches ? vertical : horizontal;
   let drag = null;
 
+  function availableSize() {
+    return layout[split.extent] - dividerSize;
+  }
+
   function maxQa() {
-    return Math.max(minQa, layout.clientWidth - minReport - dividerWidth);
+    return Math.max(split.minQa, availableSize() - split.minReport);
   }
 
-  function applyPreferredWidth() {
-    const hidden = divider.classList.contains('report-resizer--hidden');
-    const width = preferredWidth === null || hidden
-      ? '' : Math.min(maxQa(), Math.max(minQa, preferredWidth)) + 'px';
-    side.classList.toggle('qa-side--resized', !!width);
-    side.style.width = width;
-    side.style.flexBasis = width;
+  function clampQa(size) {
+    return Math.min(maxQa(), Math.max(split.minQa, size));
   }
 
-  function updateRatio(width = side.getBoundingClientRect().width) {
-    const available = layout.clientWidth - dividerWidth;
+  function dividerHidden() {
+    return divider.classList.contains('report-resizer--hidden');
+  }
+
+  function applyPreferredSize() {
+    const size = split.preferred === null || dividerHidden() ? '' : clampQa(split.preferred) + 'px';
+    side.classList.toggle('qa-side--resized', split === horizontal && !!size);
+    side.style.width = split === horizontal ? size : '';
+    side.style.height = split === vertical ? size : '';
+    side.style.flexBasis = size;
+  }
+
+  function measureQa() {
+    return side.getBoundingClientRect()[split.dimension];
+  }
+
+  function updateRatio(size = measureQa()) {
+    const available = availableSize();
     if (available <= 0) return;
-    const qa = Math.round(width / available * 100);
-    divider.setAttribute('aria-valuemin', String(Math.round(minQa / available * 100)));
-    divider.setAttribute('aria-valuemax', String(Math.round(maxQa() / available * 100)));
+    const percent = value => Math.round(value / available * 100);
+    const qa = percent(size);
+    divider.setAttribute('aria-valuemin', String(percent(split.minQa)));
+    divider.setAttribute('aria-valuemax', String(percent(maxQa())));
     divider.setAttribute('aria-valuenow', String(qa));
     pill.textContent = '报告 ' + (100 - qa) + '% ｜ 追问 ' + qa + '%';
     divider.setAttribute('aria-valuetext', pill.textContent);
@@ -292,41 +314,45 @@ function initializeReportResizer() {
     const pointerId = drag.id;
     drag = null;
     if (divider.hasPointerCapture(pointerId)) divider.releasePointerCapture(pointerId);
-    layout.classList.remove('report-layout--resizing');
+    layout.classList.remove('report-layout--resizing', 'report-layout--resizing-v');
     side.classList.remove('qa-side--resizing');
     pill.hidden = true;
   }
 
   function sync() {
-    const hidden = stacked.matches
-      || side.classList.contains('qa-side--wide')
+    const nextSplit = reportDockedBottom.matches ? vertical : horizontal;
+    if (split !== nextSplit) endDrag();
+    split = nextSplit;
+    divider.setAttribute('aria-orientation', split === vertical ? 'horizontal' : 'vertical');
+    const hidden = side.classList.contains('qa-side--wide')
       || side.classList.contains('qa-side--collapsed')
-      || layout.clientWidth < minReport + minQa + dividerWidth;
+      || availableSize() < split.minReport + split.minQa;
     if (hidden) endDrag();
     divider.classList.toggle('report-resizer--hidden', hidden);
-    applyPreferredWidth();
+    applyPreferredSize();
     if (!hidden) updateRatio();
   }
 
-  function setWidth(width) {
-    preferredWidth = Math.min(maxQa(), Math.max(minQa, width));
-    applyPreferredWidth();
-    updateRatio(preferredWidth);
+  function setSize(size) {
+    split.preferred = clampQa(size);
+    applyPreferredSize();
+    updateRatio(split.preferred);
   }
 
   divider.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || !event.isPrimary || drag || divider.classList.contains('report-resizer--hidden')) return;
+    if (event.button !== 0 || !event.isPrimary || drag || dividerHidden()) return;
     event.preventDefault();
     divider.focus({ preventScroll: true });
-    drag = { id: event.pointerId, x: event.clientX, width: side.getBoundingClientRect().width };
+    drag = { id: event.pointerId, startPos: event[split.position], startSize: measureQa() };
     divider.setPointerCapture(event.pointerId);
     layout.classList.add('report-layout--resizing');
+    if (split === vertical) layout.classList.add('report-layout--resizing-v');
     side.classList.add('qa-side--resizing');
-    updateRatio(drag.width);
+    updateRatio(drag.startSize);
     pill.hidden = false;
   });
   divider.addEventListener('pointermove', event => {
-    if (event.pointerId === drag?.id) setWidth(drag.width + drag.x - event.clientX);
+    if (event.pointerId === drag?.id) setSize(drag.startSize + drag.startPos - event[split.position]);
   });
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     divider.addEventListener(type, event => {
@@ -334,32 +360,72 @@ function initializeReportResizer() {
     });
   }
 
-  function resetWidth() {
-    preferredWidth = null;
+  function resetSize() {
+    if (dividerHidden()) return;
+    split.preferred = null;
     sync();
   }
 
-  divider.addEventListener('dblclick', resetWidth);
+  divider.addEventListener('dblclick', resetSize);
   divider.addEventListener('keydown', event => {
-    if (divider.classList.contains('report-resizer--hidden')) return;
-    const width = side.getBoundingClientRect().width;
+    if (dividerHidden()) return;
     switch (event.key) {
-      case 'ArrowLeft': setWidth(width + 24); break;
-      case 'ArrowRight': setWidth(width - 24); break;
-      case 'Home': setWidth(maxQa()); break;
-      case 'End': setWidth(minQa); break;
-      case 'Enter': resetWidth(); break;
+      case split.growKey: setSize(clampQa(split.preferred ?? measureQa()) + 24); break;
+      case split.shrinkKey: setSize(clampQa(split.preferred ?? measureQa()) - 24); break;
+      case 'Home': setSize(maxQa()); break;
+      case 'End': setSize(split.minQa); break;
+      case 'Enter': resetSize(); break;
       default: return;
     }
     event.preventDefault();
   });
   side.addEventListener('transitionend', () => {
-    if (!divider.classList.contains('report-resizer--hidden')) updateRatio();
+    if (!dividerHidden()) updateRatio();
   });
-  stacked.addEventListener('change', sync);
+  side.querySelector('.qa-side__header').addEventListener('click', event => {
+    if (!reportDockedBottom.matches || !side.classList.contains('qa-side--collapsed') || event.target.closest('button')) return;
+    side.classList.remove('qa-side--collapsed');
+    updateQAPanelButtons();
+  });
+  reportDockedBottom.addEventListener('change', sync);
   new ResizeObserver(sync).observe(layout);
   return sync;
 }
 
+function initializeReportTocToggle() {
+  const toc = $('report-toc');
+  const collapse = $('btn-report-toc-collapse');
+  const reopen = $('btn-report-toc-reopen');
+  if (!toc || !collapse || !reopen) return;
+  const report = toc.parentElement;
+  const storageKey = 'report-toc-collapsed';
+
+  function setReportTocCollapsed(collapsed, { persist = true, focus = false } = {}) {
+    const moveFocus = focus || (collapsed && toc.contains(document.activeElement));
+    report.classList.toggle('report-document--toc-collapsed', collapsed);
+    toc.classList.toggle('report-toc--collapsed', collapsed);
+    toc.inert = collapsed;
+    for (const button of [collapse, reopen]) {
+      button.setAttribute('aria-expanded', String(!collapsed));
+    }
+    if (persist) {
+      try { localStorage.setItem(storageKey, collapsed ? '1' : '0'); } catch {}
+    }
+    if (moveFocus) (collapsed ? reopen : collapse).focus({ preventScroll: true });
+  }
+
+  let collapsed = false;
+  try { collapsed = localStorage.getItem(storageKey) === '1'; } catch {}
+  setReportTocCollapsed(collapsed, { persist: false });
+  collapse.addEventListener('click', () => setReportTocCollapsed(true, { focus: true }));
+  reopen.addEventListener('click', () => setReportTocCollapsed(false, { focus: true }));
+  window.addEventListener('survey:sidebar-toggled', event => {
+    if (reportDockedBottom.matches && !event.detail.collapsed && !toc.inert) {
+      setReportTocCollapsed(true, { persist: false });
+    }
+  });
+}
+
 const syncReportResizer = initializeReportResizer();
 updateQAPanelButtons();
+initializeReportTocToggle();

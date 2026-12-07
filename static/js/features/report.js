@@ -1792,8 +1792,9 @@ function enhanceReportTables() {
 let _reportTocScrollHandler = null;
 
 function buildTOC() {
+  const toc = $('report-toc');
   const tocList = $('report-toc-list');
-  if (!tocList) return;
+  if (!toc || !tocList) return;
   const content = $('report-content');
   if (!content) return;
   // 选取 h1/h2/h3，跳过第一个 h1（报告大标题）
@@ -1808,9 +1809,9 @@ function buildTOC() {
     reportBody.removeEventListener('scroll', _reportTocScrollHandler);
     _reportTocScrollHandler = null;
   }
-  if (!filtered.length) { $('report-toc').style.display = 'none'; return; }
-  $('report-toc').style.display = '';
   tocList.innerHTML = '';
+  toc.parentElement.classList.toggle('report-document--toc-empty', !filtered.length);
+  if (!filtered.length) return;
   const links = [];
   filtered.forEach((h, idx) => {
     if (!h.id) h.id = `toc-h-${idx}`;
@@ -2650,6 +2651,14 @@ async function loadReportRelatedCost() {
   }
 }
 
+function syncReportLlmPopoverHeight() {
+  const popover = $('report-toolbar-llm');
+  if (!popover || popover.hidden || !popover.offsetParent) return;
+  const bottom = Math.min(window.innerHeight, $('panel-5').getBoundingClientRect().bottom);
+  const top = popover.offsetParent.getBoundingClientRect().top + popover.offsetTop;
+  popover.style.setProperty('--report-llm-room', Math.max(0, bottom - top - 12) + 'px');
+}
+
 function setReportLlmPopoverOpen(open) {
   const popover = $('report-llm-popover');
   const trigger = $('btn-report-llm-usage');
@@ -2660,6 +2669,7 @@ function setReportLlmPopoverOpen(open) {
   trigger.setAttribute('aria-expanded', String(nextOpen));
   panel.hidden = !nextOpen;
   if (nextOpen) {
+    syncReportLlmPopoverHeight();
     void loadReportRelatedCost();
   } else {
     reportRelatedCostRequest?.abort();
@@ -3255,8 +3265,45 @@ function showFeishuLink(url) {
   }
 }
 
+function syncReportExportPlacement() {
+  const menu = $('export-dropdown-menu');
+  if (!menu.classList.contains('open')) return;
+  const panel = $('panel-5').getBoundingClientRect();
+  const left = Math.max(0, panel.left) + 8;
+  const right = Math.min(document.documentElement.clientWidth, panel.right) - 8;
+  menu.style.removeProperty('--report-export-shift');
+  menu.classList.remove('export-dropdown__menu--align-right',
+    'export-dropdown__menu--submenu-right', 'export-dropdown__menu--submenu-inline');
+
+  let bounds = menu.getBoundingClientRect();
+  if (bounds.right > right) {
+    menu.classList.add('export-dropdown__menu--align-right');
+    bounds = menu.getBoundingClientRect();
+  }
+  const shift = Math.max(left - bounds.left, Math.min(0, right - bounds.right));
+  if (shift) menu.style.setProperty('--report-export-shift', shift + 'px');
+
+  const submenu = menu.querySelector('.report-export-submenu:not([hidden])');
+  if (submenu && getComputedStyle(submenu).position === 'absolute') {
+    const group = submenu.parentElement.getBoundingClientRect();
+    const extra = submenu.offsetWidth - 2;
+    if (group.left - extra < left) {
+      menu.classList.add(group.right + extra <= right
+        ? 'export-dropdown__menu--submenu-right' : 'export-dropdown__menu--submenu-inline');
+    }
+  }
+}
+
+const reportToolbarResizeObserver = new ResizeObserver(() => {
+  syncReportExportPlacement();
+  syncReportLlmPopoverHeight();
+});
+reportToolbarResizeObserver.observe($('report-toolbar'));
+reportToolbarResizeObserver.observe($('panel-5'));
+
 // Each format owns a scope submenu, shared by pointer, click and keyboard input.
 function setReportExportFormat(format, open = true, focus = false) {
+  let firstChoice;
   document.querySelectorAll('[data-export-format]').forEach(group => {
     const selected = open && group.dataset.exportFormat === format;
     const trigger = group.querySelector('[data-export-format-trigger]');
@@ -3264,14 +3311,19 @@ function setReportExportFormat(format, open = true, focus = false) {
     group.classList.toggle('is-open', selected);
     trigger.setAttribute('aria-expanded', String(selected));
     submenu.hidden = !selected;
-    if (selected && focus) submenu.querySelector('button')?.focus();
+    if (selected && focus) firstChoice = submenu.querySelector('button');
   });
+  if (open && $('btn-export-dropdown').getAttribute('aria-expanded') === 'true') {
+    syncReportExportPlacement();
+  }
+  firstChoice?.focus();
 }
 function closeReportExportMenu() {
   $('export-dropdown-menu').classList.remove('open');
   $('btn-export-dropdown').setAttribute('aria-expanded', 'false');
   setReportExportFormat('', false);
 }
+
 $('btn-export-dropdown').addEventListener('click', event => {
   event.stopPropagation();
   setComparisonValidationModalOpen(false);
@@ -3280,13 +3332,15 @@ $('btn-export-dropdown').addEventListener('click', event => {
   const open = !$('export-dropdown-menu').classList.contains('open');
   $('export-dropdown-menu').classList.toggle('open', open);
   $('btn-export-dropdown').setAttribute('aria-expanded', String(open));
-  if (!open) setReportExportFormat('', false);
+  if (open) syncReportExportPlacement();
+  else setReportExportFormat('', false);
 });
 $('btn-export-dropdown').addEventListener('keydown', event => {
   if (event.key !== 'ArrowDown') return;
   event.preventDefault();
   $('export-dropdown-menu').classList.add('open');
   $('btn-export-dropdown').setAttribute('aria-expanded', 'true');
+  syncReportExportPlacement();
   $('export-dropdown-menu').querySelector('[data-export-format-trigger]')?.focus();
 });
 $('export-dropdown-menu').addEventListener('click', event => {

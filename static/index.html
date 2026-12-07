@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=101" />
+  <link rel="stylesheet" href="/static/style.css?v=102" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
   <link rel="stylesheet" href="/static/report-sources.css?v=3" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
@@ -713,9 +713,25 @@
           </section>
           <div class="report-audit-selection" id="report-audit-selection" data-review-only="true" hidden></div>
           <div class="report-layout">
-            <div class="report-document">
-              <nav class="report-toc" id="report-toc">
-                <div class="report-toc__title">目录</div>
+            <div class="report-document report-document--toc-empty">
+              <button class="report-toc-reopen" id="btn-report-toc-reopen" type="button"
+                aria-controls="report-toc" aria-expanded="true" title="展开目录">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M3 6h18M3 12h12M3 18h15" />
+                </svg>
+                <span>目录</span>
+              </button>
+              <nav class="report-toc" id="report-toc" aria-label="报告目录">
+                <div class="report-toc__header">
+                  <div class="report-toc__title">目录</div>
+                  <button class="report-toc__collapse" id="btn-report-toc-collapse" type="button"
+                    aria-controls="report-toc" aria-expanded="true" title="收起目录">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <polyline points="15 18 9 12 15 6" />
+                    </svg>
+                    <span>收起</span>
+                  </button>
+                </div>
                 <ul class="report-toc__list" id="report-toc-list"></ul>
               </nav>
               <div class="report-body">
@@ -729,7 +745,7 @@
                 <div class="report-content markdown-body" id="report-content"></div>
               </div>
             </div>
-            <div class="report-resizer" id="report-resizer" role="separator" aria-label="调整报告与追问宽度"
+            <div class="report-resizer" id="report-resizer" role="separator" aria-label="调整报告与追问比例"
                  aria-orientation="vertical" aria-controls="qa-side" tabindex="0">
               <span class="report-resizer__grip" aria-hidden="true"></span>
               <span class="report-resizer__pill" aria-hidden="true" hidden></span>
@@ -745,7 +761,7 @@
                     <line x1="3" y1="21" x2="10" y2="14" />
                   </svg>
                 </button>
-                <button class="btn-qa-collapse" id="btn-qa-collapse" title="收起追问面板">
+                <button class="btn-qa-collapse" id="btn-qa-collapse" title="收起追问面板" aria-expanded="true">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <polyline points="9 18 15 12 9 6" />
                   </svg>
@@ -2241,10 +2257,10 @@
   <script src="/static/js/features/questionnaire-sources.js?v=6"></script>
   <script src="/static/js/features/report-postwrite-review.js?v=11"></script>
   <script src="/static/js/features/admin-cost.js?v=3"></script>
-  <script src="/static/js/features/report.js?v=76"></script>
+  <script src="/static/js/features/report.js?v=77"></script>
   <script src="/static/js/features/profile.js?v=4"></script>
   <script src="/static/js/features/model-settings.js?v=7"></script>
-  <script src="/static/js/features/settings.js?v=49"></script>
+  <script src="/static/js/features/settings.js?v=50"></script>
   <script src="/static/js/features/history.js?v=41"></script>
   <script src="/static/js/features/interview.js?v=10"></script>
   <script src="/static/js/features/interview-v2.js?v=7"></script>
@@ -2253,7 +2269,7 @@
   <script src="/static/js/features/roster-sources.js?v=7"></script>
   <script src="/static/js/features/reward-batches.js?v=10"></script>
   <script src="/static/js/features/report-jobs.js?v=3"></script>
-  <script src="/static/js/features/nav.js?v=48"></script>
+  <script src="/static/js/features/nav.js?v=49"></script>
   <script src="/static/js/features/comment.js?v=29"></script>
 <script src="/static/js/features/annotate.js?v=46"></script>
 <script src="/static/js/features/annotate_review.js?v=3"></script>
