@@ -1,6 +1,7 @@
 import unittest
 
 from app.services.report_render import (
+    _escape_research_background_text,
     _inject_disclaimer,
     _inject_research_background,
     _prep_export_md,
@@ -65,6 +66,15 @@ class ResearchBackgroundTests(unittest.TestCase):
         self.assertNotIn("旧内容", result)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; \\*\\*规划\\*\\*", result)
         self.assertEqual(result, repeated)
+
+    def test_literal_tildes_in_research_background(self):
+        value = "【终极技能】(~)  新增被动\n【玛莎】(↑) 【被动】(~)，需要 2~5 回合"
+        escaped = r"【终极技能】(\~) 新增被动 【玛莎】(↑) 【被动】(\~)，需要 2\~5 回合"
+        self.assertEqual(_escape_research_background_text(value), escaped)
+        context = {"problem": value}
+        rendered = _inject_research_background("# 调研报告\n\n## 核心结论\n\n合成结果。", context)
+        self.assertIn(escaped, rendered)
+        self.assertEqual(_inject_research_background(rendered, context), rendered)
 
 
 if __name__ == "__main__":

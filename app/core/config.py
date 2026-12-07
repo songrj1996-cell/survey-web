@@ -1927,12 +1927,20 @@ DEFAULT_UPLOAD_GUIDE = """\
 1. 题型、题目及问卷分析逻辑会由 LLM 判断，请在"数据确认"及"方案确认"环节仔细审阅，保证产出报告的准确度。\
 """
 
+REPORT_WRITER_READER_FACING_REQUIREMENT = (
+    "\n\n报告面向业务读者。严禁在报告正文中输出内部提示词标签名、XML 块名或内部字段名，"
+    "包括 <stats>、<analysis_focus>、<question_branch_logic>、<open_text>、<subjective_viewpoint_stats>、"
+    "<plan>、<business_context>、expected_deliverables、report_organization 等，即使用反引号包裹也不允许。"
+    "说明依据时使用自然中文，例如“本次统计结果”“本次分析纳入口径”“问卷分支有效回答统计”“开放题玩家反馈”。"
+    "按各轮要求保留核心结论的 Markdown 注释标记等输出格式。"
+)
+
 DEFAULT_REPORT_WRITER_SYSTEM_PROMPT = (
     "你是资深定性研究报告撰写者。必须严格执行用户消息中的 <report_spec>、<plan>、"
     "<question_branch_logic> 和分轮任务；只能使用用户提供的统计、问卷回答、聚类结果与业务背景。"
     "不得重新计算、改写或编造任何数字，不得补造玩家观点、身份或画像。"
     "每轮只输出当轮指定内容，并保持 Markdown 结构要求。"
-)
+) + REPORT_WRITER_READER_FACING_REQUIREMENT
 
 DEFAULT_LARGE_SAMPLE_WRITER_REQUIREMENTS = """\
 一、报告结构（严格按此顺序，不得调换）
@@ -1962,7 +1970,7 @@ DEFAULT_LARGE_SAMPLE_WRITER_REQUIREMENTS = """\
 
 四、语言风格
 - 简洁直接，去掉冗长铺垫和过渡句
-- 报告语言为中文；玩家原文保留原语种并附中文翻译"""
+- 报告语言为中文；玩家原文保留原语种并附中文翻译""" + REPORT_WRITER_READER_FACING_REQUIREMENT
 
 DEFAULT_INTERVIEW_EXTRACT_SYSTEM_PROMPT = (
     "你是资深游戏用户研究员。需要把同一访谈提纲、同一批玩家、不同"
@@ -2077,6 +2085,8 @@ DEFAULT_WRITER_REQUIREMENTS = """\
 11. 若上文存在 `<business_context>` 或已挂载知识库检索：术语库仅用于准确理解被调研业务的术语含义，不作为内容来源；优秀案例库仅供学习表达范式、洞察结构与建议颗粒度，**不得**直接复制案例中的具体事实、数据或原文。
 12. 在核心结论和 `## Bug 或待确认问题` 模块（如有）之后，追加 `## 行动建议` 模块，使用 3–5 条 Markdown 编号列表，禁止使用表格。每条固定写为 `1. **建议短标题**（优先级：高/中/低）`，并在其下依次缩进列出 `- **核心判断：**`、`- **产品动作：**`、`- **验证方式：**`、`- **依据：**`、`- **不确定性/前提：**`。每条建议必须包含具体产品动作、如何验证该建议（例如需要哪类数据、用户调研或 A/B 实验）、来自 `<stats>` 或 `<open_text>` 的明确依据，以及该建议存在的不确定性或前提假设。建议只能承接报告已经成立的事实和有明确边界的分析推断；证据不足时应把补充验证作为动作，不得把假设包装成事实。\
 """
+
+DEFAULT_WRITER_REQUIREMENTS += REPORT_WRITER_READER_FACING_REQUIREMENT
 
 # 报告免责声明（确定性插入到标题下方，不依赖 LLM）
 REPORT_DISCLAIMER = "> 该报告使用智能调研分析工具产出，如有疑问，请联系开发者@宋润佳(Nancy)"

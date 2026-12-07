@@ -36,8 +36,10 @@ from app.core.config import (
     LLM_THEME_MERGE_MAX_TOKENS,
     LLM_THEME_MERGE_MODEL,
     LLM_THEME_MERGE_REASONING,
+    REPORT_WRITER_READER_FACING_REQUIREMENT,
 )
 from app.core.llm_context import current_llm_attempt_observer
+from app.core.runtime_logging import runtime_log
 from app.services.llm_model_settings import call_model, model_attempt_budget, task_model_chain
 from app.integrations.llm_client import collect_chat_completion
 from app.services.branch_logic import branch_rule_for_column, branch_rule_label
@@ -54,6 +56,107 @@ from app.storage.prompts import (
     _get_theme_merge_system_prompt as _get_theme_merge_system_prompt_base,
     _get_writer_requirements,
 )
+
+_READER_FACING_OUTPUT_RULE = (
+    "\n\n【受保护的报告输出规则】以下正文约束优先于自定义提示词或示例。"
+    + REPORT_WRITER_READER_FACING_REQUIREMENT.lstrip()
+)
+_SAMPLE_EXCLUSION_RULE = (
+    "\n\n【受保护的样本口径规则】只有样本口径信息明确列出「规则排除/被排除样本」，"
+    "或当前章节明确标有「适用范围/适用人群」且已按该范围筛选，才可写对应样本“已排除/不纳入分析”。"
+    "章节筛选只对该章节生效，不得扩大到全报告。若统计分母或开放题回答池仍包含该类样本，"
+    "严禁宣称其“不进入后续分析”。必须使用对应证据的实际分母，"
+    "并在涉及该筛选要求时注明筛选尚未在数据层执行。"
+)
+
+_INTERNAL_PROMPT_TAG_REPLACEMENTS: dict[str, str] = {
+    "stats": "本次统计结果",
+    "stats_metadata": "样本口径说明",
+    "open_text": "开放题玩家反馈",
+    "open_text_themes": "开放题主题归纳",
+    "open_text_fallback": "开放题补充反馈",
+    "subjective_viewpoint_stats": "主观观点统计",
+    "plan": "本次分析方案",
+    "analysis_focus": "本次分析重点",
+    "question_branch_logic": "问卷分支规则",
+    "business_context": "调研背景",
+    "analysis_approach": "分析思路",
+    "reused_analysis_preset": "复用分析预设",
+    "report_spec": "报告写作规范",
+    "priority_metrics": "核心指标统计",
+    "generated_parts": "前文各章节分析",
+    "metadata": "样本口径信息",
+}
+_INTERNAL_TAG_NAMES = "|".join(_INTERNAL_PROMPT_TAG_REPLACEMENTS)
+_INTERNAL_PROMPT_TAG_RE = re.compile(
+    rf"(?<!\x60)(?P<ticks>\x60+)</?(?P<quoted>{_INTERNAL_TAG_NAMES})>(?P=ticks)(?!\x60)"
+    rf"|</?(?P<bare>{_INTERNAL_TAG_NAMES})>"
+)
+_REPORT_CODE_FENCE_RE = re.compile(
+    r"^[ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?("
+    r"\x60{3,}|~{3,})([^\r\n]*)"
+)
+_INTERNAL_TAG_SPACE_BEFORE_RE = re.compile(r"(?<=[\u3400-\u9fff])[ \t]+$")
+_INTERNAL_TAG_SPACE_AFTER_RE = re.compile(r"^[ \t]+(?=[\u3400-\u9fff，。；：、！？）])")
+
+
+def sanitize_internal_prompt_tags(md: str) -> tuple[str, list[str]]:
+    """Translate allowlisted prompt tags in model prose, preserving fenced code."""
+    if "<" not in md:
+        return md, []
+
+    result = []
+    tags: dict[str, None] = {}
+    fence = ""
+    for line in md.splitlines(keepends=True):
+        marker = _REPORT_CODE_FENCE_RE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            result.append(line)
+            continue
+        if marker and not (marker[1].startswith("\x60") and "\x60" in marker[2]):
+            fence = marker[1]
+            result.append(line)
+            continue
+
+        end = 0
+        previous_tag = ""
+        for match in _INTERNAL_PROMPT_TAG_RE.finditer(line):
+            tag = match["quoted"] or match["bare"]
+            tags[tag] = None
+            between = line[end:match.start()]
+            end = match.end()
+            if previous_tag == tag and not between.strip(" \t"):
+                continue
+            if previous_tag:
+                between = _INTERNAL_TAG_SPACE_AFTER_RE.sub("", between)
+            result.append(_INTERNAL_TAG_SPACE_BEFORE_RE.sub("", between))
+            result.append(_INTERNAL_PROMPT_TAG_REPLACEMENTS[tag])
+            previous_tag = tag
+        remainder = line[end:]
+        if previous_tag:
+            remainder = _INTERNAL_TAG_SPACE_AFTER_RE.sub("", remainder)
+        result.append(remainder)
+    return "".join(result), list(tags)
+
+
+def clean_writer_output(md: str, *, step: str, expected_heading: str = "") -> str:
+    heading, newline, body = md.partition("\n")
+    if expected_heading and heading.strip() == expected_heading:
+        # The plan owns this heading. Keep the anchor used to insert its statistics.
+        cleaned_body, tags = sanitize_internal_prompt_tags(body)
+        cleaned = heading + newline + cleaned_body
+    else:
+        cleaned, tags = sanitize_internal_prompt_tags(md)
+    if tags:
+        runtime_log(
+            "问卷报告", "info",
+            f"已将报告正文中的内部提示标签替换为中文（{', '.join(tags)}）",
+            step=step,
+        )
+    return cleaned
+
 
 _THEME_MERGE_RUNTIME_CONTRACT = """\
 <protected_theme_merge_contract>
@@ -323,7 +426,8 @@ def _build_analysis_focus_block(
         "结论与报告的组织主线，优先于机械逐 Part 摘要。supporting_analyses 只用于支撑主线，"
         "evidence_role 决定统计、原话和案例各自承担的证据作用，avoid_structures 必须避免。"
         "所有要求仍受 <stats>、<open_text> 和已确认题型的证据边界约束。"
-        "\n</analysis_focus>"
+        + _SAMPLE_EXCLUSION_RULE
+        + "\n</analysis_focus>"
     )
 
 
@@ -2962,6 +3066,8 @@ def _build_large_sample_writer_query(
             if branch_logic_block else ""
         )
         + _build_business_context_block(qualitative_context, "用于辅助分析重点和建议方向")
+        + _READER_FACING_OUTPUT_RULE
+        + _SAMPLE_EXCLUSION_RULE
     )
 
 
@@ -3102,7 +3208,7 @@ def _build_writer_context(
     )
     if viewpoint_stats_md:
         open_text_md += f"\n\n{viewpoint_stats_md}"
-    return plan_summary, open_text_md, requirements
+    return plan_summary, open_text_md, requirements + _READER_FACING_OUTPUT_RULE
 
 
 def _writer_stats_metadata(stats_md: str) -> str:
@@ -3152,6 +3258,8 @@ def _build_writer_first_query(
         "如果 <stats_metadata> 中存在「被排除」样本依据，可在标题下另起一行用一句话说明依据。"
         "除此之外**什么都不要写**——不要写核心结论、不要写任何 Part、不要写 Bug 模块、不要写本节总结。"
         "本轮输出仅一级标题。"
+        + _READER_FACING_OUTPUT_RULE
+        + _SAMPLE_EXCLUSION_RULE
     )
 
 
@@ -3291,6 +3399,8 @@ def _build_writer_part_query(
         "③ 不要重复前面已经写过的标题或章节；"
         + number_rule
         + evidence_boundary_rule
+        + _READER_FACING_OUTPUT_RULE
+        + _SAMPLE_EXCLUSION_RULE
     )
 
 
@@ -3304,6 +3414,8 @@ def _build_writer_part_mention_repair_query(part_title: str, missing_count: int)
         "`- **提及情况：** X名玩家提及，占相关有效回答玩家的Y%`，无需添加空行。"
         "主要发现中已经写过人数也要补齐独立行；没有对应统计就保留原样。"
         "不得改写数字、增删观点或夹带系统客观统计块；不要输出前言、其他章节或代码围栏。"
+        + _READER_FACING_OUTPUT_RULE
+        + _SAMPLE_EXCLUSION_RULE
     )
 
 
@@ -3319,6 +3431,8 @@ def _build_writer_bug_query(*, uses_sampled_evidence: bool = False) -> str:
         "- 若需要：**只**输出该模块——以 `## Bug 或待确认问题` 开头，下接 Markdown 表格，字段固定为 "
         "`问题类型`、`待确认问题`、`玩家信息`、`玩家原文翻译`，不要输出任何其它章节或解释。\n"
         "- 若不需要：**只**回复一个词 `NONE`，不要输出任何其它内容、不要解释。"
+        + _READER_FACING_OUTPUT_RULE
+        + _SAMPLE_EXCLUSION_RULE
     )
 
 
@@ -3458,6 +3572,8 @@ def _build_writer_core_query(
         "⑥ 使用不看玩家原文也能立即理解的大白话，优先沿用玩家中文翻译中的具体词语。"
         "不要只写「功能性增益」「价值感知」「分层机制」等抽象概括；确需使用时，必须在同一句用「也就是……」"
         "或等价表达说明玩家具体希望增加、取消或改变什么，解释和例子只能来自 <generated_parts>。"
+        + _READER_FACING_OUTPUT_RULE
+        + _SAMPLE_EXCLUSION_RULE
     )
 
 
@@ -3541,6 +3657,8 @@ def _build_writer_core_review_query(
         "已经清楚、正确的段落不会被修补协议触及，因此必须原样保留。客观统计继续与 <stats> 一致，观点提及人数继续与 "
         "<subjective_viewpoint_stats> 一致。玩家没有直接表达的综合判断必须保留“分析推断”标识，"
         "不得在 replacement 中改写成玩家观点。"
+        + _READER_FACING_OUTPUT_RULE
+        + _SAMPLE_EXCLUSION_RULE
     )
 
 
@@ -3681,6 +3799,8 @@ def _build_writer_action_query(
         "单条开放回答或仅有“使用过”的统计均不得被包装成已证实的产品判断；如果建议依赖推测、猜测或样本外假设，"
         "必须在「不确定性/前提」里明确写出，并把补充数据、访谈或实验作为验证动作。\n"
         f"{bug_clause}"
+        + _READER_FACING_OUTPUT_RULE
+        + _SAMPLE_EXCLUSION_RULE
     )
 
 
@@ -3694,6 +3814,8 @@ def _build_writer_action_repair_query() -> str:
         "`- **核心判断：**`、`- **产品动作：**`、`- **验证方式：**`、`- **依据：**`、"
         "`- **不确定性/前提：**`；"
         "不要输出解释、前言、其它章节或代码围栏。"
+        + _READER_FACING_OUTPUT_RULE
+        + _SAMPLE_EXCLUSION_RULE
     )
 
 

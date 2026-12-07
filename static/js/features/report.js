@@ -1627,21 +1627,10 @@ function prepareReportMarkdownForPreview(md) {
   const text = String(md || '');
   if (!text.includes('~')) return text;
 
-  // Single tildes can end both the spoken phrase and its parenthesized
-  // translation. Leave explicit Markdown deletion and code spans intact.
+  // Treat lone tildes as prose while preserving explicit deletion and code spans.
   const codeSpan = String.raw`(?<!\x60)(\x60+)(?!\x60)(?:(?!\r?\n[ \t]*\r?\n)[\s\S])*?(?<!\x60)\1(?!\x60)`;
-  const singleTilde = String.raw`(?<![\\~])~`;
-  const speech = ['""', "''", '“”', '‘’', '「」', '『』']
-    .map(([open, close]) => String.raw`${open}[^${close}\r\n]*${singleTilde}${close}`).join('|');
-  const translation = String.raw`[ \t]*(?:（[^（）\r\n]*${singleTilde}）|\([^()\r\n]*${singleTilde}\))`;
-  const inline = new RegExp(String.raw`${codeSpan}|(${speech})(${translation})|(\d)~(?=\d)`, 'g');
-  const escapeEndingTilde = part => part.slice(0, -2) + '\\' + part.slice(-2);
-  const escapeProse = value => value.replace(inline, (match, ticks, spoken, translation, digit) => {
-    if (ticks) return match;
-    if (digit) return digit + '\\~';
-    const pair = escapeEndingTilde(spoken) + escapeEndingTilde(translation);
-    return pair.replace(/(\d)~(?=\d)/g, '$1\\~');
-  });
+  const inline = new RegExp(codeSpan + String.raw`|(?<![\\~])~(?!~)`, 'g');
+  const escapeProse = value => value.replace(inline, (match, ticks) => ticks ? match : '\\~');
 
   const lines = text.split('\n');
   const indentedCode = new Set();

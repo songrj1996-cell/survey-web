@@ -45,7 +45,7 @@ def _escape_research_background_text(value: object) -> str:
     """把用户输入转成可安全直接展示的单段 Markdown 文本。"""
     normalized = " ".join(str(value or "").split())
     escaped = html.escape(normalized, quote=False)
-    return re.sub(r"([\\`*_{}\[\]#|])", r"\\\1", escaped)
+    return re.sub(r"([\\`*_{}\[\]#|~])", r"\\\1", escaped)
 
 
 def _inject_research_background(md: str, qualitative_context: dict | None) -> str:

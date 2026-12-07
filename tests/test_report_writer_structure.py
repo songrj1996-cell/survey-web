@@ -1,6 +1,5 @@
 import json
 import unittest
-from copy import deepcopy
 
 from app.core.config import DEFAULT_WRITER_REQUIREMENTS
 from app.services.report_engine import (
@@ -21,7 +20,6 @@ from app.services.report_engine import (
     _normalize_action_section,
     _parse_comparison_repairs,
 )
-from app.storage.prompts import DEFAULT_PROMPTS, _sync_entry
 
 
 def _analysis_focus() -> dict:
@@ -424,21 +422,13 @@ class ReportWriterStructureTests(unittest.TestCase):
                 self.assertIn("暂不能形成可靠框架", prompts[name])
                 self.assertIn("待验证候选及其缺口", prompts[name])
 
-    def test_writer_v15_migration_refreshes_defaults_and_preserves_custom_history(self):
-        default = DEFAULT_PROMPTS["writer_requirements"]
-        self.assertEqual(default["version"], 15)
-        for customized in (False, True):
-            with self.subTest(customized=customized):
-                entry = deepcopy(default)
-                entry.update(version=14, current="旧版写作要求")
-                entry["history"] = [{"content": "个人写作规则", "note": "custom"}] if customized else []
-                previous_history = deepcopy(entry["history"])
-
-                self.assertTrue(_sync_entry(entry, default))
-                self.assertEqual(entry["version"], 15)
-                self.assertEqual(entry["history"], previous_history)
-                self.assertEqual(entry["current"], "旧版写作要求" if customized else DEFAULT_WRITER_REQUIREMENTS)
-                self.assertFalse(_sync_entry(entry, default))
+    def test_analysis_focus_does_not_treat_a_request_as_sample_exclusion(self):
+        focus = {**_analysis_focus(), "supporting_analyses": ["希望排除游玩场次不足的玩家"]}
+        block = _build_analysis_focus_block(focus)
+        self.assertIn("希望排除游玩场次不足的玩家", block)
+        self.assertIn("且已按该范围筛选", block)
+        self.assertIn("章节筛选只对该章节生效", block)
+        self.assertIn("必须使用对应证据的实际分母", block)
 
     def test_quantitative_part_query_prioritizes_objective_statistics(self):
         query = _build_writer_part_query({

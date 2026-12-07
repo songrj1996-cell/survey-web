@@ -48,6 +48,7 @@ from app.core.config import (
     DEFAULT_THEME_MERGE_SYSTEM_PROMPT,
     DEFAULT_WRITER_REQUIREMENTS,
     PROMPTS_FILE,
+    REPORT_WRITER_READER_FACING_REQUIREMENT,
 )
 
 _PROMPTS_LOCK = threading.RLock()
@@ -166,6 +167,7 @@ DEFAULT_PROMPTS: dict = {
         order=10,
         kind="system",
         current=DEFAULT_REPORT_WRITER_SYSTEM_PROMPT,
+        version=2,
     ),
     "writer_requirements": _prompt(
         "writer_requirements",
@@ -176,7 +178,7 @@ DEFAULT_PROMPTS: dict = {
         order=20,
         kind="instruction",
         current=DEFAULT_WRITER_REQUIREMENTS,
-        version=15,
+        version=16,
     ),
     "large_sample_writer_requirements": _prompt(
         "large_sample_writer_requirements",
@@ -187,6 +189,7 @@ DEFAULT_PROMPTS: dict = {
         order=30,
         kind="instruction",
         current=DEFAULT_LARGE_SAMPLE_WRITER_REQUIREMENTS,
+        version=2,
     ),
     "report_source_translation_system": _prompt(
         "report_source_translation_system", "报告原文：中文翻译",
@@ -510,10 +513,15 @@ def _sync_entry(entry: dict, default: dict) -> bool:
     stored_version = _version_number(entry.get("version"))
     default_version = _version_number(default.get("version"))
     if stored_version < default_version:
-        # The writer upgrade must not replace custom text, even without history.
-        known_writer_default = (default["key"] != "postwrite_writer_system"
-                                or entry["current"] == DEFAULT_POSTWRITE_WRITER_V1)
-        if not entry.get("history") and known_writer_default:
+        # Writer upgrades preserve custom content even when it has no edit history.
+        previous_default = None
+        if default["key"] == "postwrite_writer_system":
+            previous_default = DEFAULT_POSTWRITE_WRITER_V1
+        elif default["key"] in {
+            "report_writer_system", "writer_requirements", "large_sample_writer_requirements",
+        }:
+            previous_default = default["current"].removesuffix(REPORT_WRITER_READER_FACING_REQUIREMENT)
+        if not entry.get("history") and (previous_default is None or entry["current"] == previous_default):
             entry["current"] = default["current"]
         entry["version"] = default_version
         dirty = True

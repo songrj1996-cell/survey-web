@@ -129,6 +129,9 @@ from app.services.report_engine import (
     _build_writer_part_query,
     _build_writer_part_context_query,
     _build_writer_part_mention_repair_query,
+    _READER_FACING_OUTPUT_RULE,
+    _SAMPLE_EXCLUSION_RULE,
+    clean_writer_output,
     _normalize_action_section,
     _parse_comparison_repairs,
     _render_crosstab_plan_card,
@@ -2669,6 +2672,15 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
         lock.release()
 
 
+def _report_writer_system_message() -> dict[str, str]:
+    return {
+        "role": "system",
+        "content": _get_report_writer_system_prompt().rstrip()
+        + _READER_FACING_OUTPUT_RULE
+        + _SAMPLE_EXCLUSION_RULE,
+    }
+
+
 async def _full_report_stream(
     session_id: str,
     request: Request,
@@ -2686,7 +2698,7 @@ async def _full_report_stream(
     report_log_run(report_run_id)
 
     def _new_writer_messages() -> list[dict]:
-        return [{"role": "system", "content": _get_report_writer_system_prompt()}]
+        return [_report_writer_system_message()]
 
     def _report_llm_status_event() -> str:
         return sse_event({
@@ -3141,6 +3153,7 @@ async def _full_report_stream(
             async for heartbeat in _writer_call(writer_query, step="large_sample_report"):
                 yield heartbeat
             full_report, model_used = _writer_call.out
+            full_report = clean_writer_output(full_report, step="large_sample_report")
             writer_models_used.append(model_used)
             yield _analysis_progress(
                 "writing",
@@ -3294,6 +3307,7 @@ async def _full_report_stream(
 
             async def _round(
                 query: str, messages: list[dict], *, step: str, part_index: int | None = None,
+                expected_heading: str = "",
             ):
                 async for heartbeat in _writer_call(
                     query, messages=messages, step=step, part_index=part_index,
@@ -3301,6 +3315,8 @@ async def _full_report_stream(
                     yield heartbeat
                 text, model = _writer_call.out
                 writer_models_used.append(model)
+                if step != "part_mention_repair":
+                    text = clean_writer_output(text, step=step, expected_heading=expected_heading)
                 if step not in {"part", "part_mention_repair"}:
                     for event in _content_events(text):
                         yield event
@@ -3356,7 +3372,10 @@ async def _full_report_stream(
                 if viewpoint_stats_md and "<subjective_viewpoint_stats>" in part_viewpoint_stats_md:
                     writer_context_included = True
                 part_messages = _new_writer_messages()
-                async for ev in _round(part_query, part_messages, step="part", part_index=m["i"]):
+                async for ev in _round(
+                    part_query, part_messages, step="part", part_index=m["i"],
+                    expected_heading=f"## {part_title}",
+                ):
                     yield ev
                 sec = _round.out
                 async with aclosing(_repair_part_mentions(
@@ -3441,6 +3460,7 @@ async def _full_report_stream(
                 })
             if selected_core != core_block:
                 core_block = selected_core
+            core_block = clean_writer_output(core_block, step="core")
 
             for event in _content_events(core_block):
                 yield event
@@ -3488,6 +3508,7 @@ async def _full_report_stream(
                         raise RuntimeError("行动建议生成结果为空")
                     # 内容已经由行动建议专用轮生成；这里只补齐固定标题，不改任何分析内容。
                     action_section = f"## 行动建议\n\n{fallback_body}"
+            action_section = clean_writer_output(action_section, step="action")
             for event in _content_events(action_section):
                 yield event
 
@@ -3576,6 +3597,10 @@ async def _full_report_stream(
                         repair_text,
                         repairable_issues,
                     )
+                    comparison_candidates = {
+                        claim_id: clean_writer_output(replacement, step="comparison_repair")
+                        for claim_id, replacement in comparison_candidates.items()
+                    }
                 except Exception as repair_exc:
                     repair_error = f"自动修补调用失败：{type(repair_exc).__name__}"
 
@@ -3861,7 +3886,7 @@ async def partial_report_rerun_stream(
     ):
         nonlocal writer_round_count
         request_messages = list(messages) if messages else [
-            {"role": "system", "content": _get_report_writer_system_prompt()},
+            _report_writer_system_message(),
         ]
         if query:
             request_messages.append({"role": "user", "content": query})
@@ -4103,7 +4128,7 @@ async def partial_report_rerun_stream(
             "不要自行复制客观统计表，系统会在新 Part 校验后确定性注入一次。\n\n"
             + _build_writer_part_query(part_meta, quantitative_first=False)
         )
-        part_messages = [{"role": "system", "content": _get_report_writer_system_prompt()}]
+        part_messages = [_report_writer_system_message()]
         async for event in writer_round(part_query, messages=part_messages):
             yield event
         new_part = validate_single_part(writer_round.out, target["part_title"])
@@ -4134,7 +4159,6 @@ async def partial_report_rerun_stream(
             source.get("stats_md") or "",
             plan,
         )
-        validate_single_part(new_part, target["part_title"])
         if part_stats and new_part.count(part_stats) != 1:
             raise ValueError("新 Part 的客观统计未能安全地只注入一次")
         patched_report = replace_h2_section(
@@ -4161,7 +4185,7 @@ async def partial_report_rerun_stream(
             yield event
         core_block = writer_round.out.strip()
         review_messages = [
-            {"role": "system", "content": _get_report_writer_system_prompt()},
+            _report_writer_system_message(),
             {"role": "user", "content": core_query},
             {"role": "assistant", "content": core_block},
             {"role": "user", "content": _build_writer_core_review_query(analysis_focus, has_bug)},
@@ -4176,6 +4200,7 @@ async def partial_report_rerun_stream(
                 "核心结论附加复核未完成，已保留本轮生成内容",
                 error=type(review_error).__name__,
             )
+        core_block = clean_writer_output(core_block, step="core")
         patched_report = replace_core_block(patched_report, core_block)
 
         action_query = (
@@ -4197,7 +4222,7 @@ async def partial_report_rerun_stream(
         action_section = _normalize_action_section(action_raw)
         if not action_section:
             repair_messages = [
-                {"role": "system", "content": _get_report_writer_system_prompt()},
+                _report_writer_system_message(),
                 {"role": "user", "content": action_query},
                 {"role": "assistant", "content": action_raw},
                 {"role": "user", "content": _build_writer_action_repair_query()},
@@ -4207,6 +4232,7 @@ async def partial_report_rerun_stream(
             action_section = _normalize_action_section(writer_round.out)
         if not action_section:
             raise ValueError("新行动建议未通过结构校验")
+        action_section = clean_writer_output(action_section, step="action")
         patched_report = replace_action_section(patched_report, action_section)
         yield progress(
             "writing",

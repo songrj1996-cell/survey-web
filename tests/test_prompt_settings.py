@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from app.core.config import DEFAULT_UPLOAD_GUIDE
+from app.core.config import DEFAULT_UPLOAD_GUIDE, REPORT_WRITER_READER_FACING_REQUIREMENT
 from app.routers import settings_api
 from app.schemas.interview_v2_report import (
     InterviewV2ReportApproveRequest,
@@ -83,6 +83,26 @@ def _sha256(path: str) -> str:
 
 
 class PromptCatalogTests(unittest.TestCase):
+    def test_report_writer_catalog_versions_preserve_custom_text_without_history(self):
+        for key, version in (
+            ("report_writer_system", 2),
+            ("writer_requirements", 16),
+            ("large_sample_writer_requirements", 2),
+        ):
+            default = prompt_storage.DEFAULT_PROMPTS[key]
+            self.assertEqual(default["version"], version)
+            self.assertIn("严禁在报告正文中输出内部提示词标签名", default["current"])
+            previous_default = default["current"].removesuffix(REPORT_WRITER_READER_FACING_REQUIREMENT)
+            for edited, history in ((False, []), (True, []), (True, [{"content": "上一版"}])):
+                with self.subTest(key=key, edited=edited, history=history):
+                    old_text = "管理员自定义写作指令" if edited else previous_default
+                    stored = {**default, "version": version - 1, "current": old_text, "history": history}
+                    self.assertTrue(prompt_storage._sync_entry(stored, default))
+                    self.assertEqual(stored["current"], old_text if edited else default["current"])
+                    self.assertEqual(stored["version"], version)
+                    self.assertEqual(stored["history"], history)
+                    self.assertFalse(prompt_storage._sync_entry(stored, default))
+
     def test_new_prompt_file_uses_versioned_postwrite_writer(self):
         with tempfile.TemporaryDirectory(prefix="postwrite-writer-fresh-") as temp_dir:
             prompt_file = os.path.join(temp_dir, "prompts.json")
@@ -219,7 +239,7 @@ class PromptCatalogTests(unittest.TestCase):
         )
         self.assertEqual(migrated["column_detect_system"]["version"], 4)
         self.assertEqual(migrated["survey_planner_system"]["version"], 7)
-        self.assertEqual(migrated["writer_requirements"]["version"], 15)
+        self.assertEqual(migrated["writer_requirements"]["version"], 16)
         self.assertEqual(migrated["annotate_quality_system"]["version"], 12)
         self.assertEqual(migrated["theme_extract_system"]["version"], 3)
         self.assertEqual(migrated["theme_merge_system"]["version"], 2)
@@ -228,10 +248,7 @@ class PromptCatalogTests(unittest.TestCase):
         self.assertEqual(
             migrated["interview_v2_report_claim_extract_system"]["version"], 2
         )
-        self.assertEqual(
-            migrated["writer_requirements"]["current"],
-            prompt_storage.DEFAULT_PROMPTS["writer_requirements"]["current"],
-        )
+        self.assertEqual(migrated["writer_requirements"]["current"], "OLD_WRITER")
         self.assertEqual(migrated["planner_extra"]["current"], "CUSTOM_PLANNER_EXTRA")
         self.assertEqual(migrated["planner_extra"]["version"], 3)
         self.assertEqual(len(migrated["planner_extra"]["history"]), 1)
@@ -291,7 +308,6 @@ class PromptCatalogTests(unittest.TestCase):
             ("survey_planner_system", 3),
             ("survey_planner_system", 5),
             ("survey_planner_system", 6),
-            ("writer_requirements", 11),
             ("annotate_quality_system", 4),
             ("annotate_quality_system", 5),
             ("annotate_quality_system", 6),

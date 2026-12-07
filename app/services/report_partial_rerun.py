@@ -9,7 +9,7 @@ import re
 
 import survey_stats
 
-from app.services.report_engine import _open_text_scopes
+from app.services.report_engine import _open_text_scopes, clean_writer_output
 
 
 PARTIAL_RERUN_SCHEMA_VERSION = 1
@@ -318,7 +318,7 @@ def extract_h2_section(report_md: str, heading_text: str) -> str:
     return "\n".join(lines[start:end]).strip()
 
 
-def validate_single_part(part_md: str, expected_title: str) -> str:
+def _validate_single_part_structure(part_md: str, expected_title: str) -> str:
     text = str(part_md or "").strip()
     headings = list(_H1_OR_H2_RE.finditer(text))
     expected = f"## {expected_title}"
@@ -336,8 +336,13 @@ def validate_single_part(part_md: str, expected_title: str) -> str:
     return text
 
 
+def validate_single_part(part_md: str, expected_title: str) -> str:
+    text = _validate_single_part_structure(part_md, expected_title)
+    return clean_writer_output(text, step="part", expected_heading=f"## {expected_title}")
+
+
 def replace_h2_section(report_md: str, heading_text: str, replacement: str) -> str:
-    validated = validate_single_part(replacement, heading_text)
+    validated = _validate_single_part_structure(replacement, heading_text)
     old = extract_h2_section(report_md, heading_text)
     if str(report_md).count(old) != 1:
         raise ValueError("基础 Part 无法唯一定位")

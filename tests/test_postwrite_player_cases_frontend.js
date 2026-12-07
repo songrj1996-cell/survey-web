@@ -141,6 +141,20 @@ test('speech and translation tildes are literal, with deletion and code still re
   assert.equal(await page.evaluate(() => caseContext.reportMd), md);
 });
 
+test('single tildes in old prose and escaped backgrounds render literally', async t => {
+  const old = '【终极技能】(~) 新增被动 【玛莎】(↑) 【被动】(~)，10~20 人，回头见~';
+  const background = String.raw`【终极技能】(\~) 新增被动 【玛莎】(↑) 【被动】(\~)，10\~20 人，回头见\~`;
+  const md = '## 调研背景\n\n' + background + '\n\n## 旧报告正文\n\n' + old;
+  const page = await fixture(t, md);
+  const report = page.locator('#report-content');
+  assert.deepEqual(await report.locator('p').allTextContents(), [old, old]);
+  assert.equal(await report.locator('del').count(), 0);
+  await page.evaluate(text => {
+    document.getElementById('report-content').innerHTML = renderMarkdown(prepareReportMarkdownForPreview(text));
+  }, md + '\n\n~~明确删除~~');
+  assert.deepEqual(await report.locator('del').allTextContents(), ['明确删除']);
+});
+
 for (const listType of ['ul', 'ol']) {
   test(listType + ': a marked case gets its own box in the original list position', async t => {
     const label = listType === 'ol' ? '**典型玩家案例｜R86：**' : '典型玩家案例｜R86：';
