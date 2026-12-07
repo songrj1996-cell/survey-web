@@ -48,6 +48,7 @@ from app.core.llm_context import current_llm_api_key
 from app.core.responses import sse_event
 from app.core.runtime_logging import runtime_log
 from app.services import llm_cost
+from app.services.report_charts import build_report_charts, prepare_scale_distributions
 from app.services.report_runtime_logging import log_survey_stream, report_log_phase, report_log_failure, report_log_run
 from app.core.security import (
     _assign_session_owner,
@@ -2042,6 +2043,7 @@ async def compute_survey_stats(session_id: str, request: Request) -> str:
     )
     if stats_source == "external_crosstab":
         stats_md = sess.get("crosstab_md", "")
+        scale_distributions = []
         open_text = await loop.run_in_executor(None, survey_stats.collect_open_text, rows, plan)
         stats_blocks = crosstab_parser.structured_tables(
             sess.get("crosstab_parsed") or {},
@@ -2049,8 +2051,10 @@ async def compute_survey_stats(session_id: str, request: Request) -> str:
     else:
         stats_md, open_text = await loop.run_in_executor(None, survey_stats.compute, rows, plan)
         stats_blocks = survey_stats.structured_tables(stats_md)
+        scale_distributions = await asyncio.to_thread(prepare_scale_distributions, rows, plan)
     sess["stats_md"] = stats_md
     sess["stats_blocks"] = stats_blocks
+    sess["scale_distributions"] = scale_distributions
     sess["stats_source"] = stats_source
     sess["open_text"] = open_text
     sess["rows_fed"] = False
@@ -2592,9 +2596,20 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
                              "run_id": run_id, "failure": failure, "usage": usage})
             return
         audit = {**result["audit"], "usage": result["usage"], "run_id": run_id, "checkpoint": result}
+        chart_fields = {}
+        if resume_audit:
+            if "report_charts" in base:
+                chart_fields["report_charts"] = base["report_charts"]
+        else:
+            yield sse_event({"type": "progress", "message": "正在整理报告中的统计图表"})
+            chart_fields["report_charts"] = await build_report_charts(
+                result["draft"], scale_distributions=frozen.get("scale_distributions"),
+                stats_blocks=frozen.get("stats_blocks"), report_mode=product_mode,
+                on_attempt_event=tracker.callback("finalize"),
+            )
         tracker.finalize_open_attempts()
         snapshot = {"report_mode": product_mode, "report_style": "full", "report_status": audit["status"],
-                    "report_md": result["draft"], "input_snapshot": frozen, "report_audit": audit,
+                    "report_md": result["draft"], "input_snapshot": frozen, "report_audit": audit, **chart_fields,
                     "comparison_validation": deepcopy(result.get("comparison_validation") or {"status": "not_run"}),
                     "title": result["draft"].splitlines()[0].lstrip("# ")[:150],
                     "qa_context_md": postwrite_qa_context(result["draft"], frozen, result["audit"], quick=quick),
@@ -2790,6 +2805,11 @@ async def _full_report_stream(
             use_large_mode = is_crosstab or any(len(v) > LARGE_SAMPLE_THRESHOLD for v in open_text.values())
         writer_task_key = business_model_key("report", sess)
         theme_task_prefix = business_model_key("extract", sess).partition(".")[0]
+        if is_crosstab or sess.get("stats_source") == "external_crosstab":
+            sess = {**sess, "scale_distributions": []}
+        elif resolved_kind == "regenerate" or "scale_distributions" not in sess:
+            # The selected version may use different part filters from the upload.
+            sess = {**sess, "scale_distributions": await asyncio.to_thread(prepare_scale_distributions, rows, plan)}
         frozen_inputs = freeze_report_inputs(sess)
         run_input_session = deepcopy(sess)
         report_style = _validate_report_style(requested_report_style)
@@ -3616,6 +3636,12 @@ async def _full_report_stream(
         )
         qa_context_md = _build_qa_context(sess, full_report)
         writer_model = ",".join(dict.fromkeys(writer_models_used))
+        yield _analysis_progress("finalize", "active", "正在整理报告中的统计图表")
+        report_charts = await build_report_charts(
+            full_report, scale_distributions=run_input_session.get("scale_distributions"),
+            stats_blocks=run_input_session.get("stats_blocks"), report_mode=resolve_report_mode(run_input_session),
+            on_attempt_event=report_llm_usage.callback("finalize"),
+        )
         # 生成期间仍可能发生改名等非模型写入；提交前重读最新 session，
         # 普通首版写回本 session；精确重复重跑则在历史事务里追加到原卡片。
         sess = require_session_access(session_id, login, loader=get_session)
@@ -3630,6 +3656,7 @@ async def _full_report_stream(
             "report_style": report_style,
             "report_mode": resolve_report_mode(sess), "report_status": "complete", "input_snapshot": frozen_inputs,
             "report_md": full_report,
+            "report_charts": report_charts,
             "title": "",
             "qa_context_md": qa_context_md,
             "qa_messages": [],
@@ -3712,6 +3739,7 @@ async def _full_report_stream(
         yield sse_event({
             "type": "report_done",
             "report_md": full_report,
+            "report_charts": committed_version.get("report_charts"),
             "comparison_validation": comparison_validation,
             "report_llm_usage": report_llm_usage.snapshot(),
             "version": committed_version["version"],
@@ -4210,6 +4238,12 @@ async def partial_report_rerun_stream(
             "coverage": "量表均值的最高/最低、两两关系、排序、名次和并列关系",
             "catalog_group_count": len(comparison_catalog),
         })
+        report_charts = await build_report_charts(
+            patched_report, scale_distributions=source.get("scale_distributions"),
+            stats_blocks=(base.get("input_snapshot") or {}).get("stats_blocks"),
+            report_mode=resolve_report_mode(base),
+            on_attempt_event=usage_tracker.callback("finalize") if usage_tracker else None,
+        )
         elapsed_seconds = round(time.monotonic() - started, 3)
         base_cluster_metrics = deepcopy(
             artifacts.get("open_text_cluster_metrics") or {}
@@ -4253,6 +4287,7 @@ async def partial_report_rerun_stream(
         }, patched_report)
         snapshot = {
             "report_md": patched_report,
+            "report_charts": report_charts,
             **{key: deepcopy(base[key]) for key in ("report_mode", "report_style", "report_status", "input_snapshot") if key in base},
             "title": str(base.get("title") or ""),
             "qa_context_md": qa_context_md,
@@ -4317,6 +4352,7 @@ async def partial_report_rerun_stream(
             "active_version": committed["version"],
             "versions": report_version_summaries(committed_entry),
             "report_md": patched_report,
+            "report_charts": committed.get("report_charts"),
             "comparison_validation": comparison_validation,
             "rerun_details": rerun_details,
         })

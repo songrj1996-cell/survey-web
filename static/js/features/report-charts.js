@@ -1,0 +1,682 @@
+
+'use strict';
+
+(() => {
+  const SVG = 'http://www.w3.org/2000/svg';
+  const INK = 'var(--report-chart-ink)';
+  const MUTED = 'var(--report-chart-muted)';
+  const GRID = 'var(--report-chart-line)';
+  const SURFACE = 'var(--report-chart-surface)';
+  const ACCENT = 'var(--report-chart-accent)';
+  const MEAN = 'var(--report-chart-mean)';
+  const OUTLIER = 'var(--report-chart-outlier)';
+  const PALETTE = Array.from({ length: 6 }, (_, index) => `var(--report-chart-color-${index + 1})`);
+  const observers = new WeakMap();
+  const actionHeaders = ['建议内容', '优先级', '产品动作', '验证方式', '依据', '不确定性/前提'];
+  const totalLabel = /^(?:总计|合计|总体|总样本|total|overall)$/i;
+  const sampleLabel = /^(?:样本量|有效样本|回答人数|该画像总计|n\b)/i;
+
+  function element(tag, className, value) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (value != null) node.textContent = value;
+    return node;
+  }
+
+  function shape(parent, tag, attrs, value) {
+    const node = document.createElementNS(SVG, tag);
+    for (const [key, val] of Object.entries(attrs)) node.setAttribute(key, val);
+    if (value != null) node.textContent = value;
+    parent.append(node);
+    return node;
+  }
+
+  function text(parent, x, y, value, attrs = {}) {
+    return shape(parent, 'text', { x, y, fill: INK, 'font-size': 12, ...attrs }, value);
+  }
+
+  function line(parent, x1, y1, x2, y2, attrs = {}) {
+    return shape(parent, 'line', { x1, y1, x2, y2, stroke: GRID, ...attrs });
+  }
+
+  function rect(parent, x, y, width, height, fill, attrs = {}) {
+    return shape(parent, 'rect', { x, y, width: Math.max(0, width), height, rx: 4, fill, ...attrs });
+  }
+
+  function canvas(width, height, label) {
+    const svg = document.createElementNS(SVG, 'svg');
+    svg.setAttribute('width', width);
+    svg.setAttribute('height', height);
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.setAttribute('style', 'max-width:100%;height:auto;display:block;margin:0 auto');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', label);
+    return svg;
+  }
+
+  const fit = (str, size) => {
+    const chars = Array.from(String(str));
+    return chars.length > size ? chars.slice(0, Math.max(1, size - 1)).join('') + '…' : chars.join('');
+  };
+  const format = value => String(Number(value.toFixed(2)));
+  const percent = value => `${format(value)}%`;
+  const color = index => PALETTE[index % PALETTE.length];
+
+  function mark(svg, description, reveal) {
+    const group = shape(svg, 'g', { 'aria-label': description.replaceAll('\n', '，') });
+    if (reveal) {
+      group.setAttribute('tabindex', '0');
+      group.setAttribute('class', 'report-chart-mark');
+      group.addEventListener('pointerenter', () => reveal(description));
+      group.addEventListener('pointerleave', () => reveal(''));
+      group.addEventListener('focus', () => reveal(description));
+      group.addEventListener('blur', () => reveal(''));
+    } else {
+      shape(group, 'title', {}, description);
+    }
+    return group;
+  }
+
+  function legend(svg, width, labels, palette = color) {
+    const perRow = Math.max(1, Math.floor((width - 36) / 108));
+    const cellWidth = (width - 36) / perRow;
+    labels.forEach((label, i) => {
+      const x = 18 + (i % perRow) * cellWidth;
+      const y = 8 + Math.floor(i / perRow) * 21;
+      rect(svg, x, y, 10, 10, palette(i), { rx: 2 });
+      const entry = text(svg, x + 15, y + 9, fit(label, Math.floor((cellWidth - 16) / 12)), { fill: MUTED });
+      shape(entry, 'title', {}, label);
+    });
+    return Math.ceil(labels.length / perRow) * 21 + 8;
+  }
+
+  function boxplot(width, data, label, reveal) {
+    const rows = data.boxplot_series;
+    const perBand = width < 620 ? 3 : 4;
+    const bandHeight = 276;
+    const svg = canvas(width, bandHeight * Math.ceil(rows.length / perBand), label);
+    const lo = data.scale_min;
+    const hi = data.scale_max;
+    const meanPillWidth = 41;
+    const meanPillGap = 11;
+    const labelGap = 8;
+    const tickCount = Number.isInteger(hi - lo) && hi - lo <= 8 ? hi - lo : 5;
+    for (let offset = 0; offset < rows.length; offset += perBand) {
+      const batch = rows.slice(offset, offset + perBand);
+      const top = 22 + offset / perBand * bandHeight;
+      const bottom = top + bandHeight - 22 - 68;
+      const yOf = value => bottom - (value - lo) / (hi - lo) * (bottom - top);
+      const bandEnd = bottom + 68;
+      const gap = (width - 82) / batch.length;
+      for (let t = 0; t <= tickCount; t += 1) {
+        const value = lo + (hi - lo) * t / tickCount;
+        const y = yOf(value);
+        line(svg, 50, y, width - 20, y, { 'stroke-dasharray': '3 4' });
+        text(svg, 42, y + 4, `${format(value)} 分`, { fill: MUTED, 'text-anchor': 'end' });
+      }
+      batch.forEach((row, index) => {
+        const fill = color(offset + index);
+        const x = 50 + (index + 0.5) * gap;
+        const half = Math.min(29, gap * 0.19);
+        const q1 = yOf(row.q1);
+        const q3 = yOf(row.q3);
+        const mean = yOf(row.mean);
+        const outliers = Object.entries(row.outliers || {});
+        const tip = [
+          row.label, `有效样本 ${row.n} 人`, `均值 ${format(row.mean)} 分 · 中位数 ${format(row.median)} 分`,
+          `Q1–Q3 ${format(row.q1)}–${format(row.q3)} 分`,
+          row.top2_pct == null ? '' : `最高两档 ${percent(row.top2_pct)}`,
+          row.top1_pct == null ? '' : `满分 ${percent(row.top1_pct)}`,
+          outliers.length ? `离群值 ${outliers.map(([score, count]) => `${score} 分（${count} 人）`).join('、')}` : '无离群值',
+        ].filter(Boolean).join('\n');
+        const group = mark(svg, tip, reveal);
+        const whisker = { stroke: fill, 'stroke-width': 1.8 };
+        line(group, x, yOf(row.whisker_high), x, q3, whisker);
+        line(group, x, q1, x, yOf(row.whisker_low), whisker);
+        for (const value of [row.whisker_high, row.whisker_low]) {
+          const y = yOf(value);
+          line(group, x - 12, y, x + 12, y, whisker);
+        }
+        rect(group, x - half, q3, 2 * half, Math.max(3, q1 - q3), fill, {
+          'fill-opacity': 0.22, stroke: fill, 'stroke-width': 1.8,
+        });
+        const median = yOf(row.median);
+        line(group, x - half, median, x + half, median, { stroke: INK, 'stroke-width': 2.6 });
+        outliers.forEach(([score, count]) => {
+          const y = yOf(Number(score));
+          shape(group, 'circle', { cx: x, cy: y, r: 4.6, fill: SURFACE, stroke: OUTLIER, 'stroke-width': 1.8 });
+          text(group, x + 9, y + 4, `${count}人`, { fill: OUTLIER });
+        });
+        shape(group, 'polygon', {
+          points: `${x},${mean - 6} ${x + 6},${mean} ${x},${mean + 6} ${x - 6},${mean}`,
+          fill: MEAN, stroke: SURFACE,
+        });
+        const pill = x - half - meanPillGap - meanPillWidth;
+        line(group, pill + meanPillWidth, mean, x - 7, mean, { stroke: MEAN, 'stroke-dasharray': '2 2' });
+        rect(group, pill, mean - 10, meanPillWidth, 20, SURFACE, { stroke: GRID });
+        text(group, pill + meanPillWidth / 2, mean + 4, row.mean.toFixed(2), { 'text-anchor': 'middle', 'font-weight': 600 });
+        const quartileLabel = `${format(row.q1)}–${format(row.q3)}分`;
+        const labelX = x + half + labelGap;
+        const rightLimit = index + 1 < batch.length ? pill + gap - labelGap : width - 12;
+        const intervalBelow = quartileLabel.length * 7 > rightLimit - labelX;
+        text(group, intervalBelow ? x : labelX, intervalBelow ? bottom + 21 : (q1 + q3) / 2 + 4,
+          quartileLabel, { fill: MUTED, 'text-anchor': intervalBelow ? 'middle' : 'start' });
+        text(group, x, bandEnd - 25, fit(row.label, Math.floor(gap / 12)), {
+          'text-anchor': 'middle', 'font-weight': 600,
+        });
+        const n = row.top1_pct == null ? `n=${row.n}` : `n=${row.n} · 满分 ${percent(row.top1_pct)}`;
+        text(group, x, bandEnd - 8, n, { 'text-anchor': 'middle', fill: MUTED });
+      });
+    }
+    return svg;
+  }
+
+  function stack(width, data, label, rating) {
+    const series = data.stacked_rows || [];
+    const keys = rating ? [...new Set(series.flatMap(row => Object.keys(row.pct)))].sort((a, b) => Number(a) - Number(b)) : [];
+    const labels = rating ? keys.map(key => `${key} 分`) : data.matrix.cols;
+    const rows = rating ? series.map(row => row.label) : data.matrix.rows;
+    const values = rating ? series.map(row => keys.map(key => row.pct[key] ?? 0)) : data.matrix.values;
+    const perLegendRow = Math.max(1, Math.floor((width - 36) / 108));
+    const legendHeight = Math.ceil(labels.length / perLegendRow) * 21 + 8;
+    const svg = canvas(width, legendHeight + rows.length * 39 + 14, label);
+    legend(svg, width, labels);
+    const left = 126;
+    const plotWidth = width - left - 22;
+    rows.forEach((name, rowIndex) => {
+      const y = legendHeight + rowIndex * 39 + 5;
+      const group = mark(svg, `${name}\n${values[rowIndex].map((value, ci) => `${labels[ci]} ${percent(value)}`).join('、')}`);
+      text(group, left - 10, y + 16, fit(name, 9), { 'text-anchor': 'end', 'font-weight': 600 });
+      const total = values[rowIndex].reduce((sum, value) => sum + value, 0);
+      let x = left;
+      values[rowIndex].forEach((value, i) => {
+        const span = plotWidth * value / total;
+        if (span > 0) {
+          rect(group, x, y, Math.max(Math.min(span, 1), span - 1.5), 25, color(i), { 'fill-opacity': 0.73 });
+          if (span >= 52) text(group, x + span / 2, y + 17, percent(value), {
+            'text-anchor': 'middle', 'font-weight': 600, fill: 'var(--report-chart-on-color)',
+          });
+        }
+        x += span;
+      });
+    });
+    return svg;
+  }
+
+  function kpi(width, data, label) {
+    const rows = data.kpi_rows;
+    const svg = canvas(width, 49 + rows.length * 40, label);
+    const left = 120;
+    const half = (width - left - 24) / 2;
+    const min = Math.min(0, ...rows.map(row => row.mean));
+    const max = Math.max(data.scale_max ?? 0, ...rows.map(row => row.mean), 0.01);
+    const meanX = value => left + (value - min) / (max - min) * (half - 52);
+    const rateX = left + half + 10;
+    const scaleNote = data.scale_max == null ? '' : `（最高 ${data.scale_max} 分）`;
+    text(svg, left, 20, `平均分${scaleNote}`, { fill: MUTED, 'font-weight': 600 });
+    text(svg, rateX, 20, fit(data.top2_label, Math.floor(half / 12)), { fill: MUTED, 'font-weight': 600 });
+    rows.forEach((row, index) => {
+      const y = 34 + index * 40;
+      const fill = color(index);
+      const start = meanX(Math.min(0, row.mean));
+      const end = meanX(Math.max(0, row.mean));
+      const span = (half - 62) * row.top2_pct / 100;
+      const tip = [row.label, `平均分 ${format(row.mean)}`, `${data.top2_label} ${percent(row.top2_pct)}`];
+      if (row.top1_pct != null) tip.push(`${data.top1_label} ${percent(row.top1_pct)}`);
+      const group = mark(svg, tip.join('\n'));
+      text(group, left - 10, y + 16, fit(row.label, 9), { 'text-anchor': 'end', 'font-weight': 600 });
+      rect(group, left, y, half - 52, 23, GRID, { 'fill-opacity': 0.45 });
+      rect(group, start, y, end - start, 23, fill, { 'fill-opacity': 0.86 });
+      text(group, end + 6, y + 16, format(row.mean), { 'font-weight': 600 });
+      rect(group, rateX, y, half - 62, 23, GRID, { 'fill-opacity': 0.45 });
+      rect(group, rateX, y, span, 23, fill, { 'fill-opacity': 0.42 });
+      if (row.top1_pct != null) {
+        const strong = (half - 62) * row.top1_pct / 100;
+        rect(group, rateX, y, strong, 23, fill);
+        if (strong >= 45) text(group, rateX + strong / 2, y + 16, percent(row.top1_pct), {
+          'text-anchor': 'middle', fill: 'var(--report-chart-on-color)',
+        });
+      }
+      text(group, rateX + span + 6, y + 16, percent(row.top2_pct), { 'font-weight': 600 });
+    });
+    return svg;
+  }
+
+  function grouped(width, data, label) {
+    const matrix = data.matrix || {
+      rows: data.kpi_rows.map(row => row.label),
+      cols: [data.top2_label, data.top1_label].filter(Boolean),
+      values: data.kpi_rows.map(row => [row.top2_pct, row.top1_pct]),
+    };
+    const perBand = Math.max(1, Math.floor((width - 72) / Math.max(95, matrix.cols.length * 23)));
+    const perLegendRow = Math.max(1, Math.floor((width - 36) / 108));
+    const legendHeight = Math.ceil(matrix.cols.length / perLegendRow) * 21 + 8;
+    const bandHeight = 184;
+    const svg = canvas(width, legendHeight + Math.ceil(matrix.rows.length / perBand) * bandHeight, label);
+    legend(svg, width, matrix.cols);
+    for (let offset = 0; offset < matrix.rows.length; offset += perBand) {
+      const batch = matrix.rows.slice(offset, offset + perBand);
+      const left = 47;
+      const top = 12 + legendHeight + offset / perBand * bandHeight;
+      const bottom = top + 133;
+      const band = (width - left - 14) / batch.length;
+      const step = Math.min(47, (band - 14) / matrix.cols.length);
+      const barWidth = Math.max(2, step * 0.78);
+      const yOf = value => bottom - (bottom - top) * value / 100;
+      for (const tick of [0, 25, 50, 75, 100]) {
+        line(svg, left, yOf(tick), width - 10, yOf(tick), { 'stroke-dasharray': '3 4' });
+        text(svg, left - 7, yOf(tick) + 4, `${tick}%`, { fill: MUTED, 'text-anchor': 'end' });
+      }
+      batch.forEach((name, i) => {
+        const center = left + (i + 0.5) * band;
+        matrix.cols.forEach((col, ci) => {
+          const value = matrix.values[offset + i][ci];
+          if (value == null) return;
+          const x = center + (ci - (matrix.cols.length - 1) / 2) * step;
+          const y = yOf(value);
+          const group = mark(svg, `${name} · ${col} · ${percent(value)}`);
+          rect(group, x - barWidth / 2, y, barWidth, Math.max(1, bottom - y), color(ci));
+          if (step >= 32) text(group, x, y - 4, percent(value), { 'text-anchor': 'middle' });
+        });
+        const nameNode = text(svg, center, bottom + 19, fit(name, Math.floor(band / 12)), { 'text-anchor': 'middle' });
+        shape(nameNode, 'title', {}, name);
+      });
+    }
+    return svg;
+  }
+
+  function heatmap(width, data, label) {
+    const { rows, cols, values, counts } = data.matrix;
+    const left = 127;
+    const colsPerBand = Math.max(2, Math.floor((width - left - 12) / 112));
+    const bandHeight = rows.length * 35 + 32;
+    const svg = canvas(width, Math.ceil(cols.length / colsPerBand) * bandHeight, label);
+    for (let offset = 0; offset < cols.length; offset += colsPerBand) {
+      const bandY = offset / colsPerBand * bandHeight;
+      const columns = cols.slice(offset, offset + colsPerBand);
+      const cell = (width - left - 12) / columns.length;
+      columns.forEach((name, i) => {
+        const node = text(svg, left + (i + 0.5) * cell, bandY + 15, fit(name, Math.floor(cell / 12)), {
+          fill: MUTED, 'text-anchor': 'middle',
+        });
+        shape(node, 'title', {}, name);
+      });
+      rows.forEach((name, ri) => {
+        const y = bandY + 24 + ri * 35;
+        const node = text(svg, left - 9, y + 18, fit(name, 9), { 'text-anchor': 'end', 'font-weight': 600 });
+        shape(node, 'title', {}, name);
+        columns.forEach((col, i) => {
+          const value = values[ri][offset + i];
+          const count = counts?.[ri]?.[offset + i];
+          const display = value == null ? '—' : percent(value) + (count == null ? '' : `（${format(count)}人）`);
+          const group = mark(svg, `${name} · ${col} · ${display}`);
+          const x = left + i * cell;
+          rect(group, x + 3, y, cell - 6, 29, ACCENT, { 'fill-opacity': 0.09 + 0.8 * value / 100, rx: 6 });
+          text(group, x + cell / 2, y + 19, value == null || display.length * 7 <= cell ? display : percent(value), {
+            'text-anchor': 'middle', fill: value >= 65 ? 'var(--report-chart-on-color)' : INK,
+          });
+        });
+      });
+    }
+    return svg;
+  }
+
+  function simpleBars(width, data, label, kind) {
+    const rows = data.categories;
+    const value = row => row.value ?? row.pct ?? row.count;
+    const show = number => data.unit === '%' ? percent(number) : `${format(number)}${data.unit === '分' ? ' 分' : ''}`;
+    const min = Math.min(0, ...rows.map(value));
+    const max = Math.max(data.unit === '%' ? 100 : 0, ...rows.map(value), 0.01);
+    if (kind === 'vertical_bar') {
+      const perBand = Math.max(2, Math.floor((width - 60) / 72));
+      const bandHeight = 175;
+      const svg = canvas(width, bandHeight * Math.ceil(rows.length / perBand), label);
+      for (let offset = 0; offset < rows.length; offset += perBand) {
+        const batch = rows.slice(offset, offset + perBand);
+        const top = offset / perBand * bandHeight + 18;
+        const bottom = top + 121;
+        const yOf = n => bottom - (n - min) / (max - min) * (bottom - top);
+        const gap = (width - 58) / batch.length;
+        line(svg, 42, yOf(0), width - 12, yOf(0));
+        for (const tick of [min, max]) {
+          text(svg, 38, yOf(tick) + 4, show(tick), { fill: MUTED, 'text-anchor': 'end' });
+        }
+        batch.forEach((row, i) => {
+          const n = value(row);
+          const x = 44 + (i + 0.5) * gap;
+          const y = yOf(n);
+          const bar = Math.min(45, gap / 2);
+          const group = mark(svg, `${row.label} · ${show(n)}`);
+          rect(group, x - bar / 2, Math.min(y, yOf(0)), bar, Math.max(1, Math.abs(y - yOf(0))), ACCENT);
+          text(group, x, Math.min(y, yOf(0)) - 5, show(n), { 'text-anchor': 'middle' });
+          text(group, x, bottom + 23, fit(row.label, Math.floor(gap / 12)), { 'text-anchor': 'middle' });
+        });
+      }
+      return svg;
+    }
+    const svg = canvas(width, rows.length * 34 + 20, label);
+    const left = 148;
+    const xOf = n => left + (n - min) / (max - min) * (width - left - 80);
+    rows.forEach((row, i) => {
+      const n = value(row);
+      const y = 19 + 34 * i;
+      const group = mark(svg, `${row.label} · ${show(n)}`);
+      text(group, left - 10, y + 4, fit(row.label, 11), { 'text-anchor': 'end' });
+      line(group, left, y, width - 72, y, { 'stroke-dasharray': '3 4' });
+      if (kind === 'lollipop') {
+        line(group, xOf(0), y, xOf(n), y, { stroke: ACCENT, 'stroke-width': 2 });
+        shape(group, 'circle', { cx: xOf(n), cy: y, r: 5, fill: ACCENT });
+      } else {
+        rect(group, Math.min(xOf(0), xOf(n)), y - 9, Math.max(1, Math.abs(xOf(n) - xOf(0))), 18, ACCENT);
+      }
+      text(group, xOf(Math.max(0, n)) + 9, y + 4, show(n), { 'font-weight': 600 });
+    });
+    return svg;
+  }
+
+  function donut(width, data, label) {
+    const rows = data.categories;
+    const height = Math.max(195, rows.length * 27 + 34);
+    const svg = canvas(width, height, label);
+    const total = rows.reduce((sum, row) => sum + row.pct, 0);
+    const radius = 58;
+    const circumference = 2 * Math.PI * radius;
+    let offset = 0;
+    rows.forEach((row, i) => {
+      const span = circumference * row.pct / total;
+      const group = mark(svg, `${row.label} · ${percent(row.pct)}`);
+      if (span > 0) shape(group, 'circle', {
+        cx: width * 0.27, cy: height / 2, r: radius, fill: 'none', stroke: color(i), 'stroke-width': 22,
+        'stroke-dasharray': `${Math.max(0, span - 1.8)} ${circumference}`, 'stroke-dashoffset': -offset,
+        transform: `rotate(-90 ${width * 0.27} ${height / 2})`,
+      });
+      offset += span;
+      const y = 20 + 27 * i;
+      const x = width * 0.51;
+      rect(group, x, y, 11, 11, color(i));
+      text(group, x + 18, y + 10, fit(row.label, Math.floor((width - x - 82) / 12)));
+      text(group, width - 18, y + 10, percent(row.pct), { 'text-anchor': 'end', 'font-weight': 600 });
+    });
+    return svg;
+  }
+
+  const renders = {
+    boxplot,
+    rating_stacked: (w, data, label) => stack(w, data, label, true),
+    stacked_bar_100: (w, data, label) => stack(w, data, label, false),
+    mean_top2_bar: kpi,
+    grouped_bar: grouped,
+    heatmap,
+    horizontal_bar: (w, data, label) => simpleBars(w, data, label, 'horizontal_bar'),
+    vertical_bar: (w, data, label) => simpleBars(w, data, label, 'vertical_bar'),
+    lollipop: (w, data, label) => simpleBars(w, data, label, 'lollipop'),
+    donut,
+  };
+
+  const clean = node => (node?.textContent || '').trim().replace(/\s+/g, ' ');
+  const same = (left, right) => left?.length === right.length && right.every((item, i) => item === left[i]);
+  function originalCellText(node) {
+    if (!node.querySelector('.report-low-sample-note')) return clean(node);
+    const original = node.cloneNode(true);
+    original.querySelectorAll('.report-low-sample-note').forEach(note => note.remove());
+    return clean(original);
+  }
+
+  function rowSignature(rows) {
+    let checksum = 2166136261;
+    for (const char of rows.map(row => row.join('\x1f')).join('\x1e')) {
+      checksum = Math.imul(checksum ^ char.codePointAt(0), 16777619);
+    }
+    return (checksum >>> 0).toString(16).padStart(8, '0');
+  }
+  const pctCell = value => {
+    const match = value.match(/^(?:([\d,]+)\s*[(（]\s*)?(\d+(?:\.\d+)?)\s*[%％]\s*[)）]?$/);
+    if (!match || Number(match[2]) > 100) return [null, null];
+    return [Number(match[2]), match[1] ? Number(match[1].replaceAll(',', '')) : null];
+  };
+
+  function legacyItem(table, index) {
+    const { heading, headers } = table;
+    const rows = table.rows.filter(row => row[0] && !totalLabel.test(row[0]));
+    if (rows.length < 2 || same(headers, actionHeaders)) return null;
+    const pctIndex = headers.findIndex(label => /占比|比例|百分比|^%$/.test(label));
+    const countIndex = headers.findIndex(label => /^(?:频数|选择人数|人数|计数|次数)$/.test(label));
+    const data = { title: heading };
+    let choices = [];
+    if (/^(?:选项|取值|分值|分数|画像|答案|类别)/.test(headers[0]) && (pctIndex > 0 || countIndex > 0)) {
+      const categories = rows.map(row => {
+        const pct = pctIndex > 0 ? pctCell(row[pctIndex] || '')[0] : null;
+        const raw = row[countIndex] || '';
+        const count = /^\d[\d,]*$/.test(raw) ? Number(raw.replaceAll(',', '')) : null;
+        return { label: row[0], pct, count };
+      });
+      if (!categories.every(row => (pctIndex > 0 ? row.pct != null : row.count != null))) return null;
+      data.categories = categories;
+      data.unit = pctIndex > 0 ? '%' : headers[countIndex];
+      choices = [['horizontal_bar', '横向条形图'], ['vertical_bar', '纵向柱状图']];
+    } else {
+      const cols = headers.map((label, i) => i > 0 && !sampleLabel.test(label) ? i : -1).filter(i => i > 0);
+      const metrics = rows.map(row => cols.map(i => pctCell(row[i] || '')));
+      if (cols.length < 2 || metrics.some(row => row.some(([pct]) => pct == null))) return null;
+      const values = metrics.map(row => row.map(([pct]) => pct));
+      data.matrix = { rows: rows.map(row => row[0]), cols: cols.map(i => headers[i]), values,
+        counts: metrics.map(row => row.map(([, count]) => count)) };
+      choices = [['grouped_bar', '分组柱状图'], ['heatmap', '热力图']];
+      const into = table.node.previousElementSibling;
+      if (headers[0] !== '选项' && !headers.some((header, i) => i > 0 && totalLabel.test(header))
+        && !/多选|可复选|选择人数/.test(heading + (into?.tagName === 'P' ? clean(into) : ''))
+        && values.every(row => Math.abs(row.reduce((sum, pct) => sum + pct, 0) - 100) <= Math.min(5, Math.max(0.5, 0.5 * row.length)))) {
+        choices.unshift(['stacked_bar_100', '百分比堆叠图']);
+      }
+    }
+    return { block_id: `legacy-${index}-${heading}`, data, recommended: choices.map(([type, label]) => ({ type, label })) };
+  }
+
+  async function download(svg, filename) {
+    const width = Number(svg.getAttribute('width'));
+    const height = Number(svg.getAttribute('height'));
+    const png = document.createElement('canvas');
+    // Constrain unusually tall, multi-panel SVGs to a valid browser canvas.
+    const scale = Math.min(2, 16384 / Math.max(width, height), Math.sqrt(32e6 / (width * height)));
+    png.width = Math.round(width * scale);
+    png.height = Math.round(height * scale);
+    const ctx = png.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable');
+    const theme = getComputedStyle(document.documentElement);
+    const localTheme = getComputedStyle(svg);
+    const resolved = name => localTheme.getPropertyValue(name).trim() || theme.getPropertyValue(name).trim();
+    const clone = svg.cloneNode(true);
+    clone.style.cssText = 'display:block';
+    clone.setAttribute('font-family', localTheme.fontFamily || 'sans-serif');
+    const raw = new XMLSerializer().serializeToString(clone).replace(/var\((--[\w-]+)\)/g, (_, name) => resolved(name));
+    const url = URL.createObjectURL(new Blob([raw], { type: 'image/svg+xml;charset=utf-8' }));
+    try {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      ctx.fillStyle = resolved('--report-chart-surface');
+      ctx.fillRect(0, 0, png.width, png.height);
+      ctx.drawImage(image, 0, 0, png.width, png.height);
+      const blob = await new Promise(resolve => png.toBlob(resolve, 'image/png'));
+      if (!blob) throw new Error('PNG unavailable');
+      const pngUrl = URL.createObjectURL(blob);
+      const link = element('a');
+      link.href = pngUrl;
+      link.download = filename.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').slice(0, 110) + '.png';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(pngUrl), 1000);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function mount(table, item, key) {
+    const choices = item.recommended.filter(choice => Object.hasOwn(renders, choice.type)).slice(0, 3);
+    if (!choices.length || !item.data) return null;
+    const original = table.parentElement?.classList.contains('report-table-scroll') ? table.parentElement : table;
+    const block = element('div', 'report-chart-block');
+    const tools = element('div', 'report-chart-tools');
+    const group = element('div', 'report-chart-switch');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', `${item.data.title || '统计表'}视图切换`);
+    const button = (label, className) => {
+      const control = element('button', className, label);
+      control.type = 'button';
+      return control;
+    };
+    const png = button('存为 PNG', 'report-chart-download');
+    const card = element('div', 'report-chart-card');
+    const details = element('div', 'report-chart-caption');
+    const title = element('span', 'report-chart-title');
+    const subtitle = element('span', 'report-chart-subtitle');
+    const plot = element('div', 'report-chart-plot');
+    const tooltip = element('div', 'report-chart-tooltip');
+    const boxKey = element('div', 'report-chart-key');
+    for (const [kind, label] of [
+      ['box', '箱体 · 中间 50%'], ['median', '横线 · 中位数'],
+      ['mean', '菱形 · 均值'], ['outlier', '红圈 · 离群值'],
+    ]) boxKey.append(element('span', `report-chart-key-${kind}`, label));
+    const status = element('span', 'report-chart-status');
+    status.setAttribute('role', 'status');
+    const originalPanel = element('div', 'report-chart-original');
+    details.append(title, subtitle);
+    card.append(details, plot, tooltip, boxKey);
+    tools.append(group, png);
+    block.append(tools, card, originalPanel, status);
+    original.before(block);
+    originalPanel.append(original);
+    let current;
+    let lastWidth;
+    let saving = false;
+
+    const reveal = value => {
+      tooltip.textContent = value;
+      tooltip.hidden = !value;
+    };
+    const redraw = () => {
+      if (!current || current.type === 'table' || !block.isConnected) return;
+      const width = Math.max(520, Math.min(760, Math.floor(plot.clientWidth || 520)));
+      if (width === lastWidth) return;
+      try {
+        const label = [item.data.title, current.label].filter(Boolean).join(' · ');
+        plot.replaceChildren(renders[current.type](width, item.data, label, reveal));
+        lastWidth = width;
+      } catch (error) {
+        console.warn('[report-charts] Chart could not be rendered', error);
+        select('table', false);
+        status.textContent = '图表暂时无法显示，已打开原表格。';
+      }
+    };
+    const buttons = new Map();
+    function select(type, persist) {
+      const choice = choices.find(entry => entry.type === type);
+      current = choice || { type: 'table' };
+      for (const [id, control] of buttons) control.setAttribute('aria-pressed', String(id === current.type));
+      card.hidden = !choice;
+      originalPanel.hidden = Boolean(choice);
+      boxKey.hidden = choice?.type !== 'boxplot';
+      png.disabled = !choice || saving;
+      status.textContent = '';
+      reveal('');
+      lastWidth = null;
+      if (choice) {
+        const n = item.data.n_label ? ` · ${item.data.n_label}` : '';
+        title.textContent = [item.data.title, choice.label].filter(Boolean).join(' · ') + n;
+        subtitle.textContent = choice.subtitle || '';
+        redraw();
+      }
+      if (persist && current.type === type) {
+        try { localStorage.setItem(key, type); } catch {}
+      }
+    }
+    for (const { type, label } of [...choices, { type: 'table', label: '原表格' }]) {
+      if (type === 'table') group.append(element('span', 'report-chart-divider'));
+      const control = button(label, 'report-chart-tab');
+      control.addEventListener('click', () => select(type, true));
+      buttons.set(type, control);
+      group.append(control);
+    }
+    png.addEventListener('click', async () => {
+      const svg = plot.querySelector('svg');
+      if (!svg || current.type === 'table') return;
+      saving = true;
+      png.disabled = true;
+      try {
+        await download(svg, `${item.data.title || '统计表'}-${current.label}`);
+        status.textContent = 'PNG 下载已发起。';
+      } catch {
+        status.textContent = 'PNG 下载失败，可以再试一次。';
+      } finally {
+        saving = false;
+        png.disabled = current.type === 'table';
+      }
+    });
+    let preferred;
+    try { preferred = localStorage.getItem(key); } catch {}
+    select(buttons.has(preferred) ? preferred : choices[0].type, false);
+    return { plot, redraw };
+  }
+
+  function enhance(content, ctx = {}, reportId = '') {
+    if (!content) return;
+    observers.get(content)?.();
+    if (['comment', 'interview', 'annotate'].includes(ctx.mode)) return;
+    let heading = '';
+    const tables = [];
+    for (const node of content.querySelectorAll('h1,h2,h3,h4,h5,h6,table')) {
+      if (node.tagName !== 'TABLE') {
+        heading = clean(node);
+        continue;
+      }
+      const headers = [...node.querySelectorAll('thead th')].map(clean);
+      const rows = [...node.querySelectorAll('tbody tr')].map(row => [...row.cells].map(originalCellText));
+      tables.push({ node, heading, headers, rows, signature: rowSignature(rows) });
+    }
+    const matched = new Set();
+    const mounted = new Map();
+    const apply = (table, item) => {
+      if (!item || !table || table.node.closest('.report-chart-block') || matched.has(table.node)) return;
+      matched.add(table.node);
+      const key = `survey_report_chart_pref:${reportId || ctx.id || 'session'}:v${ctx.selectedVersion || ctx.activeVersion || 1}:${item.block_id}`;
+      const result = mount(table.node, item, key);
+      if (result) mounted.set(result.plot, result.redraw);
+    };
+    if (ctx.reportCharts == null) {
+      tables.forEach((table, index) => apply(table, legacyItem(table, index)));
+    } else {
+      for (const item of ctx.reportCharts.items || []) {
+        const matches = table => table && table.heading === item.heading && same(table.headers, item.headers || [])
+          && (!item.row_signature || item.row_signature === table.signature);
+        const atIndex = tables[item.table_index];
+        if (matches(atIndex)) {
+          apply(atIndex, item);
+        } else {
+          // A shifted index is recoverable only when the table match is unique.
+          const candidates = tables.filter(matches);
+          if (candidates.length === 1) apply(candidates[0], item);
+        }
+      }
+    }
+    if (mounted.size && typeof ResizeObserver === 'function') {
+      let timer;
+      const pending = new Set();
+      const observer = new ResizeObserver(entries => {
+        entries.forEach(({ target }) => pending.add(target));
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          pending.forEach(target => mounted.get(target)?.());
+          pending.clear();
+        }, 80);
+      });
+      for (const target of mounted.keys()) observer.observe(target);
+      observers.set(content, () => {
+        observer.disconnect();
+        clearTimeout(timer);
+      });
+    }
+  }
+
+  window.ReportCharts = { enhance };
+})();

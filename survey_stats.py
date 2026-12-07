@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import re as _re
 import statistics
+from math import isfinite
 from collections import Counter
 from typing import Any, Callable
 
@@ -280,6 +281,72 @@ def _filter_rows_for_part(
         row for row in body
         if filter_idx < len(row) and norm(_format_cell(row[filter_idx]).strip()) in allowed
     ]
+
+
+def build_scale_distribution_catalog(rows: list[list], plan: dict) -> list[dict]:
+    """Aggregate the same part-scoped scale responses used in the statistics tables."""
+    if not rows:
+        return []
+    headers, body = rows[0], rows[1:]
+    columns = {col["index"]: col for col in plan.get("columns", [])}
+    catalog = []
+    for part in plan.get("parts") or []:
+        scale_columns = [
+            columns[index] for index in dict.fromkeys(part.get("column_indexes") or [])
+            if index in columns and question_type(columns[index]) in {"scale", "matrix_scale"}
+        ]
+        if not scale_columns:
+            continue
+        part_body = _filter_rows_for_part(body, part, columns)
+        for col in scale_columns:
+            index = col["index"]
+            values = sorted(num for num in _scale_numbers(_column_values(part_body, index)) if isfinite(num))
+            if not values:
+                continue
+            lo, hi = col.get("min"), col.get("max")
+            lo = lo if isinstance(lo, (int, float)) and isfinite(lo) else values[0]
+            hi = hi if isinstance(hi, (int, float)) and isfinite(hi) else values[-1]
+            name = col.get("name") or _safe_header(headers, index)
+            catalog.append({
+                "col_index": index,
+                "part_name": str(part.get("name") or ""),
+                "question_name": name,
+                "short_label": col.get("matrix_row") or name,
+                "role": question_type(col),
+                "matrix_group": col.get("matrix_group"),
+                "scale_min": lo,
+                "scale_max": hi,
+                **_scale_distribution(values, lo, hi),
+            })
+    return catalog
+
+
+def _scale_distribution(values: list[float], lo: float, hi: float) -> dict:
+    def quantile(p: float) -> float:
+        position = (len(values) - 1) * p
+        left = int(position)
+        return values[left] + (position - left) * (values[min(left + 1, len(values) - 1)] - values[left])
+
+    q1, median, q3 = (quantile(p) for p in (0.25, 0.5, 0.75))
+    iqr = q3 - q1
+    low_fence, high_fence = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+    inliers = [score for score in values if low_fence <= score <= high_fence]
+    outliers = Counter(score for score in values if score < low_fence or score > high_fence)
+    counts = Counter(values)
+    in_scale = lo <= values[0] and hi >= values[-1]
+    discrete = in_scale and 0 < hi - lo <= 12 and all(float(score).is_integer() for score in (lo, hi, *counts))
+    n = len(values)
+    return {
+        "n": n,
+        "mean": round(statistics.mean(values), 4),
+        "median": median, "q1": q1, "q3": q3, "iqr": iqr,
+        "whisker_low": inliers[0], "whisker_high": inliers[-1],
+        "outliers": {f"{score:g}": count for score, count in outliers.items()},
+        "counts": {str(score): counts.get(score, 0) for score in range(int(lo), int(hi) + 1)} if discrete else {},
+        "top2_pct": round(100 * (counts[hi] + counts[hi - 1]) / n, 4) if discrete else None,
+        "top1_pct": round(100 * counts[hi] / n, 4) if discrete else None,
+        "boxplot_eligible": n >= 5 and in_scale and hi > lo,
+    }
 
 
 def _part_filter_note(part: dict, cols_by_index: dict[int, dict], count: int) -> str:
@@ -650,14 +717,17 @@ def _render_multi_choice(
     return "\n".join(rows)
 
 
-def _render_scale(values: list[str], lo: Any, hi: Any) -> str:
-    nums: list[float] = []
-    invalid = 0
-    for v in values:
+def _scale_numbers(values: list[str]):
+    for value in values:
         try:
-            nums.append(float(v.strip()))
+            yield float(value.strip())
         except (ValueError, TypeError):
-            invalid += 1
+            continue
+
+
+def _render_scale(values: list[str], lo: Any, hi: Any) -> str:
+    nums = list(_scale_numbers(values))
+    invalid = len(values) - len(nums)
 
     if not nums:
         return "（量表题：所有回答均不能转为数字）"
@@ -1343,13 +1413,7 @@ def _render_matrix(
         has_low = False
         for m in members:
             row_label = m.get("matrix_row") or _safe_header(headers, m["index"])
-            nums: list[float] = []
-            for v in _column_values(body, m["index"]):
-                if v.strip():
-                    try:
-                        nums.append(float(v.strip()))
-                    except (ValueError, TypeError):
-                        pass
+            nums = list(_scale_numbers(_column_values(body, m["index"])))
             if not nums:
                 lines.append(f"| {_md_escape(row_label)} | 0 | — | — | — |")
                 continue

@@ -635,6 +635,7 @@ async function openHistoryEntry(id, version = null, { when = null, quiet = false
     state.historyReport.analystConvId = entry.analyst_conv_id || null;
     state.historyReport.planData = entry.plan || null;
     syncReportVersionMeta(state.historyReport, {
+      report_charts: entry.report_charts || null,
       report_audit: entry.report_audit || null,
       input_snapshot: entry.input_snapshot || null,
       report_mode: entry.report_mode,

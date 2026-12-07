@@ -346,6 +346,9 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_only_calls_target_scope_and_commits_expected_sections(self):
         await self._assert_target_rerun()
 
+    async def test_new_version_rebuilds_chart_data_without_a_live_session(self):
+        await self._assert_target_rerun(track_charts=True)
+
     async def test_insight_rerun_updates_action_with_full_writer(self):
         await self._assert_target_rerun(insight=True)
 
@@ -365,7 +368,8 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_background_partial_rerun_archives_usage_from_each_phase(self):
         await self._assert_target_rerun(track_usage=True)
 
-    async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False, repair="", track_usage=False):
+    async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False, repair="",
+                                   track_usage=False, track_charts=False):
         entry = _entry()
         base = entry["report_versions"][0]
         if insight:
@@ -386,6 +390,11 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             "**相关具体信息引用：**\n| 玩家ID | 画像信息 | 中文翻译 |\n| A | — | 概念一更清楚 |"
         )
         mention = "- **提及情况：** 1名玩家提及，占本题2名有效回答玩家的50.0%。"
+        if track_charts:
+            from tests.test_report_charts import CHOICE
+
+            draft += "\n\n" + CHOICE.replace("## 功能偏好", "### 功能偏好")
+            base["report_charts"] = {"schema_version": 1, "items": []}
 
         def emit_usage(options):
             callback = options.get("on_attempt_event")
@@ -482,6 +491,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             patch.object(survey_service, "_batch_qualitative_analysis", fake_batch),
             patch.object(survey_service, "build_report_viewpoint_stats", fake_viewpoints),
             patch.object(survey_service, "collect_chat_completion", fake_completion),
+            patch("app.services.report_charts.collect_chat_completion", AsyncMock(side_effect=TimeoutError)),
             patch.object(survey_service, "append_partial_rerun_to_history", fake_commit),
             patch.object(survey_service, "audit_log", AsyncMock()),
             patch.object(survey_service, "runtime_log") as runtime_log,
@@ -512,6 +522,11 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 ["info" if repair == "accepted" else "warning"],
             )
         snapshot = captured["snapshot"]
+        if track_charts:
+            done = next(event for event in events if event["type"] == "partial_rerun_done")
+            self.assertEqual(base["report_charts"]["items"], [])
+            self.assertEqual(done["report_charts"], snapshot["report_charts"])
+            self.assertEqual(snapshot["report_charts"]["items"][0]["data"]["categories"][0]["pct"], 60)
         if repair == "accepted":
             self.assertIn(mention, snapshot["report_md"])
         elif repair == "exception":

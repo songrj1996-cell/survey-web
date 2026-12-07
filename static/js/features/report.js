@@ -843,6 +843,11 @@ function syncReportVersionMeta(target, meta = {}) {
   target.reportStatus = meta.report_status || selectedSummary?.report_status || 'complete';
   const snapshotMetaKey = `${target.id || state.sessionId}:${target.selectedVersion}`;
   const sameSnapshot = target.snapshotMetaKey === snapshotMetaKey;
+  if (Object.prototype.hasOwnProperty.call(meta, 'report_charts') || Object.prototype.hasOwnProperty.call(meta, 'report_md')) {
+    target.reportCharts = meta.report_charts || null;
+  } else if (!sameSnapshot) {
+    target.reportCharts = null;
+  }
   target.reportAudit = Object.prototype.hasOwnProperty.call(meta, 'report_audit') ? meta.report_audit : (sameSnapshot ? target.reportAudit : null);
   target.inputSnapshot = Object.prototype.hasOwnProperty.call(meta, 'input_snapshot') ? meta.input_snapshot : (sameSnapshot ? target.inputSnapshot : null);
   target.snapshotMetaKey = snapshotMetaKey;
@@ -2541,6 +2546,7 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   applyPostwritePlayerCases(reportContent, ctx);
   removeLegacyStatsChartPayloads();
   enhanceReportTables();
+  window.ReportCharts?.enhance(reportContent, ctx, activeReportId());
   renderPostwriteAudit(ctx);
   renderQuickAuditProgress();
   buildTOC();

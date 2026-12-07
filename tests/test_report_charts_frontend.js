@@ -1,0 +1,266 @@
+
+// Browser acceptance against the production report page. All HTTP is intercepted.
+'use strict';
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { chromium } = require('playwright');
+
+const root = path.resolve(__dirname, '..');
+const staticDir = path.join(root, 'static');
+const vendor = process.env.SURVEY_CHART_MARKED;
+assert(vendor && fs.statSync(vendor).isFile(), 'Set SURVEY_CHART_MARKED to the app’s existing marked 12.0.0 asset');
+const origin = 'http://127.0.0.1:8765';
+const claim = '玩家对曲目的选择有明显差异。';
+const chartTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'survey-chart-browser-'));
+const snapshots = JSON.parse(execFileSync('python', ['-c', `
+import asyncio, json
+from app.services.report_charts import build_report_charts
+from app.services.report_postwrite_inputs import audit_body_index
+from survey_stats import build_scale_distribution_catalog
+from tests.test_report_charts import RATINGS, MATRIX, CHOICE, ratings_fixture
+
+async def fixtures():
+    md = RATINGS.replace("| 指标", "${claim}\\n\\n| 指标")
+    scale = build_scale_distribution_catalog(*ratings_fixture())
+    reports = {
+        "quick": (md, "quick", "standard", scale),
+        "insight": ("# 合成洞察\\n" + MATRIX, "insight", "standard", []),
+        "statistics": ("# 合成统计\\n\\n" + CHOICE, "statistics", "quantitative", []),
+        "crosstab": ("# 合成跑数表\\n\\n" + CHOICE.replace("频数 | 占比", "总体").replace(
+            "| --- | --- | --- |", "| --- | --- |").replace("| 12 |", "|").replace("| 8 |", "|"),
+            "statistics", "crosstab", []),
+    }
+    result = {}
+    for key, (body, mode, source, pool) in reports.items():
+        charts = await build_report_charts(body, scale_distributions=pool, report_mode=mode, use_llm=False)
+        report = {"report_md": body, "report_mode": mode, "mode": source, "report_charts": charts,
+                  "version": 1, "selected_version": 1, "active_report_version": 1, "can_edit": True}
+        if key == "quick":
+            report["report_audit"] = {"status": "partial", "audit_state": "not_started",
+                                      "selection_blocks": audit_body_index(body)}
+            report["input_snapshot"] = {"report_engine": "postwrite-v1"}
+        result[key] = report
+    print(json.dumps(result, ensure_ascii=False))
+
+asyncio.run(fixtures())
+`], {
+  cwd: root, encoding: 'utf8',
+  env: { ...process.env, PYTHONUTF8: '1', DATA_DIR: chartTemp, LLM_MODEL_SETTINGS_FILE: path.join(chartTemp, 'models.json') },
+}).trim().split(/\r?\n/).at(-1));
+
+function version(report, v) {
+  return { ...report, version: v, selected_version: v, active_report_version: 2,
+    report_versions: [1, 2].map(num => ({ version: num, kind: num === 1 ? 'initial' : 'regenerate',
+      report_mode: report.report_mode, report_status: num === 1 ? 'complete' : report.report_audit?.status || 'complete' })) };
+}
+
+async function run() {
+  const browser = await chromium.launch({channel: 'chrome', headless: true, downloadsPath: chartTemp,
+    args: ['--disable-background-networking']});
+  try {
+    const page = await browser.newPage({ viewport: {width: 1440, height: 940}, acceptDownloads: true });
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    const background = {
+      job_id: 'chart-background', type: 'report', status: 'running', report_mode: 'statistics',
+      phase: 'finalize', phase_index: 4, phase_title: '整理结果', title: '合成跑数表', revision: 1,
+      started_at: Date.now() / 1000, phase_details: {},
+    };
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.hostname === 'cdn.jsdelivr.net' && url.pathname === '/npm/marked@12.0.0/marked.min.js') {
+        return route.fulfill({path: vendor, contentType: 'text/javascript'});
+      }
+      if (url.origin !== origin) return route.abort('blockedbyclient');
+      if (url.pathname === '/') return route.fulfill({path: path.join(staticDir, 'index.html')});
+      if (url.pathname.startsWith('/static/')) {
+        const file = path.resolve(staticDir, url.pathname.slice('/static/'.length));
+        if (file.startsWith(staticDir + path.sep) && fs.existsSync(file) && fs.statSync(file).isFile()) {
+          return route.fulfill({path: file});
+        }
+        return route.fulfill({status: 404, body: ''});
+      }
+      const match = url.pathname.match(/^\/api\/history\/(quick|insight|statistics|crosstab)(?:\/versions\/(\d+))?$/);
+      if (match) {
+        const active = snapshots[match[1]];
+        const v = Number(match[2] || url.searchParams.get('version') || 2);
+        const legacy = { ...active, report_charts: undefined, report_audit: undefined, report_status: 'complete' };
+        return route.fulfill({json: version(v === 2 ? active : legacy, v)});
+      }
+      if (url.pathname === '/api/report/chart-session' && url.searchParams.get('version') === '1') {
+        return route.fulfill({json: version(snapshots.statistics, 1)});
+      }
+      if (url.pathname === '/api/feishu/me') return route.fulfill({json: {
+        logged_in: true, permission_levels: {survey: 'use'},
+        feature_catalog: [{key: 'research', label: '调研', children: [{key: 'survey', label: '问卷分析'}]}],
+      }});
+      if (url.pathname === '/api/report-jobs/chart-background') return route.fulfill({json: background});
+      if (url.pathname === '/api/report-jobs/chart-background/events') {
+        const job = {...background, status: 'completed', revision: 2, finished_at: Date.now() / 1000,
+          result_history_id: 'crosstab', result_version: 2};
+        return route.fulfill({contentType: 'text/event-stream',
+          body: 'data: ' + JSON.stringify({type: 'job_snapshot', job}) + '\n\n'});
+      }
+      if (url.pathname.endsWith('/report-jobs')) return route.fulfill({json: []});
+      return route.fulfill({json: {}});
+    });
+
+    await page.goto(origin, {waitUntil: 'domcontentloaded'});
+    await page.waitForFunction(() => typeof openHistoryEntry === 'function' && Boolean(window.ReportCharts));
+    const open = async id => {
+      await page.waitForFunction(() => window.PlatformPermissions?.canUse('survey'));
+      assert.equal(await page.evaluate(id => openHistoryEntry(id, 2), id), true);
+      await page.locator('.report-chart-block').first().waitFor();
+    };
+    const block = page.locator('.report-chart-block').first();
+    const view = name => block.getByRole('button', {name, exact: true});
+    const pressed = async name => assert.equal(await view(name).getAttribute('aria-pressed'), 'true');
+    const verifySvg = async () => {
+      await page.waitForFunction(() => {
+        const plot = document.querySelector('.report-chart-block .report-chart-plot');
+        const svg = plot?.querySelector('svg');
+        return svg && Number(svg.getAttribute('width')) === Math.max(520, Math.min(760, plot.clientWidth));
+      });
+      const specs = await block.locator('.report-chart-plot svg').evaluate(svg => ({
+        width: Number(svg.getAttribute('width')), viewBox: svg.viewBox.baseVal.width,
+        actual: svg.getBoundingClientRect().width,
+        labels: [...svg.querySelectorAll('text')].map(label => label.getAttribute('font-size')),
+        height: Number(svg.getAttribute('height')),
+      }));
+      assert.equal(specs.width, specs.viewBox);
+      assert(specs.actual <= specs.width + 1);
+      assert(specs.labels.length && specs.labels.every(size => size === '12'));
+      return specs;
+    };
+
+    await open('quick');
+    await pressed('箱型图');
+    assert.equal(await block.locator('.report-chart-switch button').count(), 4);
+    assert.equal(await block.locator('table').count(), 1);
+    assert(await block.locator('table').isHidden());
+    assert.equal(await block.locator('.report-chart-plot .box-hover-bg').count(), 0);
+    await verifySvg();
+    const mean = block.locator('svg .report-chart-mark').last();
+    await mean.focus();
+    assert.match(await block.locator('.report-chart-tooltip').innerText(), /离群值 1 分（4 人）、2 分（5 人）/);
+    await mean.evaluate(node => node.blur());
+    if (process.env.SURVEY_CHART_SCREENSHOTS) {
+      await page.evaluate(() => document.documentElement.removeAttribute('data-theme'));
+      await block.screenshot({path: path.join(process.env.SURVEY_CHART_SCREENSHOTS, 'boxplot-dark.png')});
+      await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+      await block.screenshot({path: path.join(process.env.SURVEY_CHART_SCREENSHOTS, 'boxplot-light.png')});
+    }
+    const {width, height} = await verifySvg();
+    const [download] = await Promise.all([page.waitForEvent('download'), view('存为 PNG').click()]);
+    assert.match(download.suggestedFilename(), /评分对比-箱型图\.png$/);
+    const bytes = fs.readFileSync(await download.path());
+    assert.equal(bytes.subarray(1, 4).toString(), 'PNG');
+    assert.equal(bytes.readUInt32BE(16), width * 2);
+    assert.equal(bytes.readUInt32BE(20), height * 2);
+    await view('分值堆叠图').click();
+    await verifySvg();
+    await view('均值与好评对比').click();
+    await verifySvg();
+    await view('原表格').click();
+    await pressed('原表格');
+    assert(await block.locator('table').isVisible());
+    assert(await view('存为 PNG').isDisabled());
+    await page.reload({waitUntil: 'domcontentloaded'});
+    await open('quick');
+    await pressed('原表格');
+
+    await view('箱型图').click();
+    assert(await page.locator('#btn-report-postwrite-review').isVisible());
+    await page.evaluate(claim => {
+      const content = document.getElementById('report-content');
+      const paragraph = [...content.querySelectorAll('p')].find(node => node.textContent.includes(claim));
+      const walker = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        const start = node.textContent.indexOf(claim);
+        if (start < 0) continue;
+        const range = document.createRange();
+        range.setStart(node, start);
+        range.setEnd(node, start + claim.length);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        PostwriteReview.updateSelection(content);
+        break;
+      }
+    }, claim);
+    assert(await page.getByRole('button', {name: '核验所选', exact: true}).isVisible());
+    await page.evaluate(() => getSelection().removeAllRanges());
+    await page.setViewportSize({width: 390, height: 850});
+    await page.waitForFunction(() => document.querySelector('.report-chart-plot svg').getAttribute('width') === '520');
+    const mobile = await verifySvg();
+    assert(mobile.actual < 390);
+    await page.setViewportSize({width: 1440, height: 940});
+
+    await open('insight');
+    await pressed('百分比堆叠图');
+    for (const name of ['分组柱状图', '热力图']) {
+      await view(name).click();
+      await pressed(name);
+      await verifySvg();
+    }
+    assert.equal(await page.evaluate(() => loadHistoryReportVersion(1)), true);
+    await pressed('百分比堆叠图');
+    assert.equal(await page.evaluate(() => loadHistoryReportVersion(2)), true);
+    await pressed('热力图');
+
+    await open('statistics');
+    await pressed('横向条形图');
+    for (const name of ['环形图', '纵向柱状图']) {
+      await view(name).click();
+      await verifySvg();
+    }
+    assert.equal(await page.evaluate(async () => {
+      state.sessionId = 'chart-session';
+      return await loadSessionReportVersion(1);
+    }), true);
+    await pressed('横向条形图');
+    assert.equal(await page.evaluate(() => state.viewMode), 'session');
+
+    await page.evaluate(() => ReportJobs.watch('chart-background'));
+    await page.waitForFunction(() => state.historyId === 'crosstab' && document.querySelector('.report-chart-block'));
+    await pressed('横向条形图');
+    assert.equal(await view('箱型图').count(), 0);
+    assert.equal(await view('环形图').count(), 0);
+    await view('棒棒糖图').click();
+    await verifySvg();
+
+    // Wrong index is recoverable via contents. Matching headings and headers
+    // alongside different figures must leave the table alone.
+    const binding = await page.evaluate(({report_md, report_charts}) => {
+      const scratch = document.createElement('div');
+      document.body.append(scratch);
+      const item = report_charts.items[0];
+      const payload = {reportCharts:{items:[{...item, table_index: 99}]}};
+      scratch.innerHTML = renderMarkdown(report_md);
+      ReportCharts.enhance(scratch, payload, 'binding-test');
+      const recovered = scratch.querySelectorAll('.report-chart-block').length;
+      scratch.innerHTML = renderMarkdown(report_md.replace('60%', '61%'));
+      ReportCharts.enhance(scratch, payload, 'binding-test');
+      const rejected = scratch.querySelectorAll('.report-chart-block').length;
+      scratch.innerHTML = '';
+      ReportCharts.enhance(scratch, payload, 'binding-test');
+      scratch.remove();
+      return {recovered, rejected};
+    }, snapshots.statistics);
+    assert.deepEqual(binding, {recovered: 1, rejected: 0});
+    assert.deepEqual(errors, []);
+    console.log('PASS: ten chart views, exact-version recovery, quick selection, responsive SVG and 2× PNG');
+  } finally {
+    await browser.close();
+  }
+}
+
+run().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

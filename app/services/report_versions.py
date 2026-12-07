@@ -26,14 +26,15 @@ _MIRROR_FIELDS = (
     "analyst_app",
     "comparison_validation",
     "report_llm_usage",
+    "report_charts",
     "report_style",
     "llm_model_snapshot",
 )
 _TEXT_SNAPSHOT_FIELDS = tuple(
     field for field in _MIRROR_FIELDS
-    if field not in {"llm_model_snapshot", "qa_messages", "comparison_validation", "report_llm_usage", "report_style", *MODE_SNAPSHOT_FIELDS}
+    if field not in {"llm_model_snapshot", "qa_messages", "comparison_validation", "report_llm_usage", "report_charts", "report_style", *MODE_SNAPSHOT_FIELDS}
 )
-_OPTIONAL_OBJECT_SNAPSHOT_FIELDS = ("llm_model_snapshot", "report_llm_usage", *MODE_OBJECT_FIELDS)
+_OPTIONAL_OBJECT_SNAPSHOT_FIELDS = ("llm_model_snapshot", "report_llm_usage", "report_charts", *MODE_OBJECT_FIELDS)
 _SUMMARY_FIELDS = (
     "report_mode", "report_status",
     "version",
@@ -157,8 +158,8 @@ def _snapshot_from(
     result["comparison_validation"] = deepcopy(comparison_validation)
 
     for field in _OPTIONAL_OBJECT_SNAPSHOT_FIELDS:
-        # Audit belongs to the exact snapshot; never borrow a newer version's result.
-        if field in {"report_audit", "llm_model_snapshot"} and field not in snapshot and snapshot.get("report_md"):
+        # Version-bound results belong to the snapshot that supplied the report body.
+        if field in {"report_audit", "report_charts", "llm_model_snapshot"} and field not in snapshot and snapshot.get("report_md"):
             result.pop(field, None)
             continue
         if field in snapshot:

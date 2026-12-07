@@ -75,6 +75,7 @@ _VERSION_MIRROR_FIELDS = (
     "analyst_app",
     "comparison_validation",
     "report_llm_usage",
+    "report_charts",
     "report_style",
 )
 
@@ -527,7 +528,7 @@ def save_to_history(
                 "active_report_version": version_source["active_report_version"],
                 "next_report_version": version_source["next_report_version"],
             })
-            for field in ("llm_model_snapshot", "report_llm_usage", *MODE_SNAPSHOT_FIELDS):
+            for field in ("llm_model_snapshot", "report_llm_usage", "report_charts", *MODE_SNAPSHOT_FIELDS):
                 if field in active_source:
                     entry[field] = deepcopy(active_source[field])
         if sess.get("mode") == "comment":
@@ -576,7 +577,7 @@ def _copy_report_version_state(target: dict, source: dict) -> None:
     ):
         if field in source:
             target[field] = deepcopy(source[field])
-        elif field in {"report_llm_usage", *MODE_SNAPSHOT_FIELDS}:
+        elif field in {"report_llm_usage", "report_charts", *MODE_SNAPSHOT_FIELDS}:
             target.pop(field, None)
 
 

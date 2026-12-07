@@ -98,6 +98,7 @@ def build_partial_rerun_source(sess: dict) -> dict | None:
         "open_text": _sanitize_open_text(sess.get("open_text") or {}),
         "stats_md": str(sess.get("stats_md") or ""),
         "stats_source": str(sess.get("stats_source") or "python"),
+        "scale_distributions": deepcopy(sess.get("scale_distributions") or []),
         "analysis_mode": str(sess.get("analysis_mode") or ""),
         "mode": str(sess.get("mode") or ""),
         "qualitative_context": deepcopy(sess.get("qualitative_context") or {}),

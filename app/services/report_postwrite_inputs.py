@@ -8,6 +8,7 @@ import time
 import survey_plan
 import survey_stats
 from app.core.column_roles import question_type
+from app.services.report_charts import prepare_scale_distributions
 from app.services.report_modes import analysis_columns, freeze_report_inputs, question_key
 
 ENGINE = "postwrite-v1"
@@ -65,6 +66,7 @@ def freeze_inputs(source):
               "research_task": deepcopy(source.get("qualitative_context") or {}), "plan": deepcopy(source_plan or {}),
               "branches": deepcopy(source.get("branch_rules") or [])}
     frozen.update(report_engine=ENGINE, postwrite_packet=packet, packet_fingerprint=fingerprint(packet))
+    frozen["scale_distributions"] = prepare_scale_distributions(rows, plan)
     # Keep deterministic review data outside the writer/auditor packets. A review
     # preparation failure must not prevent the unchanged writing flow from running.
     comparison_source = {"source_fingerprint": frozen["source_fingerprint"]}
