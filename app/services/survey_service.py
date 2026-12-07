@@ -1264,11 +1264,37 @@ def _ensure_branch_rules(sess: dict, *, use_sample_filter: bool = True) -> list[
     return branch_rules
 
 
-def _sample_filter_preview(rows: list[list], plan: dict) -> dict:
-    if not plan.get("sample_filter"):
-        return {}
-    _, summary = survey_stats.apply_sample_filter(rows, plan)
-    return {"sample_filter_preview": {key: value for key, value in summary.items() if key != "kept_row_numbers"}}
+def _sample_scope_previews(rows: list[list], plan: dict) -> dict:
+    previews = {"part_filter_previews": survey_stats.summarize_part_filters(rows, plan)}
+    if plan.get("sample_filter") or plan.get("sample_filter_warning"):
+        _, summary = survey_stats.apply_sample_filter(rows, plan)
+        if plan.get("sample_filter"):
+            previews["sample_filter_preview"] = {key: value for key, value in summary.items() if key != "kept_row_numbers"}
+        else:
+            previews["sample_scope_total_rows"] = summary["kept_rows"]
+    return previews
+
+
+def _part_filter_log_detail(plan: dict, previews: dict) -> str:
+    if not previews:
+        return ""
+    return "；章节筛选：" + "、".join(
+        f"{plan['parts'][int(ordinal) - 1]['name']}纳入 {preview['kept_rows']} / {preview['total_rows']} 份"
+        for ordinal, preview in previews.items()
+    )
+
+
+def _plan_scope_log_detail(plan: dict, previews: dict) -> str:
+    paused = "；核对列覆盖范围待确认，已暂停自动全局筛选" if plan.get("sample_filter_warning") else ""
+    return paused + _part_filter_log_detail(plan, previews["part_filter_previews"])
+
+
+def _require_resolved_sample_filter_scope(plan: dict) -> None:
+    if plan.get("sample_filter_warning"):
+        raise HTTPException(
+            status_code=400,
+            detail="存在待确认的样本筛选范围冲突，请先通过修改意见明确仅筛特定模块、全局排除或暂不筛选。",
+        )
 
 
 def _check_sample_filter_not_empty(rows: list[list], plan: dict) -> dict | None:
@@ -1280,12 +1306,41 @@ def _check_sample_filter_not_empty(rows: list[list], plan: dict) -> dict | None:
     return summary
 
 
+def _check_part_filters_not_empty(rows: list[list], plan: dict) -> dict:
+    previews = survey_stats.summarize_part_filters(rows, plan)
+    for ordinal, preview in previews.items():
+        if preview["kept_rows"] == 0:
+            name = plan["parts"][int(ordinal) - 1]["name"]
+            raise HTTPException(
+                status_code=400,
+                detail=f"章节「{name}」筛选后没有可用答卷，请调整该章筛选条件或取消筛选。",
+            )
+    return previews
+
+
+def _has_part_conditions(plan: dict) -> bool:
+    return any("op" in (part.get("filter") or {}) for part in plan.get("parts") or [])
+
+
+def _part_filter_scopes(plan: dict) -> dict:
+    return {
+        ordinal: (part.get("name"), part.get("column_indexes"), part["filter"])
+        for ordinal, part in enumerate(plan.get("parts") or [], 1)
+        if part.get("filter")
+    }
+
+
 def _set_sample_scoped_plan(sess: dict, plan: dict, branch_rules: list[dict]) -> None:
-    previous = (sess.get("plan") or {}).get("sample_filter")
+    previous_plan = sess.get("plan") or {}
+    previous = previous_plan.get("sample_filter")
     current = plan.get("sample_filter")
     sess["plan"] = plan
-    if previous != current:
-        for key in ("stats_md", "stats_blocks", "open_text", "scale_distributions"):
+    if (
+        previous != current
+        or previous_plan.get("sample_filter_warning") != plan.get("sample_filter_warning")
+        or _part_filter_scopes(previous_plan) != _part_filter_scopes(plan)
+    ):
+        for key in ("stats_md", "stats_blocks", "open_text", "scale_distributions", "rows_fed", "plan_approved_at"):
             sess.pop(key, None)
         if previous and not current:
             sess.pop("branch_rules", None)
@@ -1403,23 +1458,30 @@ def confirm_survey_plan(
     _validate_report_style(report_style)
     rows = sess.get("rows") or []
     current_plan = sess.get("plan") or {}
+    _require_resolved_sample_filter_scope(current_plan)
     if plan is not None:
+        _require_resolved_sample_filter_scope(plan)
         try:
             confirmed_plan = survey_plan.validate_manual_plan(plan, analysis_columns(sess), len(rows[0]) if rows else 0)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if confirmed_plan.get("sample_filter") != current_plan.get("sample_filter"):
+        if any(
+            confirmed_plan.get(key) != current_plan.get(key)
+            for key in ("sample_filter", "sample_filter_warning")
+        ):
             raise HTTPException(status_code=409, detail="全局样本筛选已变化，请重新查看方案后确认。")
     else:
         confirmed_plan = current_plan
-    if confirmed_plan.get("sample_filter") and (
+    if (confirmed_plan.get("sample_filter") or _has_part_conditions(confirmed_plan)) and (
         sess.get("mode") == "crosstab" or sess.get("stats_source") == "external_crosstab"
     ):
         raise HTTPException(status_code=400, detail="外部跑数表无法按答卷重新统计，请在上传前统一样本范围。")
     _check_sample_filter_not_empty(rows, confirmed_plan)
+    _check_part_filters_not_empty(rows, confirmed_plan)
     sess.update(mode_fields(chosen))
-    if plan is not None or confirmed_plan.get("sample_filter"):
-        sess["plan"] = confirmed_plan
+    if plan is not None:
+        _set_sample_scoped_plan(sess, confirmed_plan, _ensure_branch_rules(sess))
+    elif confirmed_plan.get("sample_filter"):
         _ensure_branch_rules(sess)
     sess["plan_approved_at"] = datetime.now().isoformat(timespec="milliseconds")
     save_session(session_id, sess)
@@ -1592,6 +1654,8 @@ def prepare_duplicate_report_rerun(
         "report_mode": resolve_report_mode(sess),
         "report_style": report_style,
         "plan": deepcopy(plan),
+        "headers": sess["rows"][0],
+        **_sample_scope_previews(sess["rows"], plan or {}),
     }
 
 
@@ -1721,7 +1785,10 @@ async def plan_stream(session_id: str, request: Request):
                 f"会话：{session_id}；章节数：{len(plan['parts'])}",
                 metadata={"session_id": session_id, "parts": len(plan["parts"]), "mode": "crosstab"},
             )
-            yield sse_event({"type": "plan_ready", "plan": plan, "card_text": card_text, "headers": rows[0]})
+            yield sse_event({
+                "type": "plan_ready", "plan": plan, "card_text": card_text, "headers": rows[0],
+                "part_filter_previews": {},
+            })
             return
 
         if confirmed_columns:
@@ -1795,6 +1862,7 @@ async def plan_stream(session_id: str, request: Request):
             require_analysis_focus=analysis_focus_enabled,
             ignore_analysis_focus=not analysis_focus_enabled,
             ignore_sample_filter=not has_sample_filter_context,
+            allow_confirmed_multi_subject=False,
             confirmed_columns=confirmed_columns,
         )
 
@@ -1826,6 +1894,7 @@ async def plan_stream(session_id: str, request: Request):
                 require_analysis_focus=analysis_focus_enabled,
                 ignore_analysis_focus=not analysis_focus_enabled,
                 ignore_sample_filter=not has_sample_filter_context,
+                allow_confirmed_multi_subject=False,
                 confirmed_columns=confirmed_columns,
             )
 
@@ -1843,14 +1912,15 @@ async def plan_stream(session_id: str, request: Request):
         sess["planner_model"] = used_model
         _save_plan_with_model_snapshot(session_id, sess)
         card_text = survey_plan.render_plan_for_user(plan, headers)
+        previews = _sample_scope_previews(rows, plan)
         await audit_log(
             request, "survey", "生成分析方案",
-            f"会话：{session_id}；Part 数：{len(plan.get('parts', []))}",
+            f"会话：{session_id}；Part 数：{len(plan.get('parts', []))}" + _plan_scope_log_detail(plan, previews),
             metadata={"session_id": session_id, "parts": len(plan.get("parts", []))},
         )
         yield sse_event({
             "type": "plan_ready", "plan": plan, "card_text": card_text, "headers": headers,
-            **_sample_filter_preview(rows, plan),
+            **previews,
         })
     except (asyncio.CancelledError, GeneratorExit):
         runtime_log('问卷分析', "info", "本次请求已停止，本地子任务已清理；已保存结果保留",
@@ -1974,7 +2044,10 @@ async def plan_revision_stream(session_id: str, user_text: str, request: Request
                 f"会话：{session_id}；修改意见：{_short_text(user_text)}",
                 metadata={"session_id": session_id, "mode": "crosstab"},
             )
-            yield sse_event({"type": "plan_ready", "plan": new_plan, "card_text": card_text, "headers": rows[0]})
+            yield sse_event({
+                "type": "plan_ready", "plan": new_plan, "card_text": card_text, "headers": rows[0],
+                "part_filter_previews": {},
+            })
             return
 
         headers = rows[0]
@@ -2022,11 +2095,17 @@ async def plan_revision_stream(session_id: str, user_text: str, request: Request
                     full_answer, used_model = result
         for event in _content_events(full_answer):
             yield event
+        prior_plan = sess.get("plan") or {}
+        require_confirmation = bool(
+            prior_plan.get("sample_filter_warning")
+            or (prior_plan.get("sample_filter") or {}).get("confirmed_multi_subject")
+        )
         new_plan, err = survey_plan.parse_plan_from_llm(
             full_answer,
             len(headers),
             require_analysis_focus=require_analysis_focus,
             ignore_analysis_focus=not analysis_focus_enabled,
+            require_confirmation_for_global=require_confirmation,
             confirmed_columns=confirmed_columns,
         )
         if not new_plan:
@@ -2057,6 +2136,7 @@ async def plan_revision_stream(session_id: str, user_text: str, request: Request
                 len(headers),
                 require_analysis_focus=require_analysis_focus,
                 ignore_analysis_focus=not analysis_focus_enabled,
+                require_confirmation_for_global=require_confirmation,
                 confirmed_columns=confirmed_columns,
             )
         if not new_plan:
@@ -2074,14 +2154,15 @@ async def plan_revision_stream(session_id: str, user_text: str, request: Request
         _record_successful_plan_revision(sess, user_text)
         _save_plan_with_model_snapshot(session_id, sess)
         card_text = survey_plan.render_plan_for_user(new_plan, headers)
+        previews = _sample_scope_previews(rows, new_plan)
         await audit_log(
             request, "survey", "修订分析方案",
-            f"会话：{session_id}；修改意见：{_short_text(user_text)}",
+            f"会话：{session_id}；修改意见：{_short_text(user_text)}" + _plan_scope_log_detail(new_plan, previews),
             metadata={"session_id": session_id},
         )
         yield sse_event({
             "type": "plan_ready", "plan": new_plan, "card_text": card_text, "headers": headers,
-            **_sample_filter_preview(rows, new_plan),
+            **previews,
         })
     except (asyncio.CancelledError, GeneratorExit):
         runtime_log('问卷分析', "info", "本次请求已停止，本地子任务已清理；已保存结果保留",
@@ -2103,13 +2184,15 @@ async def compute_survey_stats(session_id: str, request: Request) -> str:
     rows = sess.get("rows")
     if not plan or not rows:
         raise HTTPException(status_code=400, detail="会话状态丢失")
+    _require_resolved_sample_filter_scope(plan)
     loop = asyncio.get_event_loop()
     stats_source = sess.get("stats_source") or (
         "external_crosstab" if sess.get("mode") == "crosstab" else "python"
     )
-    if plan.get("sample_filter") and stats_source == "external_crosstab":
+    if (plan.get("sample_filter") or _has_part_conditions(plan)) and stats_source == "external_crosstab":
         raise HTTPException(status_code=400, detail="外部跑数表无法按答卷重新统计，请在上传前统一样本范围。")
     filter_summary = _check_sample_filter_not_empty(rows, plan)
+    part_previews = _check_part_filters_not_empty(rows, plan)
     _ensure_branch_rules(sess)
     if stats_source == "external_crosstab":
         stats_md = sess.get("crosstab_md", "")
@@ -2131,6 +2214,7 @@ async def compute_survey_stats(session_id: str, request: Request) -> str:
     save_session(session_id, sess)
     count = filter_summary["kept_rows"] if filter_summary else max(0, len(rows) - 1)
     scope = f"；全局筛选排除：{filter_summary['excluded_rows']} 份" if filter_summary else ""
+    scope += _part_filter_log_detail(plan, part_previews)
     await audit_log(
         request, "survey", "计算统计",
         f"会话：{session_id}；样本行数：{count}{scope}",
@@ -4921,6 +5005,7 @@ def validate_report_ready(session_id: str, *, allow_bound_api_key: bool = False)
     sess = get_session(session_id)
     if is_retired_quick_report(sess):
         raise HTTPException(status_code=409, detail="旧版逐题快速报告已停用，请使用原始数据重新生成")
+    _require_resolved_sample_filter_scope(sess.get("plan") or {})
     if resolve_report_mode(sess) == "quick":
         if not sess.get("rows") or not sess.get("confirmed_columns"):
             raise HTTPException(status_code=400, detail="请先确认数据和题目")
@@ -4929,6 +5014,7 @@ def validate_report_ready(session_id: str, *, allow_bound_api_key: bool = False)
         if not sess.get("rerun_target_history_id") and not sess.get("plan"):
             raise HTTPException(status_code=400, detail="请先确认分析方案，再生成快速总结")
         _check_sample_filter_not_empty(sess["rows"], sess.get("plan") or {})
+        _check_part_filters_not_empty(sess["rows"], sess.get("plan") or {})
         if not has_task_model("insight.writer", (postwrite_config.LLM_POSTWRITE_MODEL,)):
             raise HTTPException(status_code=500, detail="未配置快速总结写作模型")
         return False

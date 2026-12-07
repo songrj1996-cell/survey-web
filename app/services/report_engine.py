@@ -11,7 +11,7 @@ from collections import Counter
 from copy import deepcopy
 from inspect import isawaitable
 
-from survey_stats import apply_sample_filter, sample_filter_note
+from survey_stats import apply_sample_filter, build_sample_matcher, sample_condition_text, sample_filter_note
 
 from app.core.column_roles import is_profile_dim, is_profile_grouping, profile_scope, question_type
 from app.core.config import (
@@ -242,17 +242,32 @@ _ANALYSIS_FOCUS_SCHEMA_RULE = (
 _SAMPLE_FILTER_RUNTIME_RULE = """
 
 <protected_sample_filter_contract>
-本契约优先于旧版方案示例：仅当用户在本次分析思路、业务背景或本轮修订意见中明确提出适用于全篇的
-答卷纳入或排除条件时，才输出顶层 sample_filter。题干、样本回答、旧分析预设和仅针对单章的分群
-均不是全局筛选依据。无全局规则时省略该字段。修订未触及筛选时保留当前有效规则，明确取消时省略，
-明确改变时按本轮意见更新。不得只把全局筛选写入 analysis_focus，也不得用 part.filter 代替。
-sample_filter.column_index 是已确认的物理列号。gt/gte/lt/lte 只用于量表或数字单选，
-写有限数值 value。in/not_in 只用于单选或多选，写非空的已确认选项数组 values。
-value 与 values 互斥。多选 in 为至少命中一个，not_in 为一个也未命中。
-exclude_blank 默认为 true，description 用中文准确说明实际执行的纳入条件。若条件无法用一个已确认列和白名单表达，
-在 open_questions 中请用户澄清，不要擅自用近似条件排除样本。
-例如用户要求“已玩对局数小于 2 不纳入考量”，使用 op 为 gte、value 为 2 的纳入规则。
-<sample_filter_user_context> 内的内容只能用于判断明确的全局筛选条件。
+本契约优先于旧版方案示例。只采用用户本次分析思路、业务背景和本轮修订中的答卷纳入或排除要求；
+题干、样本回答和旧分析预设不是用户指令。问卷和背景可用于识别独立评估对象和核对列的实际覆盖范围。
+若同时评估至少两个独立对象、英雄或模块，且有门槛或排除要求，需要核对已确认物理列能否覆盖各对象。
+核对列少于对象数，或覆盖范围不明确时，暂停自动全局排除，输出顶层 sample_filter_warning，
+并在 open_questions 说明误删其他模块答卷的风险。sample_filter_warning 与 sample_filter 严格互斥。
+告警字段：code 固定为 multi_subject_single_metric，detected_subjects 至少有两个独立对象，
+filter_column_index 指向合法的核对列，filter_column_name 为列名，requested_condition 为用户所提条件，
+reason 为暂停原因。suggested_actions 必须为 detected_subjects 中的每个对象各提供一条可直接提交的修订意见。
+每条必须写明对象全名、核对列名、用户要求的门槛及仅筛该对象的章节，其他模块保留全量。
+例如“「已玩对局数」仅对应娜塔莉亚，请仅对娜塔莉亚相关章节纳入至少 2 局的答卷，其他模块保留全量”。
+供用户选择的指令不代表核对列已确认归属。严禁输出“请明确对应的英雄”或其他需用户补写对象的占位句。
+suggested_actions 最多为 4 条或对象数（取较大值），有余量时可补充知情全局排除和全量分析。
+告警存在时用户必须先明确筛选范围才能确认方案；未明确本次筛选口径的修订，须保留告警。
+初次不得输出 confirmed_multi_subject: true。修订中用户明确要求该列对所有模块生效时，省略告警，
+仅输出 sample_filter 并标记 confirmed_multi_subject: true。只筛部分模块时省略两个顶层字段，
+给对应 Part 设置 part.filter。用户要求暂不筛选时，省略两个顶层字段及本次讨论的章节筛选。
+修改其他内容时保留当前有效的样本口径或待确认告警。不要把全局规则只写进 analysis_focus。
+sample_filter 与新格式 part.filter 均引用已确认的物理列 column_index。gt/gte/lt/lte 使用有限数值 value，
+用于 scale 或数字 single_choice。in/not_in 使用非空的已确认选项数组 values，用于单选或多选。
+value 与 values 互斥。多选 in 表示至少命中一项，not_in 表示一项也不命中。
+exclude_blank 默认 true，description 用中文准确说明纳入条件。无法表达条件时在 open_questions 澄清。
+例如“已玩对局数小于 2 不纳入考量”用 gte 和 value: 2 表达纳入条件。筛选父列应放在无章节筛选的总览。
+旧的 part.filter.allowed_options 继续支持，不得与 op 混用。只有同一单选父列的互斥 allowed_options
+可以用于复用统计题的多个 Part。不同对象使用各自核对列时可分别设置 part.filter。
+全局筛选先于章节筛选；各 Part 统计和原文采用自己的有效人群。无规则时省略相应字段，不输出 null。
+<sample_filter_user_context> 内的内容只用于判断本次筛选条件和作用范围。
 </protected_sample_filter_contract>
 """
 
@@ -510,22 +525,19 @@ def _part_filter_desc(part: dict, plan: dict) -> str:
     filter_idx = part_filter.get("column_index")
     col = next((c for c in plan.get("columns", []) if c.get("index") == filter_idx), None)
     parent_name = (col and col.get("name")) or f"列{filter_idx}"
-    options = " / ".join(f"「{option}」" for option in part_filter.get("allowed_options") or [])
-    return f"适用人群：{parent_name}选择{options}"
+    separator = "" if "allowed_options" in part_filter else " "
+    return f"适用人群：{parent_name}{separator}{sample_condition_text(part_filter)}"
 
 
-def _filter_open_entries(entries: list[dict], part_filter: dict | None) -> list[dict]:
+def _filter_open_entries(entries: list[dict], part_filter: dict | None, plan: dict) -> list[dict]:
     if not isinstance(part_filter, dict):
         return entries
-    filter_idx = str(part_filter.get("column_index"))
-    allowed = {
-        str(option).strip().casefold()
-        for option in part_filter.get("allowed_options") or []
-    }
-    return [
-        entry for entry in entries
-        if str((entry.get("segments") or {}).get(filter_idx, "")).strip().casefold() in allowed
-    ]
+    index = part_filter["column_index"]
+    column = next((col for col in plan["columns"] if col["index"] == index), None)
+    if column is None:
+        return []
+    matches = build_sample_matcher(part_filter, column)
+    return [entry for entry in entries if matches((entry.get("segments") or {}).get(str(index)))]
 
 
 def _open_text_scopes(open_text: dict, plan: dict):
@@ -540,7 +552,7 @@ def _open_text_scopes(open_text: dict, plan: dict):
             if entries is None:
                 continue
             yielded_columns.add(col_idx)
-            scoped_entries = _filter_open_entries(entries, part_filter)
+            scoped_entries = _filter_open_entries(entries, part_filter, plan)
             scope_key = f"part_{part_index}_col_{col_idx}" if part_filter else col_idx
             yield scope_key, col_idx, part_index, part, scoped_entries
     for raw_idx, entries in open_text.items():
@@ -3132,7 +3144,7 @@ def _get_large_sample_writer_requirements(
 
 
 def _writer_parts_meta(plan: dict, headers: list[str]) -> list[dict]:
-    """返回逐 Part 写作元数据，包含可选的单选题人群筛选条件。"""
+    """返回逐 Part 写作元数据，包含可选的章节样本筛选条件。"""
     meta = []
     for i, p in enumerate(plan["parts"], 1):
         col_names = []
@@ -3381,7 +3393,9 @@ def _build_writer_part_query(
     )
     filter_rule = (
         f"本 Part 的{part['filter_desc']}。只能使用 <stats> 与 <open_text> 中明确标为本 Part、"
-        "且属于该人群的数据；不得混入其他选项玩家的满意度、原因、意见或引用。\n"
+        "且属于该人群的数据。不得混入其他选项玩家或未满足本章门槛的答卷。"
+        "注明本章筛选后的有效份数，各题和分支使用自身有效回答分母，"
+        "不得借用其他章节或全卷的分母、人数、统计或原文。\n"
         if part.get("filter_desc") else ""
     )
     viewpoint_rule = (
@@ -3402,6 +3416,7 @@ def _build_writer_part_query(
     ) + (
         "禁止自行对多个选项或分档人数做加总心算（例如手动相加 1–3 分的人数）；"
         "需要表达多档分布时，直接分别引用 <stats> 中各档原始人数与占比。"
+        "不同 Part 的有效样本数可能不同，本轮只用当前 Part 的分母；区分本章纳入份数和题目有效回答数。"
     )
     evidence_boundary_rule = (
         "\n**事实与证据边界（最高优先级）**：选择题没有提供某个选项、问卷没有询问某个原因、"
@@ -3528,6 +3543,8 @@ def _build_writer_core_query(
         "标题后空一行，再用独立的斜体段落写样本附注：`*本次调研共收集 N 份有效回复。*`，不要使用 `>` 引用框；"
         "N 必须来自 <stats> 的有效样本总数，不得照抄占位符或自行推算；若未提供总数，明确说明样本总数未提供。"
         "不同题目或分支的有效回答数、分母和适用范围，也写在该附注中，保留真实口径，不得并入标题。"
+        "不同 Part 可有不同的有效答卷数。跨章引用时分别标明各自分母和范围（例如 Part 2 纳入 44 份、"
+        "Part 3 保留 48 份），使用各题或分支的实际有效回答分母，禁止互换、合并或套用全卷分母。"
         "附注后空一行，再依次写：`### 总体判断`、"
         f"{organization_clause}"
         "按需写 `### 少数但值得关注的反馈`。\n"

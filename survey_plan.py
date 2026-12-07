@@ -19,7 +19,7 @@ from math import isfinite
 from typing import Any
 
 from survey_stats import (
-    SAMPLE_NUMERIC_OPERATORS, SAMPLE_OPTION_OPERATORS, _make_normalizer, parse_sample_number,
+    SAMPLE_NUMERIC_OPERATORS, SAMPLE_OPTION_OPERATORS, _make_normalizer, parse_sample_number, sample_condition_text,
 )
 
 from app.core.column_roles import (
@@ -72,6 +72,8 @@ def parse_plan_from_llm(
     require_analysis_focus: bool = False,
     ignore_analysis_focus: bool = False,
     ignore_sample_filter: bool = False,
+    allow_confirmed_multi_subject: bool = True,
+    require_confirmation_for_global: bool = False,
     confirmed_columns: list[dict] | None = None,
 ) -> tuple[dict | None, str | None]:
     """从 LLM 回复抽 JSON plan。返回 (plan, error_msg)。
@@ -95,7 +97,15 @@ def parse_plan_from_llm(
     if ignore_analysis_focus:
         data.pop("analysis_focus", None)
     if ignore_sample_filter:
+        warning = data.pop("sample_filter_warning", None)
+        if isinstance(warning, dict):
+            _remove_filter_warning_question(data, warning)
         data.pop("sample_filter", None)
+    rule = data.get("sample_filter")
+    if not allow_confirmed_multi_subject and isinstance(rule, dict) and rule.get("confirmed_multi_subject") is True:
+        return None, "confirmed_multi_subject requires explicit confirmation in a revision"
+    if require_confirmation_for_global and isinstance(rule, dict) and rule.get("confirmed_multi_subject") is not True:
+        return None, "multi-subject global sample_filter requires confirmed_multi_subject: true"
 
     columns = data.get("columns")
     cross_tabs = data.get("cross_tabs")
@@ -120,7 +130,12 @@ def parse_plan_from_llm(
         require_analysis_focus=require_analysis_focus,
         sample_filter_columns=(
             {c["index"]: c for c in _expand_plan_columns(data, confirmed_columns)}
-            if confirmed_columns and "sample_filter" in data else None
+            if confirmed_columns and (
+                "sample_filter" in data or "sample_filter_warning" in data
+                or (isinstance(data.get("parts"), list) and any(
+                    isinstance(part, dict) and "filter" in part for part in data["parts"]
+                ))
+            ) else None
         ),
     )
     if err:
@@ -277,42 +292,50 @@ def _validate_sample_filter(data: dict, cols_by_index: dict[int, dict]) -> str |
     if "sample_filter" not in data:
         return None
     rule = data["sample_filter"]
+    if isinstance(rule, dict) and not isinstance(rule.get("confirmed_multi_subject", False), bool):
+        return "sample_filter.confirmed_multi_subject must be boolean"
+    return _validate_condition_filter(rule, cols_by_index, "sample_filter")
+
+
+def _validate_condition_filter(rule, cols_by_index: dict[int, dict], field: str) -> str | None:
     if not isinstance(rule, dict):
-        return "sample_filter must be an object"
+        return f"{field} must be an object"
+    if "allowed_options" in rule:
+        return f"{field}.allowed_options cannot be combined with a condition"
     index = rule.get("column_index")
     if type(index) is not int or index not in cols_by_index:
-        return "sample_filter must reference an existing column"
+        return f"{field} must reference an existing column"
     column = cols_by_index[index]
     role = question_type(column)
     op = rule.get("op")
     if not isinstance(op, str) or op not in SAMPLE_NUMERIC_OPERATORS and op not in SAMPLE_OPTION_OPERATORS:
-        return "sample_filter.op is invalid"
+        return f"{field}.op is invalid"
     if not isinstance(rule.get("exclude_blank", True), bool):
-        return "sample_filter.exclude_blank must be boolean"
+        return f"{field}.exclude_blank must be boolean"
     description = rule.get("description")
     if not isinstance(description, str) or not re.search(r"[\u3400-\u9fff]", description):
-        return "sample_filter.description must be a non-empty Chinese explanation"
+        return f"{field}.description must be a non-empty Chinese explanation"
 
     normalize = _make_normalizer(column.get("value_aliases"))
     if op in SAMPLE_NUMERIC_OPERATORS:
         value = rule.get("value")
         if "values" in rule or not (type(value) is int or type(value) is float and isfinite(value)):
-            return "sample_filter numeric operation requires a finite numeric value and no values"
+            return f"{field} numeric operation requires a finite numeric value and no values"
         if role not in {"scale", "single_choice"}:
-            return "sample_filter numeric operation requires a scale or numeric single_choice column"
+            return f"{field} numeric operation requires a scale or numeric single_choice column"
         options = column.get("options")
         if role == "single_choice" and options and not any(
             parse_sample_number(normalize(str(option)).strip()) is not None for option in options
         ):
-            return "sample_filter numeric operation requires numeric single_choice options"
+            return f"{field} numeric operation requires numeric single_choice options"
     else:
         values = rule.get("values")
         if "value" in rule or not isinstance(values, list) or not values or any(
             not isinstance(value, str) or not value.strip() for value in values
         ):
-            return "sample_filter option operation requires non-empty string values and no value"
+            return f"{field} option operation requires non-empty string values and no value"
         if role not in {"single_choice", "multi_choice"}:
-            return "sample_filter option operation requires a single_choice or multi_choice column"
+            return f"{field} option operation requires a single_choice or multi_choice column"
         declared = {}
         for option in column.get("options") or []:
             if isinstance(option, str) and option.strip():
@@ -320,10 +343,83 @@ def _validate_sample_filter(data: dict, cols_by_index: dict[int, dict]) -> str |
                 declared[canonical.casefold()] = canonical
         keys = [normalize(value).strip().casefold() for value in values]
         if any(key not in declared for key in keys):
-            return "sample_filter references unknown options"
+            return f"{field} references unknown options"
         rule["values"] = list(dict.fromkeys(declared[key] for key in keys))
     rule.setdefault("exclude_blank", True)
     rule["description"] = description.strip()
+    return None
+
+
+_SAMPLE_FILTER_WARNING_CODES = {"multi_subject_single_metric"}
+
+
+def _validate_sample_filter_warning(data: dict, cols_by_index: dict[int, dict]) -> str | None:
+    if "sample_filter_warning" not in data:
+        return None
+    if "sample_filter" in data:
+        return "sample_filter and sample_filter_warning are mutually exclusive"
+    warning = data["sample_filter_warning"]
+    if not isinstance(warning, dict):
+        return "sample_filter_warning must be an object"
+    code = warning.get("code")
+    if not isinstance(code, str) or code not in _SAMPLE_FILTER_WARNING_CODES:
+        return "sample_filter_warning.code is invalid"
+    index = warning.get("filter_column_index")
+    if type(index) is not int or question_type(cols_by_index.get(index) or {}) not in {
+        "scale", "single_choice", "multi_choice",
+    }:
+        return "sample_filter_warning must reference an existing eligible column"
+    for field in ("filter_column_name", "requested_condition", "reason"):
+        value = warning.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return f"sample_filter_warning.{field} must be a non-empty string"
+        warning[field] = value.strip()
+    for field in ("detected_subjects", "suggested_actions"):
+        values = warning.get(field)
+        if not isinstance(values, list) or not values or any(
+            not isinstance(value, str) or not value.strip() for value in values
+        ):
+            return f"sample_filter_warning.{field} must contain non-empty strings"
+        warning[field] = [value.strip() for value in values]
+    subjects = {subject.casefold() for subject in warning["detected_subjects"]}
+    if len(subjects) < 2:
+        return "sample_filter_warning.detected_subjects must identify multiple objects"
+    if len(warning["suggested_actions"]) > max(4, len(subjects)):
+        return "sample_filter_warning.suggested_actions exceeds the allowed length"
+    return None
+
+
+def _remove_filter_warning_question(plan: dict, warning: dict) -> None:
+    questions = plan.get("open_questions")
+    if isinstance(questions, list):
+        plan["open_questions"] = [question for question in questions if question != warning.get("reason")]
+
+
+def _validate_part_filter(rule, cols_by_index: dict[int, dict]) -> str | None:
+    if not isinstance(rule, dict):
+        return "part.filter must be an object"
+    if "allowed_options" not in rule:
+        return _validate_condition_filter(rule, cols_by_index, "part.filter")
+    if any(field in rule for field in ("op", "value", "values")):
+        return "part.filter.allowed_options cannot be combined with a condition"
+    index = rule.get("column_index")
+    column = cols_by_index.get(index) if type(index) is int else None
+    if not column or question_type(column) != "single_choice":
+        return "part.filter must reference a single_choice column"
+    options = column.get("options")
+    if not isinstance(options, list) or not any(isinstance(option, str) and option.strip() for option in options):
+        return "part.filter column must declare options"
+    allowed = rule["allowed_options"]
+    if not isinstance(allowed, list) or not allowed or any(
+        not isinstance(option, str) or not option.strip() for option in allowed
+    ):
+        return "part.filter.allowed_options must be non-empty strings"
+    normalize = _make_normalizer(column.get("value_aliases"))
+    declared = {normalize(str(option)).strip().casefold() for option in options if str(option).strip()}
+    resolved = [normalize(option).strip() for option in allowed]
+    if any(option.casefold() not in declared for option in resolved):
+        return "part.filter references unknown options"
+    rule["allowed_options"] = resolved
     return None
 
 
@@ -394,12 +490,11 @@ def _validate_plan(
     if not isinstance(parts, list) or not parts:
         return "parts missing or empty"
     cols_by_index = {c["index"]: c for c in cols}
-    sample_filter_error = _validate_sample_filter(
-        data, cols_by_index if sample_filter_columns is None else sample_filter_columns,
-    )
-    if sample_filter_error:
-        return sample_filter_error
-    part_index_filters: dict[int, list[tuple[int, frozenset[str]] | None]] = {}
+    filter_columns = cols_by_index if sample_filter_columns is None else sample_filter_columns
+    filter_error = _validate_sample_filter_warning(data, filter_columns) or _validate_sample_filter(data, filter_columns)
+    if filter_error:
+        return filter_error
+    part_index_filters: dict[int, list[tuple[int, frozenset[str] | None] | None]] = {}
     filter_parent_indexes: set[int] = set()
     # id / ignore 不参与章节统计，允许不在任何 part 里；其他角色必须至少归到一个 part。
     # 带单选题筛选条件的 Part 可以复用同一组业务题，用于按互斥选项分别成章。
@@ -415,53 +510,14 @@ def _validate_plan(
         if not isinstance(ci, list) or not ci:
             return f"part {p.get('name')!r} missing column_indexes"
         part_filter = p.get("filter")
-        filter_key: tuple[int, frozenset[str]] | None = None
-        if part_filter is not None:
-            if not isinstance(part_filter, dict):
-                return f"part {p.get('name')!r} filter must be an object"
-            filter_idx = part_filter.get("column_index")
+        filter_key: tuple[int, frozenset[str] | None] | None = None
+        if "filter" in p:
+            filter_error = _validate_part_filter(part_filter, filter_columns)
+            if filter_error:
+                return f"part {p['name']!r}: {filter_error}"
+            filter_idx = part_filter["column_index"]
             allowed = part_filter.get("allowed_options")
-            filter_col = cols_by_index.get(filter_idx)
-            if not filter_col or question_type(filter_col) != "single_choice":
-                return f"part {p.get('name')!r} filter must reference a single_choice column"
-            if not isinstance(filter_col.get("options"), list) or not any(
-                isinstance(option, str) and option.strip()
-                for option in filter_col.get("options") or []
-            ):
-                return f"part {p.get('name')!r} filter column must declare options"
-            if not isinstance(allowed, list) or not allowed or any(
-                not isinstance(option, str) or not option.strip() for option in allowed
-            ):
-                return f"part {p.get('name')!r} filter.allowed_options must be non-empty strings"
-
-            aliases = filter_col.get("value_aliases") or {}
-            canonical_by_value: dict[str, str] = {}
-            for canonical, alias_list in aliases.items():
-                if not isinstance(canonical, str):
-                    continue
-                canonical_by_value[canonical.strip().casefold()] = canonical.strip()
-                if isinstance(alias_list, list):
-                    for alias in alias_list:
-                        if isinstance(alias, str):
-                            canonical_by_value[alias.strip().casefold()] = canonical.strip()
-            declared_options = {
-                str(option).strip().casefold()
-                for option in (filter_col.get("options") or [])
-                if str(option).strip()
-            }
-            resolved_allowed = [
-                canonical_by_value.get(option.strip().casefold(), option.strip())
-                for option in allowed
-            ]
-            normalized_allowed = frozenset(option.casefold() for option in resolved_allowed)
-            if declared_options:
-                normalized_declared = {
-                    canonical_by_value.get(option, option).casefold() for option in declared_options
-                }
-                if not normalized_allowed.issubset(normalized_declared):
-                    return f"part {p.get('name')!r} filter references unknown options"
-            part_filter["allowed_options"] = resolved_allowed
-            filter_key = (filter_idx, normalized_allowed)
+            filter_key = (filter_idx, frozenset(option.casefold() for option in allowed) if allowed else None)
             filter_parent_indexes.add(filter_idx)
             if filter_idx in ci:
                 return f"part {p.get('name')!r} must not analyze its own filter column"
@@ -476,6 +532,8 @@ def _validate_plan(
                     assert existing is not None
                     if existing[0] != filter_key[0]:
                         return f"column index {idx} uses different filter columns across parts"
+                    if existing[1] is None or filter_key[1] is None:
+                        return f"column index {idx} can only be reused with disjoint allowed_options part filters"
                     if existing[1] & filter_key[1]:
                         return f"column index {idx} has overlapping part filters"
             existing_filters.append(filter_key)
@@ -508,8 +566,11 @@ def _validate_plan(
             return f"cross_tab.question_index {qi} invalid"
 
     open_qs = data.get("open_questions", [])
-    if open_qs and not isinstance(open_qs, list):
+    if not isinstance(open_qs, list):
         return "open_questions must be list"
+    if warning := data.get("sample_filter_warning"):
+        if warning["reason"] not in open_qs:
+            data["open_questions"] = [*open_qs, warning["reason"]]
 
     return None
 
@@ -572,8 +633,8 @@ def render_plan_for_user(plan: dict, headers: list[str]) -> str:
         if isinstance(part_filter, dict):
             filter_col = find_column(plan, part_filter.get("column_index")) or {}
             filter_name = filter_col.get("name") or _short_name(headers, part_filter.get("column_index"))
-            options = " / ".join(f"「{option}」" for option in part_filter.get("allowed_options") or [])
-            lines.append(f"适用人群：{filter_name}选择{options}")
+            separator = "" if "allowed_options" in part_filter else " "
+            lines.append(f"适用人群：{filter_name}{separator}{sample_condition_text(part_filter)}")
         for j, idx in enumerate(p["column_indexes"], 1):
             col = find_column(plan, idx) or {}
             name = col.get("name") or _short_name(headers, idx)
@@ -879,7 +940,7 @@ def parse_columns_from_llm(
 
 
 def expand_confirmed_to_columns(
-    confirmed: list[dict], *, sample_filter_index: int | None = None,
+    confirmed: list[dict], *, sample_filter_indexes: set[int] | None = None,
 ) -> list[dict]:
     """把「逻辑题」列表展开成 plan["columns"] 那样的「每原始列一条」列表。
 
@@ -948,7 +1009,7 @@ def expand_confirmed_to_columns(
             if role == "scale":
                 col["min"] = normalized.get("scale_min")
                 col["max"] = normalized.get("scale_max")
-            if aliases and (role in ("single_choice", "multi_choice") or (role == "scale" and idx == sample_filter_index)):
+            if aliases and (role in ("single_choice", "multi_choice") or (role == "scale" and idx in (sample_filter_indexes or ()))):
                 col["value_aliases"] = aliases
             if role in ("single_choice", "multi_choice") and isinstance(normalized.get("other_text"), dict):
                 col["other_text"] = dict(normalized["other_text"])
@@ -957,9 +1018,15 @@ def expand_confirmed_to_columns(
 
 
 def _expand_plan_columns(plan: dict, confirmed: list[dict]) -> list[dict]:
-    rule = plan.get("sample_filter")
-    index = rule.get("column_index") if isinstance(rule, dict) else None
-    return expand_confirmed_to_columns(confirmed, sample_filter_index=index)
+    parts = plan.get("parts")
+    rules = [plan.get("sample_filter")]
+    if isinstance(parts, list):
+        rules.extend(part.get("filter") for part in parts if isinstance(part, dict))
+    indexes = {
+        rule["column_index"] for rule in rules
+        if isinstance(rule, dict) and type(rule.get("column_index")) is int
+    }
+    return expand_confirmed_to_columns(confirmed, sample_filter_indexes=indexes)
 
 
 def merge_confirmed_into_plan(plan: dict, confirmed: list[dict]) -> dict:
@@ -967,14 +1034,39 @@ def merge_confirmed_into_plan(plan: dict, confirmed: list[dict]) -> dict:
     并修补 parts，使矩阵题的所有成员列都归到同一个 part。原地修改并返回 plan。
     """
     new_cols = _expand_plan_columns(plan, confirmed)
-    if _validate_sample_filter(plan, {c["index"]: c for c in new_cols}):
+    columns = {column["index"]: column for column in new_cols}
+    if "sample_filter_warning" in plan:
         plan.pop("sample_filter", None)
-        new_cols = expand_confirmed_to_columns(confirmed)
+    if _validate_sample_filter_warning(plan, columns):
+        warning = plan.pop("sample_filter_warning")
+        if isinstance(warning, dict):
+            _remove_filter_warning_question(plan, warning)
+    elif warning := plan.get("sample_filter_warning"):
+        warning["filter_column_name"] = columns[warning["filter_column_index"]].get("name") or warning["filter_column_name"]
+    if _validate_sample_filter(plan, columns):
+        plan.pop("sample_filter", None)
     plan["columns"] = new_cols
     valid_idx = {c["index"] for c in new_cols if question_type(c) not in NON_STAT_ROLES}
 
-    # part 修补：保留 planner 的章节划分，但只留合法索引；矩阵成员对齐到兄弟列所在 part
     parts = plan.get("parts") or []
+    cleared = set()
+    for position, part in enumerate(parts):
+        if "filter" in part and _validate_part_filter(part["filter"], columns):
+            part.pop("filter")
+            cleared.add(position)
+    if cleared:
+        placed_elsewhere = {
+            index for position, part in enumerate(parts) if position not in cleared
+            for index in part.get("column_indexes") or []
+        }
+        for position in sorted(cleared):
+            part = parts[position]
+            part["column_indexes"] = [
+                index for index in part.get("column_indexes") or [] if index not in placed_elsewhere
+            ]
+            placed_elsewhere.update(part["column_indexes"])
+
+    # part 修补：保留 planner 的章节划分，但只留合法索引；矩阵成员对齐到兄弟列所在 part
     # 当前每个 index 落在哪些 part；带互斥筛选的章节允许复用同一列。
     placed: dict[int, set[int]] = {}
     for pi, p in enumerate(parts):
@@ -1015,6 +1107,9 @@ def merge_confirmed_into_plan(plan: dict, confirmed: list[dict]) -> dict:
     missing = must - set(placed)
     if missing and parts:
         parts[0]["column_indexes"].extend(sorted(missing))
+
+    if cleared:
+        plan["parts"] = [part for part in parts if part.get("column_indexes")]
 
     # cross_tabs：丢弃引用了非法/矩阵/画像题目列的项
     matrix_idx = {c["index"] for c in new_cols if question_type(c) in MATRIX_ROLES}

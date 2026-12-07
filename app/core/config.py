@@ -828,7 +828,22 @@ DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT = """\
   "open_questions": ["需要用户确认的问题"],
   "sample_filter": {
     "column_index": 1, "op": "gte", "value": 2, "exclude_blank": true,
-    "description": "仅纳入已玩对局数至少为 2 的答卷"
+    "description": "仅纳入已玩对局数至少为 2 的答卷",
+    "confirmed_multi_subject": true
+  },
+  "sample_filter_warning": {
+    "code": "multi_subject_single_metric",
+    "detected_subjects": ["对象 A", "对象 B"],
+    "filter_column_index": 1,
+    "filter_column_name": "已玩对局数",
+    "requested_condition": "已玩对局数小于 2 不纳入考量",
+    "reason": "核对列的覆盖范围待确认，使用全局排除可能误删其他对象的有效答卷",
+    "suggested_actions": [
+      "「已玩对局数」仅对应对象 A，请仅对对象 A 相关章节纳入至少 2 局的答卷，其他模块保留全量",
+      "「已玩对局数」仅对应对象 B，请仅对对象 B 相关章节纳入至少 2 局的答卷，其他模块保留全量",
+      "我确认「已玩对局数」适用于对象 A、对象 B 全部模块，请全篇仅纳入至少 2 局的答卷",
+      "暂不筛选，全篇按全部答卷分析"
+    ]
   },
   "analysis_focus": {
     "core_question": "报告需要回答的核心问题",
@@ -846,13 +861,24 @@ DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT = """\
 - columns 必须逐个覆盖实际物理列，每个 index 只能出现一次。
 - 矩阵题需要把每个物理列分别写成一个 columns 项，并用相同 matrix_group、各自的
   matrix_row 表示矩阵归属；同一矩阵的所有列必须整体放入同一个 part。
-- filter 是可选字段。只有需要按某道已确认的 single_choice 题的不同选项分别成章时才使用；
-  column_index 必须指向该 single_choice 列，allowed_options 只能使用其已确认的标准选项。
-- sample_filter 是独立于 part.filter 的可选全局样本规则。仅当用户明确要求对整份报告纳入或排除某类答卷时输出。
-  gt/gte/lt/lte 使用数值 value，适用于 scale 或数字单选。in/not_in 使用非空字符串数组 values，
-  适用于单选或多选，只能使用确认选项。多选 in 表示任一选项命中，not_in 表示所有选项均未命中。
-  value 与 values 互斥，exclude_blank 默认为 true，description 必须为非空中文说明。
-  明确有全局规则时必须结构化输出，不能只写进 analysis_focus 或用 part.filter 替代。没有规则时省略字段。
+- part.filter 是可选字段。按已确认单选的不同选项分别成章时，保留旧格式 {column_index, allowed_options}。
+  若用户明确要求只筛某个模块，用与 sample_filter 同构的 {column_index, op, value 或 values, exclude_blank, description}
+  置于目标章节。两种格式互斥。无全局规则时，该章之外保留全量；同时有不同的全局规则时，先全局后章节。
+  筛选列需要出现在不带 filter 的样本总览章节，不能由该列筛本章又在本章展示该列。
+- sample_filter 和 sample_filter_warning 是可选且严格互斥的顶层字段；以上为可选结构示例，不得同时输出。
+  用户提出答卷门槛或排除条件，且题目和背景指向至少两个独立评估对象、英雄或模块时，先用已确认物理列核对覆盖。
+  可核对列数少于对象数或不能确认覆盖每个对象时，暂停全局筛选，输出 sample_filter_warning 并在 open_questions 说明误删风险。
+  告警记录对象、实际核对列、用户请求和原因。suggested_actions 必须为 detected_subjects 中每个具体对象各提供一条
+  可直接提交的修订指令，写明对象全名、核对列、条件及只筛该对象章节，其他模块保留全量。不得输出“请明确对应的英雄”
+  或需要用户补写对象的通用占位句。建议最多 4 条或对象数（取较大值），有余量时可补充全局排除或暂不筛选。
+  告警存在时需要用户明确筛选口径才能确认方案，未明确本次筛选口径的修订须保留告警。
+- 用户在修订明确仅筛某模块时，省略两个顶层字段，给该模块相关 Part 添加 part.filter。
+  用户明确同意用该列对全部模块筛选时，仅输出 sample_filter，且设置 confirmed_multi_subject: true。
+  用户明确暂不筛选时，省略两个顶层字段和本次讨论的章节筛选。其他修订保留已确定的筛选或待确认告警。
+- 全局 sample_filter 只在用户提出适用于整份报告的规则且覆盖范围明确时使用。gt/gte/lt/lte 搭配有限数值 value，
+  适用于 scale 或数字单选。in/not_in 搭配非空的已确认选项数组 values，适用于单选或多选。
+  多选 in 为至少命中一项，not_in 为一项也不命中。value 与 values 互斥，exclude_blank 默认 true，description 为中文说明。
+  不适用的可选字段请省略。核对列齐全但每个对象使用各自的列时，按对象设置章节筛选，不把任一对象的门槛误用为全局规则。
 - single_choice / multi_choice / scale / matrix_scale / matrix_single / matrix_multi /
   open_text 必须至少出现在一个 part 的 column_indexes 中。通常只能出现一次；只有多个 Part 分别带有同一
   single_choice 筛选列、且 allowed_options 互不重叠时，才允许复用同一组题目列。

@@ -238,7 +238,7 @@ class PromptCatalogTests(unittest.TestCase):
             prompt_storage.DEFAULT_PROMPTS["column_detect_system"]["current"],
         )
         self.assertEqual(migrated["column_detect_system"]["version"], 4)
-        self.assertEqual(migrated["survey_planner_system"]["version"], 8)
+        self.assertEqual(migrated["survey_planner_system"]["version"], 10)
         self.assertEqual(migrated["writer_requirements"]["version"], 16)
         self.assertEqual(migrated["annotate_quality_system"]["version"], 12)
         self.assertEqual(migrated["theme_extract_system"]["version"], 3)
@@ -359,15 +359,17 @@ class PromptCatalogTests(unittest.TestCase):
                     self.assertEqual(migrated, second)
                     self.assertEqual(first_hash, second_hash)
 
-    def test_sample_filter_prompt_upgrade_preserves_custom_version_seven_without_history(self):
-        custom = {"survey_planner_system": {"current": "已定制的方案提示词", "version": 7}}
-        with tempfile.TemporaryDirectory(prefix="survey-filter-prompt-") as temp_dir:
-            prompt_file = os.path.join(temp_dir, "prompts.json")
-            _write_json(prompt_file, custom)
-            with patch.object(prompt_storage, "PROMPTS_FILE", prompt_file):
-                migrated = prompt_storage._load_prompts()["survey_planner_system"]
-        self.assertEqual(migrated["version"], 8)
-        self.assertEqual(migrated["current"], custom["survey_planner_system"]["current"])
+    def test_sample_filter_prompt_upgrade_preserves_custom_versions_without_history(self):
+        for previous_version in (7, 8, 9):
+            with self.subTest(previous_version=previous_version):
+                custom = {"survey_planner_system": {"current": "已定制的方案提示词", "version": previous_version}}
+                with tempfile.TemporaryDirectory(prefix="survey-filter-prompt-") as temp_dir:
+                    prompt_file = os.path.join(temp_dir, "prompts.json")
+                    _write_json(prompt_file, custom)
+                    with patch.object(prompt_storage, "PROMPTS_FILE", prompt_file):
+                        migrated = prompt_storage._load_prompts()["survey_planner_system"]
+                self.assertEqual(migrated["version"], 10)
+                self.assertEqual(migrated["current"], custom["survey_planner_system"]["current"])
 
     def test_survey_planner_prompt_forbids_profile_as_cross_tab_question(self):
         prompt = prompt_storage.DEFAULT_PROMPTS["survey_planner_system"]["current"]

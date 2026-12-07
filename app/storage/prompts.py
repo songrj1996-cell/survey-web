@@ -136,7 +136,7 @@ DEFAULT_PROMPTS: dict = {
         order=30,
         kind="system",
         current=DEFAULT_SURVEY_PLANNER_SYSTEM_PROMPT,
-        version=8,
+        version=10,
     ),
     "crosstab_planner_system": _prompt(
         "crosstab_planner_system",
@@ -524,11 +524,15 @@ def _sync_entry(entry: dict, default: dict) -> bool:
             previous_default = default["current"].removesuffix(REPORT_WRITER_READER_FACING_REQUIREMENT)
         current = entry["current"]
         known_previous_default = previous_default is None or current == previous_default
-        if default["key"] == "survey_planner_system" and stored_version == 7:
+        previous_hashes = {
+            7: "ebb8d4a559698a5b0ece8d05e4a32befada621d2e7d235217d46e36a97b835f7",
+            8: "cc3d359ddb6e875e0d220a78dec85cdf84e1be11302cbc84885dcd6ae944fed0",
+            9: "4a131b633ad82d26dcd9d2d6957c7a9dad9c4243c6ddeb8abcc40149a42a5a35",
+        }
+        if default["key"] == "survey_planner_system" and stored_version in previous_hashes:
             known_previous_default = (
                 isinstance(current, str)
-                and sha256(current.encode("utf-8")).hexdigest()
-                == "ebb8d4a559698a5b0ece8d05e4a32befada621d2e7d235217d46e36a97b835f7"
+                and sha256(current.encode("utf-8")).hexdigest() == previous_hashes[stored_version]
             )
         if not entry.get("history") and known_previous_default:
             entry["current"] = default["current"]

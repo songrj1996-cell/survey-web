@@ -36,7 +36,34 @@ def freeze_inputs(source):
     kept_rows, summary = survey_stats.apply_sample_filter(rows, plan)
     if summary["applied"] and not summary["kept_rows"]:
         raise ValueError("全局样本筛选后没有可用答卷，请调整筛选条件或取消筛选。")
-    numbered_rows = list(zip(summary["kept_row_numbers"], kept_rows[1:]))
+    body = kept_rows[1:]
+    numbered_rows = list(zip(summary["kept_row_numbers"], body))
+    previews = survey_stats.summarize_part_filters(rows, plan)
+    part_scopes = []
+    scopes_by_column = {}
+    if previews:
+        columns_by_index = {column["index"]: column for column in plan["columns"]}
+        all_positions = set(range(len(body)))
+        for ordinal, part in enumerate(plan["parts"], 1):
+            preview = previews.get(str(ordinal))
+            rule = part.get("filter")
+            positions = all_positions
+            if preview:
+                if preview["kept_rows"] == 0:
+                    raise ValueError(f"章节「{part['name']}」筛选后没有可用答卷，请调整筛选条件或取消筛选。")
+                column = columns_by_index[rule["column_index"]]
+                positions = set(survey_stats.part_row_positions(body, rule, column))
+            for index in part["column_indexes"]:
+                scopes_by_column.setdefault(index, []).append((ordinal, positions))
+            scope = {
+                "part_index": ordinal,
+                "name": part["name"],
+                "column_indexes": part["column_indexes"],
+                "kept_rows": preview["kept_rows"] if preview else summary["kept_rows"],
+            }
+            if preview:
+                scope["condition"] = f"{preview['column_name']} {preview['condition_text']}"
+            part_scopes.append(scope)
     selected = {question_key(c) for c in columns if question_type(c) not in {"id", "mlbbid", "ignore"}}
     questions, units, source_questions = [], [], []
     for ordinal, column in enumerate(source.get("confirmed_columns") or [], 1):
@@ -48,8 +75,12 @@ def freeze_inputs(source):
         if key not in selected:
             continue
         sources = []
-        for row_number, row in numbered_rows:
+        for position, (row_number, row) in enumerate(numbered_rows):
             for idx in indexes:
+                column_scopes = scopes_by_column.get(idx)
+                eligible_parts = [ordinal for ordinal, members in column_scopes or [] if position in members]
+                if column_scopes and not eligible_parts:
+                    continue
                 value = row[idx] if idx < len(row) else ""
                 if value is None or not str(value).strip():
                     continue
@@ -58,6 +89,8 @@ def freeze_inputs(source):
                         "question": {"original": str(rows[0][idx]), "translation": title, "type": role},
                         "original": str(value), "kind": "open_text" if role == "open_text" else "objective_selection",
                         "source_row": row_number, "column_index": idx}
+                if column_scopes and len(column_scopes) > 1:
+                    unit["part_indexes"] = eligible_parts
                 units.append(unit)
                 sources.append({"response_id": ref, "source_id": unit["player"], "text": str(value), "profile": {}, "ids": {}})
         source_questions.append({"question_key": key, "question": title, "source_order": ordinal, "sources": sources})
@@ -69,6 +102,12 @@ def freeze_inputs(source):
               "players": [f"P{n:05d}" for n in summary["kept_row_numbers"]],
               "research_task": deepcopy(source.get("qualitative_context") or {}), "plan": deepcopy(source_plan or {}),
               "branches": deepcopy(source.get("branch_rules") or [])}
+    if part_scopes:
+        packet["part_sample_scopes"] = part_scopes
+        packet["sample_scope_guidance"] = (
+            "分别写明各章节有效答卷数及各题的有效回答分母。各题原文已按章节范围收集。"
+            "如原文标有 part_indexes，只在对应章节范围引用；跨章不得混用分母、统计或原文。"
+        )
     frozen.update(report_engine=ENGINE, postwrite_packet=packet, packet_fingerprint=fingerprint(packet))
     frozen["scale_distributions"] = prepare_scale_distributions(rows, plan)
     # Keep deterministic review data outside the writer/auditor packets. A review
