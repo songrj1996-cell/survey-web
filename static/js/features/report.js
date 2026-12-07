@@ -2141,6 +2141,15 @@ function renderComparisonValidation(validation) {
   const detected = Number(audit.detected_count || 0);
   const applied = Number(audit.applied_count || 0);
   const unresolved = Number(audit.unresolved_count || 0);
+  const hasCheckedClaims = audit.checked_claim_count != null
+    && audit.checked_claim_count !== ''
+    && Number.isFinite(Number(audit.checked_claim_count));
+  const checkedClaims = hasCheckedClaims ? Number(audit.checked_claim_count) : null;
+  const hasCatalogGroups = audit.catalog_group_count != null
+    && audit.catalog_group_count !== ''
+    && Number.isFinite(Number(audit.catalog_group_count));
+  const catalogGroups = hasCatalogGroups ? Number(audit.catalog_group_count) : null;
+  const noComparableScalesPassed = status === 'passed' && Number(audit.catalog_group_count || 0) === 0;
   const triggerLabels = {
     passed: '校验通过',
     repaired: applied ? `已修正 ${applied}` : '已修正',
@@ -2161,11 +2170,9 @@ function renderComparisonValidation(validation) {
   };
   triggerLabel.textContent = quick ? '量表比较校验：' + (checkResult[status] || triggerLabels[status]) : triggerLabels[status];
   trigger.title = labels[status];
-  statusNode.textContent = (
-    status === 'passed' && Number(audit.catalog_group_count || 0) === 0
-      ? '未发现可确定校验的量表比较'
-      : labels[status]
-  );
+  statusNode.textContent = noComparableScalesPassed
+    ? '未发现可确定校验的量表比较'
+    : labels[status];
   body.replaceChildren();
 
   const needsAttention = status === 'needs_review' || status === 'incomplete' || status === 'failed';
@@ -2197,13 +2204,34 @@ function renderComparisonValidation(validation) {
     return;
   }
 
-  countsNode.textContent = `发现 ${detected} · 修改 ${applied} · 待确认 ${unresolved}`;
+  const issueCounts = `异常 ${detected} · 已修改 ${applied} · 待确认 ${unresolved}`;
+  const passedWithoutIssues = status === 'passed' && detected === 0 && applied === 0 && unresolved === 0;
+  if (noComparableScalesPassed) {
+    countsNode.textContent = '';
+  } else if (passedWithoutIssues && checkedClaims === 0) {
+    countsNode.textContent = '命中 0 处比较句 · 异常 0';
+  } else if (checkedClaims > 0) {
+    countsNode.textContent = `已核对 ${checkedClaims} 处 · ${passedWithoutIssues ? '异常 0' : issueCounts}`;
+  } else {
+    countsNode.textContent = issueCounts;
+  }
+
   if (audit.coverage) body.append(comparisonAuditRow('校验范围', audit.coverage));
-  if (status === 'passed' && Number(audit.catalog_group_count || 0) === 0) {
+  if (noComparableScalesPassed) {
     body.append(comparisonAuditRow(
       '覆盖说明',
       '本版本没有识别出至少两个可按同一口径比较的量表项目，因此没有执行具体比较句复核。',
     ));
+  } else if (status === 'passed') {
+    let result = '已完成自动校验，未发现需要修改的量表均值比较异常。';
+    if (checkedClaims > 0) {
+      const groups = catalogGroups > 0 ? `识别出 ${catalogGroups} 组可比较量表，` : '';
+      result = `已自动完成校验：${groups}核对正文中的 ${checkedClaims} 处量表均值比较表述，未发现高低或排序矛盾。`;
+    } else if (checkedClaims === 0) {
+      const groups = catalogGroups > 0 ? `（识别出 ${catalogGroups} 组可比较量表）` : '';
+      result = `已自动完成扫描${groups}，但正文中未出现符合校验规则的量表均值比较句（例如正文主要按好评率、排名占比等口径撰写），因此未发现均值比较异常；此状态不代表其他人数、占比或排名结论已核验。`;
+    }
+    body.append(comparisonAuditRow('校验结果', result));
   }
   if (audit.error) {
     body.append(comparisonAuditRow('执行状态', audit.error, 'comparison-validation__row--risk'));
