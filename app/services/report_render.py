@@ -480,12 +480,13 @@ def _feishu_section_ranges(lines: list[str]) -> tuple[list[tuple[int, int, str, 
             if title == "原文附录":
                 literal.update(range(i, len(lines)))
                 break
+            plain_title = re.sub(r"(\*\*|__)(.+?)\1", r"\2", title).strip()
             kind = "chapter"
-            if _FEISHU_BACKGROUND_TITLE.fullmatch(title):
+            if _FEISHU_BACKGROUND_TITLE.fullmatch(plain_title):
                 kind = "background"
-            elif _FEISHU_CORE_TITLE.fullmatch(title):
+            elif _FEISHU_CORE_TITLE.fullmatch(plain_title):
                 kind = "core"
-            section = (i, title, kind)
+            section = (i, plain_title if kind != "chapter" else title, kind)
     if section:
         start, title, kind = section
         sections.append((start, len(lines), title, kind))
