@@ -124,7 +124,7 @@
         const outliers = Object.entries(row.outliers || {});
         const tip = [
           row.label, `有效样本 ${row.n} 人`, `均值 ${format(row.mean)} 分 · 中位数 ${format(row.median)} 分`,
-          `Q1–Q3 ${format(row.q1)}–${format(row.q3)} 分`,
+          `Q1–Q3 ${format(row.q1)}–${format(row.q3)} 分 · 须线 ${format(row.whisker_low)}–${format(row.whisker_high)} 分`,
           row.top2_pct == null ? '' : `最高两档 ${percent(row.top2_pct)}`,
           row.top1_pct == null ? '' : `满分 ${percent(row.top1_pct)}`,
           outliers.length ? `离群值 ${outliers.map(([score, count]) => `${score} 分（${count} 人）`).join('、')}` : '无离群值',
@@ -672,7 +672,7 @@
     return false;
   }
 
-  function mount(table, item, key) {
+  function mount(table, item, key, compact) {
     const choices = item.recommended.filter(choice => Object.hasOwn(renders, choice.type)).slice(0, 3);
     if (!choices.length || !item.data) return null;
     const original = table.parentElement?.classList.contains('report-table-scroll') ? table.parentElement : table;
@@ -730,7 +730,8 @@
     };
     const redraw = () => {
       if (!current || current.type === 'table' || !block.isConnected) return;
-      const width = Math.max(520, Math.min(760, Math.floor(plot.clientWidth || 520)));
+      const minimum = compact ? 340 : 520;
+      const width = Math.max(minimum, Math.min(760, Math.floor(plot.clientWidth || minimum)));
       if (width === lastWidth) return;
       try {
         const label = [item.data.title, current.label].filter(Boolean).join(' · ');
@@ -807,10 +808,15 @@
     return { plot, redraw, clearCopyFeedback };
   }
 
-  function enhance(content, ctx = {}, reportId = '') {
+  function dispose(content) {
     if (!content) return;
     cleanups.get(content)?.();
     cleanups.delete(content);
+  }
+
+  function enhance(content, ctx = {}, reportId = '') {
+    if (!content) return;
+    dispose(content);
     if (['comment', 'interview', 'annotate'].includes(ctx.mode)) return;
     let heading = '';
     const tables = [];
@@ -828,14 +834,16 @@
     const apply = (table, item) => {
       if (!item || !table || table.node.closest('.report-chart-block') || matched.has(table.node)) return;
       matched.add(table.node);
-      const key = `survey_report_chart_pref:${reportId || ctx.id || 'session'}:v${ctx.selectedVersion || ctx.activeVersion || 1}:${item.block_id}`;
-      const result = mount(table.node, item, key);
+      const scope = ctx.qaMessageIndex == null ? '' : `:qa-${ctx.qaMessageIndex}`;
+      const key = `survey_report_chart_pref:${reportId || ctx.id || 'session'}:v${ctx.selectedVersion || ctx.activeVersion || 1}${scope}:${item.block_id}`;
+      const result = mount(table.node, item, key, Boolean(scope));
       if (result) mounted.set(result.plot, result);
     };
     if (ctx.reportCharts == null) {
       tables.forEach((table, index) => apply(table, legacyItem(table, index)));
     } else {
       for (const item of ctx.reportCharts.items || []) {
+        if (!Array.isArray(item?.recommended)) continue;
         const matches = table => table && table.heading === item.heading && same(table.headers, item.headers || [])
           && (!item.row_signature || item.row_signature === table.signature);
         const atIndex = tables[item.table_index];
@@ -870,5 +878,5 @@
     });
   }
 
-  window.ReportCharts = { enhance };
+  window.ReportCharts = { enhance, dispose };
 })();

@@ -491,7 +491,7 @@ def build_scale_distribution_catalog(rows: list[list], plan: dict) -> list[dict]
     headers, body = rows[0], rows[1:]
     columns = {col["index"]: col for col in plan.get("columns", [])}
     catalog = []
-    for part in plan.get("parts") or []:
+    for part_index, part in enumerate(plan.get("parts") or [], 1):
         scale_columns = [
             columns[index] for index in dict.fromkeys(part.get("column_indexes") or [])
             if index in columns and question_type(columns[index]) in {"scale", "matrix_scale"}
@@ -511,6 +511,7 @@ def build_scale_distribution_catalog(rows: list[list], plan: dict) -> list[dict]
             name = col.get("name") or _safe_header(headers, index)
             catalog.append({
                 "col_index": index,
+                "part_index": part_index,
                 "part_name": str(part.get("name") or ""),
                 "question_name": name,
                 "short_label": col.get("matrix_row") or name,
@@ -541,6 +542,7 @@ def _scale_distribution(values: list[float], lo: float, hi: float) -> dict:
     return {
         "n": n,
         "mean": round(statistics.mean(values), 4),
+        "stddev": statistics.pstdev(values),
         "median": median, "q1": q1, "q3": q3, "iqr": iqr,
         "whisker_low": inliers[0], "whisker_high": inliers[-1],
         "outliers": {f"{score:g}": count for score, count in outliers.items()},

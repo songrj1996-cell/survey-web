@@ -36,10 +36,11 @@ _PCT_VALUE = rf"({_NUMBER})\s*[%％]"
 _COUNT_VALUE = rf"({_NUMBER})\s*(?:人次|人|份|条)?"
 _PCT_FIRST = re.compile(rf"{_PCT_VALUE}(?:\s*[(（]\s*{_COUNT_VALUE}\s*[)）])?")
 _COUNT_FIRST = re.compile(rf"{_COUNT_VALUE}\s*[(（]\s*{_PCT_VALUE}\s*[)）]")
-_SAMPLE = r"^(?:样本量|有效(?:样本(?:量|数)?|数字回答|回答(?:人数|数)|人数)|回答人数|总样本|该画像总计|n\b)"
+_SAMPLE = r"^(?:样本量|有效(?:样本(?:量|数)?|数字回答|回答(?:人数|数)?|人数)|回答人数|总样本|该画像总计|n\b)"
 _COUNT = r"^(?:频数|选择人数|人数|计数|次数|回答数|数量)$"
 _PERCENT = r"占比|比例|百分比|^%$"
 _MEAN = r"均值|平均分|平均值"
+_METRIC_HEADER = r"指标|统计指标|统计项|量表指标|metric"
 _TOP1 = r"^(?:满分|最高分|top[\s-]*1\b)"
 _TOP2 = r"好评|高分|top[\s-]*2\b|\d+\s*[-–—~至]\s*\d+\s*分"
 _RATING_BAND = r"\d+\s*[-–—~至]\s*(\d+)\s*分"
@@ -152,41 +153,58 @@ def _name(text):
 
 def _match_scale(pool, label, path, n, mean=None, counts=None):
     key = _name(label)
+    if not key:
+        return None
     part_names = {_name(text) for text in path}
-    matches = []
+    numbered_parts = {text for text in path if re.match(r"^Part\s+\d+\b", text, re.I)}
+    exact, abbreviated = [], []
     for dist in pool:
         names = {_name(dist["question_name"]), _name(dist["short_label"])}
-        if not key or key not in names or n != dist["n"]:
+        if n != dist["n"]:
             continue
-        if mean is not None and abs(mean - dist["mean"]) > 0.05:
+        if mean is not None and abs(mean - dist["mean"]) > 0.05 + 1e-9:
             continue
         if counts is not None and any(dist["counts"].get(score) != count for score, count in counts.items()):
             continue
-        matches.append(dist)
-    scoped = [dist for dist in matches if _name(dist["part_name"]) in part_names]
+        if key in names:
+            exact.append(dist)
+        elif mean is not None and any(key in name for name in names):
+            abbreviated.append(dist)
+    matches = exact or abbreviated
+    scoped = [
+        dist for dist in matches
+        if _name(dist["part_name"]) in part_names
+        and (not numbered_parts or not dist.get("part_index")
+             or f"Part {dist['part_index']} {dist['part_name']}".strip() in numbered_parts)
+    ]
     candidates = scoped or matches
     return candidates[0] if len(candidates) == 1 else None
 
 
-def _with_distributions(data, matched, labels):
+def _with_distributions(data, matched, labels, *, allow_small_sample_stacks=False):
     if not matched or not all(matched):
         return []
-    if len({(dist["col_index"], dist["part_name"]) for dist in matched}) != len(matched):
+    if len({(dist["col_index"], dist.get("part_index") or dist["part_name"]) for dist in matched}) != len(matched):
         return []
     ranges = {(dist["scale_min"], dist["scale_max"]) for dist in matched}
-    if len(ranges) != 1 or not all(dist["boxplot_eligible"] for dist in matched):
+    if len(ranges) != 1:
         return []
     data["scale_min"], data["scale_max"] = ranges.pop()
     sizes = {dist["n"] for dist in matched}
     if len(sizes) == 1:
         data["n_label"] = f"n={sizes.pop()}"
-    data["boxplot_series"] = [
-        {"label": label, **{key: dist[key] for key in (
-            "n", "mean", "median", "q1", "q3", "whisker_low", "whisker_high", "outliers", "top1_pct", "top2_pct",
-        )}}
-        for label, dist in zip(labels, matched)
-    ]
-    options = ["boxplot"]
+    boxplot_eligible = all(dist["boxplot_eligible"] for dist in matched)
+    if not boxplot_eligible and not allow_small_sample_stacks:
+        return []
+    options = []
+    if boxplot_eligible:
+        data["boxplot_series"] = [
+            {"label": label, **{key: dist[key] for key in (
+                "n", "mean", "median", "q1", "q3", "whisker_low", "whisker_high", "outliers", "top1_pct", "top2_pct",
+            )}}
+            for label, dist in zip(labels, matched)
+        ]
+        options.append("boxplot")
     if all(dist["counts"] for dist in matched):
         data["stacked_rows"] = [
             {"label": label, "pct": {score: round(100 * total / dist["n"], 4) for score, total in dist["counts"].items()},
@@ -197,9 +215,9 @@ def _with_distributions(data, matched, labels):
     return options
 
 
-def _scale_comparison(table, pool, data):
+def _scale_table_axes(table):
     headers, rows = table["headers"], table["rows"]
-    if re.fullmatch(r"指标|统计指标|metric", headers[0], re.I):
+    if re.fullmatch(_METRIC_HEADER, headers[0], re.I):
         metrics = [row[0] for row in rows]
         values = list(zip(*(row[1:] for row in rows)))
         labels = headers[1:]
@@ -207,8 +225,32 @@ def _scale_comparison(table, pool, data):
         metrics = headers[1:]
         values = [row[1:] for row in rows]
         labels = [row[0] for row in rows]
+    return metrics, values, labels
+
+
+def scale_table_selections(markdown):
+    """Read labels only. Model-supplied cell values are never inputs to chart data."""
+    for table in _tables(markdown):
+        metrics, _, labels = _scale_table_axes(table)
+        if len(labels) >= 2 and _find(metrics, _MEAN) is not None:
+            yield table["path"], labels
+
+
+def has_model_stats_table(markdown):
+    """Allow evidence/quote tables, but reserve objective numeric tables for Python."""
+    return bool(re.search(r"<\s*table\b", markdown, re.I)) or any(
+        _find(table["headers"], rf"{_MEAN}|{_SAMPLE}|{_COUNT}|{_PERCENT}|中位数|标准差|四分位数|^\d+\s*分$") is not None
+        or (re.fullmatch(_METRIC_HEADER, table["headers"][0], re.I)
+            and _find([row[0] for row in table["rows"]], rf"{_MEAN}|{_SAMPLE}|中位数|标准差|四分位数") is not None)
+        for table in _tables(markdown)
+    )
+
+
+def _scale_comparison(table, pool, data):
+    metrics, values, labels = _scale_table_axes(table)
     mean_at = _find(metrics, _MEAN)
-    if mean_at is None or len(labels) < 2:
+    minimum = 1 if table["headers"][0] == "量表题目" else 2
+    if mean_at is None or len(labels) < minimum:
         return []
     n_at = _find(metrics, _SAMPLE)
     top2_at = _find(metrics, _TOP2)
@@ -230,9 +272,12 @@ def _scale_comparison(table, pool, data):
             top1 = None
         entries.append({"label": label, "mean": mean, "top2_pct": top2, "top1_pct": top1})
         distributions.append(_match_scale(pool, label, table["path"], n, mean=mean) if n is not None else None)
-    if len(entries) < 2:
+    if len(entries) < minimum:
         return []
-    options = _with_distributions(data, distributions, [entry["label"] for entry in entries]) if len(entries) == len(values) else []
+    options = _with_distributions(
+        data, distributions, [entry["label"] for entry in entries],
+        allow_small_sample_stacks=table["headers"][0] == "量表题目",
+    ) if len(entries) == len(values) else []
     data["categories"] = [{"label": entry["label"], "value": entry["mean"]} for entry in entries]
     data["unit"] = "分"
     if all(entry["top2_pct"] is not None for entry in entries):
@@ -240,7 +285,8 @@ def _scale_comparison(table, pool, data):
         data["top2_label"] = metrics[top2_at]
         data["top1_label"] = metrics[top1_at] if top1_at is not None else ""
         options.extend(("mean_top2_bar", "grouped_bar"))
-    return [*options, "horizontal_bar", "vertical_bar"]
+    bars = ("vertical_bar", "horizontal_bar") if table["headers"][0] == "量表题目" else ("horizontal_bar", "vertical_bar")
+    return [*options, *bars]
 
 
 def _composition(values):
@@ -331,7 +377,8 @@ def _chart_items(report_md, scale_distributions, stats_blocks):
     for table in _tables(report_md):
         headers = table["headers"]
         rows = [row for row in table["rows"] if not re.fullmatch(_TOTAL, row[0], re.I)]
-        if len(headers) < 2 or tuple(headers) == _ACTION or len(rows) < 2:
+        minimum = 1 if headers[0] == "量表题目" else 2
+        if len(headers) < 2 or tuple(headers) == _ACTION or len(rows) < minimum:
             continue
         matches = source_tables.get(_table_signature(table), [])
         source_table = dict(table, rows=rows)

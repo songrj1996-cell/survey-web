@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from fastapi import HTTPException
+import survey_stats
 
 from app.services import (
     history_service,
@@ -156,7 +157,7 @@ def _base_report():
 """
 
 
-def _entry():
+def _entry(*, ratings=False):
     plan = _plan()
     sess = {
         "mode": "",
@@ -173,6 +174,20 @@ def _entry():
         "file_sha256": "file-hash",
         "questionnaire_sha256": "questionnaire-hash",
     }
+    if ratings:
+        names = [f"曲目 {letter} 作为高光视频配乐的评分" for letter in "ABCD"]
+        for index, name in enumerate(names, 4):
+            plan["columns"].append({"index": index, "name": name, "role": "scale", "min": 1, "max": 5})
+            plan["parts"][0]["column_indexes"].append(index)
+        sess["rows"] = [
+            [*sess["rows"][0], *names],
+            *[[str(i), 4, "好", "", a, b, c, d] for i, (a, b, c, d) in enumerate([
+                (1, 1, 2, 3), (4, 2, 4, 3), (4, 3, 4, 4),
+                (5, 4, 4, 4), (5, 4, 5, 5), (5, 5, 5, 5),
+            ])],
+        ]
+        sess["stats_md"], _ = survey_stats.compute(sess["rows"], plan)
+        sess["scale_distributions"] = survey_stats.build_scale_distribution_catalog(sess["rows"], plan)
     source = report_partial_rerun.build_partial_rerun_source(sess)
     themes = {
         "2": _theme("2", 2, 1, "概念评价", "旧概念主题"),
@@ -218,7 +233,7 @@ def _entry():
         "created_at": "2026-08-31T10:00:00",
         "mode": "",
         "plan": plan,
-        "stats_md": _stats_md(),
+        "stats_md": sess["stats_md"],
         "qualitative_context": sess["qualitative_context"],
         "partial_rerun_source": source,
         "report_md": _base_report(),
@@ -368,9 +383,18 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_background_partial_rerun_archives_usage_from_each_phase(self):
         await self._assert_target_rerun(track_usage=True)
 
+    async def test_partial_rerun_regroups_four_scores_with_frozen_boxplots(self):
+        await self._assert_target_rerun(stats_mode="combine")
+
+    async def test_partial_rerun_stops_before_writing_when_frozen_data_cannot_supply_dimension(self):
+        await self._assert_target_rerun(stats_mode="unsupported")
+
+    async def test_partial_rerun_rejects_a_model_generated_stats_table(self):
+        await self._assert_target_rerun(stats_mode="tamper")
+
     async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False, repair="",
-                                   track_usage=False, track_charts=False):
-        entry = _entry()
+                                   track_usage=False, track_charts=False, stats_mode=""):
+        entry = _entry(ratings=stats_mode in {"combine", "tamper"})
         base = entry["report_versions"][0]
         if insight:
             base.update(report_mode="insight", input_snapshot={
@@ -395,6 +419,8 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
 
             draft += "\n\n" + CHOICE.replace("## 功能偏好", "### 功能偏好")
             base["report_charts"] = {"schema_version": 1, "items": []}
+        if stats_mode == "tamper":
+            draft += "\n\n| 量表题目 | 均值 |\n| --- | --- |\n| 曲目 A | 999 |\n"
 
         def emit_usage(options):
             callback = options.get("on_attempt_event")
@@ -429,6 +455,13 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             yield ("result", [])
 
         async def fake_completion(messages, **_kwargs):
+            if messages[0]["content"].startswith("仅解析局部重做要求"):
+                captured["intent_catalog"] = json.loads(messages[-1]["content"])["catalog"]
+                spec = {"action": "unsupported"} if stats_mode == "unsupported" else {"action": "unchanged"}
+                if stats_mode in {"combine", "tamper"}:
+                    spec = {"action": "combine", "question_ids": ["p1-q4", "p1-q5", "p1-q6", "p1-q7"],
+                            "keep_single": False, "keep_cross": True}
+                return json.dumps(spec), "writer-test"
             emit_usage(_kwargs)
             last = next(
                 message["content"]
@@ -488,6 +521,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(survey_service, "_current_login", AsyncMock(return_value=_login())),
             patch.object(survey_service, "_load_history", return_value=[deepcopy(entry)]),
+            patch.object(survey_service, "get_session", side_effect=HTTPException(404)),
             patch.object(survey_service, "_batch_qualitative_analysis", fake_batch),
             patch.object(survey_service, "build_report_viewpoint_stats", fake_viewpoints),
             patch.object(survey_service, "collect_chat_completion", fake_completion),
@@ -504,12 +538,23 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 base_version=1,
                 target_type="question",
                 target_key="2",
-                instruction="强调决策标准",
+                instruction={
+                    "combine": "把 ABCD 四首曲目的评分放在一起比较",
+                    "tamper": "把 ABCD 四首曲目的评分放在一起比较",
+                    "unsupported": "按未采集的国家拆分曲目的评分",
+                }.get(stats_mode, "强调决策标准"),
                 usage_tracker=survey_service._ReportLLMUsageTracker() if track_usage else None,
             ):
                 payload = str(raw).split("data: ", 1)[-1].strip()
                 events.append(json.loads(payload))
 
+        if stats_mode in {"unsupported", "tamper"}:
+            self.assertEqual(events[-1]["type"], "error", events)
+            self.assertIn("缺少可核验的数据" if stats_mode == "unsupported" else "改写了应由 Python 生成", events[-1]["message"])
+            self.assertNotIn("snapshot", captured)
+            if stats_mode == "unsupported":
+                self.assertEqual(captured["rounds"], [])
+            return
         self.assertEqual(captured["scope_keys"], ["2"])
         self.assertEqual(len(captured["repair_messages"]), 1 if repair else 0)
         self.assertNotIn("[QVIEW:3:", captured["part_query"])
@@ -550,10 +595,21 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("新核心判断", snapshot["report_md"])
         self.assertIn("验证新概念", snapshot["report_md"])
         self.assertIn("**保持原样**：教程反馈。", snapshot["report_md"])
-        stats_block = survey_service.render_qualitative_stats_by_part(
-            _stats_md(), _plan()
-        )["Part 1 概念评价"]
-        self.assertEqual(snapshot["report_md"].count(stats_block), 1)
+        if stats_mode == "combine":
+            self.assertTrue(all(set(item) == {"id", "part", "question", "short_label", "aliases"}
+                                for item in captured["intent_catalog"]))
+            comparison, = [item for item in snapshot["report_charts"]["items"] if item["heading"] == "量表评分对比"]
+            self.assertEqual(len(comparison["data"]["boxplot_series"]), 4)
+            self.assertEqual(comparison["data"]["boxplot_series"][0]["outliers"], {"1": 1})
+            self.assertEqual(comparison["data"]["stacked_rows"][0]["pct"]["5"], 50)
+            self.assertNotIn("**曲目 A 作为高光视频配乐的评分**", snapshot["report_md"])
+            self.assertIn("| 4.0000 | 4.5 |", captured["part_query"])
+            self.assertIn("标准差 | 有效回答 |", snapshot["report_md"])
+        else:
+            stats_block = survey_service.render_qualitative_stats_by_part(
+                _stats_md(), _plan()
+            )["Part 1 概念评价"]
+            self.assertEqual(snapshot["report_md"].count(stats_block), 1)
         details = snapshot["rerun_details"]
         self.assertFalse(details["full_report_rerun"])
         self.assertEqual(details["scope_keys"], ["2"])

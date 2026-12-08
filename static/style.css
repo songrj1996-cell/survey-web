@@ -4157,6 +4157,29 @@ body {
   color: var(--text-2);
 }
 
+.qa-message__bubble.qa-message__bubble--charted {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.qa-message__bubble--charted .report-chart-block {
+  margin-bottom: 0;
+}
+
+.qa-message__bubble--charted .report-chart-tools {
+  justify-content: flex-start;
+}
+
+.qa-message__bubble--charted .report-chart-card {
+  padding: 8px;
+}
+
+.qa-message__bubble--charted .report-chart-original table {
+  width: max-content;
+  min-width: 100%;
+}
+
 .qa-message--ai .qa-message__bubble p {
   margin-bottom: 6px;
 }

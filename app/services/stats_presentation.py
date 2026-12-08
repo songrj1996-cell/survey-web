@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 
 
@@ -10,6 +11,155 @@ _PART_HEADING_RE = re.compile(r"^##\s+(Part\s+\d+\b.*)$")
 _QUESTION_HEADING_RE = re.compile(r"^###\s+(.+)$")
 _PERCENT_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
 _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_QUALITATIVE_NOTICE = "> 以下统计仅用于理解本次定性样本，不作总体推断。"
+_QUALITATIVE_NOTICE_RE = re.compile(
+    r"^\s*>\s*.*(?:不[宜能可得]?(?:用于|进行|作[出]?)?(?:任何)?总体(?:推断|推论|外推)"
+    r"|仅(?:反映|代表|适用(?:于)?|用于理解)本次(?:的)?定性样本|(?:不[能可宜]|不可直接)外推(?:至|到)总体)"
+)
+SCALE_SCOPE_LIMIT = (
+    "当前版本只能按已确认的样本范围比较同一 Part、同一量程的量表题。"
+    "所请求的题目、分组或统计指标缺少可核验的数据。"
+)
+
+
+def scale_options(distributions: list[dict], plan: dict, comparison_catalog=(), *, part_title="") -> dict:
+    """Bind selectable IDs to a confirmed Part and column, including older snapshots."""
+    options = {}
+    collisions = set()
+    for dist in distributions:
+        index = dist["col_index"]
+        candidates = [
+            (ordinal, f"Part {ordinal} {part.get('name', '')}".strip())
+            for ordinal, part in enumerate(plan.get("parts") or [], 1)
+            if index in (part.get("column_indexes") or [])
+            and part.get("name") == dist["part_name"]
+            and dist.get("part_index", ordinal) == ordinal
+        ]
+        if len(candidates) != 1:
+            continue
+        ordinal, title = candidates[0]
+        if part_title and title != part_title:
+            continue
+        key = f"p{ordinal}-q{index}"
+        if key in options:
+            collisions.add(key)
+        aliases = {
+            alias
+            for group in comparison_catalog for member in group.get("members", [])
+            if member.get("column_index") == index and member.get("name") == dist["question_name"]
+            for alias in member.get("aliases", [])
+        }
+        options[key] = {"part": title, "dist": dist, "aliases": sorted(aliases)}
+    return {key: item for key, item in options.items() if key not in collisions}
+
+
+def describe_scale_options(options: dict, *, include_capabilities=False) -> str:
+    catalog = []
+    for key, item in options.items():
+        dist = item["dist"]
+        entry = {
+            "id": key, "part": item["part"], "question": dist["question_name"],
+            "short_label": dist["short_label"], "aliases": item["aliases"],
+        }
+        if include_capabilities:
+            entry.update(
+                scale=f"{dist['scale_min']:g}–{dist['scale_max']:g}",
+                boxplot=bool(dist["boxplot_eligible"]), rating_stacked=bool(dist["counts"]),
+            )
+        catalog.append(entry)
+    return json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
+
+
+def parse_scale_selection(spec, options: dict, *, minimum=2) -> list[dict]:
+    if (not isinstance(spec, list) or len(spec) < minimum
+            or any(not isinstance(key, str) or key not in options for key in spec)
+            or len(set(spec)) != len(spec)):
+        raise ValueError(SCALE_SCOPE_LIMIT)
+    selected = [options[key] for key in spec]
+    ranges = {(item["part"], item["dist"]["scale_min"], item["dist"]["scale_max"]) for item in selected}
+    if len(ranges) != 1:
+        raise ValueError(SCALE_SCOPE_LIMIT)
+    return selected
+
+
+def scale_selection_from_labels(labels, path, options):
+    """Resolve a writer's comparison labels without accepting any of its values."""
+    def normalize(text):
+        return re.sub(r"[\W_]+", "", text.casefold())
+
+    def candidates(label, entries):
+        key = normalize(label)
+        exact, abbreviated = [], []
+        for question_id, item in entries:
+            dist = item["dist"]
+            names = [normalize(name) for name in [dist["question_name"], dist["short_label"], *item["aliases"]]]
+            if key and key in names:
+                exact.append(question_id)
+            elif len(key) >= 2 and any(key in name for name in names):
+                abbreviated.append(question_id)
+        return exact or abbreviated
+
+    parts = {item["part"] for item in options.values()}
+    scoped_parts = {part for part in parts if any(normalize(part) == normalize(heading) for heading in path)}
+    selections = []
+    for part in scoped_parts or parts:
+        entries = [(key, item) for key, item in options.items() if item["part"] == part]
+        matches = [candidates(label, entries) for label in labels]
+        if all(len(match) == 1 for match in matches):
+            try:
+                selections.append(parse_scale_selection([match[0] for match in matches], options))
+            except ValueError:
+                continue
+    return selections[0] if len(selections) == 1 else []
+
+
+def parse_partial_stats_spec(raw: str, options: dict) -> dict:
+    """Accept only IDs and display options. The intent parser has no numeric output fields."""
+    text = re.sub(r"\A\s*\x60{3}(?:json)?\s*|\s*\x60{3}\s*\Z", "", raw.strip(), flags=re.I)
+    spec = json.loads(text)
+    if spec in ({"action": "unchanged"}, {"action": "unsupported"}):
+        return spec
+    if (not isinstance(spec, dict) or spec.keys() != {"action", "question_ids", "keep_single", "keep_cross"}
+            or spec["action"] != "combine"
+            or type(spec["keep_single"]) is not bool or type(spec["keep_cross"]) is not bool):
+        raise ValueError("统计重做意图未通过校验")
+    selection = parse_scale_selection(spec["question_ids"], options)
+    if not all(item["dist"]["counts"] for item in selection):
+        raise ValueError(SCALE_SCOPE_LIMIT)
+    return spec
+
+
+def _markdown_cell(text: str) -> str:
+    # Entities preserve literal punctuation without introducing table delimiters or HTML.
+    return re.sub(r"[&|<>*_\x60~\[\]\\]", lambda match: f"&#{ord(match[0])};", " ".join(text.split()))
+
+
+def render_scale_comparison(selected: list[dict]) -> str:
+    """Build the same data table for partial reports and follow-up answers."""
+    distributions = [item["dist"] for item in selected]
+    scores = sorted(distributions[0]["counts"], key=float)
+    if not all(set(dist["counts"]) == set(scores) for dist in distributions):
+        scores = []
+    short_labels = [dist["short_label"] or dist["question_name"] for dist in distributions]
+    names = short_labels if len(set(short_labels)) == len(short_labels) else [
+        dist["question_name"] for dist in distributions
+    ]
+    if len(set(names)) != len(names):
+        raise ValueError(SCALE_SCOPE_LIMIT)
+    headers = ["量表题目", "均值", "中位数", "标准差", "有效回答", *(f"{score} 分" for score in scores)]
+    rows = [headers, ["---"] * len(headers)]
+    for name, dist in zip(names, distributions):
+        counts, n = dist["counts"], dist["n"]
+        sd = dist.get("stddev")
+        if sd is None and counts and sum(counts.values()) == n:
+            mean = math.fsum(float(score) * count for score, count in counts.items()) / n
+            sd = math.sqrt(math.fsum(count * (float(score) - mean) ** 2 for score, count in counts.items()) / n)
+        rows.append([
+            _markdown_cell(name), f"{dist['mean']:.4f}", f"{dist['median']:g}",
+            "—" if sd is None else f"{sd:.4f}", str(n),
+            *(f"{counts[score]} ({100 * counts[score] / n:.1f}%)" for score in scores),
+        ])
+    return "\n".join("| " + " | ".join(row) + " |" for row in rows)
 
 
 def _split_markdown_row(line: str) -> list[str]:
@@ -160,9 +310,13 @@ def _cross_table_is_meaningful(table: dict) -> bool:
 def render_qualitative_stats_by_part(
     stats_md: str,
     plan: dict | None = None,
+    *,
+    comparison: tuple[dict, list[dict]] | None = None,
 ) -> dict[str, str]:
     """为定性报告生成轻量的 Part 内辅助统计；不生成图表。"""
     part_order, sections = _parse_qualitative_stats(stats_md)
+    if comparison and comparison[1][0]["part"] not in part_order:
+        part_order.append(comparison[1][0]["part"])
     if not part_order:
         return {}
     first_part = part_order[0]
@@ -183,25 +337,47 @@ def render_qualitative_stats_by_part(
         (plan or {}).get("cross_tabs") or [], ensure_ascii=False,
     )
     for part, part_sections in grouped.items():
-        if not part_sections:
+        spec, selection = comparison if comparison and comparison[1][0]["part"] == part else ({}, [])
+        selected_names = {item["dist"]["question_name"] for item in selection if not item["dist"].get("matrix_group")}
+        matrix_rows = {}
+        for item in selection:
+            dist = item["dist"]
+            if dist.get("matrix_group"):
+                matrix_rows.setdefault(dist["matrix_group"], set()).add(dist["short_label"])
+        if not part_sections and not selection:
             continue
-        lines = ["> 以下统计仅用于理解本次定性样本，不作总体推断。"]
+        lines = [_QUALITATIVE_NOTICE]
+        if selection:
+            lines.extend(["", "### 量表评分对比", "", render_scale_comparison(selection)])
         for section in part_sections:
-            lines.extend(["", f"**{section['title']}**", ""])
+            title = section["title"]
             notes = section.get("notes") or []
-            for note in notes:
-                if note.startswith("- 均值:") or note.startswith("- 有效数字回答:"):
-                    lines.append(note)
-            if any(note.startswith("- 均值:") for note in notes):
-                lines.append("")
-            lines.append(section["tables"][0]["markdown"])
+            single_table = section["tables"][0]["markdown"]
+            selected_section = section["part"] == part and (title in selected_names or title in matrix_rows)
+            if selected_section and not spec.get("keep_single"):
+                if title in selected_names:
+                    single_table = ""
+                else:
+                    header, separator, *rows = single_table.splitlines()
+                    rows = [row for row in rows if _split_markdown_row(row)[0] not in matrix_rows[title]]
+                    single_table = "\n".join([header, separator, *rows]) if rows else ""
             cross_tables = [
                 table for table in section["tables"][1:]
                 if (
-                    section["title"] in explicit_cross_tabs
-                    or _cross_table_is_meaningful(table)
+                    (not selected_section or spec.get("keep_cross"))
+                    and (title in explicit_cross_tabs or _cross_table_is_meaningful(table))
                 )
             ]
+            if not single_table and not cross_tables:
+                continue
+            lines.extend(["", f"**{title}**", ""])
+            if single_table:
+                for note in notes:
+                    if note.startswith("- 均值:") or note.startswith("- 有效数字回答:"):
+                        lines.append(note)
+                if any(note.startswith("- 均值:") for note in notes):
+                    lines.append("")
+                lines.append(single_table)
             for table in cross_tables:
                 if table.get("label"):
                     lines.extend(["", table["label"]])
@@ -217,9 +393,12 @@ def inject_qualitative_stats(
     report_md: str,
     stats_md: str,
     plan: dict | None = None,
+    *,
+    blocks: dict[str, str] | None = None,
 ) -> str:
     """将辅助统计插入对应 Part 的本节总结之后，缺少总结时紧接 Part 标题。"""
-    blocks = render_qualitative_stats_by_part(stats_md, plan)
+    if blocks is None:
+        blocks = render_qualitative_stats_by_part(stats_md, plan)
     if not blocks:
         return report_md
     lines = str(report_md or "").splitlines()
@@ -233,6 +412,22 @@ def inject_qualitative_stats(
             (index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")),
             len(lines),
         )
+        # A writer may put the same caveat on either side of the insertion point.
+        # Keep quoted examples inside fenced code intact.
+        part_lines = []
+        fence = ""
+        for line in lines[start + 1:end]:
+            marker = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line)
+            if marker:
+                token, tail = marker.groups()
+                if not fence:
+                    fence = token
+                elif token[0] == fence[0] and len(token) >= len(fence) and not tail.strip():
+                    fence = ""
+            if fence or not _QUALITATIVE_NOTICE_RE.match(line):
+                part_lines.append(line)
+        lines[start + 1:end] = part_lines
+        end = start + 1 + len(part_lines)
         insert_at = start + 1
         summary_index = next(
             (

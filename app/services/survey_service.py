@@ -48,7 +48,9 @@ from app.core.llm_context import current_llm_api_key, current_llm_model_snapshot
 from app.core.responses import sse_event
 from app.core.runtime_logging import runtime_log
 from app.services import llm_cost
-from app.services.report_charts import build_report_charts, prepare_scale_distributions
+from app.services.report_charts import (
+    build_report_charts, has_model_stats_table, prepare_scale_distributions, scale_table_selections,
+)
 from app.services.report_runtime_logging import log_survey_stream, report_log_phase, report_log_failure, report_log_run
 from app.core.security import (
     _assign_session_owner,
@@ -56,7 +58,7 @@ from app.core.security import (
     _history_owner_key,
 )
 from app.core.text import _short_text
-from app.services.llm_model_settings import task_model_settings, call_model, model_operation, task_model_chain, record_model_snapshot, has_task_model, business_model_key, resume_model_snapshot, model_operation_scope
+from app.services.llm_model_settings import task_model_settings, call_model, model_operation, task_model_chain, record_model_snapshot, has_task_model, business_model_key, resume_model_snapshot, model_operation_scope, model_call_options
 from app.integrations.llm_client import collect_chat_completion
 from app.core import config as postwrite_config
 from app.services.report_postwrite_inputs import is_postwrite, freeze_inputs as freeze_postwrite_inputs, validate_frozen, qa_context as postwrite_qa_context
@@ -166,6 +168,7 @@ from app.services.report_partial_rerun import (
     resolve_partial_rerun_target,
     scope_tuples_for_keys,
     validate_single_part,
+    verify_partial_rerun_source,
 )
 from app.services.report_versions import (
     append_report_version,
@@ -188,9 +191,16 @@ from app.services.session_access import require_session_access
 from app.services.settings_service import get_app_settings
 from app.services.report_render import _inject_disclaimer, _inject_research_background
 from app.services.stats_presentation import (
+    SCALE_SCOPE_LIMIT,
+    describe_scale_options,
     inject_qualitative_stats,
+    parse_partial_stats_spec,
+    parse_scale_selection,
     render_qualitative_stats_by_part,
+    render_scale_comparison,
     render_stats_appendix,
+    scale_options,
+    scale_selection_from_labels,
 )
 from app.storage.history import _load_history, mutate_history
 from app.storage.analysis_presets import AnalysisPresetStorageError
@@ -2358,6 +2368,18 @@ def _build_direct_qa_messages(
             continue
         role = "user" if item.get("role") == "user" else "assistant"
         messages.append({"role": role, "content": content})
+    options = _qa_scale_options(source)
+    if options or _requested_qa_chart(question):
+        messages.append({"role": "system", "content": (
+            "当用户要求生成量表对比表、箱型图、分值堆叠图或均值柱状图时，只返回 JSON，"
+            '格式为 {"qa_chart":{"question_ids":["目录中的ID"],"view":"boxplot"}}，'
+            'view 可选 boxplot、rating_stacked、vertical_bar。只使用同一个 Part、同一量程的已列题目。'
+            "Python 已保存可用量表的四分位数、须线和离群值，会生成表格与图表。"
+            "只要题目和样本范围明确就返回 ID，数值和可用视图由 Python 决定。"
+            '需要新分组、样本筛选、其他统计口径或题目无法唯一识别时，返回 {"qa_chart":null}。'
+            "不要自行计算或生成量表对比数字。普通文字追问继续按原要求回答。\n"
+            f"当前版本的可用量表与图表能力：{describe_scale_options(options, include_capabilities=True)}"
+        )})
     messages.append({"role": "user", "content": question.strip()})
     return messages
 
@@ -2387,6 +2409,97 @@ async def _answer_qa_direct(
         reasoning_effort=LLM_QA_REASONING or None,
     )
     return normalize_glossary_terms(answer), model, qa_context
+
+
+def _qa_scale_options(source: dict) -> dict:
+    frozen = source.get("input_snapshot") or {}
+    partial_source = frozen.get("partial_rerun_source") or {}
+    if not frozen:
+        legacy_source = source.get("partial_rerun_source")
+        if (isinstance(legacy_source, dict)
+                and (source.get("analysis_artifacts") or {}).get("source_fingerprint") == legacy_source.get("source_fingerprint")
+                and verify_partial_rerun_source(legacy_source)):
+            partial_source = legacy_source
+            frozen = {"plan": source.get("plan")}
+        elif not source.get("report_versions") and source.get("version") in (None, 1):
+            return scale_options(source.get("scale_distributions") or [], source.get("plan") or {})
+    return scale_options(
+        frozen.get("scale_distributions") or partial_source.get("scale_distributions") or [],
+        frozen.get("plan") or {},
+        partial_source.get("comparison_catalog") or [],
+    )
+
+
+def _requested_qa_chart(question: str) -> str:
+    if re.search(r"(?:如何|怎么)(?:读|看)|(?:解释|解读|说明)(?:一下)?(?:这个|这张|上面)?(?:箱|柱|堆叠|对比)", question):
+        return ""
+    for pattern, chart_type in (
+        (r"箱[型形线]图|box\s*plot", "boxplot"),
+        (r"堆叠图|stacked\s*(?:bar|chart)", "rating_stacked"),
+        (r"柱状图|条形图|对比图|bar\s*chart", "vertical_bar"),
+    ):
+        if re.search(pattern, question, flags=re.I):
+            return chart_type
+    return ""
+
+
+async def _finalize_qa_charts(source: dict, question: str, answer: str) -> tuple[str, dict | None]:
+    options = _qa_scale_options(source)
+    view = _requested_qa_chart(question)
+    raw = re.sub(r"\A\s*\x60{3}(?:json)?\s*|\s*\x60{3}\s*\Z", "", answer.strip(), flags=re.I)
+    if re.match(r'^\{\s*"qa_chart"\s*:', raw):
+        try:
+            result = json.loads(raw)
+            spec = result["qa_chart"]
+            if (set(result) != {"qa_chart"} or not isinstance(spec, dict)
+                    or spec.keys() != {"question_ids", "view"}
+                    or spec["view"] not in ("boxplot", "rating_stacked", "vertical_bar")):
+                raise ValueError(SCALE_SCOPE_LIMIT)
+            view = view or spec["view"]
+            selected = parse_scale_selection(spec["question_ids"], options, minimum=1)
+        except (ValueError, TypeError):
+            return SCALE_SCOPE_LIMIT, None
+    else:
+        if not options:
+            return (SCALE_SCOPE_LIMIT if view else answer), None
+        matches = [scale_selection_from_labels(labels, path, options)
+                   for path, labels in scale_table_selections(answer)]
+        if len(matches) != 1 or not matches[0]:
+            return (SCALE_SCOPE_LIMIT if view else answer), None
+        selected = matches[0]
+    try:
+        table = render_scale_comparison(selected)
+    except ValueError:
+        return SCALE_SCOPE_LIMIT, None
+    part = " ".join(selected[0]["part"].split()).replace("<", "&lt;").replace(">", "&gt;")
+    chart_answer = (
+        "以下使用该版本冻结的量表统计。每道题按自身的有效回答计数和计算占比。\n\n"
+        f"## {part}\n\n### 量表评分对比\n\n{table}"
+    )
+    charts = await build_report_charts(
+        chart_answer, scale_distributions=[item["dist"] for item in selected], use_llm=False,
+    )
+    if not charts["items"]:
+        return "图表暂未生成，以下是可核对的统计表。\n\n" + chart_answer, None
+    item = charts["items"][0]
+    if view:
+        if any(choice["type"] == view for choice in item["recommended"]):
+            item["recommended"].sort(key=lambda choice: choice["type"] != view)
+        else:
+            notice = (
+                "当前题组部分题目的有效样本量或取值范围未达到箱型图条件。"
+                if view == "boxplot" else "当前题组缺少可用于所请求图形的分值分布。"
+            )
+            chart_answer = notice + "下方展示可用的图表和统计表。\n\n" + chart_answer
+    return chart_answer, charts
+
+
+def _qa_turn(question: str, answer: str, charts: dict | None) -> list[dict]:
+    now = datetime.now().isoformat()
+    return [
+        {"role": "user", "content": question, "ts": now},
+        {"role": "ai", "content": answer, "ts": now, **({"charts": charts} if charts else {})},
+    ]
 
 
 def cancel_report_run(session_id: str) -> dict:
@@ -4012,6 +4125,93 @@ def _replace_report_in_qa_context(qa_context: str, report_md: str) -> str:
     return ""
 
 
+async def _parse_partial_stats_intent(instruction, options, report_source, on_attempt_event):
+    """One bounded classification request, without rows, tables or computed values."""
+    messages = [
+        {"role": "system", "content": (
+            '仅解析局部重做要求，输出一个 JSON 对象。只改文字时返回 {"action":"unchanged"}。'
+            '要求同 Part 的多道量表题合并对比时返回 '
+            '{"action":"combine","question_ids":["目录中的ID"],"keep_single":false,"keep_cross":true}。'
+            '按用户指定题目和顺序选 ID。默认替换选中题目的单题表并保留已有交叉表。'
+            '要求目录之外的题目、新样本筛选、新交叉分组、未提供的统计指标，或不能唯一选定全部题目时，'
+            '返回 {"action":"unsupported"}。箱型图可与合并表一同提供。不得输出统计数字、表格、解释或额外字段。'
+        )},
+        {"role": "user", "content": json.dumps({
+            "instruction": instruction,
+            "catalog": json.loads(describe_scale_options(options)),
+        }, ensure_ascii=False)},
+    ]
+    response = ""
+    attempts = 0
+    started = time.monotonic()
+    reason = "model_unavailable"
+    spec = None
+
+    def record(event):
+        nonlocal attempts
+        attempts += event.get("status") == "started"
+        if on_attempt_event:
+            return on_attempt_event(event)
+
+    try:
+        settings = model_call_options(business_model_key("report", report_source), {
+            "models": (LLM_REPORT_MODEL,), "max_tokens": 600,
+        })
+        budget = min(12, settings.get("timeout_seconds") or 12)
+        settings.update(
+            models=settings["models"][:1], max_tokens=min(600, settings["max_tokens"]),
+            max_http_attempts=1, timeout_seconds=budget, on_attempt_event=record,
+            stop_on_truncation_or_timeout=True,
+        )
+        if settings.get("candidate_settings"):
+            candidate = settings["candidate_settings"][0]
+            settings["candidate_settings"] = [{**candidate, "max_tokens": min(600, candidate["max_tokens"])}]
+        async with asyncio.timeout(budget):
+            response, _ = await collect_chat_completion(messages, **settings)
+        reason = "invalid_spec"
+        spec = parse_partial_stats_spec(response, options)
+        reason = spec["action"]
+    except TimeoutError:
+        reason = "timeout"
+        raise ValueError("统计重做意图识别超时，本次保留原报告。请重试或缩短补充要求。") from None
+    except ValueError as exc:
+        if str(exc) == SCALE_SCOPE_LIMIT:
+            reason = "unsupported"
+            raise
+        raise ValueError("统计重做意图未通过校验，本次保留原报告。请重试。") from None
+    except Exception:
+        raise ValueError("统计重做意图暂时无法识别，本次保留原报告。请重试。") from None
+    finally:
+        diagnostics = {
+            "reason": reason, "elapsed_seconds": round(time.monotonic() - started, 3),
+            "logical_calls": 1, "http_attempts": attempts, "input_chars": sum(len(m["content"]) for m in messages),
+            "output_chars": len(response), "selected_count": len((spec or {}).get("question_ids") or []),
+        }
+        result_text = {
+            "combine": "已识别量表合并范围", "unchanged": "补充要求沿用原统计展示",
+            "unsupported": "统计要求超出可核验的数据范围", "timeout": "识别统计重做意图超时",
+            "invalid_spec": "统计重做意图未通过校验", "model_unavailable": "统计重做意图识别暂不可用",
+        }[reason]
+        runtime_log("局部重做", "info" if reason in {"combine", "unchanged"} else "warning",
+                    result_text, stage="统计重做意图", **diagnostics)
+    return spec, diagnostics
+
+
+async def _partial_scale_distributions(history_id, login, frozen, source, plan):
+    distributions = frozen.get("scale_distributions") or source.get("scale_distributions") or []
+    expected = frozen.get("source_fingerprint")
+    if distributions or not expected:
+        return distributions
+    try:
+        session = require_session_access(history_id, login, loader=get_session)
+    except HTTPException:
+        return []
+    rows = session.get("rows") or []
+    if rows and await asyncio.to_thread(source_fingerprint, rows) == expected:
+        return await asyncio.to_thread(prepare_scale_distributions, rows, plan)
+    return []
+
+
 @model_operation
 async def partial_report_rerun_stream(
     history_id: str,
@@ -4134,6 +4334,30 @@ async def partial_report_rerun_stream(
             base_version=base_version,
             target=target,
         )
+        supplement = str(instruction or "").strip()
+        layouts = deepcopy((base.get("rerun_details") or {}).get("stats_layouts") or {})
+        comparison = None
+        stats_intent = None
+        distributions = frozen.get("scale_distributions") or source.get("scale_distributions") or []
+        if supplement or target["part_title"] in layouts:
+            distributions = await _partial_scale_distributions(target_id, login, frozen, source, plan)
+            options = scale_options(
+                distributions, plan, source.get("comparison_catalog") or [], part_title=target["part_title"],
+            )
+            if supplement:
+                yield progress("validate", 1, "active", "正在识别补充要求中的统计展示需求")
+                spec, stats_intent = await _parse_partial_stats_intent(
+                    supplement, options, report_source,
+                    usage_tracker.callback("writing") if usage_tracker else None,
+                )
+                if spec["action"] == "unsupported":
+                    raise ValueError(SCALE_SCOPE_LIMIT + "本次保留原报告。")
+                if spec["action"] == "combine":
+                    layouts[target["part_title"]] = spec
+            if spec := layouts.get(target["part_title"]):
+                comparison = spec, parse_scale_selection(spec["question_ids"], options)
+                # Validate the full table before any expensive report-writing work.
+                render_scale_comparison(comparison[1])
 
         clustered_themes = {
             str(key): deepcopy(value)
@@ -4280,14 +4504,20 @@ async def partial_report_rerun_stream(
         part_meta = parts_meta[target["part_index"] - 1]
         base_report = str(base.get("report_md") or "")
         base_part = extract_h2_section(base_report, target["part_title"])
-        part_stats = render_qualitative_stats_by_part(
+        stats_blocks_by_part = render_qualitative_stats_by_part(
             source.get("stats_md") or "",
             plan,
-        ).get(target["part_title"], "")
+            comparison=comparison,
+        )
+        part_stats = stats_blocks_by_part.get(target["part_title"], "")
         part_viewpoint_stats_md = render_viewpoint_stats(
             clustered_themes, report_viewpoints, part_index=target["part_index"],
         )
-        supplement = str(instruction or "").strip()
+        writer_instruction = (
+            "附加要求中的统计展示由系统按已确认题组处理。只撰写文字解读，引用量表表格中的结果时保持原口径。"
+            "禁止计算或改写表格数值、输出客观统计表、推算未给出的分组或统计指标。"
+            if comparison else ""
+        )
         part_query = (
             "这是一次报告局部重做。只允许重写指定完整 Part；标题、其他 Part、Bug 模块不在本轮范围。\n\n"
             f"<partial_rerun>\n基础版本：V{base_version}\n重做类型：{target['target_type']}\n"
@@ -4299,7 +4529,7 @@ async def partial_report_rerun_stream(
             "</part_theme_catalog>\n\n"
             f"{part_viewpoint_stats_md}\n\n"
             "基础 Part 中不属于重做目标、且未被新证据影响的有效信息应保留；受新主题影响的总结、观点和引用必须更新。"
-            "不要自行复制客观统计表，系统会在新 Part 校验后确定性注入一次。\n\n"
+            f"不要自行复制客观统计表，系统会在新 Part 校验后确定性注入一次。\n{writer_instruction}\n\n"
             + _build_writer_part_query(part_meta, quantitative_first=False)
         )
         part_messages = [_report_writer_system_message()]
@@ -4308,6 +4538,8 @@ async def partial_report_rerun_stream(
         new_part = validate_single_part(writer_round.out, target["part_title"])
         if part_stats and part_stats in new_part:
             raise ValueError("模型输出夹带了系统统计块，已拒绝重复插表")
+        if comparison and has_model_stats_table(new_part):
+            raise ValueError("模型改写了应由 Python 生成的客观统计表，本次保留原报告。")
         part_messages.extend([
             {"role": "user", "content": part_query},
             {"role": "assistant", "content": writer_round.out},
@@ -4332,6 +4564,7 @@ async def partial_report_rerun_stream(
             new_part,
             source.get("stats_md") or "",
             plan,
+            blocks=stats_blocks_by_part,
         )
         if part_stats and new_part.count(part_stats) != 1:
             raise ValueError("新 Part 的客观统计未能安全地只注入一次")
@@ -4375,6 +4608,8 @@ async def partial_report_rerun_stream(
                 error=type(review_error).__name__,
             )
         core_block = clean_writer_output(core_block, step="core")
+        if comparison and has_model_stats_table(core_block):
+            raise ValueError("核心结论包含模型生成的客观统计表，本次保留原报告。")
         patched_report = replace_core_block(patched_report, core_block)
 
         action_query = (
@@ -4438,12 +4673,26 @@ async def partial_report_rerun_stream(
             "coverage": "量表均值的最高/最低、两两关系、排序、名次和并列关系",
             "catalog_group_count": len(comparison_catalog),
         })
+        if comparison and render_scale_comparison(comparison[1]) not in patched_report:
+            raise ValueError("量表对比表未通过最终校验，本次保留原报告。")
         report_charts = await build_report_charts(
-            patched_report, scale_distributions=source.get("scale_distributions"),
+            patched_report, scale_distributions=distributions,
             stats_blocks=(base.get("input_snapshot") or {}).get("stats_blocks"),
             report_mode=resolve_report_mode(base),
+            use_llm=not bool(layouts),
             on_attempt_event=usage_tracker.callback("finalize") if usage_tracker else None,
         )
+        if comparison:
+            expected_views = {"rating_stacked"}
+            if all(item["dist"]["boxplot_eligible"] for item in comparison[1]):
+                expected_views.add("boxplot")
+            if not any(
+                item["heading"] == "量表评分对比"
+                and expected_views <= {view["type"] for view in item["recommended"]}
+                and len(item["data"].get("stacked_rows") or []) == len(comparison[1])
+                for item in report_charts["items"]
+            ):
+                raise ValueError("量表对比图表未通过校验，本次保留原报告。")
         elapsed_seconds = round(time.monotonic() - started, 3)
         base_cluster_metrics = deepcopy(
             artifacts.get("open_text_cluster_metrics") or {}
@@ -4471,6 +4720,8 @@ async def partial_report_rerun_stream(
             "theme_elapsed_seconds": partial_cluster_metrics.get("elapsed_seconds", 0),
             "writer_round_count": writer_round_count,
             "writer_models": list(dict.fromkeys(writer_models)),
+            **({"stats_layouts": layouts} if layouts else {}),
+            **({"stats_intent": stats_intent} if stats_intent else {}),
             "token_usage": {
                 "available": False,
                 "reason": "当前 LLM 客户端未返回可持久化的 Token usage。",
@@ -4504,6 +4755,11 @@ async def partial_report_rerun_stream(
             "report_completed_at": datetime.now().isoformat(timespec="milliseconds"),
             "report_duration_seconds": elapsed_seconds,
         }
+        if distributions:
+            if not frozen.get("partial_rerun_source"):
+                snapshot["input_snapshot"] = {**frozen, "plan": plan, "partial_rerun_source": source}
+            if not frozen.get("scale_distributions") and not source.get("scale_distributions"):
+                snapshot["input_snapshot"]["scale_distributions"] = distributions
         if usage_tracker:
             usage_tracker.finalize_open_attempts()
             snapshot["report_llm_usage"] = usage_tracker.snapshot()
@@ -4751,6 +5007,7 @@ async def qa_stream(
             selected_version = snapshot["version"]
             qa_source = dict(sess)
             qa_source.update(snapshot)
+            qa_source["input_snapshot"] = snapshot.get("input_snapshot")
         else:
             if version not in (None, 1):
                 raise ValueError("该报告不支持版本切换")
@@ -4764,6 +5021,7 @@ async def qa_stream(
         )
         yield sse_event({"type": "qa_scope", "message": _describe_qa_context_scope(qa_context)})
         answer_text, qa_model, qa_context = await _answer_qa_direct(qa_source, question)
+        answer_text, charts = await _finalize_qa_charts(qa_source, question, answer_text)
         for event in _content_events(answer_text):
             yield event
         # 模型回答期间可能发生改名；提交 QA 前重读并在最新版本快照上更新。
@@ -4776,10 +5034,7 @@ async def qa_stream(
             else sess
         )
         qa_messages = list(snapshot.get("qa_messages") or [])
-        qa_messages.extend([
-            {"role": "user", "content": question, "ts": datetime.now().isoformat()},
-            {"role": "ai", "content": answer_text, "ts": datetime.now().isoformat()},
-        ])
+        qa_messages.extend(_qa_turn(question, answer_text, charts))
         if uses_versions:
             update_report_version(
                 sess,
@@ -4823,6 +5078,7 @@ async def qa_stream(
         yield sse_event({
             "type": "qa_done",
             "answer": answer_text,
+            **({"charts": charts} if charts else {}),
             **({"version": selected_version} if selected_version else {}),
         })
     except Exception as e:
@@ -4876,6 +5132,7 @@ async def history_qa_stream(
             selected_version = snapshot["version"]
             qa_source = dict(entry)
             qa_source.update(snapshot)
+            qa_source["input_snapshot"] = snapshot.get("input_snapshot")
         else:
             if version not in (None, 1):
                 raise ValueError("该报告不支持版本切换")
@@ -4889,6 +5146,7 @@ async def history_qa_stream(
         )
         yield sse_event({"type": "qa_scope", "message": _describe_qa_context_scope(qa_context)})
         answer_text, qa_model, qa_context = await _answer_qa_direct(qa_source, question)
+        answer_text, charts = await _finalize_qa_charts(qa_source, question, answer_text)
         for event in _content_events(answer_text):
             yield event
 
@@ -4907,10 +5165,7 @@ async def history_qa_stream(
                 else current_entry
             )
             qa_messages = list(current_snapshot.get("qa_messages") or [])
-            qa_messages.extend([
-                {"role": "user", "content": question, "ts": datetime.now().isoformat()},
-                {"role": "ai", "content": answer_text, "ts": datetime.now().isoformat()},
-            ])
+            qa_messages.extend(_qa_turn(question, answer_text, charts))
             if uses_versions:
                 update_report_version(
                     current_entry,
@@ -4971,6 +5226,7 @@ async def history_qa_stream(
         yield sse_event({
             "type": "qa_done",
             "answer": answer_text,
+            **({"charts": charts} if charts else {}),
             **({"version": selected_version} if selected_version else {}),
         })
     except Exception as e:

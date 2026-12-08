@@ -7,13 +7,67 @@ import survey_plan
 from app.services.report_render import _prep_export_md
 from app.services.stats_presentation import (
     inject_qualitative_stats,
+    parse_partial_stats_spec,
+    parse_scale_selection,
     render_qualitative_stats_by_part,
     render_stats_appendix,
+    scale_options,
 )
-from survey_stats import compute, structured_tables
+from survey_stats import build_scale_distribution_catalog, compute, structured_tables
 
 
 class StatsPresentationTests(unittest.TestCase):
+    def test_comparison_selection_controls_previous_tables(self):
+        columns = [{"index": i, "name": name, "role": "scale", "min": 1, "max": 5}
+                   for i, name in enumerate(("曲目 A", "曲目 B", "曲目 C"))]
+        plan = {"columns": columns, "parts": [{"name": "音乐", "column_indexes": [0, 1, 2]}]}
+        rows = [[col["name"] for col in columns], *[[1, 2, 4]] * 5, *[[5, 4, 3]] * 5]
+        pool = build_scale_distribution_catalog(rows, plan)
+        for dist in pool:
+            del dist["stddev"]  # Older distributions can still determine it from the exact counts.
+        options = scale_options(pool, plan)
+        stats, _ = compute(rows, plan)
+        cross = (
+            "\n\n**按画像分组**\n\n| 画像取值 | 样本量 | 均值 |\n| --- | --- | --- |\n"
+            "| 甲 | 5 | 1.00 |\n| 乙 | 5 | 5.00 |\n\n"
+        )
+        stats = stats.replace("### 曲目 B", cross + "### 曲目 B")
+        for keep_single, keep_cross in ((False, True), (False, False), (True, True)):
+            raw = ('{"action":"combine","question_ids":["p1-q0","p1-q1"],'
+                   f'"keep_single":{str(keep_single).lower()},"keep_cross":{str(keep_cross).lower()}' + '}')
+            spec = parse_partial_stats_spec(raw, options)
+            selected = parse_scale_selection(spec["question_ids"], options)
+            result = render_qualitative_stats_by_part(stats, plan, comparison=(spec, selected))["Part 1 音乐"]
+            self.assertIn("| 曲目 A | 3.0000 | 3 | 2.0000 | 10 | 5 (50.0%)", result)
+            self.assertIn("**曲目 C**", result)
+            self.assertEqual("**曲目 B**" in result, keep_single)
+            self.assertEqual("**按画像分组**" in result, keep_cross)
+
+    def test_injection_replaces_repeated_part_notice_and_preserves_other_quotes(self):
+        stats = """## Part 1 评分
+### 总体
+| 取值 | 频数 | 占比 |
+| --- | --- | --- |
+| 4 | 5 | 100.0% |
+"""
+        report = """## Part 1 评分
+**本节总结**
+玩家普遍反馈积极。
+
+> 本节仅用于理解定性样本，不作总体推断。
+> 仅反映本次定性样本，不宜用于总体推断。
+### 玩家反馈
+> 这首曲子适合高光视频。
+## Part 2 其他
+> 这里是另一个章节的说明。
+"""
+        result = inject_qualitative_stats(report, stats)
+        self.assertEqual(result.count("不作总体推断"), 1)
+        self.assertNotIn("不宜用于总体推断", result)
+        self.assertIn("> 这首曲子适合高光视频。", result)
+        self.assertIn("> 这里是另一个章节的说明。", result)
+        self.assertLess(result.index("以下统计"), result.index("### 玩家反馈"))
+
     def test_legacy_and_split_profile_plans_are_byte_identical(self):
         rows = [
             ["段位", "模式"],

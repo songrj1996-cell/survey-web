@@ -1942,26 +1942,32 @@ function saveActiveReportUi() {
   const ctx = activeReportCtx();
   const qa = $('qa-messages');
   const inline = $('feishu-link-inline');
-  if (qa) ctx.qaHtml = qa.innerHTML;
+  if (qa) ctx.qaHtml = ctx.qaMessages?.length ? '' : qa.innerHTML;
   if (inline) ctx.feishuLinkHtml = inline.innerHTML;
 }
 
 function normalizeQAMessages(messages) {
   if (!Array.isArray(messages)) return [];
   return messages
-    .filter(m => m && (m.role === 'user' || m.role === 'ai') && String(m.content || '').trim())
+    .filter(m => m && ['user', 'ai', 'assistant'].includes(m.role) && String(m.content || '').trim())
     .map(m => ({
-      role: m.role,
+      role: m.role === 'assistant' ? 'ai' : m.role,
       content: String(m.content || ''),
       ts: m.ts || '',
+      ...(m.role !== 'user' && Array.isArray(m.charts?.items) ? { charts: m.charts } : {}),
     }));
+}
+
+function clearQAMessages(container) {
+  container.querySelectorAll('.qa-message__bubble').forEach(bubble => window.ReportCharts?.dispose?.(bubble));
+  container.replaceChildren();
 }
 
 function renderQAMessages(messages) {
   const container = $('qa-messages');
   if (!container) return;
-  container.innerHTML = '';
-  normalizeQAMessages(messages).forEach(m => appendQABubble(m.role, m.content));
+  clearQAMessages(container);
+  normalizeQAMessages(messages).forEach((m, index) => appendQABubble(m.role, m.content, false, m.charts, index));
   updateQaBadge();
 }
 
@@ -2611,12 +2617,12 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
     console.error('[report] Markdown render failed, falling back to plain text:', error);
     reportContent.textContent = md || '';
   }
-  if (preserveQa && ctx.qaHtml) {
-    $('qa-messages').innerHTML = ctx.qaHtml;
-  } else if (preserveQa && normalizeQAMessages(ctx.qaMessages).length) {
+  if (preserveQa && normalizeQAMessages(ctx.qaMessages).length) {
     renderQAMessages(ctx.qaMessages);
   } else {
-    $('qa-messages').innerHTML = '';
+    const qaContainer = $('qa-messages');
+    clearQAMessages(qaContainer);
+    if (preserveQa && ctx.qaHtml) qaContainer.innerHTML = ctx.qaHtml;
   }
   const lb = $('feishu-link-box'); if (lb) lb.remove();
   const li = $('feishu-link-inline');
@@ -3495,6 +3501,7 @@ async function sendQA() {
 
   const qaMode = state.viewMode;
   const qaCtx = activeReportCtx();
+  const responseIndex = (qaCtx.qaMessages?.length || 0) + 1;
   const qaReportId = activeReportId();
   const qaVersion = activeVersionNumber(qaCtx);
   const isSameQaTarget = () => (
@@ -3514,6 +3521,7 @@ async function sendQA() {
   try {
     let answer = '';
     let finalAnswer = '';
+    let finalCharts;
 
     const url = qaMode === 'history' ? '/api/history-qa' : '/api/qa';
     const body = qaMode === 'history'
@@ -3538,8 +3546,9 @@ async function sendQA() {
       }
       if (ev.type === 'qa_done') {
         finalAnswer = ev.answer || answer;
+        finalCharts = ev.charts;
         if (isSameQaTarget()) {
-          ensureTypingBubble().innerHTML = renderMarkdown(finalAnswer);
+          renderQABubbleAnswer(ensureTypingBubble(), finalAnswer, finalCharts, responseIndex);
         }
       }
     });
@@ -3548,7 +3557,7 @@ async function sendQA() {
       qaCtx.qaMessages = normalizeQAMessages([
         ...(qaCtx.qaMessages || []),
         { role: 'user', content: question },
-        { role: 'ai', content: finalAnswer },
+        { role: 'ai', content: finalAnswer, charts: finalCharts },
       ]);
     }
   } catch (e) {
@@ -3570,7 +3579,20 @@ async function sendQA() {
   }
 }
 
-function appendQABubble(role, text, isTyping = false) {
+function renderQABubbleAnswer(bubble, text, charts, index) {
+  bubble.innerHTML = renderMarkdown(text || '');
+  if (!bubble.querySelector('table')) return;
+  const ctx = activeReportCtx();
+  window.ReportCharts?.enhance(bubble, {
+    mode: ctx.mode,
+    selectedVersion: activeVersionNumber(ctx),
+    reportCharts: charts,
+    qaMessageIndex: index,
+  }, activeReportId());
+  bubble.classList.toggle('qa-message__bubble--charted', Boolean(bubble.querySelector('.report-chart-block')));
+}
+
+function appendQABubble(role, text, isTyping = false, charts, index) {
   const container = $('qa-messages');
   const msgDiv = document.createElement('div');
   msgDiv.className = `qa-message qa-message--${role}`;
@@ -3586,13 +3608,12 @@ function appendQABubble(role, text, isTyping = false) {
     bubble.innerHTML = '<div class="typing-indicator"><span></span><span></span><span></span></div>';
   } else if (role === 'user') {
     bubble.textContent = text;
-  } else {
-    bubble.innerHTML = renderMarkdown(text || '');
   }
 
   msgDiv.appendChild(avatar);
   msgDiv.appendChild(bubble);
   container.appendChild(msgDiv);
+  if (!isTyping && role !== 'user') renderQABubbleAnswer(bubble, text, charts, index);
   container.scrollTop = container.scrollHeight;
   if (!isTyping) updateQaBadge();
   return bubble;

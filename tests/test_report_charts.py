@@ -11,6 +11,8 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 
+from fastapi import HTTPException
+
 import survey_stats
 from app.services import export_download, history_service, report_charts, report_history
 from app.services import report_render, report_versions, survey_service
@@ -89,6 +91,22 @@ class ScaleDistributionTests(unittest.TestCase):
 
 
 class ChartRecommendationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_abbreviated_rating_names_require_matching_sample_mean_and_unique_part(self):
+        pool = survey_stats.build_scale_distribution_catalog(*ratings_fixture())
+        for dist in pool:
+            dist["question_name"] += " 作为高光视频配乐的评分"
+            dist["short_label"] = dist["question_name"]
+        other = {**pool[0], "part_name": "另一组", "part_index": 2, "col_index": 10}
+        self.assertIsNone(report_charts._match_scale([*pool, other], "曲目 A", (), 125, mean=3.82))
+        self.assertIsNone(report_charts._match_scale(pool, "曲目 A", (), 124, mean=3.82))
+        self.assertIsNone(report_charts._match_scale(pool, "曲目 A", (), 125, mean=3.76))
+        self.assertIsNone(report_charts._match_scale(pool, "曲目 A", (), 125))
+        report = RATINGS.replace("## 4.1 评分对比", "## Part 1 评分对比")
+        result = await report_charts.build_report_charts(report, scale_distributions=[*pool, other], use_llm=False)
+        self.assertIn("rating_stacked", types(result))
+        self.assertEqual([row["label"] for row in result["items"][0]["data"]["boxplot_series"]],
+                         ["曲目 A", "曲目 B", "曲目 C"])
+
     def test_percentage_cell_formats_and_bounds(self):
         for cell, expected in (
             ("67.2%", (67.2, None)), ("67.2％", (67.2, None)),
@@ -210,6 +228,85 @@ class ChartRecommendationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ChartLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_qa_streams_include_frozen_charts_and_preserve_selected_version(self):
+        rows, plan = ratings_fixture()
+        pool = survey_stats.build_scale_distribution_catalog(rows, plan)
+        snapshot = {
+            "version": 1, "kind": "initial", "report_md": RATINGS,
+            "input_snapshot": {"plan": plan, "partial_rerun_source": {"scale_distributions": pool}},
+            "qa_context_md": "<qa_context>合成报告</qa_context>",
+            "qa_messages": [{"role": "ai", "content": "旧纯文本回答"}],
+        }
+        other = {
+            "version": 2, "kind": "regenerate", "report_md": "# 另一版",
+            "input_snapshot": {"plan": plan, "scale_distributions": []},
+        }
+        question = "把曲目 A 和曲目 C 放在一起做箱型图"
+        choice = '{"qa_chart":{"question_ids":["p1-q0","p1-q2"],"view":"boxplot"}}'
+        for history in (False, True):
+            with self.subTest(history=history), tempfile.TemporaryDirectory(prefix="survey-qa-charts-") as tmp:
+                source = {
+                    "id": f"synthetic-qa-{history}", "mode": "standard",
+                    "report_versions": [deepcopy(snapshot), deepcopy(other)], "active_report_version": 2,
+                }
+                source_id = source["id"]
+                original_other = report_versions.resolve_report_version(source, 2)
+                fake_model = AsyncMock(return_value=(choice, "synthetic-model"))
+                with (
+                    patch.object(history_storage, "HISTORY_FILE", str(Path(tmp) / "history.json")),
+                    patch.object(survey_service, "call_model", fake_model),
+                    patch.object(survey_service, "_current_login", AsyncMock(return_value=None)),
+                    patch.object(survey_service, "_report_session_version_source", return_value=source),
+                    patch.object(survey_service, "require_session_access", return_value=source),
+                    patch.object(survey_service, "get_session", side_effect=HTTPException(404)),
+                    patch.object(survey_service, "save_session") as save_session,
+                    patch.object(survey_service, "save_to_history"),
+                    patch.object(survey_service, "audit_log", AsyncMock()),
+                ):
+                    if history:
+                        history_storage._save_history([source])
+                        stream = survey_service.history_qa_stream(source_id, question, [source], object(), version=1)
+                    else:
+                        stream = survey_service.qa_stream(source_id, question, object(), version=1)
+                    events = _event_payloads([event async for event in stream])
+                    stored = history_storage._load_history()[0] if history else save_session.call_args.args[1]
+                self.assertEqual(events[-1]["type"], "qa_done", events)
+                self.assertEqual(events[-1]["version"], 1)
+                self.assertIn("| 量表题目 | 均值 |", events[-1]["answer"])
+                charts = events[-1]["charts"]
+                self.assertEqual(types(charts), ["boxplot", "rating_stacked", "vertical_bar"])
+                first, last = charts["items"][0]["data"]["boxplot_series"]
+                for item, frozen in ((first, pool[0]), (last, pool[2])):
+                    for field in ("q1", "q3", "whisker_low", "whisker_high", "outliers"):
+                        self.assertEqual(item[field], frozen[field])
+                saved = report_versions.resolve_report_version(stored, 1)["qa_messages"]
+                self.assertEqual(saved[0], snapshot["qa_messages"][0])
+                self.assertEqual(saved[-1]["charts"], charts)
+                self.assertEqual(saved[-1]["content"], events[-1]["answer"])
+                self.assertEqual(report_versions.resolve_report_version(stored, 2), original_other)
+                fake_model.assert_awaited_once()
+                prompt = "\n".join(m["content"] for m in fake_model.await_args.args[2])
+                self.assertIn('"id":"p1-q2"', prompt)
+                self.assertIn('"boxplot":true', prompt)
+
+    async def test_qa_replaces_model_table_numbers_and_explains_missing_frozen_scope(self):
+        rows, plan = ratings_fixture()
+        pool = survey_stats.build_scale_distribution_catalog(rows, plan)
+        source = {"input_snapshot": {"plan": plan, "scale_distributions": pool}}
+        text, charts = await survey_service._finalize_qa_charts(
+            source, "评分对比", RATINGS.replace("3.82", "999").replace("| 125 |", "| 888 |"),
+        )
+        self.assertIn("3.8240", text)
+        self.assertNotIn("999", text)
+        self.assertNotIn("888", text)
+        self.assertEqual(types(charts)[0], "boxplot")
+        text, charts = await survey_service._finalize_qa_charts(
+            {"version": 2, "plan": plan, "scale_distributions": pool},
+            "生成箱型图", '{"qa_chart":{"question_ids":["p1-q0"],"view":"boxplot"}}',
+        )
+        self.assertIn("缺少可核验的数据", text)
+        self.assertIsNone(charts)
+
     async def test_quick_freezes_and_saves_charts_and_preserves_audit_body_index(self):
         rows, plan = ratings_fixture()
         sess = {"mode": "standard", "report_mode": "quick", "rows": rows,
