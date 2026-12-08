@@ -73,6 +73,19 @@ class FeishuExportFormatTests(unittest.TestCase):
         self.assertNotIn("## 核心结论", joined)
         self.assertIn("### Part 1 玩家画像与聊天意愿：关键发现", joined)
 
+    def test_bold_opening_section_headings_use_plain_callout_titles(self):
+        report = (
+            "## **一、调研背景**\n\n背景正文。\n\n"
+            "## **核心结论**\n\n核心正文。\n\n"
+            "## **正文**\n\n分析内容。"
+        )
+        background, core = _extract_feishu_callout_sections(report)
+
+        self.assertEqual((background["kind"], background["title"]), ("background", "一、调研背景"))
+        self.assertEqual((core["kind"], core["title"]), ("core", "核心结论"))
+        self.assertEqual([line for line in core["lines"] if line], ["核心正文。"])
+        self.assertIn("## **核心结论**", _prep_feishu_export_md(report, include_disclaimer=False))
+
     def test_callout_children_are_body_blocks_with_rich_group_titles(self):
         lines = _extract_feishu_callout_sections(SAMPLE_REPORT)[0]["lines"]
         children = _core_callout_children(lines)
@@ -222,6 +235,26 @@ class FeishuExportFormatTests(unittest.TestCase):
         self.assertEqual(first[2]["text_element_style"], {"italic": True})
         self.assertEqual(second[2]["text_element_style"], {"bold": True})
 
+    def test_core_colors_only_leading_bold_runs_in_paragraphs(self):
+        paragraph, subtitle, quote = _core_callout_children([
+            "**结论首句。**__补充判断。__ 普通正文 **行内强调**。",
+            "**通用配乐的取舍建议与依据**",
+            "> **引语强调**。",
+        ])
+        purple_bold = {"bold": True, "text_color": _FONT_PURPLE}
+
+        runs = [element["text_run"] for element in paragraph["text"]["elements"]]
+        self.assertEqual(runs[:2], [
+            {"content": "结论首句。", "text_element_style": purple_bold},
+            {"content": "补充判断。", "text_element_style": purple_bold},
+        ])
+        self.assertEqual(runs[2], {"content": " 普通正文 "})
+        self.assertEqual(runs[3], {"content": "行内强调", "text_element_style": {"bold": True}})
+        self.assertEqual(subtitle["text"]["elements"], [
+            {"text_run": {"content": "通用配乐的取舍建议与依据", "text_element_style": purple_bold}},
+        ])
+        self.assertEqual(quote["quote"]["elements"][0]["text_run"]["text_element_style"], {"bold": True})
+
 
 class _FakeResponse:
     def __init__(self, payload):
@@ -281,12 +314,14 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
             "app.integrations.feishu_client._list_doc_blocks",
             new=AsyncMock(return_value=blocks),
         ):
+            section, = _extract_feishu_callout_sections(
+                "## **核心结论**\n\n### 总体判断\n正文\n### Part 1 玩家画像：关键发现\n- **要点**：内容"
+            )
             changed = await _replace_section_with_callout(
                 client,
                 {"Authorization": "Bearer test"},
                 "doc",
-                "核心结论",
-                ["### 总体判断", "正文", "### Part 1 玩家画像：关键发现", "- **要点**：内容"],
+                **section,
             )
 
         self.assertTrue(changed)

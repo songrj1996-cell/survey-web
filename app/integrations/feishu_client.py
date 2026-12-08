@@ -572,6 +572,18 @@ def _is_sample_note(text: str) -> bool:
     return bool(_SAMPLE_NOTE_RE.match(text.strip().removeprefix(">").lstrip().lstrip("*").lstrip()))
 
 
+def _color_leading_bold_runs(elements: list[dict], color: int = _FONT_PURPLE) -> list[dict]:
+    length = 0
+    for element in elements:
+        run = element["text_run"]
+        if not run.get("text_element_style", {}).get("bold"):
+            break
+        length += len(run["content"])
+    if not length:
+        return elements
+    return _style_text_elements(elements, {}, prefix_length=length, prefix_style={"text_color": color})
+
+
 def _core_callout_children(lines: list[str], *, player_cases: bool = False) -> list[dict]:
     """用富文本子标题、引用和原生嵌套列表保留核心结论框内的阅读层级。"""
     children: list[dict] = []
@@ -597,17 +609,7 @@ def _core_callout_children(lines: list[str], *, player_cases: bool = False) -> l
                 content = f"**{rich_ordered[1]}**{rich_ordered[2]}" if rich_ordered else ordered[1]
                 item = _text_block(content, _BT_ORDERED)
                 if not list_stack:
-                    elements = item["ordered"]["elements"]
-                    length = 0
-                    for element in elements:
-                        run = element["text_run"]
-                        if not run.get("text_element_style", {}).get("bold"):
-                            break
-                        length += len(run["content"])
-                    if length:
-                        item["ordered"]["elements"] = _style_text_elements(
-                            elements, {}, prefix_length=length, prefix_style={"text_color": _FONT_PURPLE},
-                        )
+                    item["ordered"]["elements"] = _color_leading_bold_runs(item["ordered"]["elements"])
             if list_stack:
                 list_stack[-1][1].setdefault("children", []).append(item)
             else:
@@ -633,7 +635,9 @@ def _core_callout_children(lines: list[str], *, player_cases: bool = False) -> l
         if quote:
             children.append(_text_block(quote.group(1), _BT_QUOTE))
             continue
-        children.append(_text_block(text))
+        paragraph = _text_block(text)
+        paragraph["text"]["elements"] = _color_leading_bold_runs(paragraph["text"]["elements"])
+        children.append(paragraph)
     return children
 
 
