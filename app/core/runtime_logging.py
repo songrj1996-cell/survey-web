@@ -546,11 +546,10 @@ class SuccessfulStaticAccessFilter(logging.Filter):
             client, method, raw_path, _http_version, status = record.args[:5]
             path = str(raw_path).split("?", 1)[0]
             is_static = path.startswith("/static/") or path == "/favicon.ico"
-            is_group_task_poll = str(method).upper() == "GET" and (
-                path == "/api/group-tasks"
-                or bool(re.fullmatch(r"/api/group-tasks/[0-9a-f]{32}", path))
+            is_task_poll = str(method).upper() == "GET" and bool(
+                re.fullmatch(r"/api/(?:group-tasks|report-jobs)(?:/[0-9a-f]{32})?", path)
             )
-            if (is_static or is_group_task_poll) and 200 <= int(status) < 400:
+            if (is_static or is_task_poll) and 200 <= int(status) < 400:
                 _take_access_operator(client)
                 return False
         except Exception:

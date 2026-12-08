@@ -1,6 +1,8 @@
 /* Detached report jobs share Step 4 with the existing foreground audit flow. */
 window.ReportJobs = (() => {
   const endpoint = '/api/report-jobs';
+  const runningPollMs = 4000;
+  const idlePollMs = 30000;
   const watchKey = 'watchingJobId';
   const maxConcurrentJobs = 2;
   const notifiedKey = 'survey-report-job-notifications';
@@ -15,7 +17,9 @@ window.ReportJobs = (() => {
   let watchingRequest = 0;
   let enabled = false;
   let restored = false;
+  let pollTimer = null;
   let listRequest = null;
+  let listRequestChanges = 0;
   let changes = 0;
   let startingReport = false;
   let progressView = null;
@@ -324,6 +328,7 @@ window.ReportJobs = (() => {
       renderGlobal();
       if (watched.status !== 'running') {
         closeStream();
+        if (!hasRunningJob()) schedulePoll();
         if (watched.status === 'completed') complete(watched);
       }
     };
@@ -374,10 +379,32 @@ window.ReportJobs = (() => {
     return latest;
   }
 
+  function hasRunningJob() {
+    return [...jobs.values()].some(job => job.status === 'running');
+  }
+
+  function clearPollTimer() {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+
+  function schedulePoll() {
+    clearPollTimer();
+    if (!enabled || document.hidden || listRequest) return;
+    pollTimer = window.setTimeout(refresh, hasRunningJob() ? runningPollMs : idlePollMs);
+  }
+
   async function refresh() {
     if (!enabled) return;
-    if (listRequest) return listRequest;
+    clearPollTimer();
+    if (listRequest) {
+      if (listRequestChanges === changes) return listRequest;
+      // A task operation made the in-flight list stale. Fetch again once it settles.
+      await listRequest;
+      return refresh();
+    }
     const started = changes;
+    listRequestChanges = started;
     listRequest = (async () => {
       try {
         const list = await api();
@@ -407,16 +434,23 @@ window.ReportJobs = (() => {
           if (job.status === 'completed') complete(job);
         }
       } catch { /* The next poll retries transient failures. */ }
-    })().finally(() => { listRequest = null; });
+    })().finally(() => {
+      listRequest = null;
+      schedulePoll();
+    });
     return listRequest;
   }
 
   async function start(path, body) {
-    const job = await api(path, 'POST', body);
-    changes++;
-    acceptSummary(job);
-    renderGlobal();
-    return job;
+    try {
+      const job = await api(path, 'POST', body);
+      changes++;
+      acceptSummary(job);
+      renderGlobal();
+      return job;
+    } finally {
+      void refresh();
+    }
   }
 
   async function startReport(options) {
@@ -513,6 +547,7 @@ window.ReportJobs = (() => {
         renderGlobal();
         renderWatched();
       }
+      if (action !== 'retry') void refresh();
     }
   }
 
@@ -520,6 +555,7 @@ window.ReportJobs = (() => {
     const allowed = PlatformPermissions.allowed('survey');
     if (!allowed) {
       enabled = false;
+      clearPollTimer();
       changes++;
       detach();
       jobs.clear();
@@ -562,8 +598,10 @@ window.ReportJobs = (() => {
       readJobIds(trackedRunningKey).forEach(id => trackedRunning.add(id));
     }
   });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-  window.setInterval(() => { if (!document.hidden) refresh(); }, 4000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearPollTimer();
+    else void refresh();
+  });
   window.setInterval(() => {
     document.querySelectorAll('[data-report-job-clock]').forEach(node => {
       const job = jobs.get(node.dataset.reportJobClock);
@@ -576,7 +614,10 @@ window.ReportJobs = (() => {
 
   return {
     startReport, startPartial: body => start('/partial-rerun', body),
-    watch, currentSessionJob, watching: () => Boolean(watched), detach, showCurrent,
+    watch: async (id, options) => {
+      try { await watch(id, options); } finally { void refresh(); }
+    },
+    currentSessionJob, watching: () => Boolean(watched), detach, showCurrent,
     renderHistory, refresh, syncAccess,
     actOnWatched: action => manage(action, watched?.job_id),
     cancelWatched: () => manage('cancel', watched?.job_id),

@@ -349,6 +349,33 @@ class RuntimeLoggingTests(unittest.TestCase):
                 )
                 self.assertIs(access_filter.filter(record), expected)
 
+    def test_successful_report_job_polling_is_hidden_but_other_requests_remain(self):
+        access_filter = runtime_logging.SuccessfulStaticAccessFilter()
+        job_path = "/api/report-jobs/3eff1a085dcb480dae6b555c9a9b92fc"
+        cases = (
+            ("GET", "/api/report-jobs", 200, False),
+            ("GET", job_path, 200, False),
+            ("GET", f"{job_path}?check=1", 304, False),
+            ("GET", "/api/report-jobs", 403, True),
+            ("GET", "/api/report-jobs", 500, True),
+            ("GET", job_path, 500, True),
+            ("GET", f"{job_path}/events", 200, True),
+            ("POST", "/api/report-jobs/start", 202, True),
+            ("DELETE", job_path, 204, True),
+        )
+        for method, path, status, expected in cases:
+            with self.subTest(method=method, path=path, status=status):
+                record = logging.LogRecord(
+                    "uvicorn.access",
+                    logging.INFO,
+                    "",
+                    0,
+                    '%s - "%s %s HTTP/%s" %d',
+                    ("127.0.0.1:50000", method, path, "1.1", status),
+                    None,
+                )
+                self.assertIs(access_filter.filter(record), expected)
+
     def test_hidden_static_resource_consumes_its_operator_mapping(self):
         client = ("127.0.0.1", 50124)
         runtime_logging.register_access_operator(client, "资源请求用户")
