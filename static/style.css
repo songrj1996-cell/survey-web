@@ -16602,6 +16602,9 @@ body {
   --report-chart-accent: #9b7bf9;
   --report-chart-mean: #fbbf24;
   --report-chart-outlier: #fb7185;
+  --report-chart-low-fill: #334155;
+  --report-chart-low-stripe: #475569;
+  --report-chart-low-border: #94a3b8;
   --report-chart-color-1: #7b5bd3;
   --report-chart-color-2: #247b9e;
   --report-chart-color-3: #7050d6;
@@ -16616,6 +16619,9 @@ body {
   --report-chart-accent: #6747c9;
   --report-chart-mean: #a86508;
   --report-chart-outlier: #bc3754;
+  --report-chart-low-fill: #e2e8f0;
+  --report-chart-low-stripe: #cbd5e1;
+  --report-chart-low-border: #64748b;
 }
 
 .report-chart-block {
@@ -16802,6 +16808,24 @@ body {
 .report-chart-key-outlier::before {
   border: 1.5px solid var(--report-chart-outlier);
   border-radius: 50%;
+}
+
+.report-chart-low-key {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--report-chart-line);
+  color: var(--report-chart-muted);
+}
+
+.report-chart-low-key::before {
+  content: "";
+  flex: 0 0 14px;
+  height: 10px;
+  border: 1px dashed var(--report-chart-low-border);
+  border-radius: 2px;
+  background: repeating-linear-gradient(45deg, var(--report-chart-low-fill) 0 5px, var(--report-chart-low-stripe) 5px 8px);
 }
 
 .report-chart-original {

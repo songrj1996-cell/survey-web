@@ -10,11 +10,19 @@
   const ACCENT = 'var(--report-chart-accent)';
   const MEAN = 'var(--report-chart-mean)';
   const OUTLIER = 'var(--report-chart-outlier)';
+  const LOW_FILL = 'var(--report-chart-low-fill)';
+  const LOW_STRIPE = 'var(--report-chart-low-stripe)';
+  const LOW_BORDER = 'var(--report-chart-low-border)';
+  const LOW_WARNING = '样本量 < 5，均值不稳定，谨慎解读';
+  const LOW_LEGEND = '灰色斜纹虚线柱表示该分组样本量 < 5（均值不稳定，谨慎解读）';
   const PALETTE = Array.from({ length: 6 }, (_, index) => `var(--report-chart-color-${index + 1})`);
   const cleanups = new WeakMap();
   const actionHeaders = ['建议内容', '优先级', '产品动作', '验证方式', '依据', '不确定性/前提'];
   const totalLabel = /^(?:总计|合计|总体|总样本|total|overall)$/i;
-  const sampleLabel = /^(?:样本量|有效样本|回答人数|该画像总计|n\b)/i;
+  const sampleLabel = /^(?:样本量|有效(?:样本(?:量|数)?|数字回答|回答(?:人数|数)?|人数)|回答人数|总样本|该画像总计|n\b)/i;
+  const meanLabel = /均值|平均分|平均值/;
+  const supportsLowSample = type => type === 'horizontal_bar' || type === 'vertical_bar';
+  let nextPatternId = 0;
 
   function element(tag, className, value) {
     const node = document.createElement(tag);
@@ -321,16 +329,47 @@
     return svg;
   }
 
-  function simpleBars(width, data, label, kind) {
+  function lowSamplePattern(svg) {
+    const id = `report-chart-low-sample-${++nextPatternId}`;
+    const defs = shape(svg, 'defs', {});
+    const pattern = shape(defs, 'pattern', {
+      id, width: 8, height: 8, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)',
+    });
+    rect(pattern, 0, 0, 8, 8, LOW_FILL, { rx: 0 });
+    line(pattern, 1.5, 0, 1.5, 8, { stroke: LOW_STRIPE, 'stroke-width': 3 });
+    return id;
+  }
+
+  function simpleBars(width, data, label, kind, reveal) {
     const rows = data.categories;
+    const low = row => supportsLowSample(kind) && row.low_sample === true;
+    const hasLow = rows.some(low);
     const value = row => row.value ?? row.pct ?? row.count;
     const show = number => data.unit === '%' ? percent(number) : `${format(number)}${data.unit === '分' ? ' 分' : ''}`;
+    const sampleSize = row => Number.isFinite(row.n) ? `n=${format(row.n)}` : '';
+    const annotation = row => [sampleSize(row), '样本<5'].filter(Boolean).join('，');
+    const categoryLabel = (row, limit) => low(row)
+      ? `${fit(row.label.replace(/\s*\*+$/, ''), limit - 1)}*` : fit(row.label, limit);
+    const barMark = (svg, row, n) => {
+      const description = `${row.label} · ${show(n)}`;
+      return low(row) ? mark(svg, `${description}\n${annotation(row)}\n${LOW_WARNING}`, reveal) : mark(svg, description);
+    };
+    const bar = (group, row, pattern, x, y, barWidth, barHeight) => {
+      if (low(row)) {
+        rect(group, x, y, barWidth, barHeight, `url(#${pattern})`, {
+          stroke: LOW_BORDER, 'stroke-dasharray': '4 3', 'stroke-width': 1.2,
+        });
+      } else {
+        rect(group, x, y, barWidth, barHeight, ACCENT);
+      }
+    };
     const min = Math.min(0, ...rows.map(value));
     const max = Math.max(data.unit === '%' ? 100 : 0, ...rows.map(value), 0.01);
     if (kind === 'vertical_bar') {
       const perBand = Math.max(2, Math.floor((width - 60) / 72));
-      const bandHeight = 175;
+      const bandHeight = hasLow ? 202 : 175;
       const svg = canvas(width, bandHeight * Math.ceil(rows.length / perBand), label);
+      const pattern = hasLow ? lowSamplePattern(svg) : null;
       for (let offset = 0; offset < rows.length; offset += perBand) {
         const batch = rows.slice(offset, offset + perBand);
         const top = offset / perBand * bandHeight + 18;
@@ -345,31 +384,45 @@
           const n = value(row);
           const x = 44 + (i + 0.5) * gap;
           const y = yOf(n);
-          const bar = Math.min(45, gap / 2);
-          const group = mark(svg, `${row.label} · ${show(n)}`);
-          rect(group, x - bar / 2, Math.min(y, yOf(0)), bar, Math.max(1, Math.abs(y - yOf(0))), ACCENT);
-          text(group, x, Math.min(y, yOf(0)) - 5, show(n), { 'text-anchor': 'middle' });
-          text(group, x, bottom + 23, fit(row.label, Math.floor(gap / 12)), { 'text-anchor': 'middle' });
+          const barWidth = Math.min(45, gap / 2);
+          const group = barMark(svg, row, n);
+          const labelStyle = { 'text-anchor': 'middle', fill: low(row) ? MUTED : INK };
+          bar(group, row, pattern, x - barWidth / 2, Math.min(y, yOf(0)), barWidth, Math.max(1, Math.abs(y - yOf(0))));
+          text(group, x, Math.min(y, yOf(0)) - 5, show(n), labelStyle);
+          text(group, x, bottom + 23, categoryLabel(row, Math.floor(gap / 12)), labelStyle);
+          if (low(row)) {
+            const noteStyle = { ...labelStyle, 'font-size': 10 };
+            const nLabel = sampleSize(row);
+            if (nLabel) text(group, x, bottom + 37, nLabel, noteStyle);
+            text(group, x, bottom + (nLabel ? 50 : 37), '样本<5', noteStyle);
+          }
         });
       }
       return svg;
     }
-    const svg = canvas(width, rows.length * 34 + 20, label);
+    const wrapNote = hasLow && width < 500;
+    const rowHeight = wrapNote ? 47 : 34;
+    const svg = canvas(width, rows.length * rowHeight + 20, label);
+    const pattern = hasLow ? lowSamplePattern(svg) : null;
     const left = 148;
-    const xOf = n => left + (n - min) / (max - min) * (width - left - 80);
+    const right = hasLow && !wrapNote ? 174 : 80;
+    const xOf = n => left + (n - min) / (max - min) * (width - left - right);
     rows.forEach((row, i) => {
       const n = value(row);
-      const y = 19 + 34 * i;
-      const group = mark(svg, `${row.label} · ${show(n)}`);
-      text(group, left - 10, y + 4, fit(row.label, 11), { 'text-anchor': 'end' });
-      line(group, left, y, width - 72, y, { 'stroke-dasharray': '3 4' });
+      const y = 19 + rowHeight * i;
+      const group = barMark(svg, row, n);
+      const fill = low(row) ? MUTED : INK;
+      text(group, left - 10, y + 4, categoryLabel(row, 11), { 'text-anchor': 'end', fill });
+      line(group, left, y, width - right + 8, y, { 'stroke-dasharray': '3 4' });
       if (kind === 'lollipop') {
         line(group, xOf(0), y, xOf(n), y, { stroke: ACCENT, 'stroke-width': 2 });
         shape(group, 'circle', { cx: xOf(n), cy: y, r: 5, fill: ACCENT });
       } else {
-        rect(group, Math.min(xOf(0), xOf(n)), y - 9, Math.max(1, Math.abs(xOf(n) - xOf(0))), 18, ACCENT);
+        bar(group, row, pattern, Math.min(xOf(0), xOf(n)), y - 9, Math.max(1, Math.abs(xOf(n) - xOf(0))), 18);
       }
-      text(group, xOf(Math.max(0, n)) + 9, y + 4, show(n), { 'font-weight': 600 });
+      const valueLabel = low(row) && !wrapNote ? `${show(n)}（${annotation(row)}）` : show(n);
+      text(group, xOf(Math.max(0, n)) + 9, y + 4, valueLabel, { fill, 'font-weight': 600 });
+      if (low(row) && wrapNote) text(group, left, y + 24, annotation(row), { fill });
     });
     return svg;
   }
@@ -407,8 +460,8 @@
     mean_top2_bar: kpi,
     grouped_bar: grouped,
     heatmap,
-    horizontal_bar: (w, data, label) => simpleBars(w, data, label, 'horizontal_bar'),
-    vertical_bar: (w, data, label) => simpleBars(w, data, label, 'vertical_bar'),
+    horizontal_bar: (w, data, label, reveal) => simpleBars(w, data, label, 'horizontal_bar', reveal),
+    vertical_bar: (w, data, label, reveal) => simpleBars(w, data, label, 'vertical_bar', reveal),
     lollipop: (w, data, label) => simpleBars(w, data, label, 'lollipop'),
     donut,
   };
@@ -435,7 +488,41 @@
   const pctFirst = new RegExp(String.raw`^${pctValue}(?:\s*[(（]\s*${countValue}\s*[)）])?$`);
   const countFirst = new RegExp(String.raw`^${countValue}\s*[(（]\s*${pctValue}\s*[)）]$`);
   const scoreCell = new RegExp(String.raw`^(${chartNumber})\s*分?\s*\*?$`);
+  const sampleCell = new RegExp(String.raw`^${countValue}\s*(?:\\?\*|＊)?$`);
   const chartNumericValue = number => Number(number?.replaceAll(',', ''));
+
+  function withTableSamples(table, data) {
+    if (!data.categories?.length) return data;
+    const headers = Array.from(table.tHead?.rows[0]?.cells || [], clean);
+    const rows = Array.from(table.tBodies).flatMap(body => Array.from(body.rows));
+    const sampleAt = headers.findIndex((label, index) => index > 0 && sampleLabel.test(label));
+    const sampleRow = sampleAt < 0 ? rows.find(row => sampleLabel.test(clean(row.cells[0]))) : null;
+    const cells = sampleAt >= 0
+      ? rows.map(row => [clean(row.cells[0]), row.cells[sampleAt]])
+      : headers.slice(1).map((label, i) => [label, sampleRow?.cells[i + 1]]);
+    const byLabel = new Map();
+    for (const [label, cell] of cells) {
+      if (!label || !cell || totalLabel.test(label)) continue;
+      // A duplicate row label cannot reliably identify a saved category.
+      byLabel.set(label, byLabel.has(label) ? null : cell);
+    }
+    if (!byLabel.size) return data;
+    const categories = data.categories.map(category => {
+      const cell = byLabel.get(category.label);
+      if (!cell) return category;
+      const raw = originalCellText(cell);
+      const countText = raw.split(/\s*[(（,，]?\s*样本不足/, 1)[0].trimEnd();
+      const parsed = chartNumericValue(countText.match(sampleCell)?.[1]);
+      const sample = { ...category };
+      if (!Number.isFinite(sample.n) && Number.isFinite(parsed) && parsed >= 0) sample.n = parsed;
+      if (/[*＊]|样本不足|^[<＜]\s*5$/.test(clean(cell)) || (parsed >= 0 && parsed < 5)
+        || (Number.isFinite(sample.n) && sample.n >= 0 && sample.n < 5)) {
+        sample.low_sample = true;
+      }
+      return sample;
+    });
+    return { ...data, categories };
+  }
 
   function pctCell(value) {
     let [, pctText, countText] = value.match(pctFirst) || [];
@@ -453,7 +540,8 @@
     const countIndex = headers.findIndex(label => /^(?:频数|选择人数|人数|计数|次数)$/.test(label));
     const data = { title: heading };
     // Metric rows also identify older comparisons whose first header uses another label.
-    const meanRow = rows.find(row => /均值|平均分|平均值/.test(row[0]));
+    const meanRow = rows.find(row => meanLabel.test(row[0]));
+    const meanIndex = headers.findIndex((label, index) => index > 0 && meanLabel.test(label));
     const entries = meanRow ? headers.slice(1).map((label, i) => {
       const col = i + 1;
       return { label, col, mean: chartNumericValue(meanRow[col]?.match(scoreCell)?.[1]) };
@@ -484,6 +572,12 @@
         }
       }
       choices.push(['horizontal_bar', '横向条形图'], ['vertical_bar', '纵向柱状图']);
+    } else if (meanIndex > 0 && headers.slice(1).some(label => sampleLabel.test(label))) {
+      data.categories = rows.map(row => ({ label: row[0], value: chartNumericValue(row[meanIndex]?.match(scoreCell)?.[1]) }))
+        .filter(row => Number.isFinite(row.value));
+      if (data.categories.length < (headers[0] === '量表题目' ? 1 : 2)) return null;
+      data.unit = '分';
+      choices = [['horizontal_bar', '横向条形图'], ['vertical_bar', '纵向柱状图']];
     } else if (rows.length < 2) {
       return null;
     } else if (/^(?:选项|取值|分值|分数|画像|答案|类别)/.test(headers[0]) && (pctIndex > 0 || countIndex > 0)) {
@@ -596,10 +690,14 @@
     const subtitle = clean(card.querySelector('.report-chart-subtitle'));
     const key = card.querySelector('.report-chart-key');
     const showKey = !key.hidden && key.getClientRects().length > 0 && getComputedStyle(key).visibility === 'visible';
+    const lowKey = card.querySelector('.report-chart-low-key');
     const insetX = 15, insetY = 13; // Card padding plus the 1px border.
     const lineHeight = 18;
+    const keyTextInset = 21;
 
     ctx.font = detailFont;
+    const lowKeyLines = lowKey.hidden ? [] : wrapPngText(ctx, clean(lowKey), svgWidth - keyTextInset);
+    const lowKeyHeight = lowKeyLines.length ? 8 + lineHeight * lowKeyLines.length : 0;
     const subtitleWidth = ctx.measureText(subtitle).width;
     const subtitleLines = wrapPngText(ctx, subtitle, svgWidth);
     ctx.font = titleFont;
@@ -610,7 +708,7 @@
     const subtitleOffset = subtitleLines.length && !sharedRow && titleHeight ? titleHeight + 6 : 0;
     const chartY = insetY + Math.max(titleHeight, subtitleOffset + subtitleLines.length * lineHeight) + 8;
     const width = svgWidth + insetX * 2;
-    const height = chartY + svgHeight + (showKey ? 26 : 0) + insetY;
+    const height = chartY + svgHeight + (showKey ? 26 : 0) + lowKeyHeight + insetY;
     // Keep the complete card within the browser canvas size and area limits.
     const scale = Math.min(2, 16384 / Math.max(width, height), Math.sqrt(32e6 / (width * height)));
     png.width = Math.floor(width * scale);
@@ -632,6 +730,30 @@
     const subtitleX = sharedRow ? insetX + svgWidth - subtitleWidth : insetX;
     subtitleLines.forEach((line, index) => ctx.fillText(line, subtitleX, firstLineY + subtitleOffset + index * lineHeight));
     if (showKey) drawPngBoxKey(ctx, key, resolveColors, insetX, chartY + svgHeight, svgWidth);
+    if (lowKeyHeight) {
+      const keyY = chartY + svgHeight;
+      ctx.fillStyle = resolveColors(GRID);
+      ctx.fillRect(insetX, keyY, svgWidth, 1);
+      ctx.save();
+      roundedRect(ctx, insetX + 0.5, keyY + 12, 13, 10, 2);
+      ctx.fillStyle = resolveColors(LOW_FILL);
+      ctx.fill();
+      ctx.strokeStyle = resolveColors(LOW_BORDER);
+      ctx.setLineDash([4, 3]);
+      ctx.stroke();
+      ctx.clip();
+      ctx.strokeStyle = resolveColors(LOW_STRIPE);
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      for (let dx = -10; dx < 14; dx += 4) {
+        ctx.moveTo(insetX + dx, keyY + 12);
+        ctx.lineTo(insetX + dx + 10, keyY + 22);
+      }
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = resolveColors(MUTED);
+      lowKeyLines.forEach((line, i) => ctx.fillText(line, insetX + keyTextInset, keyY + 17 + i * lineHeight));
+    }
 
     const clone = svg.cloneNode(true);
     clone.style.cssText = 'display:block';
@@ -675,6 +797,8 @@
   function mount(table, item, key, compact) {
     const choices = item.recommended.filter(choice => Object.hasOwn(renders, choice.type)).slice(0, 3);
     if (!choices.length || !item.data) return null;
+    const data = withTableSamples(table, item.data);
+    const hasLow = data.categories?.some(row => row.low_sample === true);
     const original = table.parentElement?.classList.contains('report-table-scroll') ? table.parentElement : table;
     const block = element('div', 'report-chart-block');
     const tools = element('div', 'report-chart-tools');
@@ -694,6 +818,7 @@
     const plot = element('div', 'report-chart-plot');
     const tooltip = element('div', 'report-chart-tooltip');
     const boxKey = element('div', 'report-chart-key');
+    const lowKey = element('div', 'report-chart-low-key', LOW_LEGEND);
     for (const [kind, label] of [
       ['box', '箱体 · 中间 50%'], ['median', '横线 · 中位数'],
       ['mean', '菱形 · 均值'], ['outlier', '红圈 · 离群值'],
@@ -702,7 +827,7 @@
     status.setAttribute('role', 'status');
     const originalPanel = element('div', 'report-chart-original');
     details.append(title, subtitle);
-    card.append(details, plot, tooltip, boxKey);
+    card.append(details, plot, tooltip, boxKey, lowKey);
     tools.append(group, png);
     block.append(tools, card, originalPanel, status);
     original.before(block);
@@ -734,8 +859,8 @@
       const width = Math.max(minimum, Math.min(760, Math.floor(plot.clientWidth || minimum)));
       if (width === lastWidth) return;
       try {
-        const label = [item.data.title, current.label].filter(Boolean).join(' · ');
-        plot.replaceChildren(renders[current.type](width, item.data, label, reveal));
+        const label = [data.title, current.label].filter(Boolean).join(' · ');
+        plot.replaceChildren(renders[current.type](width, data, label, reveal));
         lastWidth = width;
       } catch (error) {
         console.warn('[report-charts] Chart could not be rendered', error);
@@ -751,13 +876,14 @@
       card.hidden = !choice;
       originalPanel.hidden = Boolean(choice);
       boxKey.hidden = choice?.type !== 'boxplot';
+      lowKey.hidden = !hasLow || !supportsLowSample(choice?.type);
       png.disabled = !choice || copying;
       clearCopyFeedback();
       reveal('');
       lastWidth = null;
       if (choice) {
-        const n = item.data.n_label ? ` · ${item.data.n_label}` : '';
-        title.textContent = [item.data.title, choice.label].filter(Boolean).join(' · ') + n;
+        const n = data.n_label ? ` · ${data.n_label}` : '';
+        title.textContent = [data.title, choice.label].filter(Boolean).join(' · ') + n;
         subtitle.textContent = choice.subtitle || '';
         redraw();
       }

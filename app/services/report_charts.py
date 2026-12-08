@@ -128,6 +128,19 @@ def _number(value, suffix=""):
     return parsed if math.isfinite(parsed) else None
 
 
+def _sample_metadata(cell):
+    normalized = cell.replace(r"\*", "*").replace("＊", "*")
+    count_text = re.split(r"\s*[(（,，]?\s*样本不足", normalized, maxsplit=1)[0].rstrip()
+    n = _number(count_text, r"(?:人次|人|份|条)?")
+    metadata = {}
+    if n is not None and n >= 0:
+        metadata["n"] = int(n) if n.is_integer() else n
+    if ("*" in normalized or "样本不足" in normalized or re.fullmatch(r"[<＜]\s*5", normalized)
+            or 0 <= metadata.get("n", 5) < 5):
+        metadata["low_sample"] = True
+    return metadata
+
+
 def _percentage(cell):
     match = _PCT_FIRST.fullmatch(cell)
     if match:
@@ -260,17 +273,19 @@ def _scale_comparison(table, pool, data):
         top1_at = _find(metrics, rf"^{band[1]}\s*分(?:占比|比例|$)")
     if top2_at == top1_at:
         top1_at = None
-    entries, distributions = [], []
+    entries, categories, distributions = [], [], []
     for label, row in zip(labels, values):
         mean = _number(row[mean_at], "分?")
         if mean is None or not label:
             continue
-        n = _number(row[n_at], "[人份条]?") if n_at is not None else None
+        sample = _sample_metadata(row[n_at]) if n_at is not None else {}
+        n = sample.get("n")
         top2 = _percentage(row[top2_at])[0] if top2_at is not None else None
         top1 = _percentage(row[top1_at])[0] if top1_at is not None else None
         if top1 is not None and top2 is not None and top1 > top2:
             top1 = None
         entries.append({"label": label, "mean": mean, "top2_pct": top2, "top1_pct": top1})
+        categories.append({"label": label, "value": mean, **sample})
         distributions.append(_match_scale(pool, label, table["path"], n, mean=mean) if n is not None else None)
     if len(entries) < minimum:
         return []
@@ -278,7 +293,7 @@ def _scale_comparison(table, pool, data):
         data, distributions, [entry["label"] for entry in entries],
         allow_small_sample_stacks=table["headers"][0] == "量表题目",
     ) if len(entries) == len(values) else []
-    data["categories"] = [{"label": entry["label"], "value": entry["mean"]} for entry in entries]
+    data["categories"] = categories
     data["unit"] = "分"
     if all(entry["top2_pct"] is not None for entry in entries):
         data["kpi_rows"] = entries
@@ -299,6 +314,7 @@ def _categories(table, pool, data):
         return []
     pct_at = _find(headers[1:], _PERCENT)
     count_at = _find(headers[1:], _COUNT)
+    n_at = _find(headers[1:], _SAMPLE)
     segment_total = len(headers) == 2 and re.fullmatch(r"总体|全部|整体|总计|total|overall", headers[1], re.I)
     if segment_total:
         pct_at = 0
@@ -312,7 +328,8 @@ def _categories(table, pool, data):
             count = None
         if (pct_at is not None and pct is None) or (pct_at is None and count is None) or not row[0]:
             return []
-        categories.append({"label": row[0], "count": count, "pct": pct})
+        sample = _sample_metadata(row[n_at + 1]) if n_at is not None else {}
+        categories.append({"label": row[0], "count": count, "pct": pct, **sample})
     data["categories"] = categories
     data["unit"] = "%" if pct_at is not None else headers[count_at + 1]
     options = ["horizontal_bar", "vertical_bar", "lollipop"]

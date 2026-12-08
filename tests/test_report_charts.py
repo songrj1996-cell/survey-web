@@ -134,6 +134,43 @@ class ChartRecommendationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(matrix_data["values"][0], [67.2, 32.8, 0])
         self.assertEqual(matrix_data["counts"][0], [84, 41, 0])
 
+    async def test_scale_comparison_categories_use_sample_size_and_markers(self):
+        markdown = """## 分组量表
+
+| 画像取值 | 有效样本 | 均值 |
+| --- | --- | --- |
+| 甲 | 2* | 4.5 |
+| 乙 | 3 | 3.1 |
+| 丙 | 2 人 | 3.6 |
+| 丁 | 5 人 | 4.0 |
+| 戊 | 9* | 4.1 |
+| 己 | < 5 | 2.8 |
+"""
+        result = await report_charts.build_report_charts(markdown, use_llm=False)
+        self.assertEqual(types(result), ["horizontal_bar", "vertical_bar"])
+        self.assertEqual(result["items"][0]["data"]["categories"], [
+            {"label": "甲", "value": 4.5, "n": 2, "low_sample": True},
+            {"label": "乙", "value": 3.1, "n": 3, "low_sample": True},
+            {"label": "丙", "value": 3.6, "n": 2, "low_sample": True},
+            {"label": "丁", "value": 4.0, "n": 5},
+            {"label": "戊", "value": 4.1, "n": 9, "low_sample": True},
+            {"label": "己", "value": 2.8, "low_sample": True},
+        ])
+
+    async def test_categorical_comparison_reads_samples_separately_from_counts(self):
+        markdown = """## 分类对比
+
+| 类别 | 频数 | 占比 | 回答人数 |
+| --- | --- | --- | --- |
+| 甲 | 16 | 80% | 2 人* |
+| 乙 | 4 | 20% | 12 人 |
+"""
+        result = await report_charts.build_report_charts(markdown, use_llm=False)
+        self.assertEqual(result["items"][0]["data"]["categories"], [
+            {"label": "甲", "count": 16, "pct": 80, "n": 2, "low_sample": True},
+            {"label": "乙", "count": 4, "pct": 20, "n": 12},
+        ])
+
     async def test_classifies_prototype_comparison_and_rank_table(self):
         distributions = survey_stats.build_scale_distribution_catalog(*ratings_fixture())
         result = await report_charts.build_report_charts(RATINGS + MATRIX, scale_distributions=distributions, use_llm=False)
