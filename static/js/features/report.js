@@ -1837,6 +1837,50 @@ function enhanceReportTables() {
   });
 }
 
+function enhanceReportPartJumps(content) {
+  const targets = new Map();
+  content.querySelectorAll('h2').forEach(heading => {
+    const part = heading.textContent.trim().match(/^Part\s+(\d+)\b/);
+    if (!part) return;
+    const anchor = `part-${part[1]}`;
+    heading.dataset.partAnchor = anchor;
+    if (targets.has(anchor)) {
+      targets.set(anchor, null);
+      return;
+    }
+    targets.set(anchor, heading);
+  });
+  for (const [anchor, heading] of targets) {
+    if (heading && !heading.id && !document.getElementById(anchor)) heading.id = anchor;
+  }
+
+  content.querySelectorAll('a[href^="#part-"]').forEach(link => {
+    const href = link.getAttribute('href');
+    if (!/^#part-\d+$/.test(href)) return;
+    const heading = targets.get(href.slice(1));
+    if (!heading) {
+      link.replaceWith(...link.childNodes);
+      return;
+    }
+    link.classList.add('report-part-jump');
+    if (!link.textContent.trimEnd().endsWith('→')) link.classList.add('report-part-jump--arrow');
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      revealReportTarget(heading);
+      if (!heading.hasAttribute('tabindex')) heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      heading.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
+      heading.classList.remove('report-part-target--highlight');
+      void heading.offsetWidth;
+      heading.classList.add('report-part-target--highlight');
+      heading.addEventListener('animationend', () => {
+        heading.classList.remove('report-part-target--highlight');
+      }, { once: true });
+    });
+  });
+}
+
 let _reportTocScrollHandler = null;
 
 function buildTOC() {
@@ -2641,6 +2685,7 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   window.ReportCharts?.enhance(reportContent, ctx, activeReportId());
   renderPostwriteAudit(ctx);
   renderQuickAuditProgress();
+  enhanceReportPartJumps(reportContent);
   buildTOC();
   switchReportTab('report');
   updateQaBadge();

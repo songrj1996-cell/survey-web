@@ -16,6 +16,7 @@ from app.services.report_render import (
     _extract_feishu_callout_sections,
     _prep_export_md,
     _prep_feishu_export_md,
+    _prepare_feishu_part_navigation,
     _prepare_feishu_player_cases,
 )
 
@@ -70,7 +71,11 @@ async def _export_to_feishu(
     # splitlines() in heading preparation consumes one terminal line break;
     # retain that break when it was internal to the original combined export.
     separator = "\n\n" + ("\n" if report_md.endswith(("\n", "\r")) else "")
-    body, navigation = prepare_evidence_navigation(body + (separator + appendix if appendix else ""))
+    body, evidence_navigation = prepare_evidence_navigation(body + (separator + appendix if appendix else ""))
+    body, part_navigation = _prepare_feishu_part_navigation(body)
+    navigation = [evidence_navigation, part_navigation] if evidence_navigation and part_navigation else (
+        evidence_navigation or part_navigation
+    )
     open_id = login.get("open_id", "") or None
     url, doc_token, doc_type = await feishu_export.create_doc_via_bot(
         title,
@@ -81,7 +86,7 @@ async def _export_to_feishu(
         **({"player_case_specs": case_specs} if case_specs else {}),
         **({"block_navigation": navigation} if navigation else {}),
     )
-    if navigation and doc_type == "docx":
+    if evidence_navigation and doc_type == "docx":
         await register_exported_navigation(doc_token, url, recipient_open_id=open_id or "", title=title)
     runtime_log(
         "飞书导出", "success", "飞书文档已经创建",

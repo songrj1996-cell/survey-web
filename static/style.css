@@ -3570,6 +3570,48 @@ body {
   border-left: 3px solid var(--accent);
 }
 
+#report-content .report-part-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: 6px;
+  padding: 1px 9px;
+  border: 1px solid #d9ceff;
+  border-radius: 999px;
+  background: #f3f0ff;
+  color: #5937d9;
+  font-size: .85em;
+  font-weight: 600;
+  text-decoration: none;
+  vertical-align: 1px;
+}
+
+#report-content .report-part-jump--arrow::after {
+  content: '→';
+}
+
+#report-content .report-part-jump:hover,
+#report-content .report-part-jump:focus-visible {
+  border-color: #6d4aff;
+  background: #6d4aff;
+  color: #fff;
+}
+
+#report-content .report-part-target--highlight {
+  animation: report-part-pulse 1.6s ease-out;
+}
+
+@keyframes report-part-pulse {
+  0%, 30% { background-color: #f3f0ff; box-shadow: 0 0 0 4px #6d4aff33; }
+  100% { background-color: transparent; box-shadow: 0 0 0 0 #6d4aff00; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #report-content .report-part-target--highlight {
+    animation-timing-function: step-end;
+  }
+}
+
 .markdown-body h3 {
   font-size: 14px;
   font-weight: 600;

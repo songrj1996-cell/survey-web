@@ -162,10 +162,9 @@ def _strip_stats_chart_blocks(md: str) -> str:
 
 
 def _prep_export_md(md: str, mode: str = "") -> str:
-    """通用导出前处理：补免责声明（幂等）+ 去掉核心结论标记。"""
-    return _strip_stats_chart_blocks(
-        _strip_core_markers(_inject_disclaimer(md, mode=mode))
-    )
+    """补免责声明，去掉网页标记，并保留章节链接的显示文案。"""
+    prepared = _strip_core_markers(_inject_disclaimer(md, mode=mode))
+    return _strip_part_jump_links(_strip_stats_chart_blocks(prepared))
 
 
 def _drop_first_h1(md: str) -> str:
@@ -216,6 +215,143 @@ _CASE_LIST_ITEM = re.compile(r"^([ \t]*)([-+*]|\d+[.)])[ \t]+(.+)$")
 _CASE_INLINE_LABEL = re.compile(r"(?=(?:\*\*|__)?典型玩家案例(?:\*\*|__)?\s*[:：｜|]\s*(?:\*\*|__)?R[0-9]+)")
 _CASE_PROTECTED_INLINE = re.compile(r'\x60+[^\x60]*\x60+|\[[^\]\n]+\]\([^\n]*?\)|“[^”]*”|「[^」]*」|‘[^’]*’|『[^』]*』|"[^"\n]*"')
 _CASE_TABLE_DIVIDER = re.compile(r"^ {0,3}\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$")
+_PART_HEADING = re.compile(r"^Part\s+([0-9]+)\b")
+_PART_ANCHOR = re.compile(r"#part-[0-9]+")
+_PART_JUMP_LINK = re.compile(r"(?<![\\!])\[(?P<label>[^\]\r\n]+)\]\(#(?P<target>part-[0-9]+)\)")
+_PART_INLINE_TOKEN = re.compile(r"(?P<ticks>`+).*?(?<!`)(?P=ticks)(?!`)|" + _PART_JUMP_LINK.pattern)
+
+
+def _part_jump_links(md: str):
+    """Find report chapter links while leaving literal code examples intact."""
+    if not _PART_JUMP_LINK.search(md):
+        return
+    fence = ""
+    offset = 0
+    for line in md.splitlines(keepends=True):
+        marker = _CASE_FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        else:
+            for match in _PART_INLINE_TOKEN.finditer(line):
+                if not match["ticks"]:
+                    yield offset + match.start(), offset + match.end(), match["label"], match["target"]
+        offset += len(line)
+
+
+def _strip_part_jump_links(md: str) -> str:
+    pieces = []
+    cursor = 0
+    for start, end, label, _ in _part_jump_links(md):
+        pieces.extend((md[cursor:start], label))
+        cursor = end
+    if not pieces:
+        return md
+    pieces.append(md[cursor:])
+    return "".join(pieces)
+
+
+class _PartLinkText(_CasePlainText):
+    def __init__(self):
+        super().__init__()
+        self.length = 0
+        self.link = None
+        self.links = []
+
+    def handle_data(self, data):
+        super().handle_data(data)
+        self.length += len(data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "br":
+            self.handle_data(" ")
+        if tag == "a":
+            href = dict(attrs).get("href") or ""
+            if _PART_ANCHOR.fullmatch(href):
+                self.link = {"start": self.length, "target": href[1:]}
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.link is not None:
+            if self.length > self.link["start"]:
+                self.links.append({**self.link, "end": self.length})
+            self.link = None
+
+
+def _part_link_text(fragment: str) -> tuple[str, list[dict]]:
+    parser = _PartLinkText()
+    parser.feed(markdown_lib.markdown(fragment))
+    plain = "".join(parser.parts)
+    leading = len(plain) - len(plain.lstrip())
+    return plain.strip(), [
+        dict(link, start=link["start"] - leading, end=link["end"] - leading)
+        for link in parser.links
+    ]
+
+
+def _prepare_feishu_part_navigation(md: str) -> tuple[str, dict | None]:
+    """Describe chapter links against the final Feishu Markdown, before import."""
+    clean = _strip_part_jump_links(md)
+    if clean == md:
+        return md, None
+
+    headings, sources = [], []
+    targets: dict[str, list[dict]] = {}
+
+    def add_source(kind: str, fragment: str, key: str):
+        section = len(headings) - 1
+        text, links = _part_link_text(fragment)
+        node = {"key": key, "section": section, "kind": kind, "text": text, "links": links}
+        if links:
+            sources.append(node)
+        return node
+
+    for start, _, kind, raw in _feishu_case_blocks(md):
+        if kind == "heading":
+            heading = _CASE_HEADING.match(raw)
+            if heading:
+                level, title = len(heading[1]), heading[2]
+            else:
+                title, underline = raw.splitlines()
+                level = 1 if underline.lstrip().startswith("=") else 2
+            heading_kind = f"heading{level}"
+            headings.append({"kind": heading_kind, "text": ""})
+            node = add_source(heading_kind, title, f"heading:{len(headings) - 1}")
+            headings[-1]["text"] = node["text"]
+            if level == 2 and (part := _PART_HEADING.match(node["text"])):
+                targets.setdefault(f"part-{part[1]}", []).append(node)
+        elif kind == "paragraph" and _PART_JUMP_LINK.search(raw):
+            add_source("text", raw, f"paragraph:{start}")
+        elif kind == "list" and _PART_JUMP_LINK.search(raw):
+            items = []
+            for line in raw.splitlines():
+                if item := _CASE_LIST_ITEM.match(line):
+                    items.append(("ordered" if item[2][0].isdigit() else "bullet", [item[3]]))
+                elif line.strip() and items:
+                    items[-1][1].append(line.strip())
+            for index, (item_kind, lines) in enumerate(items):
+                fragment = "\n".join(lines)
+                if _PART_JUMP_LINK.search(fragment):
+                    add_source(item_kind, fragment, f"item:{start}:{index}")
+
+    unique_targets = {key: nodes[0] for key, nodes in targets.items() if len(nodes) == 1}
+    nodes = {}
+    for source in sources:
+        links = [
+            dict(link, target=unique_targets[link["target"]]["key"])
+            for link in source["links"] if link["target"] in unique_targets
+            and 0 <= link["start"] < link["end"] <= len(source["text"])
+        ]
+        if links:
+            nodes[source["key"]] = dict(source, links=links)
+    if not nodes:
+        return clean, None
+    used = {link["target"] for node in nodes.values() for link in node["links"]}
+    for target in unique_targets.values():
+        if target["key"] in used:
+            nodes.setdefault(target["key"], dict(target, links=[]))
+    return clean, {"headings": headings, "nodes": list(nodes.values()), "include_nested": True}
 
 
 def _case_inline_body(raw: str) -> str:
@@ -507,6 +643,7 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
         return md
 
     prepared = _inject_disclaimer(md, mode=mode) if include_disclaimer else md
+    linked_parts = {target for _, _, _, target in _part_jump_links(prepared)}
     lines = prepared.splitlines()
     sections, literal = _feishu_section_ranges(lines)
     background = next((section for section in sections if section[3] == "background"), None)
@@ -579,6 +716,10 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
 
         part_heading = part_heading_re.match(stripped)
         if part_heading and kind != "core":
+            numbered = _PART_HEADING.match(stripped[len(part_heading[1]):].lstrip())
+            if part_heading[1] == "##" and numbered and f"part-{numbered[1]}" in linked_parts:
+                output.append(line)
+                continue
             output.append(f"{part_heading.group(1)} {part_heading.group(2).strip()}")
             continue
         if i in topic_boundaries:
@@ -624,7 +765,9 @@ def _extract_feishu_callout_sections(md: str, *, player_cases: bool = False) -> 
         if not section:
             continue
         start, end, title, _ = section
-        body = [lines[i] for i in range(start + 1, end) if i not in notes]
+        body = _strip_part_jump_links("\n".join(
+            lines[i] for i in range(start + 1, end) if i not in notes
+        )).split("\n")
         if kind == "background":
             existing = _feishu_sample_notes(lines, start, end, literal)
             body.extend(f"*{note}*" for note in dict.fromkeys(notes.values()) if note not in existing.values())
@@ -668,6 +811,7 @@ def _parse_md_table(lines: list[str]) -> list[list[str]]:
 
 
 def markdown_to_docx(md_text: str) -> bytes:
+    md_text = _strip_part_jump_links(md_text)
     doc = Document()
     section = doc.sections[0]
     section.page_width = Inches(8.27)
@@ -738,7 +882,7 @@ def markdown_to_docx(md_text: str) -> bytes:
 
 
 def report_markdown_to_pdf(md_text: str, mode: str = "") -> bytes:
-    md_text = _inject_disclaimer(md_text or "", mode=mode)
+    md_text = _strip_part_jump_links(_inject_disclaimer(md_text or "", mode=mode))
     body = markdown_lib.markdown(
         md_text,
         extensions=["extra", "sane_lists", "nl2br"],

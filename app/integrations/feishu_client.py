@@ -188,7 +188,7 @@ async def create_doc_via_bot(
     open_id: str | None = None,
     callout_sections: list[dict] | None = None,
     apply_report_format: bool = False,
-    block_navigation: dict | None = None,
+    block_navigation: dict | list[dict] | None = None,
     player_case_specs: list[dict] | None = None,
 ) -> tuple[str, str, str]:
     """用 tenant_access_token 创建文档，返回 (URL, doc_token, doc_type)。
@@ -258,7 +258,9 @@ async def create_doc_via_bot(
     if block_navigation:
         # Resolve final block IDs after structural formatting and before handing
         # ownership to the user, while the bot still has edit permission.
-        await apply_block_navigation(doc_token, doc_url, block_navigation)
+        plans = block_navigation if isinstance(block_navigation, list) else [block_navigation]
+        for plan in plans:
+            await apply_block_navigation(doc_token, doc_url, plan)
 
     # 5. 转移所有权给用户（best-effort）
     if open_id:
@@ -756,8 +758,8 @@ def _link_text_elements(elements: list[dict], links: list[dict], targets: dict[s
 def _block_navigation_updates(blocks: list[dict], doc_token: str, doc_url: str, plan: dict) -> list[dict]:
     """Resolve an entire ordered heading/text plan before preparing any edits.
 
-    Exact section, block kind and complete text must identify a unique root
-    block. Never guess by substring, global occurrence, or a fabricated ID.
+    Exact section, block kind and complete text must identify a unique block.
+    Section headings stay at the root even when the source text is in a callout.
     """
     base_url = urldefrag(doc_url)[0]
     parsed = urlsplit(base_url)
@@ -775,17 +777,33 @@ def _block_navigation_updates(blocks: list[dict], doc_token: str, doc_url: str, 
     headings = []
     section = -1
     candidates: dict[tuple, list[dict]] = {}
-    for block in root:
-        level = _heading_level(block)
-        if level:
-            headings.append({"kind": f"heading{level}", "text": _block_text(block).strip()})
-            section += 1
-        for kind in ("text", "bullet", "ordered"):
+    root_sections = {}
+
+    def index_block(block: dict, section: int, kinds: tuple[str, ...]):
+        for kind in kinds:
             if kind in block:
                 key = (section, kind, _block_text(block).strip())
                 candidates.setdefault(key, []).append(block)
+
+    body_kinds = ("text", "bullet", "ordered")
+    for block in root:
+        level = _heading_level(block)
+        if level:
+            heading_kind = f"heading{level}"
+            headings.append({"kind": heading_kind, "text": _block_text(block).strip()})
+            section += 1
+            if level <= 6:
+                index_block(block, section, (heading_kind,))
+        index_block(block, section, body_kinds)
+        root_sections[block["block_id"]] = section
     if headings != plan["headings"]:
         raise ValueError("document headings do not match navigation plan")
+    if plan.get("include_nested"):
+        for block in _report_body_blocks(blocks, doc_token):
+            if block["block_id"] in root_sections:
+                section = root_sections[block["block_id"]]
+            else:
+                index_block(block, section, body_kinds)
     resolved = {}
     used_ids = set()
     for node in plan["nodes"]:
