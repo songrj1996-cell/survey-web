@@ -11,7 +11,7 @@
   const MEAN = 'var(--report-chart-mean)';
   const OUTLIER = 'var(--report-chart-outlier)';
   const PALETTE = Array.from({ length: 6 }, (_, index) => `var(--report-chart-color-${index + 1})`);
-  const observers = new WeakMap();
+  const cleanups = new WeakMap();
   const actionHeaders = ['建议内容', '优先级', '产品动作', '验证方式', '依据', '不确定性/前提'];
   const totalLabel = /^(?:总计|合计|总体|总样本|total|overall)$/i;
   const sampleLabel = /^(?:样本量|有效样本|回答人数|该画像总计|n\b)/i;
@@ -515,44 +515,161 @@
     return { block_id: `legacy-${index}-${heading}`, data, recommended: choices.map(([type, label]) => ({ type, label })) };
   }
 
-  async function download(svg, filename) {
-    const width = Number(svg.getAttribute('width'));
-    const height = Number(svg.getAttribute('height'));
+  function wrapPngText(ctx, value, maxWidth) {
+    const lines = [];
+    let line = '';
+    for (const character of value) {
+      if (line && ctx.measureText(line + character).width > maxWidth) {
+        lines.push(line.trimEnd());
+        line = '';
+      }
+      line = line ? line + character : character.trimStart();
+    }
+    if (line) lines.push(line.trimEnd());
+    return lines;
+  }
+
+  function roundedRect(ctx, x, y, width, height, radius) {
+    const right = x + width;
+    const bottom = y + height;
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(right, y, right, bottom, radius);
+    ctx.arcTo(right, bottom, x, bottom, radius);
+    ctx.arcTo(x, bottom, x, y, radius);
+    ctx.arcTo(x, y, right, y, radius);
+    ctx.closePath();
+  }
+
+  function drawPngBoxKey(ctx, key, resolveColors, x, y, width) {
+    ctx.fillStyle = resolveColors(GRID);
+    ctx.fillRect(x, y, width, 1);
+    const center = y + 17;
+    for (const entry of key.children) {
+      switch (entry.className) {
+        case 'report-chart-key-box':
+          ctx.strokeStyle = resolveColors(ACCENT);
+          ctx.fillStyle = resolveColors('var(--accent-soft)');
+          roundedRect(ctx, x + 0.5, center - 3.5, 8, 7, 2);
+          ctx.fill();
+          ctx.stroke();
+          break;
+        case 'report-chart-key-median':
+          ctx.fillStyle = resolveColors(INK);
+          ctx.fillRect(x, center - 1, 9, 2);
+          break;
+        case 'report-chart-key-mean':
+          ctx.fillStyle = resolveColors(MEAN);
+          ctx.beginPath();
+          ctx.moveTo(x + 4.5, center - 4);
+          ctx.lineTo(x + 8.5, center);
+          ctx.lineTo(x + 4.5, center + 4);
+          ctx.lineTo(x + 0.5, center);
+          ctx.fill();
+          break;
+        case 'report-chart-key-outlier':
+          ctx.strokeStyle = resolveColors(OUTLIER);
+          ctx.beginPath();
+          ctx.arc(x + 4.5, center, 3.5, 0, Math.PI * 2);
+          ctx.stroke();
+          break;
+      }
+      const label = clean(entry);
+      ctx.fillStyle = resolveColors(MUTED);
+      ctx.fillText(label, x + 14, center);
+      x += ctx.measureText(label).width + 27;
+    }
+  }
+
+  async function renderCardPng(card, svg) {
+    const svgWidth = Number(svg.getAttribute('width'));
+    const svgHeight = Number(svg.getAttribute('height'));
     const png = document.createElement('canvas');
-    // Constrain unusually tall, multi-panel SVGs to a valid browser canvas.
-    const scale = Math.min(2, 16384 / Math.max(width, height), Math.sqrt(32e6 / (width * height)));
-    png.width = Math.round(width * scale);
-    png.height = Math.round(height * scale);
     const ctx = png.getContext('2d');
     if (!ctx) throw new Error('Canvas unavailable');
-    const theme = getComputedStyle(document.documentElement);
-    const localTheme = getComputedStyle(svg);
-    const resolved = name => localTheme.getPropertyValue(name).trim() || theme.getPropertyValue(name).trim();
+    const theme = getComputedStyle(svg);
+    const resolveColors = value => value.replace(/var\((--[\w-]+)\)/g, (_, name) => theme.getPropertyValue(name).trim());
+    const fontFamily = theme.fontFamily || 'sans-serif';
+    const titleFont = `600 12px ${fontFamily}`;
+    const detailFont = `400 12px ${fontFamily}`;
+    const title = clean(card.querySelector('.report-chart-title'));
+    const subtitle = clean(card.querySelector('.report-chart-subtitle'));
+    const key = card.querySelector('.report-chart-key');
+    const showKey = !key.hidden && key.getClientRects().length > 0 && getComputedStyle(key).visibility === 'visible';
+    const insetX = 15, insetY = 13; // Card padding plus the 1px border.
+    const lineHeight = 18;
+
+    ctx.font = detailFont;
+    const subtitleWidth = ctx.measureText(subtitle).width;
+    const subtitleLines = wrapPngText(ctx, subtitle, svgWidth);
+    ctx.font = titleFont;
+    const titleLines = wrapPngText(ctx, title, svgWidth);
+    const titleHeight = titleLines.length * lineHeight;
+    const sharedRow = titleLines.length === 1 && subtitleLines.length === 1 &&
+      ctx.measureText(titleLines[0]).width + 10 + subtitleWidth <= svgWidth;
+    const subtitleOffset = subtitleLines.length && !sharedRow && titleHeight ? titleHeight + 6 : 0;
+    const chartY = insetY + Math.max(titleHeight, subtitleOffset + subtitleLines.length * lineHeight) + 8;
+    const width = svgWidth + insetX * 2;
+    const height = chartY + svgHeight + (showKey ? 26 : 0) + insetY;
+    // Keep the complete card within the browser canvas size and area limits.
+    const scale = Math.min(2, 16384 / Math.max(width, height), Math.sqrt(32e6 / (width * height)));
+    png.width = Math.floor(width * scale);
+    png.height = Math.floor(height * scale);
+    ctx.scale(png.width / width, png.height / height);
+    ctx.fillStyle = resolveColors(SURFACE);
+    ctx.strokeStyle = resolveColors(GRID);
+    roundedRect(ctx, 0.5, 0.5, width - 1, height - 1, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    const firstLineY = insetY + lineHeight / 2;
+    ctx.textBaseline = 'middle';
+    ctx.font = titleFont;
+    ctx.fillStyle = resolveColors(INK);
+    titleLines.forEach((line, index) => ctx.fillText(line, insetX, firstLineY + index * lineHeight));
+    ctx.font = detailFont;
+    ctx.fillStyle = resolveColors(MUTED);
+    const subtitleX = sharedRow ? insetX + svgWidth - subtitleWidth : insetX;
+    subtitleLines.forEach((line, index) => ctx.fillText(line, subtitleX, firstLineY + subtitleOffset + index * lineHeight));
+    if (showKey) drawPngBoxKey(ctx, key, resolveColors, insetX, chartY + svgHeight, svgWidth);
+
     const clone = svg.cloneNode(true);
     clone.style.cssText = 'display:block';
-    clone.setAttribute('font-family', localTheme.fontFamily || 'sans-serif');
-    const raw = new XMLSerializer().serializeToString(clone).replace(/var\((--[\w-]+)\)/g, (_, name) => resolved(name));
+    clone.setAttribute('font-family', fontFamily);
+    const raw = resolveColors(new XMLSerializer().serializeToString(clone));
     const url = URL.createObjectURL(new Blob([raw], { type: 'image/svg+xml;charset=utf-8' }));
     try {
       const image = new Image();
       image.src = url;
       await image.decode();
-      ctx.fillStyle = resolved('--report-chart-surface');
-      ctx.fillRect(0, 0, png.width, png.height);
-      ctx.drawImage(image, 0, 0, png.width, png.height);
+      ctx.drawImage(image, insetX, chartY, svgWidth, svgHeight);
       const blob = await new Promise(resolve => png.toBlob(resolve, 'image/png'));
       if (!blob) throw new Error('PNG unavailable');
-      const pngUrl = URL.createObjectURL(blob);
-      const link = element('a');
-      link.href = pngUrl;
-      link.download = filename.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').slice(0, 110) + '.png';
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(pngUrl), 1000);
+      return blob;
     } finally {
       URL.revokeObjectURL(url);
     }
+  }
+
+  async function copyOrDownload(png, filename) {
+    const clipboard = navigator.clipboard;
+    if (typeof clipboard?.write === 'function' && typeof ClipboardItem !== 'undefined') {
+      // Start the write during the click, while the browser still grants user activation.
+      await clipboard.write([new ClipboardItem({ 'image/png': png })]);
+      return true;
+    }
+    const pngUrl = URL.createObjectURL(await png);
+    const link = element('a');
+    link.href = pngUrl;
+    link.download = filename.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').slice(0, 110) + '.png';
+    document.body.append(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(pngUrl), 1000);
+    }
+    return false;
   }
 
   function mount(table, item, key) {
@@ -569,7 +686,7 @@
       control.type = 'button';
       return control;
     };
-    const png = button('存为 PNG', 'report-chart-download');
+    const png = button('复制图片', 'report-chart-download');
     const card = element('div', 'report-chart-card');
     const details = element('div', 'report-chart-caption');
     const title = element('span', 'report-chart-title');
@@ -592,7 +709,20 @@
     originalPanel.append(original);
     let current;
     let lastWidth;
-    let saving = false;
+    let copying = false;
+    let copiedTimer;
+    let viewRevision = 0;
+
+    const resetCopyButton = () => {
+      clearTimeout(copiedTimer);
+      png.textContent = '复制图片';
+      png.classList.remove('is-copied');
+    };
+    const clearCopyFeedback = () => {
+      viewRevision += 1;
+      resetCopyButton();
+      status.textContent = '';
+    };
 
     const reveal = value => {
       tooltip.textContent = value;
@@ -620,8 +750,8 @@
       card.hidden = !choice;
       originalPanel.hidden = Boolean(choice);
       boxKey.hidden = choice?.type !== 'boxplot';
-      png.disabled = !choice || saving;
-      status.textContent = '';
+      png.disabled = !choice || copying;
+      clearCopyFeedback();
       reveal('');
       lastWidth = null;
       if (choice) {
@@ -643,28 +773,44 @@
     }
     png.addEventListener('click', async () => {
       const svg = plot.querySelector('svg');
-      if (!svg || current.type === 'table') return;
-      saving = true;
+      if (!svg || png.disabled) return;
+      const revision = viewRevision;
+      const isCurrent = () => revision === viewRevision && block.isConnected;
+      resetCopyButton();
+      status.textContent = '';
+      copying = true;
       png.disabled = true;
+      png.textContent = '复制中…';
       try {
-        await download(svg, `${item.data.title || '统计表'}-${current.label}`);
-        status.textContent = 'PNG 下载已发起。';
+        const image = renderCardPng(card, svg);
+        const [copied] = await Promise.all([copyOrDownload(image, `${item.data.title || '统计表'}-${current.label}`), image]);
+        if (!isCurrent()) return;
+        if (copied) {
+          png.textContent = '已复制';
+          png.classList.add('is-copied');
+          copiedTimer = setTimeout(resetCopyButton, 1800);
+          status.textContent = '图片已复制到剪贴板。';
+        } else {
+          status.textContent = '当前环境不支持剪贴板写入图片，已改为下载 PNG。';
+        }
       } catch {
-        status.textContent = 'PNG 下载失败，可以再试一次。';
+        if (isCurrent()) status.textContent = '复制图片失败，可以再试一次。';
       } finally {
-        saving = false;
+        copying = false;
         png.disabled = current.type === 'table';
+        if (png.textContent === '复制中…') resetCopyButton();
       }
     });
     let preferred;
     try { preferred = localStorage.getItem(key); } catch {}
     select(buttons.has(preferred) ? preferred : choices[0].type, false);
-    return { plot, redraw };
+    return { plot, redraw, clearCopyFeedback };
   }
 
   function enhance(content, ctx = {}, reportId = '') {
     if (!content) return;
-    observers.get(content)?.();
+    cleanups.get(content)?.();
+    cleanups.delete(content);
     if (['comment', 'interview', 'annotate'].includes(ctx.mode)) return;
     let heading = '';
     const tables = [];
@@ -684,7 +830,7 @@
       matched.add(table.node);
       const key = `survey_report_chart_pref:${reportId || ctx.id || 'session'}:v${ctx.selectedVersion || ctx.activeVersion || 1}:${item.block_id}`;
       const result = mount(table.node, item, key);
-      if (result) mounted.set(result.plot, result.redraw);
+      if (result) mounted.set(result.plot, result);
     };
     if (ctx.reportCharts == null) {
       tables.forEach((table, index) => apply(table, legacyItem(table, index)));
@@ -702,23 +848,26 @@
         }
       }
     }
-    if (mounted.size && typeof ResizeObserver === 'function') {
-      let timer;
+    if (!mounted.size) return;
+    let observer;
+    let resizeTimer;
+    if (typeof ResizeObserver === 'function') {
       const pending = new Set();
-      const observer = new ResizeObserver(entries => {
+      observer = new ResizeObserver(entries => {
         entries.forEach(({ target }) => pending.add(target));
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          pending.forEach(target => mounted.get(target)?.());
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          pending.forEach(target => mounted.get(target)?.redraw());
           pending.clear();
         }, 80);
       });
       for (const target of mounted.keys()) observer.observe(target);
-      observers.set(content, () => {
-        observer.disconnect();
-        clearTimeout(timer);
-      });
     }
+    cleanups.set(content, () => {
+      observer?.disconnect();
+      clearTimeout(resizeTimer);
+      mounted.forEach(chart => chart.clearCopyFeedback());
+    });
   }
 
   window.ReportCharts = { enhance };

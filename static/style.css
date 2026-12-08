@@ -16623,6 +16623,18 @@ body {
   background: var(--accent-soft);
 }
 
+.report-chart-download.is-copied,
+.report-chart-download.is-copied:hover {
+  --report-chart-copy-green: var(--green);
+  color: var(--report-chart-copy-green);
+  border-color: color-mix(in srgb, var(--report-chart-copy-green) 50%, var(--report-chart-line));
+  background: color-mix(in srgb, var(--report-chart-copy-green) 12%, var(--report-chart-surface));
+}
+
+[data-theme="light"] .report-chart-download.is-copied {
+  --report-chart-copy-green: #166534;
+}
+
 .report-chart-download:disabled {
   cursor: default;
   opacity: .55;

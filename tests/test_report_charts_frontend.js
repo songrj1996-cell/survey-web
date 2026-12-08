@@ -161,12 +161,74 @@ async function run() {
       await block.screenshot({path: path.join(process.env.SURVEY_CHART_SCREENSHOTS, 'boxplot-light.png')});
     }
     const {width, height} = await verifySvg();
-    const [download] = await Promise.all([page.waitForEvent('download'), view('存为 PNG').click()]);
-    assert.match(download.suggestedFilename(), /评分对比-箱型图\.png$/);
-    const bytes = fs.readFileSync(await download.path());
-    assert.equal(bytes.subarray(1, 4).toString(), 'PNG');
-    assert.equal(bytes.readUInt32BE(16), width * 2);
-    assert.equal(bytes.readUInt32BE(20), height * 2);
+    const copy = block.locator('.report-chart-download');
+    const copyStatus = block.locator('.report-chart-status');
+    const assertCardPng = bytes => {
+      assert.equal(bytes.subarray(1, 4).toString(), 'PNG');
+      assert.equal(bytes.readUInt32BE(16), (width + 30) * 2, 'Card width includes padding and border at 2×');
+      assert(bytes.readUInt32BE(20) > (height + 52) * 2, 'PNG includes a header above the chart with padding and a legend');
+    };
+    await page.evaluate(() => {
+      window.ClipboardItem = class {
+        constructor(data) { this.data = data; }
+      };
+      Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+        async write(items) {
+          window.clipboardItems = items;
+          await new Promise(resolve => { window.finishChartCopy = resolve; });
+          window.chartClipboardPng = await items[0].data['image/png'];
+        },
+      }});
+    });
+    await view('复制图片').click();
+    await view('复制中…').waitFor();
+    assert(await copy.isDisabled());
+    await page.evaluate(() => window.finishChartCopy());
+    await view('已复制').waitFor();
+    assert.match(await copy.getAttribute('class'), /\bis-copied\b/);
+    assert.equal(await copyStatus.textContent(), '图片已复制到剪贴板。');
+    const clipboard = await page.evaluate(async () => ({
+      count: window.clipboardItems.length,
+      type: window.chartClipboardPng.type,
+      header: [...new Uint8Array(await window.chartClipboardPng.slice(0, 24).arrayBuffer())],
+    }));
+    assert.equal(clipboard.count, 1);
+    assert.equal(clipboard.type, 'image/png');
+    assertCardPng(Buffer.from(clipboard.header));
+    await view('复制图片').waitFor();
+    assert.doesNotMatch(await copy.getAttribute('class'), /\bis-copied\b/);
+
+    await view('复制图片').click();
+    await page.evaluate(() => window.finishChartCopy());
+    await view('已复制').waitFor();
+    await view('分值堆叠图').click();
+    assert.equal(await copy.textContent(), '复制图片');
+    assert.doesNotMatch(await copy.getAttribute('class'), /\bis-copied\b/);
+    assert.equal(await copyStatus.textContent(), '');
+
+    await view('箱型图').click();
+    await page.evaluate(() => {
+      navigator.clipboard.write = async () => { throw new Error('Clipboard write denied'); };
+    });
+    await view('复制图片').click();
+    await block.getByText('复制图片失败，可以再试一次。', {exact: true}).waitFor();
+    assert(await view('复制图片').isEnabled());
+
+    for (const missing of ['ClipboardItem', 'clipboard.write']) {
+      await page.evaluate(missing => {
+        if (missing === 'ClipboardItem') {
+          window.chartClipboardItem = window.ClipboardItem;
+          window.ClipboardItem = undefined;
+        } else {
+          window.ClipboardItem = window.chartClipboardItem;
+          navigator.clipboard.write = undefined;
+        }
+      }, missing);
+      const [download] = await Promise.all([page.waitForEvent('download'), view('复制图片').click()]);
+      assert.match(download.suggestedFilename(), /评分对比-箱型图\.png$/);
+      assertCardPng(fs.readFileSync(await download.path()));
+      await block.getByText('当前环境不支持剪贴板写入图片，已改为下载 PNG。', {exact: true}).waitFor();
+    }
     await view('分值堆叠图').click();
     await verifySvg();
     await view('均值与好评对比').click();
@@ -174,7 +236,7 @@ async function run() {
     await view('原表格').click();
     await pressed('原表格');
     assert(await block.locator('table').isVisible());
-    assert(await view('存为 PNG').isDisabled());
+    assert(await view('复制图片').isDisabled());
     await page.reload({waitUntil: 'domcontentloaded'});
     await open('quick');
     await pressed('原表格');
@@ -296,7 +358,7 @@ async function run() {
     }, snapshots.statistics);
     assert.deepEqual(binding, {recovered: 1, rejected: 0});
     assert.deepEqual(errors, []);
-    console.log('PASS: ten chart views, legacy scale and percentage cells, exact-version recovery, quick selection, responsive SVG and 2× PNG');
+    console.log('PASS: ten chart views, legacy scale and percentage cells, exact-version recovery, quick selection, responsive SVG and full-card PNG copy/download');
   } finally {
     await browser.close();
   }
