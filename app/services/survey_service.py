@@ -4608,8 +4608,6 @@ async def partial_report_rerun_stream(
                 error=type(review_error).__name__,
             )
         core_block = clean_writer_output(core_block, step="core")
-        if comparison and has_model_stats_table(core_block):
-            raise ValueError("核心结论包含模型生成的客观统计表，本次保留原报告。")
         patched_report = replace_core_block(patched_report, core_block)
 
         action_query = (

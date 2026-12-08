@@ -383,19 +383,31 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_background_partial_rerun_archives_usage_from_each_phase(self):
         await self._assert_target_rerun(track_usage=True)
 
-    async def test_partial_rerun_regroups_four_scores_with_frozen_boxplots(self):
+    async def test_partial_rerun_regroups_four_scores_and_preserves_core_summary_table(self):
         await self._assert_target_rerun(stats_mode="combine")
 
     async def test_partial_rerun_stops_before_writing_when_frozen_data_cannot_supply_dimension(self):
         await self._assert_target_rerun(stats_mode="unsupported")
 
-    async def test_partial_rerun_rejects_a_model_generated_stats_table(self):
+    async def test_partial_rerun_rejects_a_model_generated_stats_table_in_target_part(self):
         await self._assert_target_rerun(stats_mode="tamper")
 
     async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False, repair="",
                                    track_usage=False, track_charts=False, stats_mode=""):
         entry = _entry(ratings=stats_mode in {"combine", "tamper"})
         base = entry["report_versions"][0]
+        core_summary_table = ""
+        if stats_mode == "combine":
+            core_summary_table = (
+                "| 推荐项 | 均值 | 标准差 | 推荐结论 |\n"
+                "| --- | ---: | ---: | --- |\n"
+                "| 曲目 A | 4.00 | 1.41 | 保留作候选 |\n"
+                "| 曲目 B | 3.17 | 1.34 | 继续观察 |"
+            )
+            base["report_md"] = base["report_md"].replace(
+                "\n<!--CORE_END-->", f"\n\n{core_summary_table}\n<!--CORE_END-->",
+            )
+            entry["report_md"] = base["report_md"]
         if insight:
             base.update(report_mode="insight", input_snapshot={
                 "report_mode": "insight",
@@ -496,41 +508,32 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 )
             if "<!--CORE_START-->" in last and "核心结论覆盖与表达复核" not in last:
                 captured["rounds"].append("core")
-                return (
-                    "<!--CORE_START-->\n## 核心结论\n\n### 总体判断\n\n新核心判断。\n<!--CORE_END-->",
-                    "writer-test",
-                )
+                core = "<!--CORE_START-->\n## 核心结论\n\n### 总体判断\n\n新核心判断。"
+                if core_summary_table:
+                    self.assertIn(core_summary_table, last)
+                    core += f"\n\n{core_summary_table}"
+                return f"{core}\n<!--CORE_END-->", "writer-test"
             return (
                 draft if repair else draft.replace("**相关具体信息引用：**", f"{mention}\n**相关具体信息引用：**"),
                 "writer-test",
             )
 
-        def fake_commit(_history_id, snapshot, **kwargs):
-            captured["snapshot"] = deepcopy(snapshot)
-            source = deepcopy(entry)
-            committed = report_versions.append_report_version(
-                source,
-                snapshot,
-                kind="regenerate",
-                base_version=kwargs["base_version"],
-                instruction=kwargs["instruction"],
-            )
-            return source, committed
-
         request = object()
         with (
+            tempfile.TemporaryDirectory(prefix="partial-rerun-stream-") as folder,
+            patch.object(history_storage, "HISTORY_FILE", str(Path(folder) / "history.json")),
             patch.object(survey_service, "_current_login", AsyncMock(return_value=_login())),
-            patch.object(survey_service, "_load_history", return_value=[deepcopy(entry)]),
             patch.object(survey_service, "get_session", side_effect=HTTPException(404)),
             patch.object(survey_service, "_batch_qualitative_analysis", fake_batch),
             patch.object(survey_service, "build_report_viewpoint_stats", fake_viewpoints),
             patch.object(survey_service, "collect_chat_completion", fake_completion),
             patch("app.services.report_charts.collect_chat_completion", AsyncMock(side_effect=TimeoutError)),
-            patch.object(survey_service, "append_partial_rerun_to_history", fake_commit),
             patch.object(survey_service, "audit_log", AsyncMock()),
             patch.object(survey_service, "runtime_log") as runtime_log,
             patch.object(survey_service.llm_cost, "catalog_prices", return_value={"writer-test": (8, "manual")}),
         ):
+            history_path = Path(history_storage.HISTORY_FILE)
+            history_storage._save_history([entry])
             events = []
             async for raw in survey_service.partial_report_rerun_stream(
                 entry["id"],
@@ -547,14 +550,18 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             ):
                 payload = str(raw).split("data: ", 1)[-1].strip()
                 events.append(json.loads(payload))
+            stored, = json.loads(history_path.read_text(encoding="utf-8"))
 
         if stats_mode in {"unsupported", "tamper"}:
             self.assertEqual(events[-1]["type"], "error", events)
             self.assertIn("缺少可核验的数据" if stats_mode == "unsupported" else "改写了应由 Python 生成", events[-1]["message"])
-            self.assertNotIn("snapshot", captured)
-            if stats_mode == "unsupported":
-                self.assertEqual(captured["rounds"], [])
+            self.assertEqual(stored["report_versions"], entry["report_versions"])
+            self.assertEqual(captured["rounds"], [] if stats_mode == "unsupported" else ["part"])
             return
+        self.assertEqual(events[-1]["type"], "partial_rerun_done", events)
+        self.assertEqual(events[-1]["version"], 2)
+        self.assertEqual(stored["active_report_version"], 2)
+        snapshot = report_versions.resolve_report_version(stored, 2)
         self.assertEqual(captured["scope_keys"], ["2"])
         self.assertEqual(len(captured["repair_messages"]), 1 if repair else 0)
         self.assertNotIn("[QVIEW:3:", captured["part_query"])
@@ -566,7 +573,6 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 [call.args[1] for call in runtime_log.call_args_list if call.kwargs.get("step") == "part_mention_repair"],
                 ["info" if repair == "accepted" else "warning"],
             )
-        snapshot = captured["snapshot"]
         if track_charts:
             done = next(event for event in events if event["type"] == "partial_rerun_done")
             self.assertEqual(base["report_charts"]["items"], [])
@@ -596,6 +602,9 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("验证新概念", snapshot["report_md"])
         self.assertIn("**保持原样**：教程反馈。", snapshot["report_md"])
         if stats_mode == "combine":
+            self.assertEqual(report_versions.resolve_report_version(stored, 1)["report_md"], base["report_md"])
+            saved_core = report_partial_rerun.extract_h2_section(snapshot["report_md"], "核心结论")
+            self.assertIn(core_summary_table, saved_core)
             self.assertTrue(all(set(item) == {"id", "part", "question", "short_label", "aliases"}
                                 for item in captured["intent_catalog"]))
             comparison, = [item for item in snapshot["report_charts"]["items"] if item["heading"] == "量表评分对比"]
@@ -627,4 +636,3 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(usage["totals"]["estimated_cost_usd"], 5.6)
         else:
             self.assertNotIn("report_llm_usage", snapshot)
-        self.assertEqual(events[-1]["type"], "partial_rerun_done")
