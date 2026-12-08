@@ -8,10 +8,12 @@ import httpx
 from app.integrations import feishu_client as feishu
 from app.core.config import CORE_END, CORE_START, QUALITATIVE_DISCLAIMER, REPORT_DISCLAIMER
 from app.integrations.feishu_client import (
+    _BT_BULLET,
     _BT_CALLOUT,
     _BT_ORDERED,
     _BT_QUOTE,
     _FONT_PURPLE,
+    _callout_descendants,
     _core_callout_children,
     _markdown_inline_elements,
     _replace_section_with_callout,
@@ -35,6 +37,7 @@ SAMPLE_REPORT = f"""# 测试报告
 ### Part 1 玩家画像与聊天意愿：关键发现
 1. **样本特征**：玩家整体聊天意愿较高，<u>该判断需要优先关注</u>。
     1. *证据口径*：仅针对有效回答玩家。
+1. **交流偏好**：玩家偏好熟人组队。
 > *补充说明*：这里是辅助证据，不是新的玩家观点。
 ### 高信号少数观点与风险
 1. **风险信号**：存在需要关注的体验风险。
@@ -84,22 +87,66 @@ class FeishuExportFormatTests(unittest.TestCase):
         style = group["text"]["elements"][0]["text_run"]["text_element_style"]
         self.assertTrue(style["bold"])
         self.assertEqual(style["text_color"], _FONT_PURPLE)
-        self.assertTrue(any(block["block_type"] == _BT_ORDERED for block in children))
         self.assertTrue(any(block["block_type"] == _BT_QUOTE for block in children))
-        nested = next(
-            block for block in children
-            if block["block_type"] == _BT_ORDERED
-            and "证据口径" in "".join(
-                element["text_run"]["content"]
-                for element in block["ordered"]["elements"]
-            )
-        )
-        nested_text = "".join(
-            element["text_run"]["content"]
-            for element in nested["ordered"]["elements"]
-        )
-        self.assertTrue(nested_text.startswith("　↳ "))
+        group_index = children.index(group)
+        first, second = children[group_index + 1:group_index + 3]
+        top_level_items = [block for block in children if block["block_type"] == _BT_ORDERED]
+        self.assertEqual(top_level_items[:2], [first, second])
+        self.assertEqual(len(top_level_items), 3)
+        self.assertTrue(feishu._block_text(second).startswith("交流偏好"))
+        nested, = first["children"]
+        self.assertEqual(nested["block_type"], _BT_ORDERED)
+        self.assertEqual(feishu._block_text(nested), "证据口径：仅针对有效回答玩家。")
         self.assertEqual(_BT_CALLOUT, 19)
+
+    def test_core_conclusions_keep_bullets_nested_in_callout_descendants(self):
+        children = _core_callout_children([
+            "1. **主结论甲**。",
+            "    - 子要点甲一。",
+            "        - 细节甲一。",
+            "    - 子要点甲二。",
+            "1. **主结论乙**。",
+            "    - 子要点乙。",
+            "1. **主结论丙**。",
+            "    - 子要点丙。",
+        ])
+
+        self.assertEqual([block["block_type"] for block in children], [_BT_ORDERED] * 3)
+        for block, expected_points in zip(children, [
+            ["子要点甲一。", "子要点甲二。"], ["子要点乙。"], ["子要点丙。"],
+        ]):
+            lead = block["ordered"]["elements"][0]["text_run"]
+            self.assertEqual(lead["text_element_style"], {"bold": True, "text_color": _FONT_PURPLE})
+            self.assertEqual(
+                [(point["block_type"], feishu._block_text(point)) for point in block["children"]],
+                [(_BT_BULLET, point) for point in expected_points],
+            )
+
+        descendants = _callout_descendants("core", children)
+        callout, first, first_point, detail, extra_point, second, second_point, third, third_point = descendants
+        self.assertEqual(callout["block_type"], _BT_CALLOUT)
+        self.assertEqual(
+            [feishu._block_text(block) for block in descendants[1:]],
+            ["主结论甲。", "子要点甲一。", "细节甲一。", "子要点甲二。",
+             "主结论乙。", "子要点乙。", "主结论丙。", "子要点丙。"],
+        )
+        for parent, points in [
+            (callout, [first, second, third]), (first, [first_point, extra_point]),
+            (first_point, [detail]), (second, [second_point]), (third, [third_point]),
+        ]:
+            self.assertEqual(parent["children"], [point["block_id"] for point in points])
+        self.assertEqual(detail["block_type"], _BT_BULLET)
+        self.assertEqual(detail["children"], [])
+
+    def test_non_list_blocks_reset_core_list_nesting(self):
+        for separator in ("### 总体判断", "### 小标题", "普通正文。", "> 引用。", "**典型玩家案例**"):
+            with self.subTest(separator=separator):
+                children = _core_callout_children(
+                    ["1. 主结论。", separator, "    - 独立要点。"], player_cases=True,
+                )
+                self.assertFalse(children[0].get("children"))
+                self.assertEqual(children[-1]["block_type"], _BT_BULLET)
+                self.assertEqual(feishu._block_text(children[-1]), "独立要点。")
 
     def test_inline_styles_preserve_bold_italic_underline_and_combinations(self):
         elements = _markdown_inline_elements(

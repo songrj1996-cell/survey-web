@@ -573,17 +573,48 @@ def _is_sample_note(text: str) -> bool:
 
 
 def _core_callout_children(lines: list[str], *, player_cases: bool = False) -> list[dict]:
-    """用富文本子标题、引用和视觉缩进保留核心结论框内的阅读层级。"""
+    """用富文本子标题、引用和原生嵌套列表保留核心结论框内的阅读层级。"""
     children: list[dict] = []
+    list_stack: list[tuple[int, dict]] = []
     for raw in lines:
         raw_text = str(raw or "").rstrip()
         text = raw_text.strip()
-        if not text or text == "---" or text.startswith("<!--"):
+        if not text or text.startswith("<!--"):
             continue
-        if re.match(r"^##\s+核心结论\s*$", text):
+        if text == "---" or re.match(r"^##\s+核心结论\s*$", text) or _is_sample_note(text):
+            list_stack.clear()
             continue
-        if _is_sample_note(text):
+        bullet = re.match(r"^(?:[-*•])\s+(.+)$", text)
+        rich_ordered = re.fullmatch(r"\*\*\d+[.)、]\s*(.+?)\*\*(.*)", text)
+        ordered = re.match(r"^\d+[.)、]\s*(.+)$", text)
+        if bullet or ordered or rich_ordered:
+            indent_width = len(raw_text) - len(raw_text.lstrip(" \t"))
+            while list_stack and list_stack[-1][0] >= indent_width:
+                list_stack.pop()
+            if bullet:
+                item = _text_block(bullet[1], _BT_BULLET)
+            else:
+                content = f"**{rich_ordered[1]}**{rich_ordered[2]}" if rich_ordered else ordered[1]
+                item = _text_block(content, _BT_ORDERED)
+                if not list_stack:
+                    elements = item["ordered"]["elements"]
+                    length = 0
+                    for element in elements:
+                        run = element["text_run"]
+                        if not run.get("text_element_style", {}).get("bold"):
+                            break
+                        length += len(run["content"])
+                    if length:
+                        item["ordered"]["elements"] = _style_text_elements(
+                            elements, {}, prefix_length=length, prefix_style={"text_color": _FONT_PURPLE},
+                        )
+            if list_stack:
+                list_stack[-1][1].setdefault("children", []).append(item)
+            else:
+                children.append(item)
+            list_stack.append((indent_width, item))
             continue
+        list_stack.clear()
         heading = re.match(r"^#{1,6}\s+(.+?)\s*$", text)
         if heading:
             title = heading.group(1).strip()
@@ -594,35 +625,6 @@ def _core_callout_children(lines: list[str], *, player_cases: bool = False) -> l
                 title,
                 element_style={"bold": True, "text_color": _FONT_PURPLE},
             ))
-            continue
-        bullet = re.match(r"^(?:[-*•])\s+(.+)$", text)
-        if bullet:
-            indent_width = len(raw_text) - len(raw_text.lstrip(" \t"))
-            indent_level = min(2, (indent_width + 3) // 4)
-            prefix = ("　" * indent_level + "↳ ") if indent_level else ""
-            children.append(_text_block(prefix + bullet.group(1), _BT_BULLET))
-            continue
-        rich_ordered = re.fullmatch(r"\*\*\d+[.)、]\s*(.+?)\*\*(.*)", text)
-        ordered = re.match(r"^\d+[.)、]\s*(.+)$", text)
-        if ordered or rich_ordered:
-            indent_width = len(raw_text) - len(raw_text.lstrip(" \t"))
-            indent_level = min(2, (indent_width + 3) // 4)
-            prefix = ("　" * indent_level + "↳ ") if indent_level else ""
-            content = f"**{rich_ordered[1]}**{rich_ordered[2]}" if rich_ordered else ordered[1]
-            item = _text_block(prefix + content, _BT_ORDERED)
-            if not indent_level:
-                elements = item["ordered"]["elements"]
-                length = 0
-                for element in elements:
-                    run = element["text_run"]
-                    if not run.get("text_element_style", {}).get("bold"):
-                        break
-                    length += len(run["content"])
-                if length:
-                    item["ordered"]["elements"] = _style_text_elements(
-                        elements, {}, prefix_length=length, prefix_style={"text_color": _FONT_PURPLE},
-                    )
-            children.append(item)
             continue
         if player_cases and text == f"**{_CASE_LABEL}**":
             children.append(_text_block(_CASE_LABEL, element_style={"bold": True, "text_color": _FONT_GRAY}))
