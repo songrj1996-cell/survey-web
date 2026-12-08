@@ -13,11 +13,13 @@ from app.core.config import (
     FEISHU_LOGIN_REQUIRED,
     LLM_API_KEY,
     LLM_COLUMN_MODEL,
+    LLM_REPORT_MODEL,
     USER_LLM_KEY_ENCRYPTION_KEY,
 )
 from app.core.llm_context import bind_llm_api_key, bind_llm_attempt_observer
 from app.integrations.llm_client import collect_chat_completion
 from app.services.auth import _current_login
+from app.services.llm_model_settings import model_operation_scope, task_model_chain
 from app.services.llm_usage import LLMUsageRecorder, start_llm_usage_task
 from app.storage.llm_credentials import (
     load_llm_credentials,
@@ -143,12 +145,20 @@ async def validate_and_save_user_llm_api_key(
     except Exception:
         recorder = None
     try:
+        async with model_operation_scope():
+            candidates = (
+                *task_model_chain("survey.columns", ()),
+                *task_model_chain("survey.report", ()),
+            )
+        if not candidates:
+            candidates = (LLM_COLUMN_MODEL, LLM_REPORT_MODEL)
+        models = tuple(dict.fromkeys(model for model in candidates if model))
         with bind_llm_attempt_observer(
             recorder.on_attempt_event if recorder else None
         ):
             await collect_chat_completion(
                 [{"role": "user", "content": "连接验证：请只回复 OK。"}],
-                models=(LLM_COLUMN_MODEL,),
+                models=models,
                 max_tokens=1024,
                 api_key=key,
             )

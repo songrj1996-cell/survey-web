@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from app.core.llm_context import (current_llm_api_key, current_llm_attempt_observer,
                                  bind_llm_api_key, bind_llm_attempt_observer)
 from app.routers import profile as profile_router
-from app.services import llm_credentials
+from app.services import llm_credentials, llm_model_settings
 from app.storage import llm_credentials as credential_storage
 from app.storage import llm_usage as usage_storage
 
@@ -140,7 +140,13 @@ class UserLlmCredentialTests(unittest.IsolatedAsyncioTestCase):
             self.temp_dir.name,
             "user_llm_usage.json",
         )
+        self.build_model_snapshot = AsyncMock(return_value={"version": 0})
         self.patches = [
+            patch.object(
+                llm_model_settings,
+                "build_model_snapshot",
+                self.build_model_snapshot,
+            ),
             patch.object(
                 credential_storage,
                 "USER_LLM_CREDENTIALS_FILE",
@@ -165,6 +171,72 @@ class UserLlmCredentialTests(unittest.IsolatedAsyncioTestCase):
         for item in reversed(self.patches):
             item.stop()
         self.temp_dir.cleanup()
+
+    async def test_validation_uses_published_models_in_order_without_duplicates(self):
+        self.build_model_snapshot.return_value = {
+            "version": 2,
+            "configuration": {
+                "tasks": {
+                    "survey.columns": {
+                        "primary": {"model": "current-columns"},
+                        "fallbacks": [{"model": "shared-backup"}],
+                    },
+                    "survey.report": {
+                        "primary": {"model": "current-report"},
+                        "fallbacks": [
+                            {"model": "shared-backup"},
+                            {"model": "report-backup"},
+                        ],
+                    },
+                },
+            },
+        }
+        login = {"open_id": "ou_configured"}
+        with (
+            patch.object(llm_credentials, "LLM_COLUMN_MODEL", "retired-columns"),
+            patch.object(llm_credentials, "LLM_REPORT_MODEL", "retired-report"),
+            patch.object(
+                llm_credentials,
+                "collect_chat_completion",
+                new=AsyncMock(return_value=("OK", "current-columns")),
+            ) as validate,
+        ):
+            result = await llm_credentials.validate_and_save_user_llm_api_key(
+                login, "synthetic-user-key",
+            )
+
+        self.assertTrue(result["configured"])
+        self.build_model_snapshot.assert_awaited_once()
+        validate.assert_awaited_once()
+        self.assertEqual(
+            validate.await_args.kwargs["models"],
+            ("current-columns", "shared-backup", "current-report", "report-backup"),
+        )
+
+    async def test_validation_falls_back_to_nonempty_unique_environment_models(self):
+        login = {"open_id": "ou_environment"}
+        cases = (
+            ("env-columns", "env-report", ("env-columns", "env-report")),
+            ("env-shared", "env-shared", ("env-shared",)),
+            ("", "env-report", ("env-report",)),
+        )
+        for columns, report, expected in cases:
+            with (
+                self.subTest(columns=columns, report=report),
+                patch.object(llm_credentials, "LLM_COLUMN_MODEL", columns),
+                patch.object(llm_credentials, "LLM_REPORT_MODEL", report),
+                patch.object(
+                    llm_credentials,
+                    "collect_chat_completion",
+                    new=AsyncMock(return_value=("OK", expected[0])),
+                ) as validate,
+            ):
+                result = await llm_credentials.validate_and_save_user_llm_api_key(
+                    login, "synthetic-user-key",
+                )
+                self.assertTrue(result["configured"])
+                validate.assert_awaited_once()
+                self.assertEqual(validate.await_args.kwargs["models"], expected)
 
     async def test_encrypted_keys_are_isolated_by_user_and_never_stored_plaintext(self):
         first = {"open_id": "ou_first", "email": "first@example.com"}
