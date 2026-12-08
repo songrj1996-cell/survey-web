@@ -1933,11 +1933,18 @@ function switchReportTab(name) {
   }
 }
 
+function isCrosstabReport(ctx) {
+  return ctx.mode === 'crosstab' || ctx.mode === 'quantitative'
+    || (ctx === state.sessionReport && state.mode === 'crosstab');
+}
+
 function renderReportBreadcrumb() {
   const el = $('report-breadcrumb');
   if (!el) return;
-  const isCrosstab = state.mode === 'crosstab';
-  const quick = activeReportCtx()?.reportMode === 'quick';
+  const ctx = state.sessionReport;
+  const isCrosstab = isCrosstabReport(ctx);
+  const reportMode = isCrosstab ? 'statistics' : (ctx.reportMode || state.reportMode);
+  const quick = reportMode === 'quick';
   const steps = quick
     ? [{ n: 1, label: '上传数据' }, { n: 2, label: '数据确认' }, { n: 4, label: '生成总结' }, { n: 5, label: '报告 & 追问' }]
     : isCrosstab
@@ -1951,14 +1958,15 @@ function renderReportBreadcrumb() {
     if (isDone) cls += ' report-toolbar__step--done report-toolbar__step--clickable';
     if (isActive) cls += ' report-toolbar__step--active';
     const displayNum = quick || isCrosstab ? (i + 1) : n;
-    html += `<span class="${cls}" data-step="${n}">${displayNum}. ${label}</span>`;
-    if (i < steps.length - 1) html += `<span class="report-toolbar__step-sep"> / </span>`;
+    const separator = i < steps.length - 1 ? '<span class="report-toolbar__step-sep"> / </span>' : '';
+    html += `<span class="report-toolbar__step-item"><span class="${cls}" data-step="${n}">${displayNum}. ${label}</span>${separator}</span>`;
   });
   const duration = formatReportDuration(state.sessionReport.reportDurationSeconds);
   if (duration && state.viewMode === 'session') {
-    html += `<span class="report-toolbar__step-sep"> · </span><span class="report-toolbar__step">总耗时 ${esc(duration)}</span>`;
+    html += `<span class="report-toolbar__step-item"><span class="report-toolbar__step-sep"> · </span><span class="report-toolbar__step">总耗时 ${esc(duration)}</span></span>`;
   }
-  el.innerHTML = html;
+  el.innerHTML = `<span class="report-toolbar__history-badge">当前分析 · ${reportModeLabel(reportMode)}</span>`
+    + `<span class="report-toolbar__step-list">${html}</span>`;
   el.querySelectorAll('.report-toolbar__step--clickable').forEach(span => {
     span.addEventListener('click', () => {
       const n = +span.dataset.step;
@@ -1979,6 +1987,7 @@ function updateReportContextSwitch() {
   const hasSession = !!(state.sessionId || state.sessionReport.reportMd || state.sessionReport.running);
   const isHistory = state.viewMode === 'history' && !!state.historyReport.reportMd;
   const historyMeta = $('report-history-meta');
+  const historyBadge = $('report-history-badge');
   const historyInfo = $('report-history-info');
   const breadcrumb = $('report-breadcrumb');
   const backBtn = $('btn-report-back-session');
@@ -1994,6 +2003,12 @@ function updateReportContextSwitch() {
   if (breadcrumb) breadcrumb.hidden = isHistory;
   if (historyMeta) historyMeta.hidden = !isHistory;
   if (backBtn) backBtn.hidden = !hasSession;
+  if (isHistory && historyBadge) {
+    const ctx = state.historyReport;
+    const reportMode = isCrosstabReport(ctx) ? 'statistics' : ctx.reportMode;
+    historyBadge.textContent = `历史报告 · ${reportModeLabel(reportMode)}`;
+  }
+  if (!isHistory) renderReportBreadcrumb();
   if (historyInfo && isHistory) {
     const ctx = state.historyReport;
     const modeLabel = ctx.mode === 'comment' ? '评论分析' : ctx.mode === 'annotate' ? '数据标注' : '问卷分析';
@@ -2568,7 +2583,6 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   renderQuickAuditProgress();
   buildTOC();
   switchReportTab('report');
-  renderReportBreadcrumb();
   updateQaBadge();
 }
 

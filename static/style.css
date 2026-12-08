@@ -11164,7 +11164,8 @@ body {
 }
 
 #report-toolbar .report-toolbar__status-line {
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
 }
 
 .report-toolbar__steps {
@@ -11183,6 +11184,25 @@ body {
 
 #report-toolbar .report-toolbar__steps:empty {
   display: none;
+}
+
+#report-breadcrumb {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  max-width: 100%;
+}
+
+.report-toolbar__step-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.report-toolbar__step-item {
+  display: inline-flex;
+  align-items: center;
 }
 
 .report-toolbar__step {
@@ -11369,6 +11389,7 @@ body {
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 600;
+  white-space: nowrap;
 }
 
 #report-history-info {
