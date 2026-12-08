@@ -89,6 +89,12 @@ async function run() {
         const active = snapshots[match[1]];
         const v = Number(match[2] || url.searchParams.get('version') || 2);
         const legacy = { ...active, report_charts: undefined, report_audit: undefined, report_status: 'complete' };
+        if (match[1] === 'quick') {
+          legacy.report_md = legacy.report_md.replace('67.2% | 68.8% | 77.6%', '67.2% (84 人) | 68.8%（86人） | 77.6% (97)');
+        } else if (match[1] === 'insight') {
+          legacy.report_md = legacy.report_md.replace('30 (30%) | 40 (40%) | 30 (30%)', '67.2% (84 人) | 32.8%（41份） | 0% (0)')
+            .replace('50 (50%)', '50人次（50％）');
+        }
         return route.fulfill({json: version(v === 2 ? active : legacy, v)});
       }
       if (url.pathname === '/api/report/chart-session' && url.searchParams.get('version') === '1') {
@@ -201,6 +207,37 @@ async function run() {
     assert(mobile.actual < 390);
     await page.setViewportSize({width: 1440, height: 940});
 
+    assert.equal(await page.evaluate(() => loadHistoryReportVersion(1)), true);
+    await pressed('均值与好评对比');
+    assert.deepEqual(await block.locator('.report-chart-switch button').allTextContents(),
+      ['均值与好评对比', '分组柱状图', '横向条形图', '原表格']);
+    assert.deepEqual(await block.locator('svg g[aria-label]').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label'))), [
+      '曲目 A，平均分 3.82，4–5 分占比 67.2%，5 分占比 26.4%',
+      '曲目 B，平均分 3.84，4–5 分占比 68.8%，5 分占比 26.4%',
+      '曲目 C，平均分 4.11，4–5 分占比 77.6%，5 分占比 44%',
+    ]);
+    for (const name of ['分组柱状图', '横向条形图']) {
+      await view(name).click();
+      await verifySvg();
+    }
+    await view('原表格').click();
+    assert.match(await block.locator('table').innerText(), /67\.2% \(84 人\)/);
+
+    const meanOnly = await page.evaluate(() => {
+      const scratch = document.createElement('div');
+      document.body.append(scratch);
+      scratch.innerHTML = renderMarkdown(`| 比较项目 | 曲目 A | 曲目 B | 曲目 C |
+| --- | --- | --- | --- |
+| 平均值 | 3.82 分 | 3.84 | — |
+| 高分占比 | 67.2% (84 人) | 101% (86 人) | — |`);
+      ReportCharts.enhance(scratch, {reportCharts: null}, 'legacy-mean-only');
+      const choices = [...scratch.querySelectorAll('.report-chart-switch button')].map(button => button.textContent);
+      ReportCharts.enhance(scratch, {reportCharts: {items: []}}, 'legacy-mean-only');
+      scratch.remove();
+      return choices;
+    });
+    assert.deepEqual(meanOnly, ['横向条形图', '纵向柱状图', '原表格']);
+
     await open('insight');
     await pressed('百分比堆叠图');
     for (const name of ['分组柱状图', '热力图']) {
@@ -210,6 +247,11 @@ async function run() {
     }
     assert.equal(await page.evaluate(() => loadHistoryReportVersion(1)), true);
     await pressed('百分比堆叠图');
+    await view('热力图').click();
+    for (const label of ['曲目 A · 第 1 名 · 67.2%（84人）', '曲目 A · 第 2 名 · 32.8%（41人）',
+      '曲目 A · 第 3 名 · 0%（0人）', '曲目 B · 第 1 名 · 50%（50人）']) {
+      assert.equal(await block.locator(`svg g[aria-label="${label}"]`).count(), 1);
+    }
     assert.equal(await page.evaluate(() => loadHistoryReportVersion(2)), true);
     await pressed('热力图');
 
@@ -254,7 +296,7 @@ async function run() {
     }, snapshots.statistics);
     assert.deepEqual(binding, {recovered: 1, rejected: 0});
     assert.deepEqual(errors, []);
-    console.log('PASS: ten chart views, exact-version recovery, quick selection, responsive SVG and 2× PNG');
+    console.log('PASS: ten chart views, legacy scale and percentage cells, exact-version recovery, quick selection, responsive SVG and 2× PNG');
   } finally {
     await browser.close();
   }

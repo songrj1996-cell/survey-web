@@ -429,21 +429,64 @@
     }
     return (checksum >>> 0).toString(16).padStart(8, '0');
   }
-  const pctCell = value => {
-    const match = value.match(/^(?:([\d,]+)\s*[(（]\s*)?(\d+(?:\.\d+)?)\s*[%％]\s*[)）]?$/);
-    if (!match || Number(match[2]) > 100) return [null, null];
-    return [Number(match[2]), match[1] ? Number(match[1].replaceAll(',', '')) : null];
-  };
+  const chartNumber = String.raw`[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)`;
+  const pctValue = String.raw`(${chartNumber})\s*[%％]`;
+  const countValue = String.raw`(${chartNumber})\s*(?:人次|人|份|条)?`;
+  const pctFirst = new RegExp(String.raw`^${pctValue}(?:\s*[(（]\s*${countValue}\s*[)）])?$`);
+  const countFirst = new RegExp(String.raw`^${countValue}\s*[(（]\s*${pctValue}\s*[)）]$`);
+  const scoreCell = new RegExp(String.raw`^(${chartNumber})\s*分?\s*\*?$`);
+  const chartNumericValue = number => Number(number?.replaceAll(',', ''));
+
+  function pctCell(value) {
+    let [, pctText, countText] = value.match(pctFirst) || [];
+    if (pctText == null) [, countText, pctText] = value.match(countFirst) || [];
+    const pct = chartNumericValue(pctText);
+    const count = chartNumericValue(countText);
+    return pct >= 0 && pct <= 100 ? [pct, Number.isFinite(count) ? count : null] : [null, null];
+  }
 
   function legacyItem(table, index) {
     const { heading, headers } = table;
     const rows = table.rows.filter(row => row[0] && !totalLabel.test(row[0]));
-    if (rows.length < 2 || same(headers, actionHeaders)) return null;
+    if (same(headers, actionHeaders)) return null;
     const pctIndex = headers.findIndex(label => /占比|比例|百分比|^%$/.test(label));
     const countIndex = headers.findIndex(label => /^(?:频数|选择人数|人数|计数|次数)$/.test(label));
     const data = { title: heading };
+    // Metric rows also identify older comparisons whose first header uses another label.
+    const meanRow = rows.find(row => /均值|平均分|平均值/.test(row[0]));
+    const entries = meanRow ? headers.slice(1).map((label, i) => {
+      const col = i + 1;
+      return { label, col, mean: chartNumericValue(meanRow[col]?.match(scoreCell)?.[1]) };
+    }).filter(({ label, mean }) => label && Number.isFinite(mean)) : [];
     let choices = [];
-    if (/^(?:选项|取值|分值|分数|画像|答案|类别)/.test(headers[0]) && (pctIndex > 0 || countIndex > 0)) {
+    if (entries.length >= 2) {
+      data.categories = entries.map(({ label, mean }) => ({ label, value: mean }));
+      data.unit = '分';
+      const top2Row = rows.find(row => /好评|高分|top[\s-]*2\b|\d+\s*[-–—~至]\s*\d+\s*分/i.test(row[0]));
+      if (top2Row) {
+        const band = top2Row[0].match(/\d+\s*[-–—~至]\s*(\d+)\s*分/);
+        let top1Row = rows.find(row => /^(?:满分|最高分|top[\s-]*1\b)/i.test(row[0]));
+        if (!top1Row && band) {
+          const topScore = new RegExp(String.raw`^${band[1]}\s*分(?:占比|比例|$)`);
+          top1Row = rows.find(row => topScore.test(row[0]));
+        }
+        if (top1Row === top2Row) top1Row = undefined;
+        const kpiRows = entries.map(({ label, col, mean }) => {
+          const [top2_pct] = pctCell(top2Row[col] || '');
+          const [top1] = pctCell(top1Row?.[col] || '');
+          return { label, mean, top2_pct, top1_pct: top1 != null && top1 <= top2_pct ? top1 : null };
+        });
+        if (kpiRows.every(row => row.top2_pct != null)) {
+          data.kpi_rows = kpiRows;
+          data.top2_label = top2Row[0];
+          data.top1_label = top1Row?.[0] || '';
+          choices.push(['mean_top2_bar', '均值与好评对比'], ['grouped_bar', '分组柱状图']);
+        }
+      }
+      choices.push(['horizontal_bar', '横向条形图'], ['vertical_bar', '纵向柱状图']);
+    } else if (rows.length < 2) {
+      return null;
+    } else if (/^(?:选项|取值|分值|分数|画像|答案|类别)/.test(headers[0]) && (pctIndex > 0 || countIndex > 0)) {
       const categories = rows.map(row => {
         const pct = pctIndex > 0 ? pctCell(row[pctIndex] || '')[0] : null;
         const raw = row[countIndex] || '';

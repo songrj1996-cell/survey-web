@@ -89,6 +89,33 @@ class ScaleDistributionTests(unittest.TestCase):
 
 
 class ChartRecommendationTests(unittest.IsolatedAsyncioTestCase):
+    def test_percentage_cell_formats_and_bounds(self):
+        for cell, expected in (
+            ("67.2%", (67.2, None)), ("67.2％", (67.2, None)),
+            ("84 (67.2%)", (67.2, 84)), ("84 人 (67.2%)", (67.2, 84)),
+            ("84人次（67.2％）", (67.2, 84)), ("67.2% (84 人)", (67.2, 84)),
+            ("67.2%（84人）", (67.2, 84)), ("67.2% (84)", (67.2, 84)),
+            ("67.2%（1,084 份）", (67.2, 1084)), ("84条 (67.2%)", (67.2, 84)),
+            ("0% (0 人)", (0, 0)), ("100％", (100, None)),
+            ("-0.1%", (None, None)), ("101% (84 人)", (None, None)),
+            ("84 人 (101%)", (None, None)), ("67.2% (84 人", (None, None)),
+        ):
+            with self.subTest(cell=cell):
+                self.assertEqual(report_charts._percentage(cell), expected)
+
+    async def test_chart_tables_read_percentages_followed_by_counts(self):
+        ratings = RATINGS.replace("67.2% | 68.8% | 77.6%", "67.2% (84 人) | 68.8%（86人） | 77.6% (97)")
+        matrix = MATRIX.replace("30 (30%) | 40 (40%) | 30 (30%)", "67.2% (84 人) | 32.8%（41份） | 0% (0)")
+        result = await report_charts.build_report_charts(ratings + matrix, use_llm=False)
+        self.assertEqual(types(result), ["mean_top2_bar", "grouped_bar", "horizontal_bar"])
+        self.assertEqual(types(result, 1), ["stacked_bar_100", "grouped_bar", "heatmap"])
+        scale_data = result["items"][0]["data"]
+        self.assertEqual([row["top2_pct"] for row in scale_data["kpi_rows"]], [67.2, 68.8, 77.6])
+        self.assertEqual(scale_data["kpi_rows"][0]["top1_pct"], 26.4)
+        matrix_data = result["items"][1]["data"]["matrix"]
+        self.assertEqual(matrix_data["values"][0], [67.2, 32.8, 0])
+        self.assertEqual(matrix_data["counts"][0], [84, 41, 0])
+
     async def test_classifies_prototype_comparison_and_rank_table(self):
         distributions = survey_stats.build_scale_distribution_catalog(*ratings_fixture())
         result = await report_charts.build_report_charts(RATINGS + MATRIX, scale_distributions=distributions, use_llm=False)

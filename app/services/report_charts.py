@@ -32,6 +32,10 @@ _LABEL_ALIASES = {"mean_top2_bar": {"均值与高分对比"}, "stacked_bar_100":
                   "boxplot": {"箱线图"}, "horizontal_bar": {"条形图"}, "vertical_bar": {"柱状图"}}
 _ACTION = ("建议内容", "优先级", "产品动作", "验证方式", "依据", "不确定性/前提")
 _NUMBER = r"[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+_PCT_VALUE = rf"({_NUMBER})\s*[%％]"
+_COUNT_VALUE = rf"({_NUMBER})\s*(?:人次|人|份|条)?"
+_PCT_FIRST = re.compile(rf"{_PCT_VALUE}(?:\s*[(（]\s*{_COUNT_VALUE}\s*[)）])?")
+_COUNT_FIRST = re.compile(rf"{_COUNT_VALUE}\s*[(（]\s*{_PCT_VALUE}\s*[)）]")
 _SAMPLE = r"^(?:样本量|有效(?:样本(?:量|数)?|数字回答|回答(?:人数|数)|人数)|回答人数|总样本|该画像总计|n\b)"
 _COUNT = r"^(?:频数|选择人数|人数|计数|次数|回答数|数量)$"
 _PERCENT = r"占比|比例|百分比|^%$"
@@ -124,11 +128,16 @@ def _number(value, suffix=""):
 
 
 def _percentage(cell):
-    match = re.fullmatch(rf"(?:({_NUMBER})\s*[（(]\s*)?({_NUMBER})\s*[%％]\s*[）)]?", cell)
-    if not match:
-        return None, None
-    count = _number(match[1]) if match[1] else None
-    pct = _number(match[2])
+    match = _PCT_FIRST.fullmatch(cell)
+    if match:
+        pct_text, count_text = match.groups()
+    else:
+        match = _COUNT_FIRST.fullmatch(cell)
+        if not match:
+            return None, None
+        count_text, pct_text = match.groups()
+    pct = _number(pct_text)
+    count = _number(count_text) if count_text is not None else None
     return (pct, count) if pct is not None and 0 <= pct <= 100 else (None, None)
 
 
