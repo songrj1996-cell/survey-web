@@ -7,7 +7,7 @@ window.ReportJobs = (() => {
   const visitedKey = 'survey-report-job-visited';
   const trackedRunningKey = 'survey-report-job-tracked-running';
   const jobs = new Map();
-  const requests = new Map();
+  const managing = new Set();
   const opening = new Set();
   const failures = {failed: '生成失败', interrupted: '服务中断', cancelled: '已停止'};
   let watched = null;
@@ -69,6 +69,12 @@ window.ReportJobs = (() => {
   const duration = job => formatReportDuration(job.finished_at
     ? job.elapsed_seconds : Math.max(0, Math.floor(Date.now() / 1000 - job.started_at))) || '0 秒';
 
+  function checkpointHint(job) {
+    if (job.can_resume) return '已保存至「' + job.checkpoint_label + '」，继续时会检查并复用已完成产物。';
+    if (job.can_continue) return '继续生成将从头执行本轮任务。';
+    return '可从原分析或历史报告发起生成。';
+  }
+
   function clockMarkup(job) {
     return '<span data-report-job-clock="' + esc(job.job_id) + '">' + esc(duration(job)) + '</span>';
   }
@@ -122,8 +128,10 @@ window.ReportJobs = (() => {
     if (!container) return;
     const visible = [...jobs.values()].filter(job => job.status !== 'completed');
     const count = visible.filter(job => job.status === 'running').length;
-    const action = (name, label, job, disabled = false) => '<button type="button" class="btn btn--ghost" data-job-action="'
-      + name + '" data-job-id="' + esc(job.job_id) + '"' + (disabled ? ' disabled' : '') + '>' + label + '</button>';
+    const action = (name, label, job, disabled = false, style = 'ghost', hint = '') =>
+      '<button type="button" class="btn btn--' + style + '" data-job-action="' + name + '" data-job-id="'
+        + esc(job.job_id) + '"' + (disabled || managing.has(job.job_id) ? ' disabled' : '')
+        + (hint ? ' title="' + esc(hint) + '"' : '') + '>' + label + '</button>';
     setMarkup(container, visible.length ? '<section class="history-report-jobs"><h3>后台生成中（' + count
       + ' / ' + maxConcurrentJobs + '）</h3>' + visible.map(job => {
         const running = job.status === 'running';
@@ -132,10 +140,14 @@ window.ReportJobs = (() => {
           + '<span class="report-job-card__status">' + esc(status) + '</span><span>' + esc(kindLabel(job))
           + '</span><span>已耗时 ' + clockMarkup(job) + '</span></div>'
           + '<strong>' + esc(job.title) + '</strong><p>' + esc(running ? job.phase_meta || job.phase_title : job.error || status) + '</p>'
+          + (running ? '' : '<p>' + esc(checkpointHint(job)) + '</p>')
           + (running ? '<progress max="100" value="' + job.progress + '" aria-label="生成进度"></progress>' : '')
           + '<div class="report-job-card__actions">' + (running
             ? action('watch', '查看实时进度', job) + action('cancel', job.cancel_requested ? '正在停止…' : '停止生成', job, job.cancel_requested)
-            : action('remove', '移除', job)) + '</div></article>';
+            : action('retry', '继续生成', job, !job.can_continue, 'primary')
+              + action('restart', '重新开始', job, !job.can_restart, 'ghost',
+                job.can_restart ? '' : '当前任务没有可编辑的原问卷')
+              + action('remove', '放弃生成', job, false, 'danger')) + '</div></article>';
       }).join('') + '</section>' : '');
   }
 
@@ -194,16 +206,24 @@ window.ReportJobs = (() => {
       keys = ['partialValidate', 'themes', 'synthesis', 'partialWriter', 'partialSave'];
       phase = keys[job.phase_index - 1];
     } else if (job.report_mode === 'quick') {
-      keys = ['quickWriter', 'comparison'];
-      phase = ['comparison', 'finalize'].includes(job.phase) ? 'comparison' : 'quickWriter';
-    } else if (job.phase_details?.themes || job.phase_details?.synthesis || ['themes', 'synthesis'].includes(job.phase)) {
+      keys = ['stats', 'quickWriter', 'comparison'];
+      phase = !job.phase || job.phase === 'stats' ? 'stats'
+        : ['comparison', 'finalize'].includes(job.phase) ? 'comparison' : 'quickWriter';
+    } else if (job.checkpoint_phases?.includes('themes')
+      || ['themes', 'synthesis'].some(key => job.phase_details?.[key]
+        ? job.phase_details[key].status !== 'skipped' : job.phase === key)) {
       keys = ['stats', ...REPORT_PHASE_ORDER];
       phase = job.phase;
     } else {
       keys = ['stats', 'shortWriter'];
       phase = !job.phase || job.phase === 'stats' ? 'stats' : 'shortWriter';
     }
-    return {keys, index: Math.max(0, keys.indexOf(phase))};
+    let index = Math.max(0, keys.indexOf(phase));
+    if (failures[job.status]) {
+      const saved = keys.indexOf(job.checkpoint_phase);
+      if (saved >= index && keys[saved + 1]) index = saved + 1;
+    }
+    return {keys, index};
   }
 
   function renderWatched() {
@@ -215,7 +235,10 @@ window.ReportJobs = (() => {
       backgroundJob: job, backgroundTrack: backgroundTrack(job),
       startedAt: job.started_at * 1000, endedAt: job.finished_at ? job.finished_at * 1000 : null,
       completed: job.status === 'completed', stopRequested: job.cancel_requested,
-      hasPreview: Boolean(watched.preview_md?.trim()), canRetry: requests.has(job.job_id),
+      hasPreview: Boolean(job.preview_md?.trim()), canRetry: job.can_continue,
+      canRestart: job.can_restart, actionBusy: managing.has(job.job_id),
+      checkpointPhases: job.checkpoint_phases || [], checkpointLabel: job.checkpoint_label,
+      checkpointHint: checkpointHint(job),
     });
     const report = {
       generationProgress: progress, stream: watched.preview_md || '',
@@ -366,7 +389,8 @@ window.ReportJobs = (() => {
         if (!restored) {
           restored = true;
           const resumeId = readSession(watchKey);
-          if (jobs.get(resumeId)?.status === 'running' && currentMode === 'survey' && state.viewStep === 1) {
+          if (jobs.has(resumeId) && currentMode === 'survey' && state.viewStep === 1
+              && jobs.get(resumeId).status !== 'completed') {
             await watch(resumeId);
           } else if (!watched) writeSession(watchKey, null);
         }
@@ -390,7 +414,6 @@ window.ReportJobs = (() => {
   async function start(path, body) {
     const job = await api(path, 'POST', body);
     changes++;
-    requests.set(job.job_id, {path, body});
     acceptSummary(job);
     renderGlobal();
     return job;
@@ -409,6 +432,7 @@ window.ReportJobs = (() => {
       generation_kind: options.regenerate ? 'regenerate' : 'initial',
       base_version: toFiniteVersion(options.baseVersion) || null,
       instruction: String(options.instruction ?? ''),
+      resume: options.resume === true,
       ...(options.regenerate && options.historyId ? {history_id: options.historyId} : {}),
     };
     startingReport = true;
@@ -425,23 +449,27 @@ window.ReportJobs = (() => {
     }
   }
 
-  async function retry() {
-    const id = watched?.job_id;
-    const request = requests.get(id);
-    if (!request || startingReport) return;
-    startingReport = true;
-    try {
-      const job = await start(request.path, request.body);
-      if (watched?.job_id === id) await watch(job.job_id);
-    } catch (error) {
-      showToast(error.message, 'error');
-    } finally {
-      startingReport = false;
-    }
-  }
-
   async function manage(action, id) {
+    if (!id || managing.has(id)) return;
+    const changesAttempt = ['retry', 'restart', 'remove'].includes(action);
+    const location = () => [currentMode, state.viewStep, state.sessionId, state.historyId, watched?.job_id];
+    let origin = location();
+    const stillHere = () => location().every((value, index) => value === origin[index]);
+    if (changesAttempt) {
+      if (reportInteractionBusy() || surveyEntryBusy()) {
+        showToast('当前操作尚未完成，请稍候', 'info');
+        return;
+      }
+      managing.add(id);
+      renderGlobal();
+      renderWatched();
+    }
     try {
+      if (action === 'restart' && currentMode !== 'survey') {
+        await switchMode('survey');
+        if (currentMode !== 'survey') return;
+        origin = location();
+      }
       if (action === 'watch') {
         await watch(id);
       } else if (action === 'open') {
@@ -457,17 +485,34 @@ window.ReportJobs = (() => {
           renderWatched();
         }
         renderGlobal();
-      } else if (action === 'remove') {
-        await api('/' + encodeURIComponent(id), 'DELETE');
+      } else if (action === 'retry') {
+        const job = await start('/' + encodeURIComponent(id) + '/retry', {resume: true});
+        if (stillHere()) await watch(job.job_id);
+      } else if (action === 'restart' || action === 'remove') {
+        const path = '/' + encodeURIComponent(id);
+        const context = action === 'restart' ? await api(path + '/restart', 'POST') : await api(path, 'DELETE');
         changes++;
         jobs.delete(id);
-        if (watched?.job_id === id) {
-          detach();
-          setViewStep(state.currentStep);
-        } else renderGlobal();
+        const shouldNavigate = stillHere();
+        const wasWatching = watched?.job_id === id;
+        if (wasWatching) detach();
+        if (!shouldNavigate) return;
+        if (context) {
+          closeDrawer('history-drawer');
+          restoreSurveyDataConfirmation(context);
+        } else if (wasWatching) {
+          closeDrawer('history-drawer');
+          resetSurveyAnalysis();
+        }
       }
     } catch (error) {
       showToast(error.message, 'error');
+    } finally {
+      if (changesAttempt) {
+        managing.delete(id);
+        renderGlobal();
+        renderWatched();
+      }
     }
   }
 
@@ -478,7 +523,6 @@ window.ReportJobs = (() => {
       changes++;
       detach();
       jobs.clear();
-      requests.clear();
       $('report-jobs-notifications').replaceChildren();
       renderGlobal();
       restored = false;
@@ -533,6 +577,8 @@ window.ReportJobs = (() => {
   return {
     startReport, startPartial: body => start('/partial-rerun', body),
     watch, currentSessionJob, watching: () => Boolean(watched), detach, showCurrent,
-    renderHistory, refresh, syncAccess, retry, cancelWatched: () => manage('cancel', watched.job_id),
+    renderHistory, refresh, syncAccess,
+    actOnWatched: action => manage(action, watched?.job_id),
+    cancelWatched: () => manage('cancel', watched?.job_id),
   };
 })();

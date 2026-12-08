@@ -26,6 +26,11 @@ class StartReportJobRequest(BaseModel):
     generation_kind: Literal["initial", "regenerate"] | None = None
     # A regeneration opened from history may outlive the original session.
     history_id: str | None = None
+    resume: bool = False
+
+
+class RetryReportJobRequest(BaseModel):
+    resume: bool = False
 
 
 class StartPartialRerunJobRequest(BaseModel):
@@ -56,6 +61,12 @@ class ReportJobSummary(BaseModel):
     phase_total: int = 0
     progress: int = 0
     cancel_requested: bool = False
+    checkpoint_phase: str = ""
+    checkpoint_label: str = ""
+    checkpoint_phases: list[str] = Field(default_factory=list)
+    can_resume: bool = False
+    can_continue: bool = False
+    can_restart: bool = False
     result_history_id: str = ""
     result_report_no: str = ""
     result_version: int | None = None

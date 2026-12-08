@@ -2773,6 +2773,20 @@ body {
   gap: 8px;
 }
 
+.btn--danger {
+  color: var(--red);
+  background: transparent;
+  border: 1px solid var(--border);
+}
+
+.btn--danger:hover:not(:disabled) {
+  border-color: var(--red);
+}
+
+[data-theme="light"] .btn--danger {
+  --red: #b91c1c;
+}
+
 .report-jobs-bar {
   --report-job-complete: var(--green);
   position: sticky;
@@ -3194,9 +3208,18 @@ body {
   list-style: none;
 }
 
-.report-phase-track[data-length="4"] {
+.report-phase-track[data-length="3"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.report-phase-track[data-length="4"],
+.report-phase-track[data-length="5"] {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
+}
+
+.report-phase-track[data-length="5"] {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .report-phase {
@@ -3475,14 +3498,17 @@ body {
 }
 
 @container (max-width: 760px) {
-  .report-phase-track[data-length="4"] {
+  .report-phase-track[data-length="4"],
+  .report-phase-track[data-length="5"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @container (max-width: 550px) {
   .report-phase-track,
-  .report-phase-track[data-length="4"] {
+  .report-phase-track[data-length="3"],
+  .report-phase-track[data-length="4"],
+  .report-phase-track[data-length="5"] {
     grid-template-columns: minmax(0, 1fr);
   }
 

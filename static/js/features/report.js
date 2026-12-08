@@ -377,6 +377,10 @@ function _createReportTaskProgress({mode, sampleCount, statsPending, auditResume
     streamOpened: false,
     stopRequested: false,
     phases: {},
+    checkpointPhases: [],
+    checkpointLabel: '',
+    reusedPhases: new Set(),
+    hasQualitativeStages: false,
     items: new Map(),
     notices: new Map(),
     current: null,
@@ -408,6 +412,15 @@ function _reportNoticeTag(event) {
 }
 
 function _applyAnalysisProgress(progress, event) {
+  if (Array.isArray(event.checkpoint_phases)) {
+    progress.checkpointPhases = event.checkpoint_phases;
+    progress.checkpointLabel = event.checkpoint_label;
+  }
+  if (event.reused) progress.reusedPhases.add(event.phase);
+  if (event.phase === 'stats') progress.statsPending = event.status === 'active';
+  if (['themes', 'synthesis'].includes(event.phase) && event.status !== 'skipped') {
+    progress.hasQualitativeStages = true;
+  }
   if (event.phase === 'postwrite' && event.stage === 'writer_capacity') {
     progress.capacity = event.writer_capacity || progress.capacity;
     return;
@@ -464,10 +477,14 @@ function _reportGenerationTrack(progress) {
     return {keys: ['audit', 'saveAudit'], index: Number(current?.stage === 'saving')};
   }
   if (progress.mode === 'quick') {
-    return {keys: ['quickWriter', 'comparison'], index: Number(current?.stage === 'comparison')};
+    return {keys: ['stats', 'quickWriter', 'comparison'],
+      index: !current || current.phase === 'stats' ? 0 : current.stage === 'comparison' ? 2 : 1};
   }
-  if (progress.large) {
-    return {keys: REPORT_PHASE_ORDER, index: Math.max(0, REPORT_PHASE_ORDER.indexOf(current?.phase))};
+  const hasStageStats = progress.statsPending || current?.phase === 'stats' || progress.checkpointPhases.includes('stats');
+  if (progress.large || progress.checkpointPhases.includes('themes')
+      || (hasStageStats && progress.hasQualitativeStages)) {
+    const keys = hasStageStats ? ['stats', ...REPORT_PHASE_ORDER] : REPORT_PHASE_ORDER;
+    return {keys, index: Math.max(0, keys.indexOf(current?.phase))};
   }
   return {keys: ['stats', 'shortWriter'], index: Number(!progress.statsPending),
     states: {stats: progress.statsPending ? 'active' : 'completed', shortWriter: phases.writing}};
@@ -501,9 +518,12 @@ function _renderReportPhaseTrack(progress, {keys, index, states = progress.phase
     if (progress.completed) status = states[key] === 'skipped' || states[key] === 'degraded' ? states[key] : 'completed';
     else if (step === index) status = interrupted ? 'failed' : REPORT_GENERATION_DONE.has(states[key]) ? states[key] : 'active';
     else if (step < index) status = REPORT_GENERATION_DONE.has(states[key]) ? states[key] : 'completed';
+    if (progress.checkpointPhases.includes(key) && ['pending', 'failed'].includes(status)) status = 'completed';
     const mark = {completed: '✓', failed: '!', skipped: '–', degraded: '!' }[status] || step + 1;
-    const detail = {completed: '已完成', skipped: '已跳过', degraded: '已使用备用方式',
-      failed: '本阶段已中断'}[status] || caption;
+    const detail = progress.reusedPhases.has(key) ? '已复用已完成产物'
+      : interrupted && progress.checkpointPhases.includes(key) ? '已保存，可在继续时复用'
+      : {completed: '已完成', skipped: '已跳过', degraded: '已使用备用方式',
+        failed: '本阶段已中断'}[status] || caption;
     return `<li class="report-phase report-phase--${status}" data-report-phase="${key}"${status === 'active' ? ' aria-current="step"' : ''}>
       <span class="report-phase__marker" aria-hidden="true">${mark}</span>
       <div class="report-phase__body"><strong>${label}</strong><small class="report-phase__meta">${detail}</small></div>
@@ -618,6 +638,9 @@ function renderReportGeneration(progress, report = state.sessionReport) {
   const error = report.error;
   const job = progress.backgroundJob;
   const track = progress.backgroundTrack || _reportGenerationTrack(progress);
+  if (error && !job && progress.checkpointPhases.includes(track.keys[track.index]) && track.keys[track.index + 1]) {
+    track.index++;
+  }
   const {keys, index} = track;
   const card = $('report-generation-card');
   card.dataset.state = error ? 'interrupted' : progress.completed ? 'completed' : progress.hasPreview ? 'streaming' : 'running';
@@ -625,7 +648,7 @@ function renderReportGeneration(progress, report = state.sessionReport) {
   let title = progress.message || REPORT_GENERATION_PHASES[keys[index]][0];
   if (job) title = job.phase_title || title;
   else if (progress.statsPending) title = '正在计算统计数据';
-  else if (progress.mode === 'quick' && !progress.auditResume && index === 0) {
+  else if (keys[index] === 'quickWriter') {
     title = progress.hasPreview ? '正在流式输出报告正文' : 'AI 正在整份撰写报告初稿';
   } else if (!progress.message && keys[index] === 'shortWriter') {
     title = '正在逐章撰写报告';
@@ -633,13 +656,15 @@ function renderReportGeneration(progress, report = state.sessionReport) {
   $('report-stream-status-title').textContent = error ? `报告生成中断：${error}`
     : progress.completed ? '报告已生成并保存' : title;
   $('report-stream-status-meta').textContent = error
-    ? (job && !progress.canRetry ? '可以从原分析或历史报告重新发起。' : '点击右上角「重新生成报告」可重新开始。')
-    : progress.completed ? '' : job?.phase_meta || (progress.mode === 'quick' && index === 0
+    ? (progress.checkpointHint || (progress.checkpointLabel
+      ? `已保存至「${progress.checkpointLabel}」，继续时会检查并复用已完成产物。`
+      : '继续生成将从头执行本轮任务。'))
+    : progress.completed ? '' : job?.phase_meta || (keys[index] === 'quickWriter'
       ? '写作完成后将自动进行量表校验。'
       : '已生成的正文会显示在下方。');
   _renderReportGenerationClock(progress, error);
   $('report-stream-count').textContent = error ? '已中断'
-    : `第 ${index + 1} / ${keys.length} ${keys.length === 4 ? '阶段' : '步'}`;
+    : `第 ${index + 1} / ${keys.length} ${keys.length >= 4 ? '阶段' : '步'}`;
   progress.percent = job ? job.progress : Math.max(progress.percent, _reportProgressPercent(progress, track));
   $('report-generation-progress').setAttribute('aria-valuenow', String(progress.percent));
   $('report-generation-progress-bar').style.width = `${progress.percent}%`;
@@ -648,8 +673,18 @@ function renderReportGeneration(progress, report = state.sessionReport) {
   cancel.hidden = Boolean(error) || progress.completed;
   cancel.disabled = progress.stopRequested;
   cancel.textContent = progress.stopRequested ? '正在停止…' : progress.auditResume ? '停止核验' : '停止生成';
-  $('btn-report-retry').hidden = !error || progress.auditResume || (job && !progress.canRetry);
-  if ($('btn-report-job-new-analysis')) $('btn-report-job-new-analysis').hidden = !job;
+  const showRecovery = Boolean(error) && !progress.auditResume;
+  for (const [id, unavailable] of [
+    ['btn-report-retry', job && !progress.canRetry],
+    ['btn-report-restart', job ? !progress.canRestart : Boolean(progress.options?.regenerate)],
+    ['btn-report-abandon', false],
+  ]) {
+    const button = $(id);
+    if (!button) continue;
+    button.hidden = !showRecovery;
+    button.disabled = Boolean(unavailable || progress.actionBusy);
+  }
+  if ($('btn-report-job-new-analysis')) $('btn-report-job-new-analysis').hidden = !job || Boolean(error) || progress.completed;
   _renderReportPhaseTrack(progress, track, Boolean(error));
   _renderReportGenerationDetails(progress, report);
 }
@@ -1053,15 +1088,16 @@ async function runStats(options = {}, retry = null) {
   const auditResume = !!options.resumeAudit && !!viewedReport.reportAudit;
   if (auditResume && viewedReport.reportMode === 'quick') return runQuickAudit(options.auditScope);
   if (!retry && options.regenerate && viewedReport.reportMode === 'quick' && !await ensureQuickRegenerationAllowed()) return false;
-  if (!options.resumeAudit && window.ReportJobs) return window.ReportJobs.startReport(options);
+  if (!retry && !options.resumeAudit && window.ReportJobs) return window.ReportJobs.startReport(options);
   const returnToReport = retry ? retry.returnToReport
     : (options.regenerate || options.resumeAudit) && (viewedReport.reportMode === 'quick' || viewedReport.reportAudit)
       ? {viewMode:state.viewMode, historyId:state.historyId, sessionId:state.sessionId, reportMode:state.reportMode,
          sessionReport:JSON.parse(JSON.stringify({...state.sessionReport, generationProgress:null})), historyReport:state.historyReport}
       : null;
   const generationMode = retry?.mode || ((options.regenerate || options.resumeAudit) ? viewedReport.reportMode : state.reportMode) || 'insight';
-  let generationSessionId = options.historyId && (options.resumeAudit || options.regenerate) ? options.historyId : state.sessionId;
-  if (options.historyId && (options.resumeAudit || options.regenerate)) state.sessionId = generationSessionId;
+  const historyContext = retry?.streamOpened && options.resume ? null : options.historyId;
+  let generationSessionId = historyContext && (options.resumeAudit || options.regenerate) ? historyContext : state.sessionId;
+  if (historyContext && (options.resumeAudit || options.regenerate)) state.sessionId = generationSessionId;
   if (!generationSessionId) {
     showToast('当前分析任务已失效，请重新上传文件', 'error');
     return;
@@ -1098,7 +1134,7 @@ async function runStats(options = {}, retry = null) {
   const progress = _createReportTaskProgress({
     mode: generationMode,
     sampleCount: retry?.sampleCount ?? viewedReport.sampleCount,
-    statsPending: !quickRun && !options.resumeAudit && !options.regenerate,
+    statsPending: !options.resumeAudit && !options.regenerate,
     auditResume,
     options,
     returnToReport,
@@ -1135,20 +1171,6 @@ async function runStats(options = {}, retry = null) {
   };
 
   try {
-    if (progress.statsPending) {
-      const statsResp = await fetch(`/api/stats/${generationSessionId}`, { method: 'POST' });
-      if (!isCurrentGeneration()) return;
-      if (progress.stopRequested) {
-        stop();
-        return false;
-      }
-      if (!statsResp.ok) {
-        const data = await statsResp.json();
-        throw new Error(data.detail || '统计计算失败');
-      }
-      progress.statsPending = false;
-      renderReportGeneration(progress);
-    }
     if (isLinkedRerun && targetVersion) showToast(`开始生成 V${targetVersion}`, 'info', 3000);
 
     const onReportEvent = ev => {
@@ -1158,6 +1180,10 @@ async function runStats(options = {}, retry = null) {
         state.sessionId = ev.session_id;
       }
       if (ev.type === 'cancelled') {
+        if (ev.checkpoint_phases) {
+          progress.checkpointPhases = ev.checkpoint_phases;
+          progress.checkpointLabel = ev.checkpoint_label;
+        }
         stop(ev.message);
         return;
       }
@@ -1255,12 +1281,17 @@ async function runStats(options = {}, retry = null) {
       }
     };
     if (options.resumeAudit || options.regenerate) {
-      await consumeSSEPost(`/api/report/${generationSessionId}/${options.resumeAudit ? 'audit/resume' : 'versions'}`, {base_version: generationBaseVersion || options.baseVersion, instruction:generationInstruction, ...(options.historyId ? {history_id:options.historyId} : {})}, onReportEvent);
-    } else await consumeSSE(`/api/report/${generationSessionId}`, onReportEvent);
+      await consumeSSEPost(`/api/report/${generationSessionId}/${options.resumeAudit ? 'audit/resume' : 'versions'}`, {
+        base_version: generationBaseVersion || options.baseVersion, instruction: generationInstruction,
+        resume: options.resume === true, ...(historyContext ? {history_id: historyContext} : {}),
+      }, onReportEvent);
+    } else {
+      await consumeSSE(`/api/report/${generationSessionId}${options.resume ? '?resume=true' : ''}`, onReportEvent);
+    }
     if (!progress.completed && !generationCancelled) throw new Error('连接结束，尚未收到报告保存确认，请重试');
   } catch (e) {
     if (!isCurrentGeneration()) return;
-    if (progress.stopRequested && progress.statsPending) {
+    if (progress.stopRequested && !progress.streamOpened) {
       stop();
       return false;
     }
@@ -1295,15 +1326,38 @@ async function runStats(options = {}, retry = null) {
   return progress.completed;
 }
 
-$('btn-report-retry')?.addEventListener('click', () => {
+async function recoverReportGeneration(action) {
   if (window.ReportJobs?.watching()) {
-    window.ReportJobs.retry();
-    return;
+    return window.ReportJobs.actOnWatched(action);
   }
   const progress = state.sessionReport.generationProgress;
-  if (state.sessionReport.running || !state.sessionReport.error || !progress) return;
-  runStats(progress.options, progress);
-});
+  if (state.sessionReport.running || !state.sessionReport.error || !progress || progress.actionBusy) return;
+  if (action === 'retry') return runStats({...progress.options, resume: true}, progress);
+  const sessionId = state.sessionId;
+  if (!sessionId) return;
+  progress.actionBusy = true;
+  renderReportGeneration(progress);
+  try {
+    const path = action === 'restart' ? 'restart' : 'abandon';
+    const response = await fetch(`/api/report/${encodeURIComponent(sessionId)}/${path}`, {method: 'POST'});
+    const context = response.status === 204 ? null : await response.json();
+    if (!response.ok) throw new Error(context?.detail || '操作失败，请稍后重试');
+    if (state.sessionId !== sessionId || state.viewStep !== 4) return;
+    if (context) restoreSurveyDataConfirmation(context);
+    else resetSurveyAnalysis();
+  } catch (error) {
+    showToast(error.message, 'error');
+  } finally {
+    progress.actionBusy = false;
+    if (state.sessionReport.generationProgress === progress && state.viewStep === 4) renderReportGeneration(progress);
+  }
+}
+
+for (const [id, action] of [
+  ['btn-report-retry', 'retry'], ['btn-report-restart', 'restart'], ['btn-report-abandon', 'remove'],
+]) {
+  $(id)?.addEventListener('click', () => recoverReportGeneration(action));
+}
 
 function applyCoreHighlight() {
   const content = $('report-content');

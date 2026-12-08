@@ -37,6 +37,7 @@ class ReportAuditSelectionScope(BaseModel):
 
 
 class ReportVersionRequest(BaseModel):
+    resume: bool = False
     instruction: str = Field(default="", max_length=4000)
     base_version: int | None = Field(default=None, ge=1)
     history_id: str | None = Field(default=None, max_length=128)

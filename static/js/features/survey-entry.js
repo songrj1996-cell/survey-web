@@ -291,6 +291,22 @@ function entryInitializeSession(data) {
   renderSurveyEntry();
 }
 
+function restoreSurveyDataConfirmation(data) {
+  resetUploadZone();
+  state.reportMode = data.report_mode;
+  surveyEntry.preferredFocus = data.report_mode;
+  surveyEntry.focus = data.report_mode;
+  entryInitializeSession(data);
+  if (data.columns?.length) {
+    renderColumnRows(data.columns);
+    state.selectedQuestionKeys = data.selected_question_keys;
+    renderQuestionList();
+  }
+  clearContextForm();
+  writeContextForm(data.qualitative_context);
+  renderSurveyFocus();
+}
+
 async function uploadSurveyEntry() {
   if (surveyUploadIsLocked()) return;
   const { responses, questionnaire, statistics } = surveyEntry.files;

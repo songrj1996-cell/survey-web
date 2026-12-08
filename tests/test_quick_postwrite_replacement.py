@@ -134,6 +134,25 @@ class QuickPostwriteTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(current.get("report_versions"))
         self.assertTrue(current.get("postwrite_run_id"))
 
+    async def test_quick_retry_reuses_frozen_statistics_after_writer_failure(self):
+        current = {**session(), "report_mode": "quick"}
+        current["plan"] = quick_plan_fixture(current)
+        with (
+            runtime(current, AsyncMock(side_effect=RuntimeError("synthetic writer failure"))),
+            patch.object(survey_service, "freeze_postwrite_inputs", wraps=freeze_inputs) as freeze,
+        ):
+            first = events([e async for e in survey_service.report_stream("quick-resume", None, generation_kind="initial")])
+            self.assertEqual(first[-1]["type"], "error")
+            self.assertEqual(list(current["report_checkpoints"]["stages"]), ["stats"])
+            with patch.object(survey_service, "collect_chat_completion", new=fake_collect):
+                resumed = events([e async for e in survey_service.report_stream(
+                    "quick-resume", None, generation_kind="initial", resume=True,
+                )])
+            self.assertTrue(any(e.get("phase") == "stats" and e.get("reused") for e in resumed))
+            self.assertEqual(resumed[-1]["type"], "report_done")
+            freeze.assert_called_once()
+            self.assertNotIn("report_checkpoints", current)
+
     async def test_retired_quick_body_cannot_be_regenerated(self):
         current = {**session(), "report_md": "# 旧逐题报告", "report_style": "quick"}
         with runtime(current), patch.object(survey_service, "_full_report_stream") as full:

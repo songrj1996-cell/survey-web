@@ -9,6 +9,7 @@ from app.services import report_engine
 from app.services import report_history
 from app.services import survey_service
 from app.storage import history as history_storage
+from app.storage import sessions as session_storage
 from app.services.report_engine import (
     _describe_qa_context_scope,
     _resolve_core_coverage_review,
@@ -377,7 +378,7 @@ class DirectReportServiceTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(
             {payload.get("phase") for payload in progress},
-            {"themes", "synthesis", "writing", "finalize"},
+            {"stats", "themes", "synthesis", "writing", "finalize"},
         )
         self.assertTrue(any(
             payload.get("phase") == "writing" and payload.get("status") == "active"
@@ -401,7 +402,7 @@ class DirectReportServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("旧核心判断", streamed_text)
         self.assertIn("## Part 1 聊天体验", sess["report_md"])
         self.assertIn("## 行动建议", sess["report_md"])
-        save_session.assert_called_once()
+        self.assertEqual(save_session.call_count, 4)  # Three completed stages and the final report.
         self.assertIn(
             "viewpoint_diagnostics",
             save_session.call_args.args[1]["report_versions"][-1],
@@ -431,7 +432,8 @@ class DirectReportServiceTests(unittest.IsolatedAsyncioTestCase):
         }
 
         with (
-            patch.object(survey_service, "get_session", return_value=sess),
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(session_storage, "_SESSION_DIR", Path(folder) / "sessions"),
             patch.object(
                 survey_service,
                 "_current_login",
@@ -452,16 +454,21 @@ class DirectReportServiceTests(unittest.IsolatedAsyncioTestCase):
                 "_direct_writer_round",
                 new=AsyncMock(side_effect=RuntimeError("writer failed")),
             ),
-            patch.object(survey_service, "save_session") as save_session,
             patch("traceback.print_exc"),
         ):
+            sid = session_storage.new_session()
+            session_storage.save_session(sid, sess)
             events = [
-                event async for event in survey_service.report_stream("sid", object())
+                event async for event in survey_service.report_stream(sid, object())
             ]
+            persisted = session_storage.get_session(sid)
 
-        self.assertTrue(any('"type": "error"' in event for event in events))
-        save_session.assert_called_once()
-        persisted = save_session.call_args.args[1]
+        errors = [event for event in _event_payloads(events) if event.get("type") == "error"]
+        self.assertEqual(errors, [{"type": "error", "message": "writer failed"}])
+        stages = persisted["report_checkpoints"]["stages"]
+        self.assertIn("themes", stages)
+        self.assertIn("stats", stages)
+        self.assertNotIn("synthesis", stages)
         synthesis = persisted["report_viewpoint_diagnostics"]["synthesis"]
         self.assertEqual(synthesis["status"], "failed")
         self.assertEqual(synthesis["strategy"], "single_pass_selective_grouping")

@@ -5,15 +5,14 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const {EventEmitter, once} = require('node:events');
+const os = require('node:os');
 const path = require('node:path');
 
 const project = path.resolve(__dirname, '..');
-const root = path.join(project, '.test-artifacts', 'quick-postwrite-replacement');
 const vendorFile = process.env.QUICK_TEST_MARKED;
 assert(vendorFile && fs.statSync(vendorFile).isFile(), 'Supply the existing marked 12.0.0 browser asset');
 const vendor = fs.readFileSync(vendorFile);
-fs.mkdirSync(root, {recursive: true});
-const run = fs.mkdtempSync(path.join(root, 'browser-'));
+const run = fs.mkdtempSync(path.join(os.tmpdir(), 'quick-postwrite-browser-'));
 const temporary = path.join(run, 'tmp');
 fs.mkdirSync(temporary);
 process.env.TEMP = process.env.TMP = temporary;
@@ -113,14 +112,9 @@ function generationFixture(id) {
       while (!this.reportStreams[index]) await once(signals, 'report', {signal: AbortSignal.timeout(10000)});
       return this.reportStreams[index];
     },
-    async statsConnection() {
-      if (!this.stats) await once(signals, 'stats', {signal: AbortSignal.timeout(10000)});
-      return this.stats;
-    },
     serve(res, action) {
       if (action === 'stats') {
-        this.stats = res;
-        signals.emit('stats');
+        res.writeHead(500).end('Statistics must run inside the report stream');
       } else if (action === 'cancel') {
         this.stopRequests++;
         res.writeHead(200, {'Content-Type': 'application/json'}).end('{"ok":true,"cancelled":true}');
@@ -399,7 +393,7 @@ async function verifyReportGeneration(context, origin) {
     const layout = await page.locator('#panel-4').evaluate(panel => {
       const box = id => document.getElementById(id).getBoundingClientRect();
       const headings = box('report-generation-title');
-      const action = box(document.getElementById('btn-report-retry').hidden ? 'btn-report-cancel' : 'btn-report-retry');
+      const action = panel.querySelector('.report-generation-actions').getBoundingClientRect();
       const card = box('report-generation-card');
       const preview = box('report-stream-container');
       const phases = [...panel.querySelectorAll('.report-phase')];
@@ -414,6 +408,9 @@ async function verifyReportGeneration(context, origin) {
     assert.deepEqual(layout, {aligned:true, buttonAligned:true, fits:true, phaseColumns:width < 600 ? 1 : count});
   };
   const standard = (phase, message, extra = {}) => ({type:'analysis_progress', phase, message, status:'active', ...extra});
+  const statsReady = standard('stats', '统计已保存', {
+    status:'completed', checkpoint_phase:'stats', checkpoint_label:'计算统计数据', checkpoint_phases:['stats'],
+  });
   const reportDone = {type:'report_done', report_md:insightMd, ...insightVersion, versions:[insightVersion]};
 
   for (const width of [1440, 390]) {
@@ -424,7 +421,8 @@ async function verifyReportGeneration(context, origin) {
     assert.equal(await previewText(page), '');
     assert.equal(await page.locator('#report-preview-status').innerText(), '等待首段内容输出…');
     assert.match(await page.locator('#report-generation-elapsed').innerText(), /^已等待 \d+:\d{2}$/);
-    assert.deepEqual(await names(page), ['整份写作', 'Python 自动量表校验']);
+    assert.deepEqual(await names(page), ['计算统计数据', '整份写作', 'Python 自动量表校验']);
+    stream.send(statsReady);
     stream.send(standard('postwrite', '容量预估已结束，报告继续生成', {
       stage:'writer_capacity', writer_capacity:{status:'sufficient', occupancy_percent:39.7,
         message:'容量预估：39.7%（含输出预留）', impact:'预估值仅供参考。'},
@@ -439,7 +437,7 @@ async function verifyReportGeneration(context, origin) {
     assert.match(await page.locator('#report-generation-detail-body').innerText(), /合成写作模型[\s\S]*150/);
     assert.equal(await previewText(page), '');
     await page.locator('#report-generation-details summary').click();
-    await checkLayout(page, 2, width);
+    await checkLayout(page, 3, width);
     await page.screenshot({animations:'disabled', path:path.join(run, `step4-${width}-quick-waiting.png`)});
 
     await page.locator('#step-bar-4 [data-survey-step="3"]').click();
@@ -467,7 +465,7 @@ async function verifyReportGeneration(context, origin) {
     assert.doesNotMatch(await previewText(page), /容量预估|写作的运行日志/);
 
     stream.send(standard('postwrite', '正在运行 Python 校验', {stage:'comparison'}));
-    await page.locator('#report-stream-count').getByText('第 2 / 2 步').waitFor();
+    await page.locator('#report-stream-count').getByText('第 3 / 3 步').waitFor();
     stream.send({type:'error', message:'模型响应超时'});
     stream.close();
     await stateIs(page, 'interrupted');
@@ -480,13 +478,15 @@ async function verifyReportGeneration(context, origin) {
       const toggle = summary.querySelector('.report-generation-details__toggle').getBoundingClientRect();
       return Math.abs(toggle.right - summary.getBoundingClientRect().right) < 1;
     }), true);
-    await checkLayout(page, 2, width);
+    await checkLayout(page, 3, width);
     await page.screenshot({animations:'disabled', path:path.join(run, `step4-${width}-interrupted.png`)});
     await page.locator('#btn-report-retry').click();
     const retry = await fixture.connection(1);
     await stateIs(page, 'running');
     assert.equal(await page.locator('#report-writer-capacity').isVisible(), false);
     assert.equal(await previewText(page), '');
+    retry.send({...statsReady, reused: true});
+    await page.locator('[data-report-phase="stats"]').getByText('已复用已完成产物').waitFor();
     retry.send({type:'chunk', content:'重试后生成的合成正文。'});
     await page.locator('#report-stream-content').getByText('重试后生成的合成正文。').waitFor();
     const cancelResult = page.waitForResponse(response => response.url().endsWith('/cancel'));
@@ -504,30 +504,29 @@ async function verifyReportGeneration(context, origin) {
     for (const [mode, sampleCount] of [['insight', 500], ['statistics', 501]]) {
       const large = sampleCount > 500;
       const {page, fixture} = await start(width, mode, sampleCount);
-      const stats = await fixture.statsConnection();
+      const stream = await fixture.connection(0);
       assert.deepEqual(await names(page), large
-        ? ['逐题主题分析', '跨题观点归纳', '报告撰写', '校验并保存']
+        ? ['计算统计数据', '逐题主题分析', '跨题观点归纳', '报告撰写', '校验并保存']
         : ['计算统计数据', 'AI 逐章撰写报告']);
       assert.equal(await page.locator('#report-stream-status-title').innerText(), '正在计算统计数据');
-      await checkLayout(page, large ? 4 : 2, width);
-      stats.writeHead(200, {'Content-Type':'application/json'}).end('{}');
-      const stream = await fixture.connection(0);
-      stream.send(standard('themes', '逐题提炼正在运行', {status:large ? 'active' : 'skipped'}));
+      await checkLayout(page, large ? 5 : 2, width);
+      stream.send(statsReady);
       if (large) {
-        await page.locator('#report-stream-count').getByText('第 1 / 4 阶段').waitFor();
+        stream.send(standard('themes', '逐题提炼正在运行'));
+        await page.locator('#report-stream-count').getByText('第 2 / 5 阶段').waitFor();
         stream.send(standard('synthesis', '正在归纳共同观点'));
-        await page.locator('#report-stream-count').getByText('第 2 / 4 阶段').waitFor();
+        await page.locator('#report-stream-count').getByText('第 3 / 5 阶段').waitFor();
       }
       stream.send(standard('writing', '准备分章写作'));
       stream.send({type:'progress', message:'分章生成 2/4：合成体验章节'});
       stream.send({type:'chunk', content:insightMd});
       await page.locator('#report-stream-content').getByText('合成标准报告正文。').waitFor();
-      await page.locator('#report-stream-count').getByText(large ? '第 3 / 4 阶段' : '第 2 / 2 步').waitFor();
-      assert.equal(await page.locator('.report-phase--completed').count(), large ? 2 : 1);
+      await page.locator('#report-stream-count').getByText(large ? '第 4 / 5 阶段' : '第 2 / 2 步').waitFor();
+      assert.equal(await page.locator('.report-phase--completed').count(), large ? 3 : 1);
       assert.doesNotMatch(await previewText(page), /准备分章写作|正在撰写报告|正在归纳共同观点/);
       await page.screenshot({animations:'disabled', path:path.join(run, `step4-${width}-${large ? 'large' : 'standard'}.png`)});
       stream.send(standard('finalize', '核对引用并保存'));
-      await page.locator('#report-stream-count').getByText(large ? '第 4 / 4 阶段' : '第 2 / 2 步').waitFor();
+      await page.locator('#report-stream-count').getByText(large ? '第 5 / 5 阶段' : '第 2 / 2 步').waitFor();
       await page.evaluate(() => openHistoryEntry('synthetic-step4-history'));
       await page.locator('#report-content').getByText('合成标准报告正文。').waitFor();
       assert.equal(await page.locator('#btn-report-postwrite-review').evaluate(button =>
@@ -567,13 +566,17 @@ async function verifyReportGeneration(context, origin) {
   }
 
   const {page, fixture} = await start(390, 'statistics', 500, 'cancel-stats');
-  const stats = await fixture.statsConnection();
+  const stream = await fixture.connection(0);
+  stream.send(standard('stats', '正在计算统计数据'));
+  const cancelResult = page.waitForResponse(response => response.url().endsWith('/cancel'));
   await page.locator('#btn-report-cancel').click();
+  await cancelResult;
   assert.equal(await page.locator('#btn-report-cancel').innerText(), '正在停止…');
-  stats.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+  stream.send({type:'cancelled', message:'已停止生成'});
+  stream.close();
   await stateIs(page, 'interrupted');
-  assert.equal(fixture.reportStreams.length, 0);
-  assert.equal(fixture.stopRequests, 0);
+  assert.equal(fixture.reportStreams.length, 1);
+  assert.equal(fixture.stopRequests, 1);
   assert.equal(await page.locator('#report-preview-status').innerText(), '中断前尚未生成正文');
   await page.close();
   steps.push('Step 4 desktop and narrow: waiting, streaming, capacity and model usage, history and step restoration, timeout retry, active cancellation, 500/501 sample layouts, and stop before writing');
@@ -692,11 +695,22 @@ async function main() {
         }
       }
       if (url.pathname === report && req.method() === 'GET') {
+        const savedStats = {
+          type: 'analysis_progress', phase: 'stats', status: 'completed', message: '统计已保存',
+          checkpoint_phase: 'stats', checkpoint_label: '计算统计数据', checkpoint_phases: ['stats'],
+        };
         if (!failed) {
           failed = true;
-          return sse(route, [{type: 'error', message: '合成初稿失败，请重试'}]);
+          return sse(route, [
+            {type: 'session_ready', session_id: id}, savedStats,
+            {type: 'analysis_progress', phase: 'postwrite', stage: 'writer', status: 'active'},
+            {type: 'error', message: '合成初稿失败，请重试'},
+          ]);
         }
-        return sse(route, [{type: 'session_ready', session_id: id}, {type: 'analysis_progress', phase: 'postwrite', stage: 'comparison', message: '自动量表比较校验'}, done]);
+        return sse(route, [
+          {type: 'session_ready', session_id: id}, {...savedStats, reused: true},
+          {type: 'analysis_progress', phase: 'postwrite', stage: 'comparison', message: '自动量表比较校验'}, done,
+        ]);
       }
       if (url.pathname === report + '/audit/resume') {
         const scope = req.postDataJSON().audit_scope;
@@ -802,6 +816,7 @@ async function main() {
       ['GET', '/api/plan/' + id], ['POST', '/api/plan/confirm'], ['POST', '/api/plan/confirm'],
       ['GET', '/api/report/' + id], ['GET', '/api/report/' + id],
     ]);
+    assert.equal(flow.at(-1).query, '?resume=true');
     assert.equal(JSON.parse(flow[1].body).user_text, '按体验阶段组织');
     assert.equal(JSON.parse(flow[2].body).user_text, 'ok');
     assert.deepEqual(JSON.parse(flow[2].body).plan, revisedPlan);
@@ -1134,7 +1149,6 @@ async function main() {
     ].includes(event.path) || (event.path === '/api/plan/confirm' && JSON.parse(event.body).session_id === insightId))
       .map(({method, path}) => [method, path]), [
       ['POST', '/api/plan/confirm'],
-      ['POST', '/api/stats/' + insightId],
       ['GET', '/api/report/' + insightId],
     ]);
     steps.push('Insight confirmation, standard streamed progress and report completion with one generation request');

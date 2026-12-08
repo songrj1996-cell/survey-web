@@ -44,7 +44,7 @@ from app.core.config import (
     MAX_REPORT_VERSIONS,
 )
 from app.core.parsing import _parse_file
-from app.core.llm_context import current_llm_api_key
+from app.core.llm_context import current_llm_api_key, current_llm_model_snapshot
 from app.core.responses import sse_event
 from app.core.runtime_logging import runtime_log
 from app.services import llm_cost
@@ -60,6 +60,7 @@ from app.services.llm_model_settings import task_model_settings, call_model, mod
 from app.integrations.llm_client import collect_chat_completion
 from app.core import config as postwrite_config
 from app.services.report_postwrite_inputs import is_postwrite, freeze_inputs as freeze_postwrite_inputs, validate_frozen, qa_context as postwrite_qa_context
+from app.services.report_checkpoints import ReportCheckpoints, STATS_FIELDS, checkpoint_info
 from app.services.report_postwrite_inputs import validate_audit_selection, version_audit_body_index
 from app.services.report_postwrite_pipeline import run_pipeline as run_postwrite_pipeline
 from app.storage.report_postwrite_runs import RunStore as PostwriteRunStore
@@ -2177,7 +2178,7 @@ async def plan_revision_stream(session_id: str, user_text: str, request: Request
 
 
 @model_operation
-async def compute_survey_stats(session_id: str, request: Request) -> str:
+async def compute_survey_stats(session_id: str, request: Request, *, checkpoints=None) -> str:
     """计算统计数据，写入 session，返回 stats_md。"""
     sess = get_session(session_id)
     plan = sess.get("plan")
@@ -2211,6 +2212,9 @@ async def compute_survey_stats(session_id: str, request: Request) -> str:
     sess["stats_source"] = stats_source
     sess["open_text"] = open_text
     sess["rows_fed"] = False
+    if checkpoints is not None:
+        checkpoints.put("stats", {key: sess[key] for key in STATS_FIELDS})
+        checkpoints.apply(sess)
     save_session(session_id, sess)
     count = filter_summary["kept_rows"] if filter_summary else max(0, len(rows) - 1)
     scope = f"；全局筛选排除：{filter_summary['excluded_rows']} 份" if filter_summary else ""
@@ -2393,6 +2397,50 @@ def cancel_report_run(session_id: str) -> dict:
     return {"ok": True, "cancelled": True}
 
 
+def can_restart_report_session(sess):
+    return bool(
+        sess.get("rows") and (sess.get("confirmed_columns") or sess.get("mode") == "crosstab")
+        and not (sess.get("report_versions") or sess.get("report_md") or sess.get("postwrite_history_rerun"))
+    )
+
+
+def reset_report_generation(session_id, sess, *, restart=False, job_id=""):
+    """Clear this attempt and, on restart, return the editable upload context."""
+    if restart and not can_restart_report_session(sess):
+        raise HTTPException(409, "当前任务没有可编辑的原问卷，请重新上传")
+    saved = sess.get("report_checkpoints") or {}
+    if not saved and not restart:
+        return None
+    if saved and saved.get("job_id", "") != job_id:
+        if restart:
+            raise HTTPException(409, "此问卷已保存另一轮生成进度，请在该任务中操作")
+        return None
+    if session_id in _REPORT_CANCEL_EVENTS or _report_generation_lock(session_id).locked():
+        raise HTTPException(409, "报告仍在运行，请先停止")
+    sess.pop("report_checkpoints", None)
+    if not restart:
+        if saved:
+            save_session(session_id, sess)
+        return None
+    for field in ("stats_md", "stats_blocks", "scale_distributions", "open_text", "plan",
+                  "plan_approved_at", "rows_fed", "plan_revision_texts", "current_plan_revision_texts",
+                  "open_text_cluster_diagnostics", "open_text_cluster_metrics", "report_viewpoint_diagnostics",
+                  "postwrite_run_id", "rerun_target_history_id", "rerun_base_version",
+                  "rerun_target_version", "rerun_instruction", "rerun_supplement"):
+        sess.pop(field, None)
+    columns = sess.get("confirmed_columns") or []
+    save_session(session_id, sess)
+    return {
+        "session_id": session_id, "mode": sess.get("mode"), "report_mode": resolve_report_mode(sess),
+        "stats_source": sess.get("stats_source"), "filename": sess.get("filename") or "问卷数据",
+        "source_type": sess.get("source_type"), "questionnaire_used": sess.get("questionnaire_used"),
+        "headers": sess["rows"][0], "total_rows": len(sess["rows"]) - 1,
+        "columns": _column_display_metadata(sess, columns),
+        "selected_question_keys": selected_question_keys(columns, sess.get("selected_question_keys")),
+        "qualitative_context": sess.get("qualitative_context"),
+    }
+
+
 def _report_source_snapshot(session_id: str, *, version=None, history_id: str = "", login=None) -> dict:
     owner_source = None
     if history_id:
@@ -2477,7 +2525,8 @@ def _use_postwrite_engine(selected):
 @log_survey_stream("report")
 async def report_stream(session_id: str, request: Request, *, instruction: str = "",
                         base_version: int | None = None, generation_kind: str | None = None,
-                        resume_audit: bool = False, audit_scope: dict | None = None):
+                        resume_audit: bool = False, audit_scope: dict | None = None,
+                        resume: bool = False, checkpoint_job_id: str = ""):
     """Select the version's engine before any planner/statistics/writer work; own cancellation."""
     login = await _current_login(request)
     sess = require_session_access(session_id, login, loader=get_session)
@@ -2528,6 +2577,8 @@ async def report_stream(session_id: str, request: Request, *, instruction: str =
         async def pump():
             try:
                 options = {"instruction": instruction, "base_version": base_version, "generation_kind": generation_kind}
+                if resume or checkpoint_job_id:
+                    options.update(resume=resume, checkpoint_job_id=checkpoint_job_id)
                 if engine is _postwrite_report_stream:
                     options["resume_audit"] = resume_audit
                     if audit_scope is not None:
@@ -2572,7 +2623,9 @@ async def report_stream(session_id: str, request: Request, *, instruction: str =
                         saved_partial = True
                         yield item
                 if not saved_partial:
-                    yield sse_event({"type": "cancelled", "message": "已停止生成"})
+                    latest = require_session_access(session_id, login, loader=get_session)
+                    yield sse_event({"type": "cancelled", "message": "已停止生成",
+                                     **checkpoint_info(latest, checkpoint_job_id)})
                 break
             event = pending.result()
             pending = None
@@ -2594,8 +2647,36 @@ async def report_stream(session_id: str, request: Request, *, instruction: str =
                         session_id=session_id, stage="报告生成")
 
 
+def _report_checkpoints(session_id, sess, *, resume, checkpoint_job_id, engine, generation, base, instruction):
+    snapshot = current_llm_model_snapshot() or {}
+    checkpoints = ReportCheckpoints(
+        sess, resume=resume, job_id=checkpoint_job_id, engine=engine,
+        generation=generation, base=base, instruction=instruction,
+        model_hash=snapshot.get("configuration_sha256"),
+    )
+    if checkpoints.needs_update:
+        checkpoints.apply(sess)
+        save_session(session_id, sess)
+    if resume:
+        label = checkpoints.info()["checkpoint_label"]
+        runtime_log(
+            "问卷报告", "info",
+            f"继续生成时已找到「{label}」的已保存产物" if label else "继续生成时没有匹配的断点，本轮从头执行",
+            session_id=session_id, run_id=checkpoint_job_id,
+        )
+    return checkpoints
+
+
+def _save_report_checkpoint(session_id, checkpoints, phase, payload, **session_updates):
+    latest = {**get_session(session_id)}
+    checkpoints.put(phase, payload)
+    checkpoints.apply(latest)
+    latest.update(session_updates)
+    save_session(session_id, latest)
+
+
 async def _postwrite_report_stream(session_id, request, *, instruction="", base_version=None, generation_kind=None,
-                                   resume_audit=False, audit_scope=None):
+                                   resume_audit=False, audit_scope=None, resume=False, checkpoint_job_id=""):
     started = time.perf_counter()
     login = await _current_login(request)
     lock = _report_generation_lock(session_id)
@@ -2637,12 +2718,35 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
             raise ValueError("已有版本必须沿用其原始引擎")
         product_mode = resolve_report_mode(base if base else sess)
         quick = product_mode == "quick"
-        if base:
+        if resume_audit:
             frozen = deepcopy(base["input_snapshot"])
+            validate_frozen(frozen)
         else:
-            frozen = await asyncio.to_thread(freeze_postwrite_inputs, sess)
-            await asyncio.to_thread(freeze_source_player_fields, frozen, sess)
-        validate_frozen(frozen)
+            checkpoints = _report_checkpoints(
+                session_id, sess, resume=resume, checkpoint_job_id=checkpoint_job_id,
+                engine="postwrite", generation=generation_kind,
+                base=base["version"] if base else None, instruction=instruction,
+            )
+            cached_stats = checkpoints.get("stats")
+            if cached_stats:
+                frozen = cached_stats["input_snapshot"]
+                try:
+                    validate_frozen(frozen)
+                except (AttributeError, TypeError, ValueError):
+                    cached_stats = None
+            if cached_stats:
+                yield sse_event(checkpoints.event("stats", reused=True))
+            else:
+                yield sse_event({"type": "analysis_progress", "phase": "stats", "status": "active",
+                                 "message": "正在准备统计数据与问卷原文"})
+                if base:
+                    frozen = deepcopy(base["input_snapshot"])
+                else:
+                    frozen = await asyncio.to_thread(freeze_postwrite_inputs, sess)
+                    await asyncio.to_thread(freeze_source_player_fields, frozen, sess)
+                validate_frozen(frozen)
+                _save_report_checkpoint(session_id, checkpoints, "stats", {"input_snapshot": frozen})
+                yield sse_event(checkpoints.event("stats"))
         previous = None
         if resume_audit:
             audit = (base or {}).get("report_audit") or {}
@@ -2776,6 +2880,8 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
         record_model_snapshot(snapshot)
         latest = deepcopy(require_session_access(session_id, login, loader=get_session))
         precommit = deepcopy(latest)
+        if not resume_audit:
+            latest.pop("report_checkpoints", None)
         latest.update(mode_fields(product_mode))
         report_log_phase("saving")
         if resume_audit:
@@ -2841,6 +2947,8 @@ async def _full_report_stream(
     instruction: str = "",
     base_version: int | None = None,
     generation_kind: str | None = None,
+    resume: bool = False,
+    checkpoint_job_id: str = "",
 ):
     """报告生成 SSE 流程（大样本/标准两路，async generator）。"""
     login = await _current_login(request)
@@ -2878,28 +2986,18 @@ async def _full_report_stream(
         if not _uses_report_versions(sess):
             raise ValueError("该报告类型不支持生成报告版本")
         _ensure_branch_rules(sess)
+        checkpoint_source = {**sess, "plan": deepcopy(sess.get("plan"))}
+        checkpoint_source["stats_source"] = sess.get("stats_source") or (
+            "external_crosstab" if sess.get("mode") == "crosstab" else "python"
+        )
         plan = sess.get("plan")
         rows = sess.get("rows")
-        stats_md = sess.get("stats_md")
-        open_text = sess.get("open_text", {})
         is_crosstab = sess.get("mode") == "crosstab"
         quantitative_first = (
             sess.get("analysis_mode") == "quantitative" or is_crosstab
         )
         qualitative_context = sess.get("qualitative_context")
         requested_report_style = sess.get("pending_report_style", "full")
-        use_large_mode = is_crosstab or any(
-            len(value) > LARGE_SAMPLE_THRESHOLD for value in open_text.values()
-        )
-        analysis_focus = (
-            plan.get("analysis_focus")
-            if not use_large_mode
-            and not quantitative_first
-            and isinstance(plan, dict)
-            else None
-        )
-        if not _build_analysis_focus_block(analysis_focus):
-            analysis_focus = None
         rerun_history_id = str(sess.get("rerun_target_history_id") or "").strip()
         rerun_entry: dict | None = None
         prompt_instruction = str(instruction or "").strip()
@@ -2958,31 +3056,58 @@ async def _full_report_stream(
                 base_snapshot = resolve_report_version(sess, resolved_base_version)
                 requested_report_style = base_snapshot.get("report_style", "full")
 
-        # 重生成沿用基础版本的模式，不能被新会话默认值或旧选择覆盖。
-        if resolved_kind == "regenerate" and base_snapshot.get("input_snapshot"):
-            sess = inherit_report_inputs(sess, base_snapshot)
-            plan, rows, stats_md = sess.get("plan"), sess.get("rows"), sess.get("stats_md")
-            open_text = survey_stats.collect_open_text(rows, plan, include_choice_other=True)
-            sess["open_text"] = open_text
-            is_crosstab = sess.get("mode") == "crosstab"
-            quantitative_first = sess.get("analysis_mode") == "quantitative" or is_crosstab
-            qualitative_context = sess.get("qualitative_context")
-            use_large_mode = is_crosstab or any(len(v) > LARGE_SAMPLE_THRESHOLD for v in open_text.values())
-        writer_task_key = business_model_key("report", sess)
-        theme_task_prefix = business_model_key("extract", sess).partition(".")[0]
-        if is_crosstab or sess.get("stats_source") == "external_crosstab":
-            sess = {**sess, "scale_distributions": []}
-        elif resolved_kind == "regenerate" or "scale_distributions" not in sess:
-            # The selected version may use different part filters from the upload.
-            sess = {**sess, "scale_distributions": await asyncio.to_thread(prepare_scale_distributions, rows, plan)}
-        frozen_inputs = freeze_report_inputs(sess)
-        run_input_session = deepcopy(sess)
-        report_style = _validate_report_style(requested_report_style)
-
         if len(existing_versions) >= MAX_REPORT_VERSIONS:
             raise ValueError(
                 f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个），请先删除一个旧版本。"
             )
+        checkpoints = _report_checkpoints(
+            session_id, checkpoint_source, resume=resume, checkpoint_job_id=checkpoint_job_id,
+            engine="full", generation=resolved_kind, base=resolved_base_version,
+            instruction=prompt_instruction,
+        )
+        cached_stats = checkpoints.get("stats")
+        if cached_stats is None:
+            yield sse_event({"type": "analysis_progress", "phase": "stats", "status": "active",
+                             "message": "正在计算统计数据"})
+            if generation_kind == "initial":
+                # The frozen version remains the authority for a historical rerun.
+                await compute_survey_stats(
+                    session_id, request, checkpoints=checkpoints if resolved_kind == "initial" else None,
+                )
+                sess = require_session_access(session_id, login, loader=get_session)
+                if not rerun_history_id:
+                    plan = sess.get("plan")
+
+        # 重生成沿用基础版本的模式，不能被新会话默认值或旧选择覆盖。
+        if resolved_kind == "regenerate" and base_snapshot.get("input_snapshot"):
+            sess = inherit_report_inputs(sess, base_snapshot)
+            plan, rows = sess.get("plan"), sess.get("rows")
+            if cached_stats is None:
+                sess["open_text"] = survey_stats.collect_open_text(rows, plan, include_choice_other=True)
+            is_crosstab = sess.get("mode") == "crosstab"
+            quantitative_first = sess.get("analysis_mode") == "quantitative" or is_crosstab
+            qualitative_context = sess.get("qualitative_context")
+        writer_task_key = business_model_key("report", sess)
+        theme_task_prefix = business_model_key("extract", sess).partition(".")[0]
+        if cached_stats is not None:
+            sess.update(cached_stats)
+        elif is_crosstab or sess.get("stats_source") == "external_crosstab":
+            sess = {**sess, "scale_distributions": []}
+        elif resolved_kind == "regenerate" or "scale_distributions" not in sess:
+            # The selected version may use different part filters from the upload.
+            sess = {**sess, "scale_distributions": await asyncio.to_thread(prepare_scale_distributions, rows, plan)}
+        if cached_stats is None and (generation_kind != "initial" or resolved_kind == "regenerate"):
+            _save_report_checkpoint(session_id, checkpoints, "stats", {key: sess[key] for key in STATS_FIELDS if key in sess})
+        yield sse_event(checkpoints.event("stats", reused=cached_stats is not None))
+        stats_md = sess.get("stats_md")
+        open_text = sess.get("open_text", {})
+        use_large_mode = is_crosstab or any(len(v) > LARGE_SAMPLE_THRESHOLD for v in open_text.values())
+        analysis_focus = plan.get("analysis_focus") if not use_large_mode and not quantitative_first else None
+        if not _build_analysis_focus_block(analysis_focus):
+            analysis_focus = None
+        frozen_inputs = freeze_report_inputs(sess)
+        run_input_session = deepcopy({key: value for key, value in sess.items() if key != "report_checkpoints"})
+        report_style = _validate_report_style(requested_report_style)
 
         async def _iterate_report_llm_stage(source):
             """让内部生成器事件与即时模型/usage 快照并行向外透传。"""
@@ -3082,16 +3207,16 @@ async def _full_report_stream(
 
         def _analysis_progress(phase: str, status: str, message: str, **extra):
             phase_indexes = {
-                "themes": 1,
-                "synthesis": 2,
-                "writing": 3,
-                "finalize": 4,
+                "themes": 2,
+                "synthesis": 3,
+                "writing": 4,
+                "finalize": 5,
             }
             return sse_event({
                 "type": "analysis_progress",
                 "phase": phase,
                 "phase_index": phase_indexes[phase],
-                "phase_total": 4,
+                "phase_total": 5,
                 "status": status,
                 "message": message,
                 "impact": "none",
@@ -3128,24 +3253,29 @@ async def _full_report_stream(
             )
             if not needs_early_persist:
                 return
-            diagnostic_session = deepcopy(sess)
+            diagnostic_session = {**require_session_access(session_id, login, loader=get_session)}
             diagnostic_session["report_viewpoint_diagnostics"] = viewpoint_diagnostics
             save_session(session_id, diagnostic_session)
 
         yield _report_llm_status_event()
 
         large_single_pass = use_large_mode and quantitative_first
-        if use_large_mode:
-            total_open_text = sum(len(v) for v in open_text.values())
+        clustered_themes, cluster_diagnostics, cluster_metrics = {}, {}, {}
+        report_viewpoints = []
+        themes_required = use_large_mode or (not quantitative_first and bool(open_text))
+        themes_returned = False
+        cached_themes = checkpoints.get("themes")
+        if cached_themes is not None:
+            clustered_themes = cached_themes["clustered_themes"]
+            cluster_diagnostics = cached_themes["open_text_cluster_diagnostics"]
+            cluster_metrics = cached_themes["open_text_cluster_metrics"]
+            themes_returned = True
+        elif themes_required:
             start_msg = (
-                f"跑数表模式：数字取自跑数表，开始对 {total_open_text} 条主观题回复做聚类"
-                if is_crosstab
-                else "检测到超过500条回复，启用批量处理模式"
+                f"跑数表模式：数字取自跑数表，开始对 {sum(len(v) for v in open_text.values())} 条主观题回复做聚类"
+                if is_crosstab else "正在逐题提炼主题并按玩家去重统计提及人数"
             )
             yield _analysis_progress("themes", "active", start_msg)
-            clustered_themes: dict = {}
-            cluster_diagnostics: dict = {}
-            cluster_metrics: dict = {}
             async for stream_kind, item in _iterate_report_llm_stage(
                 _batch_qualitative_analysis(
                     open_text,
@@ -3174,50 +3304,54 @@ async def _full_report_stream(
                     cluster_metrics = item[1]
                 elif item[0] == "result":
                     clustered_themes = item[1]
+                    themes_returned = True
 
-            failed_cols = [
-                d.get("col_name", f"列{k}") for k, d in (cluster_diagnostics or {}).items()
-                if d.get("status") == "failed"
-            ]
-            degraded_cols = [
-                d.get("col_name", f"列{k}") for k, d in (cluster_diagnostics or {}).items()
-                if d.get("quality_status") == "degraded"
-            ]
-            latest_session = require_session_access(
-                session_id, login, loader=get_session,
+        if themes_required:
+            failed_count = sum(d.get("status") == "failed" for d in cluster_diagnostics.values())
+            degraded_count = sum(d.get("quality_status") == "degraded" for d in cluster_diagnostics.values())
+            message = (
+                f"逐题主题分析完成，{failed_count} 道题将使用原文兜底"
+                if failed_count else f"逐题主题分析完成，{degraded_count} 道题使用了部分原文兜底"
+                if degraded_count else f"逐题主题分析完成，共处理 {len(cluster_diagnostics)} 道题"
             )
-            latest_session["open_text_cluster_diagnostics"] = cluster_diagnostics
-            latest_session["open_text_cluster_metrics"] = cluster_metrics
-            save_session(session_id, latest_session)
-            sess = latest_session
-            if failed_cols or degraded_cols:
-                if failed_cols:
-                    msg = f"逐题主题分析完成，{len(failed_cols)} 道题将直接使用全部原文撰写"
-                else:
-                    msg = f"逐题主题分析完成，其中 {len(degraded_cols)} 道题使用了部分原文兜底"
-                msg += _elapsed_suffix(cluster_metrics)
-                yield _analysis_progress(
-                    "themes",
-                    "degraded",
-                    msg,
-                    impact=(
-                        "其余题目正常；部分题目已改用原文直写或简化统计，"
-                        "写报告时仍会读取全部玩家原文，仅缺少对应题目的精确主题人数与跨题统计。"
-                    ),
-                )
-            else:
-                yield _analysis_progress(
-                    "themes",
-                    "completed",
-                    f"逐题主题分析完成，共处理 {len(cluster_diagnostics)} 道题"
-                    + _elapsed_suffix(cluster_metrics),
-                    elapsed_seconds=cluster_metrics.get("elapsed_seconds", 0),
-                    scope_concurrency=cluster_metrics.get("scope_concurrency", 1),
-                )
+            if themes_returned and cached_themes is None:
+                _save_report_checkpoint(session_id, checkpoints, "themes", {
+                    "clustered_themes": clustered_themes,
+                    "open_text_cluster_diagnostics": cluster_diagnostics,
+                    "open_text_cluster_metrics": cluster_metrics,
+                }, open_text_cluster_diagnostics=cluster_diagnostics, open_text_cluster_metrics=cluster_metrics)
+            yield sse_event(checkpoints.event(
+                "themes", reused=cached_themes is not None, phase_index=2, phase_total=5,
+                status="degraded" if failed_count or degraded_count else "completed",
+                message="" if cached_themes is not None else message + _elapsed_suffix(cluster_metrics),
+                impact=(
+                    "部分题目已改用原文直写或简化统计，写报告时仍会读取全部玩家原文，"
+                    "仅缺少对应题目的精确主题人数与跨题统计。"
+                    if failed_count or degraded_count else "none"
+                ),
+                elapsed_seconds=cluster_metrics.get("elapsed_seconds", 0),
+                scope_concurrency=cluster_metrics.get("scope_concurrency", 1),
+            ))
+            sess["open_text_cluster_diagnostics"] = cluster_diagnostics
+            sess["open_text_cluster_metrics"] = cluster_metrics
+        else:
+            yield _analysis_progress("themes", "skipped", "当前报告没有需要提炼的开放题")
 
-            report_viewpoints: list[dict] = []
-            if not quantitative_first and not is_crosstab:
-                synthesis_event_seen = False
+        cached_synthesis = checkpoints.get("synthesis")
+        if cached_synthesis is not None:
+            report_viewpoints = cached_synthesis["viewpoints"]
+            viewpoint_stats_md = cached_synthesis["viewpoint_stats_md"]
+            viewpoint_diagnostics = cached_synthesis["viewpoint_diagnostics"]
+            yield sse_event(checkpoints.event(
+                "synthesis", reused=True, phase_index=3, phase_total=5,
+                status=cached_synthesis.get("status", "completed"),
+                impact=cached_synthesis.get("impact", "none"),
+            ))
+        else:
+            synthesis_returned = False
+            synthesis_outcome = None
+            if themes_required and not quantitative_first and not is_crosstab:
+                yield _analysis_progress("synthesis", "active", "正在归纳跨题观点")
                 async for stream_kind, item in _iterate_report_llm_stage(
                     build_report_viewpoint_stats(
                         clustered_themes,
@@ -3233,7 +3367,8 @@ async def _full_report_stream(
                     if item[0] == "progress":
                         yield sse_event({"type": "progress", "message": item[1]})
                     elif item[0] == "analysis_progress":
-                        synthesis_event_seen = True
+                        if item[1].get("status") in {"completed", "skipped", "degraded"}:
+                            synthesis_outcome = item[1]
                         yield sse_event({"type": "analysis_progress", **item[1]})
                     elif item[0] == "heartbeat":
                         yield sse_event({"type": "heartbeat"})
@@ -3241,21 +3376,12 @@ async def _full_report_stream(
                         synthesis_diagnostics = item[1]
                     elif item[0] == "result":
                         report_viewpoints = item[1]
+                        synthesis_returned = True
                 viewpoint_stats_md = render_viewpoint_stats(
                     clustered_themes, report_viewpoints
                 )
-                if not synthesis_event_seen:
-                    yield _analysis_progress(
-                        "synthesis",
-                        "skipped",
-                        "可用题目不足两道，跳过跨题观点归纳",
-                    )
             else:
-                yield _analysis_progress(
-                    "synthesis",
-                    "skipped",
-                    "当前报告模式不需要跨题观点归纳",
-                )
+                yield _analysis_progress("synthesis", "skipped", "当前报告没有需要归纳的跨题观点")
 
             viewpoint_diagnostics = build_viewpoint_diagnostics(
                 clustered_themes,
@@ -3265,6 +3391,23 @@ async def _full_report_stream(
                 cluster_metrics=cluster_metrics,
                 synthesis_diagnostics=synthesis_diagnostics,
             )
+            if themes_returned and synthesis_returned and synthesis_diagnostics.get("status") != "failed":
+                status = (synthesis_outcome or {}).get("status", "completed" if report_viewpoints else "skipped")
+                impact = (synthesis_outcome or {}).get("impact", "none")
+                _save_report_checkpoint(session_id, checkpoints, "synthesis", {
+                    "viewpoints": report_viewpoints,
+                    "viewpoint_stats_md": viewpoint_stats_md,
+                    "viewpoint_diagnostics": viewpoint_diagnostics,
+                    "status": status, "impact": impact,
+                })
+                yield sse_event(checkpoints.event(
+                    "synthesis", phase_index=3, phase_total=5,
+                    status=status,
+                    message=(synthesis_outcome or {}).get("message") or (
+                        "跨题观点归纳已完成" if report_viewpoints else "可用题目不足，已跳过跨题观点归纳"
+                    ),
+                    impact=impact,
+                ))
             _persist_synthesis_failure_diagnostics()
 
         if large_single_pass:
@@ -3315,129 +3458,6 @@ async def _full_report_stream(
             )
             for event in _content_events(full_report):
                 yield event
-        elif not use_large_mode:
-            clustered_themes: dict = {}
-            cluster_diagnostics: dict = {}
-            cluster_metrics: dict = {}
-            report_viewpoints: list[dict] = []
-            if not quantitative_first and open_text:
-                yield _analysis_progress(
-                    "themes",
-                    "active",
-                    "正在逐题提炼主题并按玩家去重统计提及人数",
-                )
-                async for stream_kind, item in _iterate_report_llm_stage(
-                    _batch_qualitative_analysis(
-                        open_text,
-                        plan,
-                        rows[0],
-                        session_id,
-                        task_prefix=theme_task_prefix,
-                        deduplicate_respondents=True,
-                        on_attempt_event=report_llm_usage.callback("themes"),
-                    )
-                ):
-                    if stream_kind == "llm_status":
-                        yield item
-                        continue
-                    if item[0] == "progress":
-                        yield sse_event({"type": "progress", "message": item[1]})
-                    elif item[0] == "analysis_progress":
-                        yield sse_event({"type": "analysis_progress", **item[1]})
-                    elif item[0] == "heartbeat":
-                        yield sse_event({"type": "heartbeat"})
-                    elif item[0] == "diagnostics":
-                        cluster_diagnostics = item[1]
-                    elif item[0] == "analysis_metrics":
-                        cluster_metrics = item[1]
-                    elif item[0] == "result":
-                        clustered_themes = item[1]
-
-                sess["open_text_cluster_diagnostics"] = cluster_diagnostics
-                sess["open_text_cluster_metrics"] = cluster_metrics
-
-                failed_count = sum(
-                    1 for item in cluster_diagnostics.values()
-                    if item.get("status") == "failed"
-                )
-                degraded_count = sum(
-                    1 for item in cluster_diagnostics.values()
-                    if item.get("quality_status") == "degraded"
-                )
-                yield _analysis_progress(
-                    "themes",
-                    "degraded" if failed_count or degraded_count else "completed",
-                    (
-                        f"逐题主题分析完成，{failed_count} 道题将使用原文兜底"
-                        if failed_count
-                        else f"逐题主题分析完成，{degraded_count} 道题使用了部分原文兜底"
-                        if degraded_count
-                        else f"逐题主题分析完成，共处理 {len(cluster_diagnostics)} 道题"
-                    ) + _elapsed_suffix(cluster_metrics),
-                    impact=(
-                        "其余题目正常；部分题目已改用原文直写或简化统计，"
-                        "写报告时仍会读取全部玩家原文，仅缺少对应题目的精确主题人数与跨题统计。"
-                        if failed_count or degraded_count else "none"
-                    ),
-                    elapsed_seconds=cluster_metrics.get("elapsed_seconds", 0),
-                    scope_concurrency=cluster_metrics.get("scope_concurrency", 1),
-                )
-
-                synthesis_event_seen = False
-                async for stream_kind, item in _iterate_report_llm_stage(
-                    build_report_viewpoint_stats(
-                        clustered_themes,
-                        open_text,
-                        plan,
-                        rows[0],
-                        on_attempt_event=report_llm_usage.callback("synthesis"),
-                    )
-                ):
-                    if stream_kind == "llm_status":
-                        yield item
-                        continue
-                    if item[0] == "progress":
-                        yield sse_event({"type": "progress", "message": item[1]})
-                    elif item[0] == "analysis_progress":
-                        synthesis_event_seen = True
-                        yield sse_event({"type": "analysis_progress", **item[1]})
-                    elif item[0] == "heartbeat":
-                        yield sse_event({"type": "heartbeat"})
-                    elif item[0] == "diagnostics":
-                        synthesis_diagnostics = item[1]
-                    elif item[0] == "result":
-                        report_viewpoints = item[1]
-                viewpoint_stats_md = render_viewpoint_stats(
-                    clustered_themes, report_viewpoints
-                )
-                if not synthesis_event_seen:
-                    yield _analysis_progress(
-                        "synthesis",
-                        "skipped",
-                        "可用题目不足两道，跳过跨题观点归纳",
-                    )
-            else:
-                yield _analysis_progress(
-                    "themes",
-                    "skipped",
-                    "当前报告没有需要提炼的开放题",
-                )
-                yield _analysis_progress(
-                    "synthesis",
-                    "skipped",
-                    "没有逐题主题可用于跨题观点归纳",
-                )
-
-            viewpoint_diagnostics = build_viewpoint_diagnostics(
-                clustered_themes,
-                report_viewpoints,
-                viewpoint_stats_md,
-                cluster_diagnostics=cluster_diagnostics,
-                cluster_metrics=cluster_metrics,
-                synthesis_diagnostics=synthesis_diagnostics,
-            )
-            _persist_synthesis_failure_diagnostics()
-
         if not large_single_pass:
             yield _analysis_progress(
                 "writing",
@@ -3860,6 +3880,7 @@ async def _full_report_stream(
         }
         record_model_snapshot(snapshot)
         report_log_phase("saving")
+        sess.pop("report_checkpoints", None)
         if rerun_history_id:
             if str(sess.get("rerun_target_history_id") or "").strip() != rerun_history_id:
                 raise ValueError("历史重跑目标已变化，本次结果未保存")
@@ -5000,7 +5021,7 @@ def validate_plan_confirm_ready(session_id: str) -> None:
         raise HTTPException(status_code=400, detail="会话状态丢失，请重新上传文件")
 
 
-def validate_report_ready(session_id: str, *, allow_bound_api_key: bool = False) -> bool:
+def validate_report_ready(session_id: str, *, allow_bound_api_key: bool = False, allow_uncomputed: bool = False) -> bool:
     """校验报告生成前置条件，返回 use_large_mode 供 router 选择正确的 analyst key。"""
     sess = get_session(session_id)
     if is_retired_quick_report(sess):
@@ -5018,7 +5039,7 @@ def validate_report_ready(session_id: str, *, allow_bound_api_key: bool = False)
         if not has_task_model("insight.writer", (postwrite_config.LLM_POSTWRITE_MODEL,)):
             raise HTTPException(status_code=500, detail="未配置快速总结写作模型")
         return False
-    if not all([sess.get("plan"), sess.get("rows"), sess.get("stats_md")]):
+    if not (sess.get("plan") and sess.get("rows") and (allow_uncomputed or sess.get("stats_md"))):
         raise HTTPException(status_code=400, detail="请先完成统计计算")
     if not LLM_API_KEY and not (allow_bound_api_key and current_llm_api_key()):
         raise HTTPException(status_code=500, detail="未配置 LLM_API_KEY")

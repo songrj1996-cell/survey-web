@@ -6,7 +6,8 @@ import tempfile
 import time
 import unittest
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -60,11 +61,11 @@ class ReportBackgroundJobsTests(unittest.IsolatedAsyncioTestCase):
         self.patches.enter_context(patch.object(history, "audit_log", new=AsyncMock()))
         self.patches.enter_context(patch("app.services.llm_credentials.start_llm_usage_task", return_value=None))
         self.validate_real_report = survey_service.validate_report_ready
+        self.real_report_stream = survey_service.report_stream
         self.validate_report = self.patches.enter_context(
             patch.object(survey_service, "validate_report_ready", return_value=False)
         )
         self.patches.enter_context(patch.object(survey, "validate_report_ready", return_value=False))
-        self.compute_stats = self.patches.enter_context(patch.object(survey_service, "compute_survey_stats", new=AsyncMock()))
         self.gate = asyncio.Event()
         self.request_login = None
         self.engine_options = []
@@ -336,7 +337,6 @@ class ReportBackgroundJobsTests(unittest.IsolatedAsyncioTestCase):
             job = (await self.start(sid)).json()
             self.assertEqual(job["report_mode"], mode)
             self.assertEqual((await self.job_result(job["job_id"]))["result_version"], 1)
-        self.assertEqual(self.compute_stats.await_count, 2)
 
         repeat = self.make_session("statistics")
         duplicate = sessions.get_session(repeat)
@@ -347,8 +347,128 @@ class ReportBackgroundJobsTests(unittest.IsolatedAsyncioTestCase):
         regenerated = (await self.start(sid, generation_kind="regenerate", base_version=1)).json()
         self.assertEqual((await self.job_result(regenerated["job_id"]))["result_version"], 3)
         self.assertEqual(self.engine_options[-1], {
-            "generation_kind": "regenerate", "base_version": 1, "instruction": "",
+            "generation_kind": "regenerate", "base_version": 1, "instruction": "", "resume": False,
+            "checkpoint_job_id": regenerated["job_id"],
         })
+
+    async def test_interrupted_synthesis_keeps_disk_checkpoint_and_retry_reuses_stages(self):
+        await self._run_interrupted_synthesis(change_plan=False)
+
+    async def test_plan_change_invalidates_checkpoint_before_retry(self):
+        await self._run_interrupted_synthesis(change_plan=True)
+
+    async def _run_interrupted_synthesis(self, *, change_plan):
+        sid = self.make_session()
+        source = sessions.get_session(sid)
+        source["plan"] = {
+            "columns": [{"index": 0, "name": "题目", "role": "open_text"}],
+            "parts": [{"name": "体验", "column_indexes": [0]}],
+        }
+        source["confirmed_columns"][0]["index"] = 0
+        sessions.save_session(sid, source)
+        synthesis_started = asyncio.Event()
+        hold_synthesis = asyncio.Event()
+        calls = {"themes": 0, "synthesis": 0}
+        writer_checkpoints = []
+
+        async def themes(*args, **kwargs):
+            calls["themes"] += 1
+            yield "diagnostics", {"0": {"status": "ok"}}
+            yield "analysis_metrics", {"scope_count": 1}
+            yield "result", {0: {"col_name": "题目", "total": 1, "themes": []}}
+
+        async def synthesis(clustered, *args, **kwargs):
+            self.assertIn(0, clustered)
+            calls["synthesis"] += 1
+            synthesis_started.set()
+            await hold_synthesis.wait()
+            yield "diagnostics", {"status": "completed"}
+            yield "result", []
+
+        @asynccontextmanager
+        async def model_scope(*args, **kwargs):
+            yield {"configuration_sha256": "synthetic-model-config"}
+
+        async def writer(messages, query, **kwargs):
+            writer_checkpoints.append(sessions.get_session(sid)["report_checkpoints"])
+            return "# 合成报告\n\n## 行动建议\n\n核对合成反馈。", "mock-writer"
+
+        with (
+            patch.object(survey_service, "report_stream", new=self.real_report_stream),
+            patch.object(survey_service, "model_operation_scope", new=model_scope),
+            patch.object(survey_service, "audit_log", new=AsyncMock()),
+            patch.object(survey_service, "_batch_qualitative_analysis", new=themes),
+            patch.object(survey_service, "build_report_viewpoint_stats", new=synthesis),
+            patch.object(survey_service, "compute_survey_stats", wraps=survey_service.compute_survey_stats) as stats,
+            patch.object(survey_service, "_direct_writer_round", new=writer),
+            patch.object(
+                survey_service, "build_report_charts",
+                new=partial(survey_service.build_report_charts, use_llm=False),
+            ),
+        ):
+            started = await self.start(sid)
+            self.assertEqual(started.status_code, 202, started.text)
+            job_id = started.json()["job_id"]
+            await asyncio.wait_for(synthesis_started.wait(), 3)
+            active = report_jobs._ACTIVE_JOB_TASKS[job_id]
+            active.task.cancel()  # A service shutdown, distinct from a user's stop request.
+            stopped = await self.job_result(job_id)
+            self.assertEqual(stopped["status"], "interrupted", stopped)
+            self.assertTrue(stopped["can_resume"])
+            self.assertEqual(stopped["checkpoint_phase"], "themes")
+            checkpoint = sessions.get_session(sid)["report_checkpoints"]
+            self.assertEqual(list(checkpoint["stages"]), ["stats", "themes"])
+            self.assertIn("stats_blocks", checkpoint["stages"]["stats"])
+            self.assertIn("scale_distributions", checkpoint["stages"]["stats"])
+            self.assertEqual(checkpoint["stages"]["themes"]["open_text_cluster_metrics"], {"scope_count": 1})
+
+            if change_plan:
+                edited = sessions.get_session(sid)
+                edited["plan"]["parts"][0]["name"] = "调整后的体验章节"
+                sessions.save_session(sid, edited)
+            hold_synthesis.set()
+            retried = await self.client.post(f"/api/report-jobs/{job_id}/retry", json={"resume": True})
+            self.assertEqual(retried.status_code, 202, retried.text)
+            self.assertEqual(retried.json()["job_id"], job_id)
+            done = await self.job_result(job_id)
+            self.assertEqual(done["status"], "completed", done)
+            self.assertEqual(done["result_version"], 1)
+            self.assertEqual(done["phase_details"]["stats"]["reused"], not change_plan)
+            self.assertEqual(done["phase_details"]["themes"].get("reused", False), not change_plan)
+            self.assertEqual(calls, {"themes": 2 if change_plan else 1, "synthesis": 2})
+            self.assertEqual(stats.await_count, 2 if change_plan else 1)
+            self.assertIn("viewpoint_diagnostics", writer_checkpoints[0]["stages"]["synthesis"])
+            self.assertEqual(writer_checkpoints[0]["signature"] != checkpoint["signature"], change_plan)
+            self.assertNotIn("report_checkpoints", sessions.get_session(sid))
+
+    async def test_restart_and_abandon_clear_only_the_owned_attempt(self):
+        for action in ("restart", "abandon"):
+            sid = self.make_session()
+            started = await self.start(sid)
+            job_id = started.json()["job_id"]
+            session = sessions.get_session(sid)
+            session["selected_question_keys"] = ["0"]
+            session["report_checkpoints"] = {"job_id": job_id, "stages": {"stats": {}}}
+            sessions.save_session(sid, session)
+            await self.client.post(f"/api/report-jobs/{job_id}/cancel")
+            stopped = await self.job_result(job_id)
+            self.assertEqual(stopped["status"], "cancelled")
+            self.assertTrue(stopped["can_resume"])
+            if action == "restart":
+                response = await self.client.post(f"/api/report-jobs/{job_id}/restart")
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["session_id"], sid)
+                self.assertEqual(response.json()["selected_question_keys"], ["0"])
+                self.assertNotIn("plan", sessions.get_session(sid))
+                self.assertFalse((await self.job_result(job_id))["can_resume"])
+                self.assertNotIn(job_id, [job["job_id"] for job in (await self.client.get("/api/report-jobs")).json()])
+            else:
+                response = await self.client.delete(f"/api/report-jobs/{job_id}")
+                self.assertEqual(response.status_code, 204, response.text)
+                self.assertIsNone(job_storage.load_report_job(job_id))
+            result = sessions.get_session(sid)
+            self.assertNotIn("report_checkpoints", result)
+            self.assertEqual(result["rows"], session["rows"])
 
     async def test_credential_gate_does_not_leave_a_running_record(self):
         with patch.object(report_jobs, "require_background_llm_api_key", side_effect=HTTPException(428, "请先配置密钥")):

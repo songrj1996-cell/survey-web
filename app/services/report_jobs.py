@@ -32,6 +32,7 @@ from app.services import survey_service
 from app.services.auth import _BackgroundJobRequest
 from app.services.feature_access import history_feature, owner_identity, require_permission
 from app.services.llm_credentials import require_background_llm_api_key, stream_with_llm_api_key
+from app.services.report_checkpoints import checkpoint_info
 from app.services.report_modes import resolve_report_mode
 from app.services.report_versions import resolve_report_version
 from app.services.session_access import require_session_access
@@ -44,16 +45,17 @@ from app.storage.report_jobs import (
     save_report_job,
     sweep_expired_report_jobs,
 )
-from app.storage.sessions import touch_session
+from app.storage.sessions import get_session, touch_session
 
 MAX_CONCURRENT_REPORT_JOBS_PER_USER = 2
 SERVER_BOOT_ID = uuid.uuid4().hex
 TERMINAL_VISIBILITY_SECONDS = 24 * 60 * 60
 SAVE_INTERVAL_SECONDS = 1.5
 SESSION_TOUCH_SECONDS = 60
-INTERRUPTED = "服务已重启，后台生成已中断，请重新发起"
-INCOMPLETE = "生成结束时未收到报告保存确认，请重新发起"
+INTERRUPTED = "服务已重启，后台生成已中断"
+INCOMPLETE = "生成结束时未收到报告保存确认"
 NOT_FOUND = "后台任务不存在"
+RETRYABLE = {Status.CANCELLED, Status.INTERRUPTED, Status.FAILED}
 
 
 @dataclass
@@ -153,9 +155,29 @@ def _job_view(job: dict, *, detail=False) -> dict:
     return result
 
 
+def _terminal_checkpoint_fields(record, status):
+    if status not in RETRYABLE:
+        return {**checkpoint_info({}), "can_continue": False, "can_restart": False}
+    if not record.get("session_id"):
+        return {**checkpoint_info({}), "can_continue": bool(record.get("_options")), "can_restart": False}
+    try:
+        session = get_session(record["session_id"])
+    except (HTTPException, OSError, ValueError):
+        return {**checkpoint_info({}), "can_continue": False, "can_restart": False}
+    return {
+        **checkpoint_info(session, record["job_id"]),
+        "can_continue": bool(record.get("_options")),
+        "can_restart": survey_service.can_restart_report_session(session),
+    }
+
+
 def _recover(record: dict) -> dict:
     job_id = record["job_id"]
     if record["status"] != Status.RUNNING:
+        if record["status"] in RETRYABLE and "can_restart" not in record:
+            return mutate_report_job(job_id, lambda current: {
+                **current, **_terminal_checkpoint_fields(current, current["status"]),
+            }) or record
         return record
     active = _ACTIVE_JOB_TASKS.get(job_id)
     if record.get("boot_id") == SERVER_BOOT_ID and active:
@@ -173,6 +195,7 @@ def _recover(record: dict) -> dict:
             return None
         return {
             **current, "status": Status.INTERRUPTED, "finished_at": time.time(),
+            **_terminal_checkpoint_fields(current, Status.INTERRUPTED),
             "error": INTERRUPTED, "cancel_requested": False,
             "revision": current.get("revision", 0) + 1,
         }
@@ -199,7 +222,7 @@ def list_user_report_jobs(login) -> list[dict]:
     cutoff = time.time() - TERMINAL_VISIBILITY_SECONDS
     return [
         _job_view(record) for record in sorted(_records(), key=lambda item: item["started_at"], reverse=True)
-        if record["_owner_key"] == owner
+        if record["_owner_key"] == owner and not record.get("_restarted")
         and (record["status"] == Status.RUNNING or (record.get("finished_at") or 0) >= cutoff)
     ]
 
@@ -210,33 +233,43 @@ def get_user_report_job(job_id, login) -> dict:
     return _job_view(record, detail=True)
 
 
-def _check_capacity(owner: str, session_id: str, history_id: str) -> None:
-    running = [record for record in _records() if record["status"] == Status.RUNNING]
+def _check_target_idle(session_id, history_id, running):
     targets = {value for value in (session_id, history_id) if value}
     if any(targets.intersection((record["session_id"], record["target_history_id"])) for record in running):
         raise HTTPException(409, "这份报告已在后台生成，请查看现有任务")
     if session_id and session_id in survey_service._REPORT_CANCEL_EVENTS:
         raise HTTPException(409, "这份报告正在生成，请等待本次生成完成")
+    if session_id and survey_service._report_generation_lock(session_id).locked():
+        raise HTTPException(409, "这份报告正在生成，请等待本次生成完成")
     if any(survey_service._report_rerun_target_lock(target).locked() for target in targets):
         raise HTTPException(409, "这份报告正在生成新版本，请等待本次生成完成")
+
+
+def _check_capacity(owner: str, session_id: str, history_id: str) -> None:
+    running = [record for record in _records() if record["status"] == Status.RUNNING]
+    _check_target_idle(session_id, history_id, running)
     if sum(record["_owner_key"] == owner for record in running) >= MAX_CONCURRENT_REPORT_JOBS_PER_USER:
         raise HTTPException(409, "当前已有 2 份报告在后台生成，请等待其中一份完成或停止后再发起")
 
 
-def _start(*, kind, login, api_key, client_ip, cookies, source, options, session_id="", history_id=""):
+def _start(*, kind, login, api_key, client_ip, cookies, source, options, session_id="", history_id="", previous=None):
     clean = _sanitizer(api_key, login, cookies)
     request = _BackgroundJobRequest(
         login={key: login[key] for key in ("email", "open_id", "name") if key in login} if login else None,
         client_ip=_masked_ip(client_ip),
     )
+    previous = previous or {}
+    options = {**options, "instruction": clean(options["instruction"])}
     record = {
-        "job_id": uuid.uuid4().hex, "type": kind, "status": Status.RUNNING,
+        "job_id": previous.get("job_id") or uuid.uuid4().hex, "type": kind, "status": Status.RUNNING,
         "_owner_key": _owner(login), "boot_id": SERVER_BOOT_ID,
         "session_id": session_id, "target_history_id": history_id,
-        "started_at": time.time(), "revision": 0,
+        "started_at": time.time(), "revision": previous.get("revision", -1) + 1,
         "title": clean(str(source.get("title") or source.get("filename") or "问卷分析报告")),
         "report_mode": resolve_report_mode(source), "base_version": options.get("base_version"),
         "phase_title": "正在准备局部重做" if kind == Kind.PARTIAL_RERUN else "正在准备报告内容",
+        "_options": options,
+        "can_continue": True,
     }
     if session_id:
         touch_session(session_id)
@@ -244,7 +277,6 @@ def _start(*, kind, login, api_key, client_ip, cookies, source, options, session
     active = _RunningJob(record)
     _ACTIVE_JOB_TASKS[record["job_id"]] = active
     # Do not inherit HTTP request ContextVars, including admin read scope or credentials.
-    options = {**options, "instruction": clean(options["instruction"])}
     active.task = asyncio.create_task(_run(active, request, api_key, clean, options), context=Context())
     return _job_view(record)
 
@@ -286,8 +318,63 @@ def start_report_job(req: StartReportJobRequest, login, *, client_ip="", cookies
         options={
             "instruction": req.instruction, "generation_kind": kind,
             "base_version": selected["version"] if kind == "regenerate" else source.get("rerun_base_version"),
+            "resume": req.resume,
         },
     )
+
+
+def retry_report_job(job_id, login, *, resume=False, client_ip="", cookies=()):
+    record = _get_owned_record(job_id, login)
+    require_permission(login, "survey", write=True)
+    if record["status"] not in RETRYABLE or record.get("_restarted"):
+        raise HTTPException(409, "只有已停止、中断或失败的任务可以继续")
+    options = record.get("_options")
+    if not options:
+        raise HTTPException(409, "该任务缺少生成设置，请从原分析重新发起")
+    sid, hid = record["session_id"], record["target_history_id"]
+    history = _owned_history(hid, login) if hid else None
+    source = _owned_source(require_session_access(sid, login), login) if sid else history
+    _check_capacity(_owner(login), sid, hid)
+    if record["type"] == Kind.REPORT:
+        options = {**options, "resume": resume}
+        if options["generation_kind"] == "regenerate":
+            source = {**source, "report_mode": record["report_mode"]}
+    return _start(
+        kind=record["type"], login=login, api_key=require_background_llm_api_key(login),
+        client_ip=client_ip, cookies=cookies, source=source,
+        options=options, session_id=sid, history_id=hid, previous=record,
+    )
+
+
+def restart_report_job(job_id, login):
+    record = _get_owned_record(job_id, login)
+    require_permission(login, "survey", write=True)
+    sid = record["session_id"]
+    if record["status"] not in RETRYABLE or not sid or record.get("_restarted"):
+        raise HTTPException(409, "当前任务没有可编辑的原问卷")
+    session = _owned_source(require_session_access(sid, login), login)
+    _check_target_idle(sid, record["target_history_id"], [r for r in _records() if r["status"] == Status.RUNNING])
+    context = survey_service.reset_report_generation(sid, session, restart=True, job_id=job_id)
+    mutate_report_job(job_id, lambda current: {
+        **current, **checkpoint_info({}), "_restarted": True,
+        "can_continue": False, "can_restart": False,
+        "revision": current.get("revision", 0) + 1,
+    })
+    return context
+
+
+def reset_foreground_generation(session_id, login, *, restart):
+    require_permission(login, "survey", write=True)
+    try:
+        session = _owned_source(require_session_access(session_id, login), login)
+    except HTTPException as exc:
+        if exc.status_code == 404 and not restart:
+            return None
+        raise
+    _check_target_idle(session_id, session.get("rerun_target_history_id"), [
+        r for r in _records() if r["status"] == Status.RUNNING
+    ])
+    return survey_service.reset_report_generation(session_id, session, restart=restart)
 
 
 def start_partial_rerun_job(req: StartPartialRerunJobRequest, login, *, client_ip="", cookies=()) -> dict:
@@ -380,7 +467,7 @@ def _phase_detail(event, clean):
         return None
     fields = (
         "phase", "stage", "step", "status", "message", "impact", "scope_key", "question_name",
-        "part_name", "part_index", "item_index", "item_total", "elapsed_seconds", "writer_capacity",
+        "part_name", "part_index", "item_index", "item_total", "elapsed_seconds", "writer_capacity", "reused",
     )
     details = clean({key: event[key] for key in fields if key in event})
     key = details.get("scope_key") or details.get("stage") or details["phase"]
@@ -420,11 +507,8 @@ async def _engine_events(active, request, api_key, options):
         action = "后台局部重做报告"
     else:
         if options["generation_kind"] == "initial":
-            if record["report_mode"] != "quick":
-                _update(active, _progress(record, {"phase": "stats", "message": "正在计算统计数据"}), immediate=True)
-                await survey_service.compute_survey_stats(session_id, request)
-            survey_service.validate_report_ready(session_id, allow_bound_api_key=True)
-        engine = survey_service.report_stream(session_id, request, **options)
+            survey_service.validate_report_ready(session_id, allow_bound_api_key=True, allow_uncomputed=True)
+        engine = survey_service.report_stream(session_id, request, checkpoint_job_id=record["job_id"], **options)
         action = "后台生成报告"
     stream = stream_with_llm_api_key(
         engine, api_key, request=request, category="survey", action=action,
@@ -459,7 +543,9 @@ async def _run(active, request, api_key, clean, options):
                     event_type = event.get("type")
                     if event_type in _PROGRESS_TYPES:
                         changes = clean(_progress(record, event))
-                        _update(active, changes, immediate=changes["phase"] != record.get("phase"),
+                        checkpoint = {key: event[key] for key in checkpoint_info({}) if key in event}
+                        changes.update(clean(checkpoint))
+                        _update(active, changes, immediate=bool(checkpoint) or changes["phase"] != record.get("phase"),
                                 phase_detail=_phase_detail(event, clean))
                     elif event_type in {"report_llm_status", "llm_usage"}:
                         _update(active, {"llm_usage": clean(event.get("report_llm_usage") or event.get("llm_usage"))})
@@ -492,11 +578,12 @@ async def _run(active, request, api_key, clean, options):
         try:
             _update(active, {
                 "status": status, "error": error,
+                **_terminal_checkpoint_fields(record, status),
                 "finished_at": time.time(), "cancel_requested": False,
             }, immediate=True)
             labels = {
                 Status.COMPLETED: "后台报告已完成并归档",
-                Status.FAILED: "后台报告生成失败，请查看任务详情后重新发起",
+                Status.FAILED: "后台报告生成失败，可在任务详情查看原因和已保存进度",
                 Status.CANCELLED: "后台报告已停止",
                 Status.INTERRUPTED: "后台报告因服务退出而中断",
             }
@@ -557,5 +644,14 @@ def delete_report_job(job_id, login) -> None:
     require_permission(login, "survey", write=True)
     if record["status"] == Status.RUNNING:
         raise HTTPException(409, "后台任务仍在运行，请先停止")
+    sid = record.get("session_id")
+    if sid and record["status"] in RETRYABLE:
+        try:
+            session = _owned_source(require_session_access(sid, login), login)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+        else:
+            survey_service.reset_report_generation(sid, session, job_id=job_id)
     delete_record(job_id)
     _ACTIVE_JOB_TASKS.pop(job_id, None)

@@ -65,6 +65,18 @@ function finish(id, version) {
   for (const res of connections.get(id) || []) writeEvent(res, job);
 }
 
+function interrupt(id, status = 'interrupted') {
+  const running = jobs.get(id);
+  const job = {
+    ...running, status, revision: running.revision + 1, phase: 'synthesis',
+    checkpoint_phases: ['stats', 'themes'], checkpoint_phase: 'themes',
+    checkpoint_label: '逐题主题分析', can_resume: true, can_continue: true, can_restart: true,
+    finished_at: now + 4, elapsed_seconds: 4,
+  };
+  jobs.set(id, job);
+  for (const res of connections.get(id) || []) writeEvent(res, job);
+}
+
 function writeEvent(response, job) {
   response.write('data: ' + JSON.stringify({type: 'job_snapshot', job}) + '\n\n');
 }
@@ -127,6 +139,38 @@ async function routeFixtures(context, origin) {
       return json(begin('partial', history_id, 'partial_rerun'));
     }
     if (endpoint === '/api/report-jobs') return json([...jobs.values()]);
+    const jobAction = endpoint.match(/^\/api\/report-jobs\/([^/]+)(?:\/(retry|restart))?$/);
+    if (jobAction?.[2] === 'retry') {
+      assert.deepEqual(req.postDataJSON(), {resume: true});
+      const prior = jobs.get(jobAction[1]);
+      const resumed = {
+        ...prior, status: 'running', revision: prior.revision + 1, finished_at: null,
+        phase_details: {
+          stats: {phase: 'stats', status: 'completed', reused: true},
+          themes: {phase: 'themes', status: 'completed', reused: true},
+          synthesis: {phase: 'synthesis', status: 'active'},
+        },
+      };
+      jobs.set(prior.job_id, resumed);
+      return json(resumed);
+    }
+    if (jobAction?.[2] === 'restart') {
+      const job = jobs.get(jobAction[1]);
+      jobs.delete(job.job_id);
+      return json({
+        session_id: job.session_id, mode: 'standard', report_mode: 'insight', stats_source: 'python',
+        filename: '合成问卷.xlsx', total_rows: 2, headers: ['体验', '建议'],
+        columns: [
+          {index: 0, name: '体验', role: 'open_text', response_count: 2},
+          {index: 1, name: '建议', role: 'open_text', response_count: 2},
+        ],
+        selected_question_keys: ['1'],
+      });
+    }
+    if (jobAction && req.method() === 'DELETE') {
+      jobs.delete(jobAction[1]);
+      return route.fulfill({status: 204});
+    }
     if (endpoint.startsWith('/api/report-jobs/')) return json(jobs.get(endpoint.split('/').at(-1)));
     if (endpoint === '/api/history') return json([detail('history', 1)]);
     const report = endpoint.match(/^\/api\/(?:history|report)\/([^/]+)$/);
@@ -159,6 +203,7 @@ async function seedDraft(page, id, step) {
     if (step === 3) {
       document.getElementById('plan-card').style.display = 'block';
       document.getElementById('plan-thinking').style.display = 'none';
+      document.getElementById('plan-input').disabled = false;
       clearPlanInput();
     }
   }, {id, step});
@@ -338,8 +383,37 @@ async function main() {
     await page.reload();
     await page.evaluate(() => ReportJobs.refresh());
     assert(await bar().isHidden(), 'visited completion stays cleared after reload');
+
+    begin('resume-case', 'session-1');
+    interrupt('resume-case');
+    await page.evaluate(() => ReportJobs.refresh());
+    await page.locator('#btn-open-history').click();
+    const recovery = page.locator('.report-job-card').filter({has: page.locator('[data-job-id="resume-case"]')});
+    assert.match(await recovery.innerText(), /已保存至「逐题主题分析」/);
+    await recovery.getByRole('button', {name: '继续生成'}).click();
+    await page.locator('#panel-4').waitFor();
+    await page.getByText('已复用已完成产物', {exact: true}).first().waitFor();
+    assert.equal(await page.getByText('已复用已完成产物', {exact: true}).count(), 2);
+
+    interrupt('resume-case', 'cancelled');
+    await page.locator('#report-phase-track [data-report-phase="synthesis"].report-phase--failed').waitFor();
+    await page.reload();
+    await page.locator('#report-phase-track [data-report-phase="synthesis"].report-phase--failed').waitFor();
+    assert.match(await page.locator('#report-stream-status-meta').innerText(), /已保存至「逐题主题分析」/);
+    await page.locator('#btn-report-restart').click();
+    await page.locator('#panel-2').waitFor();
+    assert.deepEqual(await page.evaluate(() => [state.sessionId, state.selectedQuestionKeys]), ['session-1', ['1']]);
+    assert.equal(jobs.has('resume-case'), false);
+
+    begin('abandon-case', 'session-1');
+    interrupt('abandon-case', 'failed');
+    await page.evaluate(() => ReportJobs.watch('abandon-case'));
+    await page.locator('#btn-report-abandon').click();
+    await page.locator('#panel-1').waitFor();
+    assert.equal(await page.evaluate(() => state.sessionId), null);
+    assert.equal(jobs.has('abandon-case'), false);
     assert.deepEqual(errors, [], 'Chrome console errors or uncaught exceptions');
-    console.log('Chrome passed: report geometry (1440/901/900/641/640/390/320px, dark/light), 1/2 and 2/2, both completion links, Step 1 reset, Step 2/3 drafts, return to analysis, and closed-tab recovery.');
+    console.log('Chrome passed: report geometry, background navigation, reload recovery, checkpoint reuse, Step 2 restart, and Step 1 abandonment.');
   } finally {
     await browser.close();
   }

@@ -29,7 +29,7 @@ from app.schemas.requests import (
 )
 from app.services.audit import audit_log
 from app.services.auth import _current_login
-from app.schemas.report_jobs import StartPartialRerunJobRequest, StartReportJobRequest
+from app.schemas.report_jobs import RetryReportJobRequest, StartPartialRerunJobRequest, StartReportJobRequest
 from app.services import report_jobs
 from app.services.llm_credentials import (
     require_request_llm_api_key,
@@ -305,17 +305,18 @@ async def generate_report(
     session_id: str,
     request: Request,
     version: int | None = None,
+    resume: bool = False,
 ):
     await require_session_request_access(
         request, session_id, login_resolver=_current_login,
     )
     if version is not None:
         return get_session_report_version(session_id, version)
-    validate_report_ready(session_id)
+    validate_report_ready(session_id, allow_uncomputed=True)
     api_key = await require_request_llm_api_key(request)
     return StreamingResponse(
         stream_with_llm_api_key(
-            report_stream(session_id, request, generation_kind="initial"),
+            report_stream(session_id, request, generation_kind="initial", resume=resume),
             api_key,
             request=request,
             category="survey",
@@ -352,6 +353,8 @@ async def _report_rerun_response(session_id, req, request, *, resume_audit):
         await require_session_request_access(request, session_id, login_resolver=_current_login)
     api_key = await require_request_llm_api_key(request)
     scope = {"audit_scope": req.audit_scope.model_dump()} if resume_audit and req.audit_scope is not None else {}
+    if req.resume and not resume_audit:
+        scope["resume"] = True
     return StreamingResponse(
         stream_with_llm_api_key(
             report_stream(session_id, request, instruction=req.instruction,
@@ -371,6 +374,19 @@ async def resume_report_audit(session_id: str, req: ReportVersionRequest, reques
 async def cancel_report(session_id: str, request: Request):
     await require_session_request_access(request, session_id, login_resolver=_current_login)
     return cancel_report_run(session_id)
+
+
+@router.post("/api/report/{session_id}/restart")
+async def restart_foreground_report(session_id: str, request: Request):
+    context = report_jobs.reset_foreground_generation(session_id, await _current_login(request), restart=True)
+    await audit_log(request, "survey", "返回数据确认重新开始", metadata={"session_id": session_id})
+    return context
+
+
+@router.post("/api/report/{session_id}/abandon", status_code=204)
+async def abandon_foreground_report(session_id: str, request: Request):
+    report_jobs.reset_foreground_generation(session_id, await _current_login(request), restart=False)
+    await audit_log(request, "survey", "放弃生成报告", metadata={"session_id": session_id})
 
 
 @router.get("/api/report/{session_id}/sources")
@@ -540,6 +556,24 @@ async def cancel_report_job(job_id: str, request: Request):
         metadata={"job_id": job_id, "status": result["status"], "cancel_requested": result["cancel_requested"]},
     )
     return result
+
+
+@router.post("/api/report-jobs/{job_id}/retry", status_code=202)
+async def retry_report_job(job_id: str, req: RetryReportJobRequest, request: Request):
+    job = report_jobs.retry_report_job(
+        job_id, await _current_login(request), resume=req.resume,
+        client_ip=request.client.host if request.client else "",
+        cookies=(request.cookies.get(COOKIE_NAME, ""),),
+    )
+    await audit_log(request, "survey", "继续后台生成报告", metadata={"job_id": job_id, "resume": req.resume})
+    return job
+
+
+@router.post("/api/report-jobs/{job_id}/restart")
+async def restart_report_job(job_id: str, request: Request):
+    context = report_jobs.restart_report_job(job_id, await _current_login(request))
+    await audit_log(request, "survey", "返回数据确认重新开始", metadata={"job_id": job_id})
+    return context
 
 
 @router.delete("/api/report-jobs/{job_id}", status_code=204)
