@@ -1,15 +1,22 @@
 """Offline stage routing tests. Transport is fake; no credentials or network."""
 import asyncio
 from copy import deepcopy
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from app.core.llm_context import bind_llm_model_snapshot
+from app.core import config
+from app.core.llm_context import bind_llm_model_snapshot, current_llm_model_budget
 from app.core.llm_model_registry import environment_defaults, fingerprint
 from app.integrations import llm_client
+from app.schemas.group_tasks import TaskRules
+from app.services import annotate_workflow, group_tasks
 from app.services import llm_model_settings as settings
+from app.storage import audit_store, group_workflow, prompts
 from tests.test_llm_client import _FakeClient, _FakeResponse, _sse
 
 
@@ -27,6 +34,90 @@ def snapshot(version=1, primary="test-primary", backup="test-backup"):
                     timeout_seconds=5, max_http_attempts=3)
     return {"version": version, "revision": "a" * 64, "configuration": configuration,
             "configuration_sha256": fingerprint(configuration)}
+
+
+class HeaderTranslationRoutingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.settings_path = root / "models.json"
+        self.enterContext(patch.multiple(config,
+            LLM_MODEL_SETTINGS_FILE=str(self.settings_path),
+            LLM_MODEL_CATALOG_SYNC_FILE=str(root / "catalog.json"),
+            GROUP_WORKFLOW_DATA_DIR=root / "workflow",
+            FEISHU_LOGIN_REQUIRED=False,
+        ))
+        self.enterContext(patch.object(prompts, "PROMPTS_FILE", str(root / "prompts.json")))
+        self.enterContext(patch.object(audit_store, "AUDIT_LOG_FILE", str(root / "audit.json")))
+        self.enterContext(patch.multiple(annotate_workflow,
+            LLM_ANNOTATE_TRANSLATION_MODEL="legacy-translation",
+            LLM_ANNOTATE_TRANSLATION_FALLBACK_MODELS=(),
+        ))
+        self.write_published_settings(snapshot())
+
+    def write_published_settings(self, saved):
+        self.settings_path.write_text(json.dumps({
+            "schema_version": 1,
+            "current": {
+                "version": saved["version"],
+                "configuration": saved["configuration"],
+                "created_at": "2026-01-01T00:00:00Z",
+                "actor_name": "Synthetic admin",
+                "note": "",
+            },
+            "history": [],
+        }), encoding="utf-8")
+
+    async def test_group_upload_header_repairs_keep_the_initial_published_snapshot(self):
+        task = group_tasks.create_task(TaskRules(
+            name="合成反馈", payout_date="2026-01-01", base_reward=100, excellent_reward=100,
+            allow_repeat=True, requires_count=False, ai_detect=False,
+        ), None)
+        task = group_tasks.upload_feedback(
+            task["id"], task["version"], "feedback.csv", b"Player ID,Feedback\n123,Great\n", None,
+        )
+        self.assertTrue(task["header_translation_warning"])
+
+        def reply(_messages, **options):
+            if collector.await_count == 1:
+                self.write_published_settings(snapshot(2, "new-primary", "new-backup"))
+                item = {"id": "__headers__", "key": "col_0", "translation": "玩家编号"}
+            else:
+                item = {"id": "__headers__", "key": "col_1", "translation": "反馈"}
+            return json.dumps([item]), options["models"][0]
+
+        collector = AsyncMock(side_effect=reply)
+        with patch.object(annotate_workflow, "collect_chat_completion", collector):
+            result = await group_tasks.translate_upload_headers(task["id"], task["version"], None)
+
+        self.assertEqual([call.kwargs["models"] for call in collector.await_args_list],
+                         [("test-primary",), ("test-primary",)])
+        self.assertEqual([call.kwargs["model_config_version"] for call in collector.await_args_list], [1, 1])
+        saved = group_workflow.read("tasks", task["id"])
+        for record in (result, saved):
+            self.assertEqual(record["headers"], ["Player ID", "Feedback"])
+            self.assertEqual(record["headers_zh"], ["玩家编号", "反馈"])
+            self.assertEqual(record["header_translation_warning"], "")
+
+    async def test_direct_header_translation_uses_published_chain_and_budget(self):
+        def reply(_messages, **options):
+            budget = current_llm_model_budget()
+            self.assertIsNotNone(budget)
+            self.assertEqual((budget["key"], budget["remaining"]), ("annotate.translation", 3))
+            model, = options["models"]
+            if model == "test-primary":
+                raise RuntimeError("Synthetic primary model failure")
+            output = json.dumps([{"id": "__headers__", "key": "col_0", "translation": "反馈"}])
+            return output, model
+
+        collector = AsyncMock(side_effect=reply)
+        with patch.object(annotate_workflow, "collect_chat_completion", collector):
+            translated, warning = await annotate_workflow._translate_headers(["Feedback", "中文列"])
+
+        self.assertEqual(translated, ["反馈", "中文列"])
+        self.assertEqual(warning, "")
+        self.assertEqual([call.kwargs["models"] for call in collector.await_args_list],
+                         [("test-primary",), ("test-backup",)])
+        self.assertEqual([call.kwargs["model_config_version"] for call in collector.await_args_list], [1, 1])
 
 
 class RoutingTests(unittest.IsolatedAsyncioTestCase):

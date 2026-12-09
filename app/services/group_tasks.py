@@ -17,6 +17,7 @@ from app.core.player_identity import player_identity_key
 from app.schemas.group_tasks import FeedbackMapping, TaskRules
 from app.services.feature_access import owner_identity, require_permission
 from app.services.group_access import record_scope, require_record
+from app.services.llm_model_settings import model_operation
 from app.storage import group_workflow as store
 
 LABELS = ("优秀反馈", "有效反馈", "无效反馈")
@@ -243,6 +244,7 @@ def upload_feedback(task_id, version, filename: str, content: bytes, login):
     return _change(task_id, login, version, "上传反馈", mutate, check_reward_batch=False)
 
 
+@model_operation
 async def translate_upload_headers(task_id, version, login):
     from app.services.annotate_workflow import _translate_headers
     current = load_task(task_id, login, write=True)
