@@ -15,6 +15,7 @@ from app.core.config import LLM_POSTWRITE_MODEL, LLM_REPORT_MODEL
 from app.core.runtime_logging import runtime_log
 from app.integrations.llm_client import collect_chat_completion
 from app.services.llm_model_settings import business_model_key, model_call_options
+from app.services.stats_presentation import SCALE_COMPARISON_TITLE
 
 _LABELS = {
     "boxplot": ("箱型图", "看中间 50% 的评分范围、均值和离群值"),
@@ -50,6 +51,7 @@ _MULTI = r"多选|选择人数|可复选|multiple\s*(?:choice|select|response)"
 _MISSING = {"", "—", "–", "-", "n/a"}
 _TOKEN_LIMIT = 1200
 _PROMPT_LIMIT = 18000
+_SCALE_COMPARISON_LABEL = re.compile(rf"\*\*({SCALE_COMPARISON_TITLE}(?:｜.+)?)\*\*")
 
 
 def prepare_scale_distributions(rows, plan):
@@ -102,6 +104,10 @@ def _tables(markdown):
             headers = _cells(line)
             separator = _cells(lines[cursor + 1])
             if len(headers) == len(separator) and all(re.fullmatch(r":?-+:?", cell) for cell in separator):
+                comparison_label = (
+                    _SCALE_COMPARISON_LABEL.fullmatch(before[-1].strip())
+                    if before and headers[0] == "量表题目" else None
+                )
                 start_line = cursor
                 cursor += 2
                 rows = []
@@ -110,7 +116,9 @@ def _tables(markdown):
                     rows.append((row + [""] * len(headers))[:len(headers)])
                     cursor += 1
                 yield {
-                    "table_index": index, "heading": next(reversed(headings.values()), ""),
+                    "table_index": index,
+                    "heading": next(reversed(headings.values()), ""),
+                    "comparison_title": _plain(comparison_label[1]) if comparison_label else "",
                     "path": tuple(headings.values()), "headers": headers, "rows": rows,
                     "intro": " ".join(before[-5:]),
                     "start_line": start_line, "end_line": cursor,
@@ -167,7 +175,7 @@ def _name(text):
     return re.sub(r"[\W_]+", "", text.casefold())
 
 
-def _match_scale(pool, label, path, n, mean=None, counts=None):
+def _match_scale(pool, label, path, n, mean=None, counts=None, *, scoped_only=False):
     key = _name(label)
     if not key:
         return None
@@ -193,7 +201,7 @@ def _match_scale(pool, label, path, n, mean=None, counts=None):
         and (not numbered_parts or not dist.get("part_index")
              or f"Part {dist['part_index']} {dist['part_name']}".strip() in numbered_parts)
     ]
-    candidates = scoped or matches
+    candidates = scoped if scoped_only else scoped or matches
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -272,7 +280,13 @@ def strip_model_stats_tables(markdown: str) -> str:
     lines = markdown.splitlines(keepends=True)
     tables = [table for table in _tables(markdown) if _is_model_stats_table(table)]
     for table in reversed(tables):
-        del lines[table["start_line"]:table["end_line"]]
+        start = table["start_line"]
+        if table["comparison_title"]:
+            label_line = start - 1
+            while not lines[label_line].strip():
+                label_line -= 1
+            start = label_line
+        del lines[start:table["end_line"]]
     return re.sub(
         rf"{_HTML_TABLE_START}[^<>]*>.*?<\s*/\s*table\s*>|{_HTML_TABLE_START}(?:[^<>\r\n]*>)?",
         "", "".join(lines), flags=re.I | re.S,
@@ -293,6 +307,11 @@ def _scale_comparison(table, pool, data):
         top1_at = _find(metrics, rf"^{band[1]}\s*分(?:占比|比例|$)")
     if top2_at == top1_at:
         top1_at = None
+    exact_source = bool(table["comparison_title"])
+    score_columns = {
+        match[1]: index for index, metric in enumerate(metrics)
+        if (match := re.fullmatch(r"(-?\d+)\s*分", metric))
+    } if exact_source else {}
     entries, categories, distributions = [], [], []
     for label, row in zip(labels, values):
         mean = _number(row[mean_at], "分?")
@@ -306,7 +325,10 @@ def _scale_comparison(table, pool, data):
             top1 = None
         entries.append({"label": label, "mean": mean, "top2_pct": top2, "top1_pct": top1})
         categories.append({"label": label, "value": mean, **sample})
-        distributions.append(_match_scale(pool, label, table["path"], n, mean=mean) if n is not None else None)
+        counts = {score: _percentage(row[index])[1] for score, index in score_columns.items()}
+        distributions.append(_match_scale(
+            pool, label, table["path"], n, mean=mean, counts=counts or None, scoped_only=exact_source,
+        ) if n is not None else None)
     if len(entries) < minimum:
         return []
     options = _with_distributions(
@@ -413,7 +435,7 @@ def _chart_items(report_md, scale_distributions, stats_blocks):
             source_tables.setdefault(_table_signature(table), []).append(block)
     for table in _tables(report_md):
         headers = table["headers"]
-        rows = [row for row in table["rows"] if not re.fullmatch(_TOTAL, row[0], re.I)]
+        rows = [row for row in table["rows"] if headers[0] == "量表题目" or not re.fullmatch(_TOTAL, row[0], re.I)]
         minimum = 1 if headers[0] == "量表题目" else 2
         if len(headers) < 2 or tuple(headers) == _ACTION or len(rows) < minimum:
             continue
@@ -423,7 +445,8 @@ def _chart_items(report_md, scale_distributions, stats_blocks):
             block = matches[0]
             source_table["heading"] = _plain(str(block.get("title") or table["heading"]))
             source_table["path"] = (*table["path"], _plain(str(block.get("part") or "")))
-        data = {"title": table["heading"]}
+        # The attachment still matches the actual Markdown heading in the browser.
+        data = {"title": table["comparison_title"] or table["heading"]}
         options = (_scale_comparison(source_table, scale_distributions, data)
                    or _categories(source_table, scale_distributions, data)
                    or _matrix(source_table, data))
@@ -432,6 +455,7 @@ def _chart_items(report_md, scale_distributions, stats_blocks):
             digest = sha1((heading + "|" + "|".join(headers)).encode()).hexdigest()[:8]
             yield {
                 "block_id": f"tbl-{index}-{digest}", "table_index": index, "heading": heading,
+                "system_scale_comparison": bool(table["comparison_title"]),
                 "headers": headers, "row_signature": _row_signature(table["rows"]),
                 "data": data, "eligible_types": options,
                 "summary": [[cell for cell in row[1:] if _percentage(cell)[0] is not None
@@ -552,10 +576,11 @@ async def build_report_charts(
         items = list(_chart_items(report_md, scale_distributions or [], stats_blocks))
         diagnostics["eligible_tables"] = len(items)
         proposals = {}
-        if items and use_llm:
-            proposals = await _model_rank(items, report_mode, timeout_seconds, diagnostics, on_attempt_event)
+        model_items = [item for item in items if not item.pop("system_scale_comparison")]
+        if model_items and use_llm:
+            proposals = await _model_rank(model_items, report_mode, timeout_seconds, diagnostics, on_attempt_event)
         elif items:
-            diagnostics["reason"] = "model_disabled"
+            diagnostics["reason"] = "rule_ranked" if use_llm else "model_disabled"
 
         for item in items:
             item.pop("summary")

@@ -13,7 +13,7 @@ from app.services.stats_presentation import (
     render_stats_appendix,
     scale_options,
 )
-from survey_stats import build_scale_distribution_catalog, compute, structured_tables
+from survey_stats import build_comparison_fact_catalog, build_scale_distribution_catalog, compute, structured_tables
 
 
 class StatsPresentationTests(unittest.TestCase):
@@ -38,10 +38,68 @@ class StatsPresentationTests(unittest.TestCase):
             spec = parse_partial_stats_spec(raw, options)
             selected = parse_scale_selection(spec["question_ids"], options)
             result = render_qualitative_stats_by_part(stats, plan, comparison=(spec, selected))["Part 1 音乐"]
-            self.assertIn("| 曲目 A | 3.0000 | 3 | 2.0000 | 10 | 5 (50.0%)", result)
+            self.assertIn("**评分横向对比**", result)
+            self.assertNotIn("### 量表评分对比", result)
+            self.assertIn("| 曲目 A | 3.00 | 3 | 2.00 | 10 | 5 (50.0%)", result)
             self.assertIn("**曲目 C**", result)
             self.assertEqual("**曲目 B**" in result, keep_single)
             self.assertEqual("**按画像分组**" in result, keep_cross)
+
+    def test_default_comparison_preserves_meaningful_cross_tables_and_other_dimensions(self):
+        ratings = ["概念1 适合作为配乐的程度", "概念2 适合作为配乐的程度", "可玩性", "趣味性", "难度"]
+        plan = {
+            "columns": [
+                *[{"index": index, "name": name, "role": "scale", "min": 1, "max": 5}
+                  for index, name in enumerate(ratings)],
+                {"index": 5, "name": "模式", "role": "single_choice", "use_as_profile": True,
+                 "profile_scope": "analysis", "options": ["排位", "娱乐"]},
+            ],
+            "parts": [{"name": "评价", "column_indexes": list(range(5))}],
+        }
+        rows = [[*ratings, "模式"], *[[2, 3, 3, 4, 5, "排位"]] * 5, *[[5, 4, 3, 4, 5, "娱乐"]] * 5]
+        stats, _ = compute(rows, plan)
+        report = inject_qualitative_stats(
+            "## Part 1 评价\n\n这里是正文。", stats, plan,
+            scale_distributions=build_scale_distribution_catalog(rows, plan),
+            comparison_catalog=build_comparison_fact_catalog(rows, plan),
+        )
+
+        self.assertEqual(report.count("| 量表题目 | 均值 |"), 1)
+        cross_label = "**按「模式」分组（量表均值对比）**"
+        self.assertEqual(report.count(cross_label), 2)
+        self.assertIn("| 概念1 适合作为配乐的程度 | 3.50 | 3.5 | 1.50 |", report)
+        self.assertIn("| 概念2 适合作为配乐的程度 | 3.50 | 3.5 | 0.50 |", report)
+        for name in ratings[:2]:
+            self.assertIn(f"**{name}**\n\n\n{cross_label}", report)
+        for name in ratings[2:]:
+            self.assertIn(f"**{name}**\n\n- 均值:", report)
+        self.assertNotIn("\n### ", report)
+
+    def test_default_matrix_comparisons_respect_part_range_and_available_counts(self):
+        def matrix_column(index, group, maximum):
+            return {"index": index, "name": f"{group} - 子项{index}", "role": "matrix_scale",
+                    "matrix_group": group, "matrix_row": f"子项{index}", "min": 1, "max": maximum}
+
+        columns = [matrix_column(i, "音乐" if i < 5 else "音效", 7 if i == 2 else 5) for i in range(7)]
+        plan = {
+            "columns": columns,
+            "parts": [{"name": "评价", "column_indexes": [0, 1, 2, 3, 5, 6]},
+                      {"name": "补充评价", "column_indexes": [4]}],
+        }
+        rows = [[col["name"] for col in columns], *[[3, 4, 6, 2.5, 2, 4, 5]] * 5]
+        stats, _ = compute(rows, plan)
+        parts = render_qualitative_stats_by_part(
+            stats, plan, scale_distributions=build_scale_distribution_catalog(rows, plan),
+        )
+        primary = parts["Part 1 评价"]
+        self.assertIn("**评分横向对比｜音乐（1–5 分）**", primary)
+        self.assertIn("**评分横向对比｜音效（1–5 分）**", primary)
+        self.assertEqual(primary.count("| 量表题目 | 均值 |"), 2)
+        self.assertEqual(primary.count("| 子项0 |"), 1)
+        self.assertEqual(primary.count("| 子项1 |"), 1)
+        self.assertIn("| 子项2 | 5 | 6.00 |", primary)
+        self.assertIn("| 子项3 | 5 | 2.50 |", primary)
+        self.assertNotIn("评分横向对比", parts["Part 2 补充评价"])
 
     def test_injection_replaces_repeated_part_notice_and_preserves_other_quotes(self):
         stats = """## Part 1 评分

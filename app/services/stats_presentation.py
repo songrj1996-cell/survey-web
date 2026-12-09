@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import math
 import re
@@ -11,6 +12,7 @@ _PART_HEADING_RE = re.compile(r"^##\s+(Part\s+\d+\b.*)$")
 _QUESTION_HEADING_RE = re.compile(r"^###\s+(.+)$")
 _PERCENT_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
 _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+SCALE_COMPARISON_TITLE = "评分横向对比"
 _QUALITATIVE_NOTICE = "> 以下统计仅用于理解本次定性样本，不作总体推断。"
 _QUALITATIVE_NOTICE_RE = re.compile(
     r"^\s*>\s*.*(?:不[宜能可得]?(?:用于|进行|作[出]?)?(?:任何)?总体(?:推断|推论|外推)"
@@ -134,16 +136,20 @@ def _markdown_cell(text: str) -> str:
     return re.sub(r"[&|<>*_\x60~\[\]\\]", lambda match: f"&#{ord(match[0])};", " ".join(text.split()))
 
 
-def render_scale_comparison(selected: list[dict]) -> str:
+def _comparison_labels(distributions, *, full_names=False):
+    short_labels = [dist["short_label"] or dist["question_name"] for dist in distributions]
+    if not full_names and len(set(short_labels)) == len(short_labels):
+        return short_labels
+    return [dist["question_name"] for dist in distributions]
+
+
+def render_scale_comparison(selected: list[dict], *, full_names=False) -> str:
     """Build the same data table for partial reports and follow-up answers."""
     distributions = [item["dist"] for item in selected]
     scores = sorted(distributions[0]["counts"], key=float)
     if not all(set(dist["counts"]) == set(scores) for dist in distributions):
         scores = []
-    short_labels = [dist["short_label"] or dist["question_name"] for dist in distributions]
-    names = short_labels if len(set(short_labels)) == len(short_labels) else [
-        dist["question_name"] for dist in distributions
-    ]
+    names = _comparison_labels(distributions, full_names=full_names)
     if len(set(names)) != len(names):
         raise ValueError(SCALE_SCOPE_LIMIT)
     headers = ["量表题目", "均值", "中位数", "标准差", "有效回答", *(f"{score} 分" for score in scores)]
@@ -155,8 +161,8 @@ def render_scale_comparison(selected: list[dict]) -> str:
             mean = math.fsum(float(score) * count for score, count in counts.items()) / n
             sd = math.sqrt(math.fsum(count * (float(score) - mean) ** 2 for score, count in counts.items()) / n)
         rows.append([
-            _markdown_cell(name), f"{dist['mean']:.4f}", f"{dist['median']:g}",
-            "—" if sd is None else f"{sd:.4f}", str(n),
+            _markdown_cell(name), f"{dist['mean']:.2f}", f"{dist['median']:g}",
+            "—" if sd is None else f"{sd:.2f}", str(n),
             *(f"{counts[score]} ({100 * counts[score] / n:.1f}%)" for score in scores),
         ])
     return "\n".join("| " + " | ".join(row) + " |" for row in rows)
@@ -307,16 +313,67 @@ def _cross_table_is_meaningful(table: dict) -> bool:
     return False
 
 
+def _default_scale_comparisons(options, comparison_catalog):
+    """Group within one Part without joining overlapping semantic groups."""
+    if not options:
+        return []
+    by_column = {item["dist"]["col_index"]: item for item in options}
+    matrices = {}
+    for index, item in by_column.items():
+        if matrix := item["dist"].get("matrix_group"):
+            matrices.setdefault(matrix, []).append(index)
+    groups = list(matrices.items())
+    groups.extend(
+        (group.get("metric") or "量表均值", [member.get("column_index") for member in group.get("members", [])])
+        for group in comparison_catalog
+    )
+    used = set()
+    comparisons = []
+    label_counts = Counter(item["dist"]["short_label"] or item["dist"]["question_name"] for item in options)
+    for title, indexes in groups:
+        by_range = {}
+        for index in dict.fromkeys(indexes):
+            if index in used or index not in by_column:
+                continue
+            item = by_column[index]
+            dist = item["dist"]
+            counts = dist["counts"]
+            if counts and dist["n"] > 0 and sum(counts.values()) == dist["n"]:
+                key = (dist["scale_min"], dist["scale_max"], frozenset(counts))
+                by_range.setdefault(key, []).append(item)
+        for (lo, hi, _), selection in by_range.items():
+            if len(selection) < 2:
+                continue
+            distributions = [item["dist"] for item in selection]
+            full_names = any(label_counts[label] > 1 for label in _comparison_labels(distributions))
+            labels = _comparison_labels(distributions, full_names=full_names)
+            if len(set(map(_markdown_cell, labels))) != len(labels):
+                continue
+            used.update(dist["col_index"] for dist in distributions)
+            comparisons.append((f"{title}（{lo:g}–{hi:g} 分）", selection, full_names))
+    return comparisons
+
+
 def render_qualitative_stats_by_part(
     stats_md: str,
     plan: dict | None = None,
     *,
     comparison: tuple[dict, list[dict]] | None = None,
+    scale_distributions: list[dict] | None = None,
+    comparison_catalog=(),
 ) -> dict[str, str]:
     """为定性报告生成轻量的 Part 内辅助统计；不生成图表。"""
     part_order, sections = _parse_qualitative_stats(stats_md)
     if comparison and comparison[1][0]["part"] not in part_order:
         part_order.append(comparison[1][0]["part"])
+    scale_by_part = {}
+    for item in scale_options(scale_distributions or [], plan or {}).values():
+        scale_by_part.setdefault(item["part"], []).append(item)
+    default_comparisons = {
+        part: groups for part, options in scale_by_part.items()
+        if (groups := _default_scale_comparisons(options, comparison_catalog))
+    }
+    part_order.extend(part for part in default_comparisons if part not in part_order)
     if not part_order:
         return {}
     first_part = part_order[0]
@@ -337,7 +394,13 @@ def render_qualitative_stats_by_part(
         (plan or {}).get("cross_tabs") or [], ensure_ascii=False,
     )
     for part, part_sections in grouped.items():
-        spec, selection = comparison if comparison and comparison[1][0]["part"] == part else ({}, [])
+        if comparison and comparison[1][0]["part"] == part:
+            spec, selection = comparison
+            comparisons = [("", selection, False)]
+        else:
+            spec = {"keep_cross": True}
+            comparisons = default_comparisons.get(part, [])
+            selection = [item for _, selected, _ in comparisons for item in selected]
         selected_names = {item["dist"]["question_name"] for item in selection if not item["dist"].get("matrix_group")}
         matrix_rows = {}
         for item in selection:
@@ -347,8 +410,16 @@ def render_qualitative_stats_by_part(
         if not part_sections and not selection:
             continue
         lines = [_QUALITATIVE_NOTICE]
-        if selection:
-            lines.extend(["", "### 量表评分对比", "", render_scale_comparison(selection)])
+        title_counts = Counter(label for label, _, _ in comparisons)
+        for label, selected, full_names in comparisons:
+            title = SCALE_COMPARISON_TITLE
+            if len(comparisons) > 1:
+                if title_counts[label] > 1:
+                    first = selected[0]["dist"]
+                    first_label = first["question_name"] if full_names else first["short_label"] or first["question_name"]
+                    label += f" · {first_label}"
+                title += f"｜{_markdown_cell(label)}"
+            lines.extend(["", f"**{title}**", "", render_scale_comparison(selected, full_names=full_names)])
         for section in part_sections:
             title = section["title"]
             notes = section.get("notes") or []
@@ -359,7 +430,13 @@ def render_qualitative_stats_by_part(
                     single_table = ""
                 else:
                     header, separator, *rows = single_table.splitlines()
-                    rows = [row for row in rows if _split_markdown_row(row)[0] not in matrix_rows[title]]
+                    selected_rows = {
+                        label.replace("|", r"\|").replace("\n", " ").strip() for label in matrix_rows[title]
+                    }
+                    labels = [re.split(r"(?<!\\)\|", row.strip()[1:], maxsplit=1)[0].strip() for row in rows]
+                    label_counts = Counter(labels)
+                    rows = [row for row, label in zip(rows, labels)
+                            if label not in selected_rows or label_counts[label] != 1]
                     single_table = "\n".join([header, separator, *rows]) if rows else ""
             cross_tables = [
                 table for table in section["tables"][1:]
@@ -395,10 +472,14 @@ def inject_qualitative_stats(
     plan: dict | None = None,
     *,
     blocks: dict[str, str] | None = None,
+    scale_distributions: list[dict] | None = None,
+    comparison_catalog=(),
 ) -> str:
     """将辅助统计插入对应 Part 的本节总结之后，缺少总结时紧接 Part 标题。"""
     if blocks is None:
-        blocks = render_qualitative_stats_by_part(stats_md, plan)
+        blocks = render_qualitative_stats_by_part(
+            stats_md, plan, scale_distributions=scale_distributions, comparison_catalog=comparison_catalog,
+        )
     if not blocks:
         return report_md
     lines = str(report_md or "").splitlines()

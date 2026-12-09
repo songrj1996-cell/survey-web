@@ -333,7 +333,7 @@ class ChartLifecycleTests(unittest.IsolatedAsyncioTestCase):
         text, charts = await survey_service._finalize_qa_charts(
             source, "评分对比", RATINGS.replace("3.82", "999").replace("| 125 |", "| 888 |"),
         )
-        self.assertIn("3.8240", text)
+        self.assertIn("| 曲目 A | 3.82 |", text)
         self.assertNotIn("999", text)
         self.assertNotIn("888", text)
         self.assertEqual(types(charts)[0], "boxplot")
@@ -410,6 +410,44 @@ class ChartLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 if external:
                     self.assertEqual(sess["scale_distributions"], [])
                     self.assertNotIn("boxplot", types(done["report_charts"]))
+
+    async def test_initial_generation_publishes_one_multi_series_scale_chart_without_model_ranking(self):
+        sess = _base_session()
+        rows, plan = ratings_fixture()
+        # Duplicate source headers can describe a repeated metric; confirmed labels identify the tracks.
+        rows[0] = ["适合作为配乐的程度"] * 3
+        sess.update(
+            rows=rows, plan=plan, report_mode="insight", mode="standard", analysis_mode="qualitative",
+            confirmed_columns=[{**column, "column_indexes": [column["index"]]} for column in plan["columns"]],
+        )
+        writer = _writer("音乐合成报告")
+        title, bug, core, review, action = writer.side_effect
+        writer.side_effect = [title, ("## Part 1 评分对比\n\n本节比较曲目反馈。", "writer"), bug, core, review, action]
+        inject = survey_service.inject_qualitative_stats
+        with (
+            _isolated_report_runtime(sess, writer),
+            patch.object(survey_service, "inject_qualitative_stats", wraps=inject),
+            patch.object(report_charts, "collect_chat_completion", AsyncMock(side_effect=RuntimeError)) as rank,
+        ):
+            events = _event_payloads([event async for event in survey_service.report_stream(
+                "chart-scale-initial", None, generation_kind="initial",
+            )])
+
+        self.assertFalse([event for event in events if event["type"] == "error"], events)
+        done = next(event for event in events if event["type"] == "report_done")
+        report = sess["report_versions"][0]["report_md"]
+        self.assertEqual(report.count("| 量表题目 | 均值 |"), 1)
+        self.assertIn("**评分横向对比**", report)
+        self.assertNotIn("### 量表评分对比", report)
+        self.assertTrue(any("**评分横向对比**" in call.args[1] for call in writer.await_args_list))
+        item, = done["report_charts"]["items"]
+        self.assertEqual(item["heading"], "Part 1 评分对比")  # Browser table anchor remains the Part heading.
+        self.assertEqual(item["data"]["title"], "评分横向对比")
+        self.assertEqual(types(done["report_charts"])[:2], ["boxplot", "rating_stacked"])
+        self.assertEqual([series["label"] for series in item["data"]["boxplot_series"]], ["曲目 A", "曲目 B", "曲目 C"])
+        self.assertEqual(item["data"]["stacked_rows"][2]["pct"]["5"], 44.0)
+        self.assertEqual(done["report_charts"]["diagnostics"]["logical_calls"], 0)
+        rank.assert_not_awaited()
 
     async def test_history_session_and_export_use_exact_version(self):
         owner = {"email": "owner@example.com"}

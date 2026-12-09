@@ -192,6 +192,7 @@ from app.services.session_access import require_session_access
 from app.services.settings_service import get_app_settings
 from app.services.report_render import _inject_disclaimer, _inject_research_background
 from app.services.stats_presentation import (
+    SCALE_COMPARISON_TITLE,
     SCALE_SCOPE_LIMIT,
     describe_scale_options,
     inject_qualitative_stats,
@@ -3222,6 +3223,27 @@ async def _full_report_stream(
             analysis_focus = None
         frozen_inputs = freeze_report_inputs(sess)
         run_input_session = deepcopy({key: value for key, value in sess.items() if key != "report_checkpoints"})
+        comparison_catalog = sess.get("comparison_catalog")
+        if resolved_kind == "regenerate" and base_snapshot.get("input_snapshot"):
+            comparison_catalog = base_snapshot["input_snapshot"].get("comparison_catalog")
+        if comparison_catalog is not None:
+            frozen_inputs["comparison_catalog"] = deepcopy(comparison_catalog)
+        comparison_catalog_error = None
+        if comparison_catalog is None and sess.get("rows"):
+            try:
+                comparison_catalog = await asyncio.to_thread(
+                    survey_stats.build_comparison_fact_catalog, sess["rows"], plan,
+                )
+            except Exception as exc:
+                comparison_catalog_error = exc
+        comparison_catalog = comparison_catalog or []
+        scale_stats = {}
+        if not quantitative_first and sess.get("scale_distributions"):
+            scale_stats = {
+                "scale_distributions": sess["scale_distributions"],
+                "comparison_catalog": comparison_catalog,
+            }
+        part_stats_by_title = None
         report_style = _validate_report_style(requested_report_style)
 
         async def _iterate_report_llm_stage(source):
@@ -3584,7 +3606,7 @@ async def _full_report_stream(
             writer_instruction_block = _build_report_generation_instruction_block(
                 prompt_instruction
             )
-            part_stats_by_title = render_qualitative_stats_by_part(stats_md, plan)
+            part_stats_by_title = render_qualitative_stats_by_part(stats_md, plan, **scale_stats)
             summary_stats_blocks = [
                 _writer_stats_metadata(stats_md),
                 *part_stats_by_title.values(),
@@ -3826,11 +3848,18 @@ async def _full_report_stream(
             )
             if appendix:
                 full_report = "\n\n".join((full_report.rstrip(), appendix))
+        elif scale_stats:
+            if part_stats_by_title is None:
+                part_stats_by_title = render_qualitative_stats_by_part(stats_md, plan, **scale_stats)
+            full_report = inject_qualitative_stats(
+                full_report, stats_md, plan, blocks=part_stats_by_title, **scale_stats,
+            )
         else:
             full_report = inject_qualitative_stats(full_report, stats_md, plan)
 
+        presentation_sources = part_stats_by_title.values() if scale_stats else ()
         numeric_sources = "\n".join(
-            source for source in (stats_md, viewpoint_stats_md) if source
+            source for source in (stats_md, viewpoint_stats_md, *presentation_sources) if source
         )
         comparison_validation = {
             "status": "incomplete",
@@ -3846,10 +3875,8 @@ async def _full_report_stream(
             "coverage": "量表均值的最高/最低、两两关系、排序、名次和并列关系",
         }
         try:
-            comparison_catalog = survey_stats.build_comparison_fact_catalog(
-                sess.get("rows") or [],
-                plan,
-            )
+            if comparison_catalog_error is not None:
+                raise comparison_catalog_error
             initial_comparison_result = survey_stats.analyze_comparison_claims(
                 full_report,
                 comparison_catalog,
@@ -4342,13 +4369,14 @@ async def partial_report_rerun_stream(
         )
         supplement = str(instruction or "").strip()
         layouts = deepcopy((base.get("rerun_details") or {}).get("stats_layouts") or {})
+        comparison_catalog = frozen.get("comparison_catalog", source.get("comparison_catalog")) or []
         comparison = None
         stats_intent = None
         distributions = frozen.get("scale_distributions") or source.get("scale_distributions") or []
         if supplement or target["part_title"] in layouts:
             distributions = await _partial_scale_distributions(target_id, login, frozen, source, plan)
             options = scale_options(
-                distributions, plan, source.get("comparison_catalog") or [], part_title=target["part_title"],
+                distributions, plan, comparison_catalog, part_title=target["part_title"],
             )
             if supplement:
                 yield progress("validate", 1, "active", "正在识别补充要求中的统计展示需求")
@@ -4510,14 +4538,16 @@ async def partial_report_rerun_stream(
         part_meta = parts_meta[target["part_index"] - 1]
         base_report = str(base.get("report_md") or "")
         base_part = extract_h2_section(base_report, target["part_title"])
-        if comparison:
-            base_part = strip_model_stats_tables(base_part)
         stats_blocks_by_part = render_qualitative_stats_by_part(
             source.get("stats_md") or "",
             plan,
             comparison=comparison,
+            scale_distributions=distributions,
+            comparison_catalog=comparison_catalog,
         )
         part_stats = stats_blocks_by_part.get(target["part_title"], "")
+        if comparison or f"\n**{SCALE_COMPARISON_TITLE}" in part_stats:
+            base_part = strip_model_stats_tables(base_part)
         part_viewpoint_stats_md = render_viewpoint_stats(
             clustered_themes, report_viewpoints, part_index=target["part_index"],
         )
@@ -4712,7 +4742,6 @@ async def partial_report_rerun_stream(
             "active",
             "正在核对 fingerprints、比较关系并原子保存新版本",
         )
-        comparison_catalog = source.get("comparison_catalog") or []
         comparison_result = survey_stats.analyze_comparison_claims(
             patched_report,
             comparison_catalog,
@@ -4743,7 +4772,7 @@ async def partial_report_rerun_stream(
             if all(item["dist"]["boxplot_eligible"] for item in comparison[1]):
                 expected_views.add("boxplot")
             if not any(
-                item["heading"] == "量表评分对比"
+                item["data"]["title"] == SCALE_COMPARISON_TITLE
                 and expected_views <= {view["type"] for view in item["recommended"]}
                 and len(item["data"].get("stacked_rows") or []) == len(comparison[1])
                 for item in report_charts["items"]

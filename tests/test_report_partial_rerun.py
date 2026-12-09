@@ -180,7 +180,7 @@ def _entry(*, ratings=False):
             plan["columns"].append({"index": index, "name": name, "role": "scale", "min": 1, "max": 5})
             plan["parts"][0]["column_indexes"].append(index)
         sess["rows"] = [
-            [*sess["rows"][0], *names],
+            [*sess["rows"][0], "配乐评分一", "配乐评分一", "配乐评分二", "配乐评分二"],
             *[[str(i), 4, "好", "", a, b, c, d] for i, (a, b, c, d) in enumerate([
                 (1, 1, 2, 3), (4, 2, 4, 3), (4, 3, 4, 4),
                 (5, 4, 4, 4), (5, 4, 5, 5), (5, 5, 5, 5),
@@ -386,6 +386,9 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_rerun_regroups_four_scores_and_preserves_core_summary_table(self):
         await self._assert_target_rerun(stats_mode="combine")
 
+    async def test_partial_rerun_without_explicit_spec_uses_default_semantic_groups(self):
+        await self._assert_target_rerun(stats_mode="default")
+
     async def test_partial_rerun_stops_before_writing_when_frozen_data_cannot_supply_dimension(self):
         await self._assert_target_rerun(stats_mode="unsupported")
 
@@ -401,8 +404,16 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
 
     async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False, repair="",
                                    track_usage=False, track_charts=False, stats_mode="", stats_repair=""):
-        entry = _entry(ratings=stats_mode == "combine")
+        entry = _entry(ratings=stats_mode in {"combine", "default"})
         base = entry["report_versions"][0]
+        if stats_mode in {"combine", "default"}:
+            source = entry["partial_rerun_source"]
+            base["report_md"] = survey_service.inject_qualitative_stats(
+                base["report_md"], "", entry["plan"],
+                scale_distributions=source["scale_distributions"], comparison_catalog=source["comparison_catalog"],
+            )
+            self.assertEqual(base["report_md"].count("| 量表题目 | 均值 |"), 2)
+            entry["report_md"] = base["report_md"]
         core_summary_table = ""
         if stats_mode == "combine":
             core_summary_table = (
@@ -579,6 +590,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 target_key="2",
                 instruction={
                     "combine": "把 ABCD 四首曲目的评分放在一起比较",
+                    "default": "",
                     "unsupported": "按未采集的国家拆分曲目的评分",
                 }.get(stats_mode, "强调决策标准"),
                 usage_tracker=survey_service._ReportLLMUsageTracker() if track_usage else None,
@@ -657,17 +669,27 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved_part.count(stats_block), 1)
             self.assertIn("| A | — | 概念一更清楚 |", saved_part)
             self.assertNotIn(model_stats_table, saved_part)
-            self.assertIn("| 4.0000 | 4.5 |", stats_block)
+            self.assertIn("| 4.00 | 4.5 |", stats_block)
+            self.assertEqual(saved_part.count("| 量表题目 | 均值 |"), 1)
+            self.assertIn("**评分横向对比**", saved_part)
+            self.assertNotIn("### 量表评分对比", saved_part)
             saved_core = report_partial_rerun.extract_h2_section(snapshot["report_md"], "核心结论")
             self.assertIn(core_summary_table, saved_core)
             self.assertTrue(all(set(item) == {"id", "part", "question", "short_label", "aliases"}
                                 for item in captured["intent_catalog"]))
-            comparison, = [item for item in snapshot["report_charts"]["items"] if item["heading"] == "量表评分对比"]
+            comparison, = [item for item in snapshot["report_charts"]["items"] if item["data"]["title"] == "评分横向对比"]
             self.assertEqual(len(comparison["data"]["boxplot_series"]), 4)
             self.assertEqual(comparison["data"]["boxplot_series"][0]["outliers"], {"1": 1})
             self.assertEqual(comparison["data"]["stacked_rows"][0]["pct"]["5"], 50)
             self.assertNotIn("**曲目 A 作为高光视频配乐的评分**", snapshot["report_md"])
             self.assertIn("标准差 | 有效回答 |", snapshot["report_md"])
+        elif stats_mode == "default":
+            saved_part = report_partial_rerun.extract_h2_section(snapshot["report_md"], "Part 1 概念评价")
+            self.assertEqual(saved_part.count("| 量表题目 | 均值 |"), 2)
+            comparisons = [item for item in snapshot["report_charts"]["items"]
+                           if item["data"]["title"].startswith("评分横向对比｜")]
+            self.assertEqual(len({item["data"]["title"] for item in comparisons}), 2)
+            self.assertEqual([len(item["data"]["boxplot_series"]) for item in comparisons], [2, 2])
         else:
             stats_block = survey_service.render_qualitative_stats_by_part(
                 _stats_md(), _plan()
