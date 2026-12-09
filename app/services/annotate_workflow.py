@@ -46,7 +46,14 @@ from app.core.parsing import _parse_file
 from app.core.responses import sse_event
 from app.core.runtime_logging import runtime_log
 from app.core.security import _assign_session_owner, _find_history_for_login
-from app.services.llm_model_settings import record_model_snapshot, model_attempt_budget, call_model, model_operation, task_model_chain
+from app.services.llm_model_settings import (
+    call_model,
+    model_attempt_budget,
+    model_operation,
+    model_operation_scope,
+    record_model_snapshot,
+    task_model_chain,
+)
 from app.integrations.llm_client import collect_chat_completion
 from app.services.audit import audit_log
 from app.services.auth import _current_login
@@ -108,56 +115,57 @@ async def _collect_annotate_json(
 ) -> tuple[list[dict], str]:
     """Call each configured model and retry malformed JSON once before failover."""
     stage_key = "annotate." + ("ai" if task.startswith("ai-") else "translation" if task.startswith("translation-") else "quality")
-    with model_attempt_budget(stage_key):
-        models = task_model_chain(stage_key, models)
-        last_error = ""
-        for model in models:
-            current_prompt = user_prompt
-            for attempt in range(1, 3):
-                try:
-                    completion_options = {}
-                    if on_attempt_event is not None:
-                        completion_options["on_attempt_event"] = on_attempt_event
-                    if max_http_attempts is not None:
-                        completion_options["max_http_attempts"] = max_http_attempts
-                    output, actual_model = await call_model(collect_chat_completion, stage_key,
-                        [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": current_prompt},
-                        ],
-                        models=(model,),
-                        max_tokens=max_tokens,
-                        reasoning_effort=reasoning_effort,
-                        **completion_options,
-                        selected_model=model,
-                    )
-                except Exception as exc:
-                    last_error = _public_llm_error(str(exc))
-                    _annotate_ai_log(
-                        "direct model failed", task=task, model=model,
-                        attempt=attempt, error=last_error,
-                    )
-                    break
+    async with model_operation_scope():
+        with model_attempt_budget(stage_key):
+            models = task_model_chain(stage_key, models)
+            last_error = ""
+            for model in models:
+                current_prompt = user_prompt
+                for attempt in range(1, 3):
+                    try:
+                        completion_options = {}
+                        if on_attempt_event is not None:
+                            completion_options["on_attempt_event"] = on_attempt_event
+                        if max_http_attempts is not None:
+                            completion_options["max_http_attempts"] = max_http_attempts
+                        output, actual_model = await call_model(collect_chat_completion, stage_key,
+                            [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": current_prompt},
+                            ],
+                            models=(model,),
+                            max_tokens=max_tokens,
+                            reasoning_effort=reasoning_effort,
+                            **completion_options,
+                            selected_model=model,
+                        )
+                    except Exception as exc:
+                        last_error = _public_llm_error(str(exc))
+                        _annotate_ai_log(
+                            "direct model failed", task=task, model=model,
+                            attempt=attempt, error=last_error,
+                        )
+                        break
 
-                parsed, parse_error = parser(output)
-                if parsed:
-                    _annotate_ai_log(
-                        "direct model done", task=task, model=actual_model,
-                        attempt=attempt, answer_len=len(output),
-                    )
-                    return parsed, ""
+                    parsed, parse_error = parser(output)
+                    if parsed:
+                        _annotate_ai_log(
+                            "direct model done", task=task, model=actual_model,
+                            attempt=attempt, answer_len=len(output),
+                        )
+                        return parsed, ""
 
-                last_error = str(parse_error or "模型返回内容无法解析")
-                _annotate_ai_log(
-                    "direct model schema invalid", task=task, model=actual_model,
-                    attempt=attempt,
-                )
-                current_prompt = (
-                    f"上次输出无法解析（{last_error}）。请重新处理并严格返回系统提示词指定的 "
-                    "JSON，不要附加解释文字。\n\n"
-                    f"{user_prompt}"
-                )
-        return [], last_error or "模型调用失败"
+                    last_error = str(parse_error or "模型返回内容无法解析")
+                    _annotate_ai_log(
+                        "direct model schema invalid", task=task, model=actual_model,
+                        attempt=attempt,
+                    )
+                    current_prompt = (
+                        f"上次输出无法解析（{last_error}）。请重新处理并严格返回系统提示词指定的 "
+                        "JSON，不要附加解释文字。\n\n"
+                        f"{user_prompt}"
+                    )
+            return [], last_error or "模型调用失败"
 
 
 async def _call_ai_model(
