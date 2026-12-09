@@ -250,12 +250,29 @@
     return svg;
   }
 
+  function matrixScoreRange(values) {
+    let min = 0;
+    let max = 1;
+    for (const row of values) {
+      for (const value of row) {
+        if (value == null) continue;
+        min = Math.min(min, Math.floor(value));
+        max = Math.max(max, Math.ceil(value));
+      }
+    }
+    return [min, max];
+  }
+
   function grouped(width, data, label) {
     const matrix = data.matrix || {
       rows: data.kpi_rows.map(row => row.label),
       cols: [data.top2_label, data.top1_label].filter(Boolean),
       values: data.kpi_rows.map(row => [row.top2_pct, row.top1_pct]),
     };
+    const isScore = data.matrix && data.unit === '分';
+    const [min, max] = isScore ? matrixScoreRange(matrix.values) : [0, 100];
+    const tickSteps = isScore ? 5 : 4;
+    const displayValue = value => isScore ? `${value.toFixed(2)} 分` : percent(value);
     const perBand = Math.max(1, Math.floor((width - 72) / Math.max(95, matrix.cols.length * 23)));
     const perLegendRow = Math.max(1, Math.floor((width - 36) / 108));
     const legendHeight = Math.ceil(matrix.cols.length / perLegendRow) * 21 + 8;
@@ -270,10 +287,14 @@
       const band = (width - left - 14) / batch.length;
       const step = Math.min(47, (band - 14) / matrix.cols.length);
       const barWidth = Math.max(2, step * 0.78);
-      const yOf = value => bottom - (bottom - top) * value / 100;
-      for (const tick of [0, 25, 50, 75, 100]) {
+      const yOf = value => bottom - (bottom - top) * (value - min) / (max - min);
+      const zero = yOf(0);
+      for (let index = 0; index <= tickSteps; index += 1) {
+        const tick = min + (max - min) * index / tickSteps;
         line(svg, left, yOf(tick), width - 10, yOf(tick), { 'stroke-dasharray': '3 4' });
-        text(svg, left - 7, yOf(tick) + 4, `${tick}%`, { fill: MUTED, 'text-anchor': 'end' });
+        text(svg, left - 7, yOf(tick) + 4, isScore ? `${format(tick)} 分` : percent(tick), {
+          fill: MUTED, 'text-anchor': 'end',
+        });
       }
       batch.forEach((name, i) => {
         const center = left + (i + 0.5) * band;
@@ -282,9 +303,12 @@
           if (value == null) return;
           const x = center + (ci - (matrix.cols.length - 1) / 2) * step;
           const y = yOf(value);
-          const group = mark(svg, `${name} · ${col} · ${percent(value)}`);
-          rect(group, x - barWidth / 2, y, barWidth, Math.max(1, bottom - y), color(ci));
-          if (step >= 32) text(group, x, y - 4, percent(value), { 'text-anchor': 'middle' });
+          const shown = displayValue(value);
+          const n = isScore ? matrix.counts?.[offset + i]?.[ci] : null;
+          const sample = n == null ? '' : `（${format(n)} 人${n < 5 ? `，${LOW_WARNING}` : ''}）`;
+          const group = mark(svg, `${name} · ${col} · ${shown}${sample}`);
+          rect(group, x - barWidth / 2, Math.min(y, zero), barWidth, Math.max(1, Math.abs(zero - y)), color(ci));
+          if (step >= 32) text(group, x, y - 4, shown, { 'text-anchor': 'middle' });
         });
         const nameNode = text(svg, center, bottom + 19, fit(name, Math.floor(band / 12)), { 'text-anchor': 'middle' });
         shape(nameNode, 'title', {}, name);
@@ -295,6 +319,8 @@
 
   function heatmap(width, data, label) {
     const { rows, cols, values, counts } = data.matrix;
+    const isScore = data.unit === '分';
+    const [min, max] = isScore ? matrixScoreRange(values) : [0, 100];
     const left = 127;
     const colsPerBand = Math.max(2, Math.floor((width - left - 12) / 112));
     const bandHeight = rows.length * 35 + 32;
@@ -316,12 +342,14 @@
         columns.forEach((col, i) => {
           const value = values[ri][offset + i];
           const count = counts?.[ri]?.[offset + i];
-          const display = value == null ? '—' : percent(value) + (count == null ? '' : `（${format(count)}人）`);
+          const shown = value == null ? '—' : isScore ? `${value.toFixed(2)} 分` : percent(value);
+          const display = value == null || count == null ? shown : `${shown}（${format(count)}人）`;
+          const intensity = value == null ? 0 : (value - min) / (max - min);
           const group = mark(svg, `${name} · ${col} · ${display}`);
           const x = left + i * cell;
-          rect(group, x + 3, y, cell - 6, 29, ACCENT, { 'fill-opacity': 0.09 + 0.8 * value / 100, rx: 6 });
-          text(group, x + cell / 2, y + 19, value == null || display.length * 7 <= cell ? display : percent(value), {
-            'text-anchor': 'middle', fill: value >= 65 ? 'var(--report-chart-on-color)' : INK,
+          rect(group, x + 3, y, cell - 6, 29, ACCENT, { 'fill-opacity': 0.09 + 0.8 * intensity, rx: 6 });
+          text(group, x + cell / 2, y + 19, display.length * 7 <= cell ? display : shown, {
+            'text-anchor': 'middle', fill: intensity >= 0.65 ? 'var(--report-chart-on-color)' : INK,
           });
         });
       });

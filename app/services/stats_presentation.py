@@ -12,6 +12,7 @@ _PART_HEADING_RE = re.compile(r"^##\s+(Part\s+\d+\b.*)$")
 _QUESTION_HEADING_RE = re.compile(r"^###\s+(.+)$")
 _PERCENT_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
 _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_PROFILE_LOW_SAMPLE_NOTE = "> `*` 该画像取值的样本量 < 5，均值不稳定，谨慎解读"
 SCALE_COMPARISON_TITLE = "评分横向对比"
 _QUALITATIVE_NOTICE = "> 以下统计仅用于理解本次定性样本，不作总体推断。"
 _QUALITATIVE_NOTICE_RE = re.compile(
@@ -169,7 +170,8 @@ def render_scale_comparison(selected: list[dict], *, full_names=False) -> str:
 
 
 def _split_markdown_row(line: str) -> list[str]:
-    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+    row = re.sub(r"^\||(?<!\\)\|$", "", line.strip())
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", row)]
 
 
 def _table_at(lines: list[str], index: int) -> tuple[dict | None, int]:
@@ -313,6 +315,62 @@ def _cross_table_is_meaningful(table: dict) -> bool:
     return False
 
 
+def _render_profile_mean_comparison(tables, names):
+    """Align profile values across questions and preserve the original sample sizes."""
+    series = []
+    for table in tables:
+        headers = table["headers"]
+        if "样本量" not in headers:
+            return []
+        sample_at, mean_at = headers.index("样本量"), headers.index("均值")
+        values = {}
+        for row in table["rows"]:
+            if len(row) != len(headers) or not row[0] or row[0] in values:
+                return []
+            sample, mean = row[sample_at], row[mean_at]
+            if not re.fullmatch(r"\d+\*?", sample) or not _NUMBER_RE.fullmatch(mean):
+                return []
+            values[row[0]] = (sample, f"{float(mean):.2f}")
+        if not values:
+            return []
+        series.append(values)
+
+    profiles = list(dict.fromkeys(profile for values in series for profile in values))
+    aligned = [[values.get(profile, ("—", "—")) for values in series] for profile in profiles]
+    shared_sample = all(len({sample.rstrip("*") for sample, _ in row}) == 1 for row in aligned)
+    headers = [tables[0]["headers"][0]]
+    if shared_sample:
+        headers.append("样本量")
+    for name in map(_markdown_cell, names):
+        if not shared_sample:
+            headers.append(f"样本量（{name}）")
+        headers.append(f"{name} 均值")
+
+    rows = [headers, ["---"] * len(headers)]
+    for profile, row in zip(profiles, aligned):
+        if shared_sample:
+            sample = max((sample for sample, _ in row), key=len)
+            rows.append([profile, sample, *(mean for _, mean in row)])
+        else:
+            rows.append([profile, *(cell for pair in row for cell in pair)])
+    lines = ["| " + " | ".join(row) + " |" for row in rows]
+    if any(sample.endswith("*") for row in aligned for sample, _ in row):
+        lines.extend(["", _PROFILE_LOW_SAMPLE_NOTE])
+    return lines
+
+
+def _comparison_cross_tables(selected, sections):
+    by_label = {}
+    for item in selected:
+        dist = item["dist"]
+        section = sections.get(dist["question_name"]) if not dist.get("matrix_group") else None
+        if section:
+            for table in section["tables"][1:]:
+                if table["label"] and "均值" in table["headers"]:
+                    by_label.setdefault(table["label"], []).append((section["title"], table))
+    return by_label
+
+
 def _default_scale_comparisons(options, comparison_catalog):
     """Group within one Part without joining overlapping semantic groups."""
     if not options:
@@ -411,6 +469,8 @@ def render_qualitative_stats_by_part(
             continue
         lines = [_QUALITATIVE_NOTICE]
         title_counts = Counter(label for label, _, _ in comparisons)
+        member_sections = {section["title"]: section for section in part_sections if section["part"] == part}
+        merged_cross_ids, visible_cross_ids = set(), set()
         for label, selected, full_names in comparisons:
             title = SCALE_COMPARISON_TITLE
             if len(comparisons) > 1:
@@ -420,6 +480,20 @@ def render_qualitative_stats_by_part(
                     label += f" · {first_label}"
                 title += f"｜{_markdown_cell(label)}"
             lines.extend(["", f"**{title}**", "", render_scale_comparison(selected, full_names=full_names)])
+            if not spec.get("keep_cross"):
+                continue
+            names = _comparison_labels([item["dist"] for item in selected], full_names=full_names)
+            for cross_label, entries in _comparison_cross_tables(selected, member_sections).items():
+                if not any(title in explicit_cross_tabs or _cross_table_is_meaningful(table) for title, table in entries):
+                    continue
+                table_ids = {id(table) for _, table in entries}
+                if len(entries) == len(selected) == len({title for title, _ in entries}):
+                    merged = _render_profile_mean_comparison([table for _, table in entries], names)
+                    if merged:
+                        lines.extend(["", cross_label, "", *merged])
+                        merged_cross_ids.update(table_ids)
+                        continue
+                visible_cross_ids.update(table_ids)
         for section in part_sections:
             title = section["title"]
             notes = section.get("notes") or []
@@ -441,8 +515,9 @@ def render_qualitative_stats_by_part(
             cross_tables = [
                 table for table in section["tables"][1:]
                 if (
-                    (not selected_section or spec.get("keep_cross"))
-                    and (title in explicit_cross_tabs or _cross_table_is_meaningful(table))
+                    id(table) not in merged_cross_ids
+                    and (not selected_section or spec.get("keep_cross"))
+                    and (id(table) in visible_cross_ids or title in explicit_cross_tabs or _cross_table_is_meaningful(table))
                 )
             ]
             if not single_table and not cross_tables:

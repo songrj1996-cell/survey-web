@@ -16,6 +16,38 @@ from app.services.stats_presentation import (
 from survey_stats import build_comparison_fact_catalog, build_scale_distribution_catalog, compute, structured_tables
 
 
+TRACK_PROFILE_LABEL = "**按「最常玩的英雄职业」分组（量表均值对比）**"
+
+
+def _track_profile_stats(*, flat=False, uneven=False):
+    tracks = ["曲目 A", "曲目 B", "曲目 C"]
+    profile = "最常玩的英雄职业"
+    plan = {
+        "columns": [
+            *[{"index": i, "name": name, "role": "scale", "min": 1, "max": 5} for i, name in enumerate(tracks)],
+            {"index": 3, "name": profile, "role": "single_choice", "use_as_profile": True,
+             "profile_scope": "analysis", "options": ["坦克", "法师", "辅助|游走"]},
+        ],
+        "parts": [{"name": "音乐", "column_indexes": [0, 1, 2]}],
+    }
+    rows = [
+        ["配乐评分", "配乐评分", "配乐评分", profile],
+        *[[3 if flat else 2, 3, 3 if flat else 5, "坦克"] for _ in range(5)],
+        *[[3 if flat else 4, 3, 3 if flat else 2, "法师"] for _ in range(4)],
+        [3 if flat else 4, 4, 3 if flat else 2, "法师"],
+        *[[4, 3, 4, "辅助|游走"] for _ in range(2)],
+    ]
+    if uneven:
+        rows[1][1] = ""
+        for row in rows[-2:]:
+            row[2] = ""
+    stats, _ = compute(rows, plan)
+    return stats, plan, {
+        "scale_distributions": build_scale_distribution_catalog(rows, plan),
+        "comparison_catalog": build_comparison_fact_catalog(rows, plan),
+    }
+
+
 class StatsPresentationTests(unittest.TestCase):
     def test_comparison_selection_controls_previous_tables(self):
         columns = [{"index": i, "name": name, "role": "scale", "min": 1, "max": 5}
@@ -66,14 +98,66 @@ class StatsPresentationTests(unittest.TestCase):
 
         self.assertEqual(report.count("| 量表题目 | 均值 |"), 1)
         cross_label = "**按「模式」分组（量表均值对比）**"
-        self.assertEqual(report.count(cross_label), 2)
+        self.assertEqual(report.count(cross_label), 1)
+        self.assertIn("| 排位 | 5 | 2.00 | 3.00 |", report)
+        self.assertIn("| 娱乐 | 5 | 5.00 | 4.00 |", report)
         self.assertIn("| 概念1 适合作为配乐的程度 | 3.50 | 3.5 | 1.50 |", report)
         self.assertIn("| 概念2 适合作为配乐的程度 | 3.50 | 3.5 | 0.50 |", report)
         for name in ratings[:2]:
-            self.assertIn(f"**{name}**\n\n\n{cross_label}", report)
+            self.assertNotIn(f"**{name}**", report)
         for name in ratings[2:]:
             self.assertIn(f"**{name}**\n\n- 均值:", report)
         self.assertNotIn("\n### ", report)
+
+    def test_profile_comparison_includes_all_tracks_and_retains_small_samples(self):
+        stats, plan, scale_stats = _track_profile_stats()
+        for explicit in (False, True):
+            with self.subTest(explicit_comparison=explicit):
+                comparison = None
+                if explicit:
+                    options = scale_options(scale_stats["scale_distributions"], plan)
+                    selection = parse_scale_selection(["p1-q0", "p1-q1", "p1-q2"], options)
+                    comparison = ({"keep_single": True, "keep_cross": True}, selection)
+                result = render_qualitative_stats_by_part(stats, plan, comparison=comparison, **scale_stats)["Part 1 音乐"]
+                self.assertEqual(result.count(TRACK_PROFILE_LABEL), 1)
+                self.assertIn(
+                    "| 画像取值 | 样本量 | 曲目 A 均值 | 曲目 B 均值 | 曲目 C 均值 |", result,
+                )
+                self.assertIn("| 坦克 | 5 | 2.00 | 3.00 | 5.00 |\n| 法师 | 5 | 4.00 | 3.20 | 2.00 |", result)
+                self.assertIn(
+                    "| 辅助\\|游走 | 2* | 4.00 | 3.00 | 4.00 |\n\n"
+                    "> `*` 该画像取值的样本量 < 5，均值不稳定，谨慎解读", result,
+                )
+                self.assertNotIn("| 画像取值 | 样本量 | 均值 |", result)
+                self.assertLess(result.index("| 量表题目 | 均值 |"), result.index(TRACK_PROFILE_LABEL))
+
+    def test_profile_comparison_requires_a_meaningful_or_explicit_member(self):
+        stats, plan, scale_stats = _track_profile_stats(flat=True)
+        result = render_qualitative_stats_by_part(stats, plan, **scale_stats)["Part 1 音乐"]
+        self.assertIn("| 量表题目 | 均值 |", result)
+        self.assertNotIn(TRACK_PROFILE_LABEL, result)
+
+        plan["cross_tabs"] = [{"target": "曲目 B"}]
+        result = render_qualitative_stats_by_part(stats, plan, **scale_stats)["Part 1 音乐"]
+        self.assertEqual(result.count(TRACK_PROFILE_LABEL), 1)
+        self.assertIn("| 法师 | 5 | 3.00 | 3.20 | 3.00 |", result)
+
+    def test_profile_comparison_keeps_per_track_counts_and_aligns_by_value(self):
+        stats, plan, scale_stats = _track_profile_stats(uneven=True)
+        result = render_qualitative_stats_by_part(stats, plan, **scale_stats)["Part 1 音乐"]
+        self.assertIn("| 画像取值 | 样本量（曲目 A） | 曲目 A 均值 | 样本量（曲目 B） | 曲目 B 均值 |"
+                      " 样本量（曲目 C） | 曲目 C 均值 |", result)
+        self.assertIn("| 坦克 | 5 | 2.00 | 4* | 3.00 | 5 | 5.00 |\n| 法师 | 5 | 4.00 | 5 | 3.20 | 5 | 2.00 |", result)
+        self.assertIn("| 辅助\\|游走 | 2* | 4.00 | 2* | 3.00 | — | — |", result)
+
+    def test_profile_comparison_missing_a_table_preserves_all_available_tables(self):
+        stats, plan, scale_stats = _track_profile_stats()
+        stats = stats.rsplit(TRACK_PROFILE_LABEL, 1)[0]
+        result = render_qualitative_stats_by_part(stats, plan, **scale_stats)["Part 1 音乐"]
+        self.assertEqual(result.count(TRACK_PROFILE_LABEL), 2)
+        self.assertEqual(result.count("| 画像取值 | 样本量 | 均值 |"), 2)
+        self.assertIn("**曲目 B**", result)
+        self.assertIn("| 法师 | 5 | 3.20 |", result)
 
     def test_default_matrix_comparisons_respect_part_range_and_available_counts(self):
         def matrix_column(index, group, maximum):

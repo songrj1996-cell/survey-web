@@ -415,6 +415,40 @@ def _matrix(table, data):
     return ["stacked_bar_100", "grouped_bar", "heatmap"] if stack else ["grouped_bar", "heatmap"]
 
 
+def _profile_mean_matrix(table, data):
+    headers, rows = table["headers"], table["rows"]
+    indexes = [i for i, header in enumerate(headers[1:], 1) if header != "均值" and header.endswith("均值")]
+    samples = {
+        header: i for i, header in enumerate(headers[1:], 1)
+        if header == "样本量" or (header.startswith("样本量（") and header.endswith("）"))
+    }
+    if len(indexes) < 2 or len(indexes) + len(samples) != len(headers) - 1:
+        return []
+    values = []
+    for row in rows:
+        means = [_number(row[i], "分?") for i in indexes]
+        if not row[0] or any(mean is None and row[i].casefold() not in _MISSING for i, mean in zip(indexes, means)):
+            return []
+        values.append(means)
+    if not any(mean is not None for row in values for mean in row):
+        return []
+    labels = [headers[i] for i in indexes]
+    sample_indexes = [
+        samples.get("样本量", samples.get(f"样本量（{label.removesuffix('均值').rstrip()}）"))
+        for label in labels
+    ]
+    counts = [
+        [_sample_metadata(row[i]).get("n") if i is not None else None for i in sample_indexes]
+        for row in rows
+    ]
+    data["unit"] = "分"
+    data["matrix"] = {
+        "rows": [row[0] for row in rows], "cols": labels, "values": values,
+        "counts": counts,
+    }
+    return ["grouped_bar", "heatmap"]
+
+
 def _table_signature(table):
     return tuple(table["headers"]), tuple(map(tuple, table["rows"]))
 
@@ -435,27 +469,33 @@ def _chart_items(report_md, scale_distributions, stats_blocks):
             source_tables.setdefault(_table_signature(table), []).append(block)
     for table in _tables(report_md):
         headers = table["headers"]
-        rows = [row for row in table["rows"] if headers[0] == "量表题目" or not re.fullmatch(_TOTAL, row[0], re.I)]
-        minimum = 1 if headers[0] == "量表题目" else 2
-        if len(headers) < 2 or tuple(headers) == _ACTION or len(rows) < minimum:
+        if len(headers) < 2 or tuple(headers) == _ACTION:
             continue
-        matches = source_tables.get(_table_signature(table), [])
-        source_table = dict(table, rows=rows)
-        if len(matches) == 1:
-            block = matches[0]
-            source_table["heading"] = _plain(str(block.get("title") or table["heading"]))
-            source_table["path"] = (*table["path"], _plain(str(block.get("part") or "")))
         # The attachment still matches the actual Markdown heading in the browser.
         data = {"title": table["comparison_title"] or table["heading"]}
-        options = (_scale_comparison(source_table, scale_distributions, data)
-                   or _categories(source_table, scale_distributions, data)
-                   or _matrix(source_table, data))
+        options = _profile_mean_matrix(table, data)
+        profile_comparison = bool(options)
+        rows = table["rows"]
+        if not profile_comparison:
+            if headers[0] != "量表题目":
+                rows = [row for row in rows if not re.fullmatch(_TOTAL, row[0], re.I)]
+            if len(rows) < (1 if headers[0] == "量表题目" else 2):
+                continue
+            matches = source_tables.get(_table_signature(table), [])
+            source_table = dict(table, rows=rows)
+            if len(matches) == 1:
+                block = matches[0]
+                source_table["heading"] = _plain(str(block.get("title") or table["heading"]))
+                source_table["path"] = (*table["path"], _plain(str(block.get("part") or "")))
+            options = (_scale_comparison(source_table, scale_distributions, data)
+                       or _categories(source_table, scale_distributions, data)
+                       or _matrix(source_table, data))
         if options:
             index, heading = table["table_index"], table["heading"]
             digest = sha1((heading + "|" + "|".join(headers)).encode()).hexdigest()[:8]
             yield {
                 "block_id": f"tbl-{index}-{digest}", "table_index": index, "heading": heading,
-                "system_scale_comparison": bool(table["comparison_title"]),
+                "rule_ranked": bool(table["comparison_title"]) or profile_comparison,
                 "headers": headers, "row_signature": _row_signature(table["rows"]),
                 "data": data, "eligible_types": options,
                 "summary": [[cell for cell in row[1:] if _percentage(cell)[0] is not None
@@ -576,7 +616,7 @@ async def build_report_charts(
         items = list(_chart_items(report_md, scale_distributions or [], stats_blocks))
         diagnostics["eligible_tables"] = len(items)
         proposals = {}
-        model_items = [item for item in items if not item.pop("system_scale_comparison")]
+        model_items = [item for item in items if not item.pop("rule_ranked")]
         if model_items and use_llm:
             proposals = await _model_rank(model_items, report_mode, timeout_seconds, diagnostics, on_attempt_event)
         elif items:

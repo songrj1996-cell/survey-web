@@ -157,6 +157,45 @@ class ChartRecommendationTests(unittest.IsolatedAsyncioTestCase):
             {"label": "己", "value": 2.8, "low_sample": True},
         ])
 
+    async def test_profile_mean_comparison_builds_score_matrix_with_grouped_bar_first(self):
+        markdown = """## Part 1 音乐
+
+**按「最常玩的英雄职业」分组（量表均值对比）**
+
+| 画像取值 | 样本量 | 曲目 A 均值 | 曲目 B 均值 | 曲目 C 均值 |
+| --- | --- | --- | --- | --- |
+| 坦克 | 5 | 2.00 | 3.00 | 5.00 |
+| 法师 | 5 | 4.00 | 3.20 | 2.00 |
+| 辅助 | 2* | 4.00 | 3.00 | 4.00 |
+"""
+        with patch.object(report_charts, "collect_chat_completion", AsyncMock()) as rank:
+            result = await report_charts.build_report_charts(markdown)
+        rank.assert_not_awaited()
+        item, = result["items"]
+        self.assertEqual(types(result), ["grouped_bar", "heatmap"])
+        self.assertEqual(item["data"]["unit"], "分")
+        self.assertEqual(item["data"]["matrix"], {
+            "rows": ["坦克", "法师", "辅助"],
+            "cols": ["曲目 A 均值", "曲目 B 均值", "曲目 C 均值"],
+            "values": [[2.0, 3.0, 5.0], [4.0, 3.2, 2.0], [4.0, 3.0, 4.0]],
+            "counts": [[5, 5, 5], [5, 5, 5], [2, 2, 2]],
+        })
+
+    async def test_profile_mean_comparison_uses_per_track_counts_and_missing_values(self):
+        markdown = """## 分组量表
+
+| 职业 | 样本量（曲目 A） | 曲目 A 均值 | 样本量（曲目 B） | 曲目 B 均值 |
+| --- | --- | --- | --- | --- |
+| 坦克 | 5 | 2.00 | 4* | 3.00 |
+| 法师 | 2* | 4.00 | — | — |
+"""
+        result = await report_charts.build_report_charts(markdown, use_llm=False)
+        self.assertEqual(types(result), ["grouped_bar", "heatmap"])
+        matrix = result["items"][0]["data"]["matrix"]
+        self.assertEqual(matrix["cols"], ["曲目 A 均值", "曲目 B 均值"])
+        self.assertEqual(matrix["values"], [[2.0, 3.0], [4.0, None]])
+        self.assertEqual(matrix["counts"], [[5, 4], [2, None]])
+
     async def test_categorical_comparison_reads_samples_separately_from_counts(self):
         markdown = """## 分类对比
 
