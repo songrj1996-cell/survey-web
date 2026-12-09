@@ -86,7 +86,7 @@ async def _export_to_feishu(
         **({"player_case_specs": case_specs} if case_specs else {}),
         **({"block_navigation": navigation} if navigation else {}),
     )
-    if evidence_navigation and doc_type == "docx":
+    if navigation and doc_type == "docx":
         await register_exported_navigation(doc_token, url, recipient_open_id=open_id or "", title=title)
     runtime_log(
         "飞书导出", "success", "飞书文档已经创建",

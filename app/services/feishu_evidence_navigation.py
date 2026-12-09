@@ -1,4 +1,4 @@
-"""Prepare quick-report evidence navigation for Feishu, without I/O or model calls.
+"""Prepare Feishu evidence navigation and Wiki link updates, without I/O or model calls.
 
 The returned plan describes text blocks and links, not Feishu block IDs. The
 integration resolves those IDs only after import and all structural formatting.
@@ -15,6 +15,7 @@ import markdown
 
 
 _HEADING = re.compile(r"^(#{2,6})[ \t]+(.+?)\s*$")
+_PART_HEADING = re.compile(r"^Part\s+([0-9]+)\b")
 _EVIDENCE = re.compile(r"^### \[(E[1-9]\d*)\] (.+)$")
 _REFS = re.compile(r"(?<!\\)\[(E[1-9]\d*)\]")
 _TRAILING_REFS = re.compile(r"(?<!\\)\[E[1-9]\d*\](?:\s+\[E[1-9]\d*\])*\s*$")
@@ -224,10 +225,9 @@ def _link_groups(elements: list[dict]) -> list[tuple[int, int, str, str]]:
 def prepare_wiki_navigation_updates(
     blocks: list[dict], doc_token: str, doc_url: str, wiki_url: str,
 ) -> dict:
-    """Retarget existing, verifiable evidence links; never reconstruct text.
+    """Retarget existing, verifiable evidence and chapter links in place.
 
-    The original exported block ID stays the destination. A missing/ambiguous
-    destination or a manually repurposed link is skipped, never guessed.
+    The block ID stays the destination. A missing or ambiguous destination is skipped.
     """
     old, new = urlsplit(doc_url), urlsplit(wiki_url)
     if (old.scheme != "https" or new.scheme != "https" or old.netloc != new.netloc
@@ -246,16 +246,21 @@ def prepare_wiki_navigation_updates(
         raise ValueError("incomplete root document blocks")
     root = [by_id[block_id] for block_id in children]
     rich = [_rich_block(block) for block in root]
+    chapter_ids: dict[str, list[str]] = defaultdict(list)
+    for block, (kind, _, text) in zip(root, rich):
+        if kind == "heading2" and (part := _PART_HEADING.match(text.strip())):
+            chapter_ids[part[1]].append(block["block_id"])
+    chapter_targets = {ids[0] for ids in chapter_ids.values() if len(ids) == 1}
+
     positions = []
     for kind, title in (("heading2", "核心判断"), ("heading2", "关键发现"),
                         ("heading2", "发现与证据附录"), ("heading3", "完整发现目录")):
         matches = [i for i, item in enumerate(rich) if item[0] == kind and item[2].strip() == title]
         if len(matches) != 1:
-            raise ValueError("not an exported quick-report document")
+            break
         positions.append(matches[0])
-    core, findings, appendix, inventory = positions
-    if positions != sorted(set(positions)):
-        raise ValueError("invalid quick-report section order")
+    quick_layout = len(positions) == 4 and positions == sorted(set(positions))
+    core, _, appendix, inventory = positions if quick_layout else (-1, -1, -1, len(root))
     evidence: dict[str, list[str]] = defaultdict(list)
     for index in range(inventory + 1, len(root)):
         kind, elements, text = rich[index]
@@ -266,8 +271,6 @@ def prepare_wiki_navigation_updates(
                 and first.get("text_element_style", {}).get("bold")):
             evidence[match[1]].append(root[index]["block_id"])
     evidence = {ref: ids[0] for ref, ids in evidence.items() if len(ids) == 1}
-    if not evidence:
-        raise ValueError("missing unambiguous evidence blocks")
     indexes = {block["block_id"]: i for i, block in enumerate(root)}
 
     def destination(url: str) -> str | None:
@@ -290,23 +293,31 @@ def prepare_wiki_navigation_updates(
         )
 
     updates, skipped, already, eligible = [], 0, 0, 0
-    for index, block in enumerate(root):
-        kind, elements, text = rich[index]
-        if kind not in {"text", "ordered", "bullet"} or index <= core:
+    body_kinds = {"text", "ordered", "bullet"}
+    chapter_source_kinds = body_kinds | {f"heading{i}" for i in range(1, 7)}
+    for block in root + [block for block in blocks if block["block_id"] not in indexes]:
+        index = indexes.get(block["block_id"], -1)
+        kind, elements, text = _rich_block(block) if index < 0 else rich[index]
+        evidence_source = bool(evidence) and kind in body_kinds and index > core
+        backlink = (
+            re.match(r"^返回引用（(E[1-9]\d*)）：", text.strip())
+            if evidence_source and index > inventory else None
+        )
+        is_source = evidence_source and (index < appendix or (index > inventory and kind == "bullet"))
+        chapter_source = bool(chapter_targets) and kind in chapter_source_kinds
+        if not (backlink or is_source or chapter_source):
             continue
-        backlink = re.match(r"^返回引用（(E[1-9]\d*)）：", text.strip()) if index > inventory else None
-        is_source = (index < appendix or (index > inventory and kind == "bullet"))
-        if not (backlink or is_source):
-            continue
-        replacement = deepcopy(elements)
-        changed = False
+        replacement = None
         for start, end, url, label in _link_groups(elements):
             target = destination(url)
             if target is None:  # Other documents and external sources are untouched.
                 continue
-            eligible += 1
             reference = re.fullmatch(r"\[(E[1-9]\d*)\]", label)
-            valid = bool(reference and is_source and evidence.get(reference[1]) == target)
+            valid_chapter = chapter_source and target in chapter_targets and not (reference or backlink)
+            if not (valid_chapter or backlink or is_source):
+                continue
+            eligible += 1
+            valid = valid_chapter or bool(reference and is_source and evidence.get(reference[1]) == target)
             if backlink:
                 valid = backlink[1] in evidence and cites(target, backlink[1])
             if not valid or target not in by_id:
@@ -316,11 +327,12 @@ def prepare_wiki_navigation_updates(
             if url == desired:
                 already += 1
                 continue
+            if replacement is None:
+                replacement = deepcopy(elements)
             for offset in range(start, end):
                 replacement[offset]["text_run"]["text_element_style"]["link"]["url"] = quote(desired, safe="")
-            changed = True
-        if changed:
+        if replacement is not None:
             updates.append({"block_id": block["block_id"], "update_text_elements": {"elements": replacement}})
     if not eligible:
-        raise ValueError("missing exported evidence links")
+        raise ValueError("missing exported navigation links")
     return {"updates": updates, "skipped_links": skipped, "already_current": already}

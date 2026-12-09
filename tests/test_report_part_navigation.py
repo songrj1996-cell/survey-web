@@ -7,11 +7,13 @@ from docx import Document
 
 from app.integrations import feishu_client
 from app.services import export_service, report_render
+from app.services.feishu_evidence_navigation import prepare_wiki_navigation_updates
 from app.services.report_engine import _build_writer_core_query, _build_writer_core_review_query
-from tests.test_feishu_evidence_navigation import DOC, imported_blocks, sample_report, updated_links
+from tests.test_feishu_evidence_navigation import DOC, apply_block_updates, imported_blocks, sample_report, updated_links
 
 
 URL = f"https://example.invalid/docx/{DOC}"
+WIKI_URL = "https://example.invalid/wiki/wiki-test"
 REPORT = """# 合成报告
 
 ## 核心结论
@@ -50,7 +52,7 @@ class PartNavigationExportTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("#part-3", body)
         core = next(spec for spec in options["callout_sections"] if spec["kind"] == "core")
         self.assertNotIn("#part-3", "\n".join(core["lines"]))
-        register.assert_not_awaited()
+        register.assert_awaited_once_with(DOC, URL, recipient_open_id="", title="合成报告")
 
         plan = options["block_navigation"]
         target = next(node for node in plan["nodes"] if node["kind"] == "heading2")
@@ -75,10 +77,18 @@ class PartNavigationExportTests(unittest.IsolatedAsyncioTestCase):
         document["children"] = [block["block_id"] for block in blocks[1:] if block.get("parent_id") == DOC]
 
         target_block = next(block for block in blocks if feishu_client._block_text(block) == target["text"])
-        links = updated_links(feishu_client._block_navigation_updates(blocks, DOC, URL, plan))
+        updates = feishu_client._block_navigation_updates(blocks, DOC, URL, plan)
+        links = updated_links(updates)
         self.assertEqual({label for _, label, _ in links}, spans)
         self.assertEqual({url for _, _, url in links}, {f"{URL}#{target_block['block_id']}"})
         self.assertTrue(all(source in callout["children"] for source, _, _ in links))
+        apply_block_updates(blocks, updates)
+        wiki_updates = prepare_wiki_navigation_updates(blocks, DOC, URL, WIKI_URL)["updates"]
+        self.assertEqual(updated_links(wiki_updates), [
+            (source, label, f"{WIKI_URL}#{target_block['block_id']}") for source, label, _ in links
+        ])
+        apply_block_updates(blocks, wiki_updates)
+        self.assertEqual(prepare_wiki_navigation_updates(blocks, DOC, URL, WIKI_URL)["updates"], [])
 
     async def test_chapter_and_existing_evidence_plans_are_both_passed_to_feishu(self):
         report = sample_report().replace("设计 A 的总体评价更高", "设计 A 的总体评价更高 [查看 Part 3 详情](#part-3)")
@@ -94,7 +104,34 @@ class PartNavigationExportTests(unittest.IsolatedAsyncioTestCase):
         for plan, label in ((evidence_plan, "[E1]"), (part_plan, "查看 Part 3 详情")):
             updates = feishu_client._block_navigation_updates(blocks, DOC, URL, plan)
             self.assertIn(label, {text for _, text, _ in updated_links(updates)})
+            apply_block_updates(blocks, updates)
+        wiki_updates = prepare_wiki_navigation_updates(blocks, DOC, URL, WIKI_URL)["updates"]
+        shared_block = next(request for request in wiki_updates if "查看 Part 3 详情" in str(request))
+        wiki_links = {text: url for _, text, url in updated_links([shared_block])}
+        for label in ("[E1]", "查看 Part 3 详情"):
+            self.assertTrue(wiki_links[label].startswith(f"{WIKI_URL}#"))
         register.assert_awaited_once()
+
+    def test_table_chapter_link_becomes_text_without_affecting_other_chapter_links(self):
+        table = "| 对象 | 核心结论与代表特征 |\n| --- | --- |\n| A | [查看 Part 4 详情](#part-4) |"
+        target = "\n\n## Part 4 详情\n\n合成详情。"
+        clean_table = table.replace("[查看 Part 4 详情](#part-4)", "查看 Part 4 详情")
+        body, plan = report_render._prepare_feishu_part_navigation(table + target)
+        self.assertEqual(body, clean_table + target)
+        self.assertIsNone(plan)
+
+        source = (
+            "## 核心结论\n\n### 方案对比\n\n" + table
+            + "\n\n1. **证据** [正文跳转](#part-4)。\n> *合成口径说明。*"
+            + target
+        )
+        prepared = report_render._prep_feishu_export_md(source, include_disclaimer=False)
+        body, plan = report_render._prepare_feishu_part_navigation(prepared)
+        self.assertIn(clean_table, body)
+        self.assertIn("### 方案对比", body)
+        self.assertIn("。\n\n> *合成口径说明。*", body)
+        updates = feishu_client._block_navigation_updates(imported_blocks(body), DOC, URL, plan)
+        self.assertEqual([label for _, label, _ in updated_links(updates)], ["正文跳转"])
 
     def test_missing_or_ambiguous_targets_keep_the_label_as_text(self):
         source = "## 核心结论\n\n[查看 Part 3 详情](#part-3)"
@@ -142,5 +179,9 @@ class PartLinkPromptTests(unittest.TestCase):
                 self.assertIn("不得整串罗列", prompt)
                 self.assertIn("Top 2~3 高频方向", prompt)
                 self.assertIn("2~3 个有证据的代表案例", prompt)
+                self.assertIn("多个并列对象", prompt)
+                self.assertIn("优先使用简洁的 Markdown 对比表格", prompt)
+                self.assertIn("| 对象 | 核心结论与代表特征 |", prompt)
+                self.assertIn("表格单元格同样不得整串罗列长名单", prompt)
                 self.assertIn("[查看 Part 6 完整名单与听感](#part-6)", prompt)
                 self.assertIn("正文中真实存在", prompt)

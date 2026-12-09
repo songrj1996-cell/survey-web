@@ -291,7 +291,7 @@ def _part_link_text(fragment: str) -> tuple[str, list[dict]]:
 
 
 def _prepare_feishu_part_navigation(md: str) -> tuple[str, dict | None]:
-    """Describe chapter links against the final Feishu Markdown, before import."""
+    """Plan links for text blocks and keep table-cell link labels as plain text."""
     clean = _strip_part_jump_links(md)
     if clean == md:
         return md, None
@@ -328,7 +328,7 @@ def _prepare_feishu_part_navigation(md: str) -> tuple[str, dict | None]:
             for line in raw.splitlines():
                 if item := _CASE_LIST_ITEM.match(line):
                     items.append(("ordered" if item[2][0].isdigit() else "bullet", [item[3]]))
-                elif line.strip() and items:
+                elif line.strip() and items and not line.lstrip().startswith(">"):
                     items[-1][1].append(line.strip())
             for index, (item_kind, lines) in enumerate(items):
                 fragment = "\n".join(lines)
@@ -648,6 +648,11 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
     sections, literal = _feishu_section_ranges(lines)
     background = next((section for section in sections if section[3] == "background"), None)
     core = next((section for section in sections if section[3] == "core"), None)
+    # Native tables keep the imported body outside the core callout.
+    core_has_table = bool(core and any(
+        i not in literal and i + 1 not in literal and "|" in lines[i] and _CASE_TABLE_DIVIDER.fullmatch(lines[i + 1])
+        for i in range(core[0] + 1, core[1] - 1)
+    ))
     notes = _feishu_sample_notes(lines, core[0], core[1], literal) if core else {}
     insert_at = None
     if notes:
@@ -700,14 +705,20 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
         if quote_text in disclaimer_texts:
             output.append(f"> *{quote_text}*")
             continue
+        if stripped.startswith(">") and i > 0 and _CASE_LIST_ITEM.match(lines[i - 1]):
+            output.extend(("", line))
+            continue
 
         kind = section_kinds.get(i)
         if kind == "core":
             if stripped == "---":
                 continue
-            heading = re.match(r"^#{3,6}\s+(.+?)\s*$", stripped)
+            heading = re.match(r"^(#{3,6})\s+(.+?)\s*$", stripped)
             if heading:
-                title = heading.group(1).strip()
+                marker, title = heading.groups()
+                if core_has_table:
+                    output.append(f"{marker} {_clean_core_group_title(title)}")
+                    continue
                 if title == "总体判断":
                     continue
                 title = _clean_core_group_title(title)

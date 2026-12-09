@@ -577,7 +577,7 @@ def _is_sample_note(text: str) -> bool:
 def _color_leading_bold_runs(elements: list[dict], color: int = _FONT_PURPLE) -> list[dict]:
     length = 0
     for element in elements:
-        run = element["text_run"]
+        run = element.get("text_run", {})
         if not run.get("text_element_style", {}).get("bold"):
             break
         length += len(run["content"])
@@ -863,7 +863,7 @@ async def apply_block_navigation(
                     if result.get("code") != 0:
                         runtime_log(
                             "飞书导出", "warning",
-                            "文档证据链接有部分未能更新",
+                            "部分文档内跳转链接未能更新",
                             code=result.get("code"),
                         )
                         return False
@@ -872,7 +872,7 @@ async def apply_block_navigation(
         # Do not log source text, API response bodies, URLs or credentials.
         runtime_log(
             "飞书导出", "warning",
-            "文档证据链接更新已跳过，正文内容不受影响",
+            "文档内跳转链接更新已跳过，正文内容不受影响",
             error=type(exc).__name__,
         )
         return False
@@ -1181,7 +1181,8 @@ async def _replace_section_with_callout(
     *,
     kind: str = "core",
     player_cases: bool = False,
-) -> bool:
+) -> bool | None:
+    """Replace the section, or return None to keep an imported core table in place."""
     all_blocks = await _list_doc_blocks(client, headers, doc_token)
     blocks = _report_body_roots(all_blocks, doc_token)
     matches = [i for i, block in enumerate(blocks)
@@ -1203,6 +1204,8 @@ async def _replace_section_with_callout(
     if kind == "background":
         children = _background_callout_children(originals, {block["block_id"]: block for block in all_blocks})
     else:
+        if any(block.get("block_type") == _BT_TABLE or "table" in block for block in originals):
+            return None
         # Keep the Markdown import if the section contains a block we cannot rebuild.
         if any(not any(k in block for k in (*_TEXT_BLOCK_KEYS, "code", "divider", "quote_container"))
                for block in originals):
@@ -1234,6 +1237,9 @@ async def apply_callout_sections(doc_token: str, sections: list[dict]) -> bool:
                         max(1, int(section.get("occurrence") or 1)), kind=kind,
                         player_cases=bool(section.get("player_cases")),
                     )
+                    if applied is None:
+                        runtime_log("飞书导出", "info", "核心结论包含表格，保留为正文排版")
+                        continue
                     changed = applied or changed
                     if applied:
                         continue
@@ -1380,35 +1386,6 @@ async def _batch_report_updates(client, headers: dict, doc_token: str, requests:
     return ok
 
 
-def _style_opening_quotes(all_blocks: list[dict], doc_token: str) -> list[dict]:
-    updates = []
-    roots = _report_body_roots(all_blocks, doc_token)
-    by_id = {block["block_id"]: block for block in all_blocks}
-    text_children = {}
-    for block in all_blocks:
-        if "text" in block:
-            text_children.setdefault(block.get("parent_id"), []).append(block)
-
-    for block in roots:
-        if _heading_level(block):
-            break
-        if "quote" in block:
-            targets = [(block, "quote")]
-        elif block.get("block_type") == _BT_QUOTE_CONTAINER or "quote_container" in block:
-            children = [by_id[child] for child in block.get("children", []) if child in by_id]
-            if "children" not in block:
-                children = text_children.get(block["block_id"], [])
-            targets = [(child, "text") for child in children if "text" in child]
-        else:
-            continue
-        for target, key in targets:
-            elements = target[key].get("elements", [])
-            updated = _style_text_elements(elements, {"italic": True, "text_color": _FONT_GRAY})
-            if request := _text_elements_update(target, elements, updated):
-                updates.append(request)
-    return updates
-
-
 def _apply_semantic_text_styles(block: dict) -> dict | None:
     key = next((name for name in ("text", *_LIST_KEYS) if name in block), None)
     if not key:
@@ -1451,6 +1428,53 @@ def _apply_semantic_text_styles(block: dict) -> dict | None:
     else:
         return None
     return _text_elements_update(block, elements, updated)
+
+
+def _report_text_style_updates(blocks: list[dict], doc_token: str) -> list[dict]:
+    """Style the imported body in place, including nested quotes and unwrapped core conclusions."""
+    updates = []
+    context = {}
+    in_core_section = False
+    for block in blocks:
+        parent = block.get("parent_id")
+        in_core, in_quote, in_table = context.get(parent, (False, False, False))
+        if parent == doc_token:
+            level = _heading_level(block)
+            text = _block_text(block).strip()
+            if 0 < level <= 2 or _DETAIL_DIVIDER_RE.fullmatch(text):
+                in_core_section = level == 2 and bool(_CORE_TITLE_RE.fullmatch(text))
+            in_core = in_core_section
+        in_core = in_core and block.get("block_type") != _BT_CALLOUT and "callout" not in block
+        in_quote = in_quote or any(key in block for key in ("quote", "quote_container")) or (
+            block.get("block_type") == _BT_QUOTE_CONTAINER
+        )
+        in_table = in_table or block.get("block_type") == _BT_TABLE or "table" in block
+        context[block["block_id"]] = (in_core, in_quote, in_table)
+
+        key = next((key for key in _TEXT_BLOCK_KEYS if key in block), None)
+        if not key:
+            continue
+        elements = block[key].get("elements", [])
+        runs = [element.get("text_run", {}) for element in elements]
+        visible_runs = [run for run in runs if run.get("content", "").strip()]
+        italic_note = (
+            key in ("text", *_LIST_KEYS) and not in_table and bool(visible_runs) and all(runs)
+            and all(run.get("text_element_style", {}).get("italic") for run in visible_runs)
+        )
+        if in_quote or italic_note:
+            updated = _style_text_elements(elements, {"italic": True, "text_color": _FONT_GRAY})
+        elif in_core and not in_table and key == "heading3":
+            updated = _style_text_elements(elements, {"bold": True, "text_color": _FONT_PURPLE})
+        elif request := _apply_semantic_text_styles(block):
+            updates.append(request)
+            continue
+        elif in_core and not in_table and key in ("text", "ordered"):
+            updated = _color_leading_bold_runs(elements)
+        else:
+            continue
+        if request := _text_elements_update(block, elements, updated):
+            updates.append(request)
+    return updates
 
 
 _REPORT_TABLE_WIDTHS = (
@@ -1651,8 +1675,7 @@ async def apply_report_styles(doc_token: str, *, player_case_specs: list[dict] |
             all_blocks = await _list_doc_blocks(client, headers, doc_token)
             blocks = _report_body_blocks(all_blocks, doc_token)
             try:
-                text_updates = _style_opening_quotes(all_blocks, doc_token)
-                text_updates.extend(update for block in blocks if (update := _apply_semantic_text_styles(block)))
+                text_updates = _report_text_style_updates(blocks, doc_token)
                 ok = await _batch_report_updates(client, headers, doc_token, text_updates, "报告文字样式") and ok
             except Exception as exc:
                 ok = False

@@ -510,7 +510,8 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(style["italic"])
             self.assertEqual(style["text_color"], 7)
         self.assertTrue(text_updates["translation"][0]["text_run"]["text_element_style"]["bold"])
-        self.assertNotIn("ordinary_quote", text_updates)
+        self.assertEqual(text_updates["ordinary_quote"][0]["text_run"]["text_element_style"],
+                         {"italic": True, "text_color": feishu._FONT_GRAY})
         for priority, color in enumerate((1, 6, 7)):
             runs = [element["text_run"] for element in text_updates[f"p{priority}"]]
             self.assertEqual(runs[0]["content"], f"P{priority}｜")
@@ -532,6 +533,68 @@ class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(actual, dict(enumerate(widths)))
         self.assertEqual([prop for block_id, prop in props if block_id == "other"], [{"header_row": True}])
         self.assertFalse(any(request["block_id"].startswith("appendix") for request in patches))
+
+    async def test_core_table_keeps_native_heading_list_and_quote_styles(self):
+        doc = "doc"
+        external_link = {"url": "https://example.invalid/docx/doc#detail"}
+
+        def block(block_id, content, parent=doc):
+            return {"block_id": block_id, "parent_id": parent, **content}
+
+        def heading(text, level):
+            return {f"heading{level}": {"elements": [feishu._text_element(text)]}}
+
+        paragraph = feishu._text_block("**首选 A**，其他内容保持原样。")
+        paragraph["text"]["elements"][0]["text_run"]["text_element_style"]["link"] = external_link
+        quote = feishu._text_block("*要得到逐英雄人数，请查看明细。*")
+        quote["text"]["elements"][0]["text_run"]["text_element_style"]["link"] = external_link
+        roots = [
+            block("core", heading("核心结论", 2)),
+            block("group", heading("方案对比", 3)),
+            block("paragraph", paragraph),
+            block("table", {"block_type": feishu._BT_TABLE, "table": {"property": {"header_row": True}}}),
+            block("item", {**feishu._text_block("**证据要点**，以及补充内容。", _BT_ORDERED), "children": ["quote"]}),
+            block("note", feishu._text_block("*合成口径说明。*")),
+            block("chapter", heading("Part 4 详情", 2)),
+            block("detail_group", heading("章节小标题", 3)),
+            block("mixed", feishu._text_block("*局部斜体*保留原格式。")),
+        ]
+        blocks = [
+            {"block_id": doc, "children": [item["block_id"] for item in roots]},
+            *roots,
+            block("quote", {"block_type": feishu._BT_QUOTE_CONTAINER, "quote_container": {},
+                            "children": ["quote_text"]}, "item"),
+            block("quote_text", quote, "quote"),
+        ]
+        original = deepcopy(blocks)
+        with (
+            patch.object(feishu, "_list_doc_blocks", AsyncMock(return_value=blocks)),
+            patch.object(feishu, "_app_access_token", AsyncMock(return_value="synthetic")),
+            patch.object(feishu, "_doc_edit", AsyncMock(return_value={"code": 0})) as edit,
+        ):
+            self.assertFalse(await _replace_section_with_callout(
+                AsyncMock(), {}, doc, "核心结论", ["### 方案对比", "| A | 结论 |"],
+            ))
+            edit.assert_not_awaited()
+            self.assertTrue(await feishu.apply_report_styles(doc))
+
+        self.assertEqual(blocks, original)
+        self.assertTrue(all(call.args[1] == "PATCH" for call in edit.await_args_list))
+        updates = {request["block_id"]: request["update_text_elements"]["elements"]
+                   for call in edit.await_args_list for request in call.args[4]["requests"]}
+        self.assertEqual(set(updates), {"group", "paragraph", "item", "quote_text", "note"})
+        for name in ("group", "paragraph", "item"):
+            runs = [item["text_run"] for item in updates[name]]
+            self.assertEqual(runs[0]["text_element_style"]["text_color"], _FONT_PURPLE)
+            self.assertTrue(runs[0]["text_element_style"]["bold"])
+            if len(runs) > 1:
+                self.assertNotIn("text_color", runs[1].get("text_element_style", {}))
+        for name in ("quote_text", "note"):
+            style = updates[name][0]["text_run"]["text_element_style"]
+            self.assertTrue(style["italic"])
+            self.assertEqual(style["text_color"], feishu._FONT_GRAY)
+        for name in ("quote_text", "paragraph"):
+            self.assertEqual(updates[name][0]["text_run"]["text_element_style"]["link"], external_link)
 
 
 class PlayerCaseFormattingTests(unittest.TestCase):
