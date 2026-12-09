@@ -389,12 +389,19 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_rerun_stops_before_writing_when_frozen_data_cannot_supply_dimension(self):
         await self._assert_target_rerun(stats_mode="unsupported")
 
-    async def test_partial_rerun_rejects_a_model_generated_stats_table_in_target_part(self):
-        await self._assert_target_rerun(stats_mode="tamper")
+    async def test_partial_rerun_repairs_extra_stats_tables_once_and_injects_python_stats(self):
+        for stats_repair in ("table", "block"):
+            with self.subTest(stats_repair=stats_repair):
+                await self._assert_target_rerun(stats_mode="combine", stats_repair=stats_repair)
+
+    async def test_partial_rerun_preserves_original_when_stats_repair_is_invalid(self):
+        for stats_repair in ("tamper", "invalid_part"):
+            with self.subTest(stats_repair=stats_repair):
+                await self._assert_target_rerun(stats_mode="combine", stats_repair=stats_repair)
 
     async def _assert_target_rerun(self, *, stop_reason="", insight=False, missing_action=False, repair="",
-                                   track_usage=False, track_charts=False, stats_mode=""):
-        entry = _entry(ratings=stats_mode in {"combine", "tamper"})
+                                   track_usage=False, track_charts=False, stats_mode="", stats_repair=""):
+        entry = _entry(ratings=stats_mode == "combine")
         base = entry["report_versions"][0]
         core_summary_table = ""
         if stats_mode == "combine":
@@ -406,6 +413,16 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             )
             base["report_md"] = base["report_md"].replace(
                 "\n<!--CORE_END-->", f"\n\n{core_summary_table}\n<!--CORE_END-->",
+            ).replace(
+                "\n## Part 2",
+                "\n### 旧量表汇总\n\n"
+                "| 量表题目 | 均值 | 有效回答 |\n| --- | --- | --- |\n| 曲目 A | 2.91 | 91 |\n\n"
+                "**相关具体信息引用：**\n\n"
+                "| 选项 | 频数 | 占比 |\n| --- | --- | --- |\n| 旧选择 | 91 | 91.0% |\n\n"
+                "<table><tr><td>旧 HTML 统计</td></tr></table>\n\n"
+                "旧文字解读仍可查阅。\n\n"
+                "| 玩家ID | 中文翻译 |\n| --- | --- |\n| B | 旧引用仍可查阅 |\n\n"
+                "## Part 2",
             )
             entry["report_md"] = base["report_md"]
         if insight:
@@ -431,8 +448,9 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
 
             draft += "\n\n" + CHOICE.replace("## 功能偏好", "### 功能偏好")
             base["report_charts"] = {"schema_version": 1, "items": []}
-        if stats_mode == "tamper":
-            draft += "\n\n| 量表题目 | 均值 |\n| --- | --- |\n| 曲目 A | 999 |\n"
+        part_draft = draft.replace("**相关具体信息引用：**", f"{mention}\n**相关具体信息引用：**")
+        model_stats_table = "| 量表题目 | 均值 |\n| --- | --- |\n| 曲目 A | 999 |"
+        tampered_draft = f"{part_draft}\n\n{model_stats_table}"
 
         def emit_usage(options):
             callback = options.get("on_attempt_event")
@@ -470,7 +488,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             if messages[0]["content"].startswith("仅解析局部重做要求"):
                 captured["intent_catalog"] = json.loads(messages[-1]["content"])["catalog"]
                 spec = {"action": "unsupported"} if stats_mode == "unsupported" else {"action": "unchanged"}
-                if stats_mode in {"combine", "tamper"}:
+                if stats_mode == "combine":
                     spec = {"action": "combine", "question_ids": ["p1-q4", "p1-q5", "p1-q6", "p1-q7"],
                             "keep_single": False, "keep_cross": True}
                 return json.dumps(spec), "writer-test"
@@ -484,10 +502,30 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 captured["repair_messages"].append(deepcopy(messages))
                 if repair == "exception":
                     raise RuntimeError("mock repair failure")
-                return draft.replace("**相关具体信息引用：**", f"{mention}\n**相关具体信息引用：**"), "writer-test"
+                return part_draft, "writer-test"
+            if "请仅删除所有客观统计表" in last:
+                captured["rounds"].append("stats_repair")
+                dialogue = [message for message in messages if message["role"] in {"user", "assistant"}]
+                self.assertEqual(dialogue, [
+                    {"role": "user", "content": captured["part_query"]},
+                    {"role": "assistant", "content": captured["first_part_output"]},
+                    {"role": "user", "content": last},
+                ])
+                self.assertIn("保留完整的文字解读和正确的引用", last)
+                if stats_repair == "tamper":
+                    return tampered_draft, "writer-test"
+                if stats_repair == "invalid_part":
+                    return f"{part_draft}\n\n## Part 2 补充反馈\n\n误写了其他章节。", "writer-test"
+                return part_draft, "writer-test"
             if "<part_theme_catalog>" in last:
                 captured["part_query"] = last
                 captured["rounds"].append("part")
+                if stats_repair:
+                    stats_block = last.split("<stats>\n", 1)[1].split("\n</stats>", 1)[0]
+                    captured["first_part_output"] = (
+                        f"{part_draft}\n\n{stats_block}" if stats_repair == "block" else tampered_draft
+                    )
+                    return captured["first_part_output"], "writer-test"
             if "核心结论覆盖与表达复核" in last:
                 captured["rounds"].append("core_review")
                 return "PASS", "writer-test"
@@ -513,10 +551,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(core_summary_table, last)
                     core += f"\n\n{core_summary_table}"
                 return f"{core}\n<!--CORE_END-->", "writer-test"
-            return (
-                draft if repair else draft.replace("**相关具体信息引用：**", f"{mention}\n**相关具体信息引用：**"),
-                "writer-test",
-            )
+            return (draft if repair else part_draft), "writer-test"
 
         request = object()
         with (
@@ -534,6 +569,7 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
         ):
             history_path = Path(history_storage.HISTORY_FILE)
             history_storage._save_history([entry])
+            history_before = history_path.read_bytes()
             events = []
             async for raw in survey_service.partial_report_rerun_stream(
                 entry["id"],
@@ -543,20 +579,26 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
                 target_key="2",
                 instruction={
                     "combine": "把 ABCD 四首曲目的评分放在一起比较",
-                    "tamper": "把 ABCD 四首曲目的评分放在一起比较",
                     "unsupported": "按未采集的国家拆分曲目的评分",
                 }.get(stats_mode, "强调决策标准"),
                 usage_tracker=survey_service._ReportLLMUsageTracker() if track_usage else None,
             ):
                 payload = str(raw).split("data: ", 1)[-1].strip()
                 events.append(json.loads(payload))
-            stored, = json.loads(history_path.read_text(encoding="utf-8"))
+            history_after = history_path.read_bytes()
+            stored, = json.loads(history_after)
 
-        if stats_mode in {"unsupported", "tamper"}:
+        repair_progress = [event for event in events if "正在尝试一次删表纠错" in event.get("message", "")]
+        self.assertEqual(len(repair_progress), int(bool(stats_repair)))
+        if stats_mode == "unsupported" or stats_repair in {"tamper", "invalid_part"}:
             self.assertEqual(events[-1]["type"], "error", events)
-            self.assertIn("缺少可核验的数据" if stats_mode == "unsupported" else "改写了应由 Python 生成", events[-1]["message"])
-            self.assertEqual(stored["report_versions"], entry["report_versions"])
-            self.assertEqual(captured["rounds"], [] if stats_mode == "unsupported" else ["part"])
+            if stats_mode == "unsupported":
+                self.assertIn("缺少可核验的数据", events[-1]["message"])
+                self.assertEqual(captured["rounds"], [])
+            else:
+                self.assertEqual(events[-1]["message"], "模型改写了应由 Python 生成的客观统计表，本次保留原报告。")
+                self.assertEqual(captured["rounds"], ["part", "stats_repair"])
+            self.assertEqual(history_after, history_before)
             return
         self.assertEqual(events[-1]["type"], "partial_rerun_done", events)
         self.assertEqual(events[-1]["version"], 2)
@@ -589,7 +631,8 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("旧概念主题", captured["part_query"])
             self.assertIn("概念一更清楚。", captured["part_query"])
             self.assertIn("2", entry["report_versions"][0]["analysis_artifacts"]["clustered_themes"])
-        self.assertEqual(captured["rounds"], ["part", "core", "core_review", "action", "action_repair"])
+        part_rounds = ["part", "stats_repair"] if stats_repair else ["part"]
+        self.assertEqual(captured["rounds"], [*part_rounds, "core", "core_review", "action", "action_repair"])
         self.assertIn("必须立即单独写", captured["part_query"])
         self.assertEqual(snapshot["report_md"].count("## 行动建议"), 1)
         if missing_action:
@@ -603,6 +646,18 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("**保持原样**：教程反馈。", snapshot["report_md"])
         if stats_mode == "combine":
             self.assertEqual(report_versions.resolve_report_version(stored, 1)["report_md"], base["report_md"])
+            part_query = captured["part_query"]
+            base_part = part_query.split("<base_part>\n", 1)[1].split("\n</base_part>", 1)[0]
+            self.assertNotRegex(base_part, r"均值|有效回答|频数|占比|2\.91|91\.0%|旧 HTML 统计|<table")
+            self.assertIn("旧文字解读仍可查阅。", base_part)
+            self.assertIn("| B | 旧引用仍可查阅 |", base_part)
+            self.assertIn("原 Part 的旧客观统计表已由系统移除", part_query)
+            stats_block = part_query.split("<stats>\n", 1)[1].split("\n</stats>", 1)[0]
+            saved_part = report_partial_rerun.extract_h2_section(snapshot["report_md"], "Part 1 概念评价")
+            self.assertEqual(saved_part.count(stats_block), 1)
+            self.assertIn("| A | — | 概念一更清楚 |", saved_part)
+            self.assertNotIn(model_stats_table, saved_part)
+            self.assertIn("| 4.0000 | 4.5 |", stats_block)
             saved_core = report_partial_rerun.extract_h2_section(snapshot["report_md"], "核心结论")
             self.assertIn(core_summary_table, saved_core)
             self.assertTrue(all(set(item) == {"id", "part", "question", "short_label", "aliases"}
@@ -612,7 +667,6 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(comparison["data"]["boxplot_series"][0]["outliers"], {"1": 1})
             self.assertEqual(comparison["data"]["stacked_rows"][0]["pct"]["5"], 50)
             self.assertNotIn("**曲目 A 作为高光视频配乐的评分**", snapshot["report_md"])
-            self.assertIn("| 4.0000 | 4.5 |", captured["part_query"])
             self.assertIn("标准差 | 有效回答 |", snapshot["report_md"])
         else:
             stats_block = survey_service.render_qualitative_stats_by_part(

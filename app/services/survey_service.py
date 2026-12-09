@@ -50,6 +50,7 @@ from app.core.runtime_logging import runtime_log
 from app.services import llm_cost
 from app.services.report_charts import (
     build_report_charts, has_model_stats_table, prepare_scale_distributions, scale_table_selections,
+    strip_model_stats_tables,
 )
 from app.services.report_runtime_logging import log_survey_stream, report_log_phase, report_log_failure, report_log_run
 from app.core.security import (
@@ -2247,6 +2248,7 @@ def _content_events(text: str, chunk_size: int = 1200):
 
 
 _PART_MENTION_REPAIR_TIMEOUT_SECONDS = 60
+_PART_STATS_TABLE_REPAIR_TIMEOUT_SECONDS = 60
 
 
 async def _repair_part_mentions(
@@ -4265,7 +4267,11 @@ async def partial_report_rerun_stream(
         if query:
             request_messages.append({"role": "user", "content": query})
         options = {"on_attempt_event": track_writer_usage} if track_writer_usage else {}
-        if step == "part_mention_repair":
+        repair_timeout = {
+            "part_mention_repair": _PART_MENTION_REPAIR_TIMEOUT_SECONDS,
+            "part_stats_table_repair": _PART_STATS_TABLE_REPAIR_TIMEOUT_SECONDS,
+        }.get(step)
+        if repair_timeout is not None:
             options["on_attempt_event"] = _report_writer_attempt_callback(
                 track_writer_usage or (lambda event: None), session_id=target_id, run_id=report_run_id,
                 phase="writing", step=step, part_index=part_index,
@@ -4274,8 +4280,8 @@ async def partial_report_rerun_stream(
             collect_chat_completion, business_model_key("report", report_source),
             prepare_glossary_messages(request_messages), **options,
         )
-        if step == "part_mention_repair":
-            call = asyncio.wait_for(call, timeout=_PART_MENTION_REPAIR_TIMEOUT_SECONDS)
+        if repair_timeout is not None:
+            call = asyncio.wait_for(call, timeout=repair_timeout)
         task = asyncio.create_task(call)
         try:
             while True:
@@ -4504,6 +4510,8 @@ async def partial_report_rerun_stream(
         part_meta = parts_meta[target["part_index"] - 1]
         base_report = str(base.get("report_md") or "")
         base_part = extract_h2_section(base_report, target["part_title"])
+        if comparison:
+            base_part = strip_model_stats_tables(base_part)
         stats_blocks_by_part = render_qualitative_stats_by_part(
             source.get("stats_md") or "",
             plan,
@@ -4514,8 +4522,10 @@ async def partial_report_rerun_stream(
             clustered_themes, report_viewpoints, part_index=target["part_index"],
         )
         writer_instruction = (
-            "附加要求中的统计展示由系统按已确认题组处理。只撰写文字解读，引用量表表格中的结果时保持原口径。"
-            "禁止计算或改写表格数值、输出客观统计表、推算未给出的分组或统计指标。"
+            "原 Part 的旧客观统计表已由系统移除。本轮新统计表已由 Python 计算完毕，"
+            "见 <stats>，系统将在校验通过后自动注入。只根据 <stats> 撰写客观统计的文字解读，引用时保持原口径。"
+            "禁止计算或改写表格数值、推算未给出的分组或指标。正文任何位置都禁止输出客观统计表，"
+            "包括在“相关具体信息引用”下也不要重画客观数值对比表。"
             if comparison else ""
         )
         part_query = (
@@ -4536,14 +4546,62 @@ async def partial_report_rerun_stream(
         async for event in writer_round(part_query, messages=part_messages):
             yield event
         new_part = validate_single_part(writer_round.out, target["part_title"])
-        if part_stats and part_stats in new_part:
-            raise ValueError("模型输出夹带了系统统计块，已拒绝重复插表")
-        if comparison and has_model_stats_table(new_part):
-            raise ValueError("模型改写了应由 Python 生成的客观统计表，本次保留原报告。")
         part_messages.extend([
             {"role": "user", "content": part_query},
             {"role": "assistant", "content": writer_round.out},
         ])
+        includes_stats_block = bool(part_stats and part_stats in new_part)
+        if comparison and (includes_stats_block or has_model_stats_table(new_part)):
+            yield progress(
+                "writing", 4, "active", "检测到章节草稿夹带客观统计表，正在尝试一次删表纠错",
+            )
+            repair_query = (
+                "上一轮输出夹带了应由 Python 注入的客观统计表。请仅删除所有客观统计表"
+                "以及复制的系统统计块，逐字保留完整的文字解读和正确的引用。"
+                "不要改写或重新计算数据。仍只输出标题不变的单个完整 Part。"
+            )
+            repair_started = time.monotonic()
+            repair_candidate = ""
+            repair_accepted = False
+            repair_reason = "删表纠错调用未完成"
+            try:
+                async with aclosing(writer_round(
+                    repair_query,
+                    messages=part_messages,
+                    step="part_stats_table_repair",
+                    part_index=target["part_index"],
+                )) as events:
+                    async for event in events:
+                        yield event
+                repair_candidate = writer_round.out
+                repair_reason = "纠错稿未通过单个 Part 结构校验"
+                new_part = validate_single_part(repair_candidate, target["part_title"])
+                repair_accepted = not (
+                    (part_stats and part_stats in new_part) or has_model_stats_table(new_part)
+                )
+                repair_reason = "纠错稿已通过校验" if repair_accepted else "纠错稿仍夹带客观统计表"
+            except TimeoutError:
+                repair_reason = "删表纠错超时"
+            except ValueError:
+                pass
+            finally:
+                runtime_log(
+                    "局部重做", "info" if repair_accepted else "warning",
+                    "已采用章节删表纠错稿" if repair_accepted else "章节删表纠错未通过，保留原报告",
+                    run_id=report_run_id, part_index=target["part_index"], step="part_stats_table_repair",
+                    elapsed_seconds=round(time.monotonic() - repair_started, 3),
+                    timeout_seconds=_PART_STATS_TABLE_REPAIR_TIMEOUT_SECONDS, logical_calls=1,
+                    input_chars=len(repair_query) + sum(len(message["content"]) for message in part_messages),
+                    output_chars=len(repair_candidate), reason=repair_reason,
+                )
+            if not repair_accepted:
+                raise ValueError("模型改写了应由 Python 生成的客观统计表，本次保留原报告。")
+            part_messages.extend([
+                {"role": "user", "content": repair_query},
+                {"role": "assistant", "content": repair_candidate},
+            ])
+        elif includes_stats_block:
+            raise ValueError("模型输出夹带了系统统计块，已拒绝重复插表")
         async with aclosing(_repair_part_mentions(
             new_part,
             part_title=target["part_title"],

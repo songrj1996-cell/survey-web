@@ -43,6 +43,7 @@ _MEAN = r"均值|平均分|平均值"
 _METRIC_HEADER = r"指标|统计指标|统计项|量表指标|metric"
 _TOP1 = r"^(?:满分|最高分|top[\s-]*1\b)"
 _TOP2 = r"好评|高分|top[\s-]*2\b|\d+\s*[-–—~至]\s*\d+\s*分"
+_HTML_TABLE_START = r"<\s*table\b"
 _RATING_BAND = r"\d+\s*[-–—~至]\s*(\d+)\s*分"
 _TOTAL = r"^(?:总计|合计|总体|总样本|total|overall)$"
 _MULTI = r"多选|选择人数|可复选|multiple\s*(?:choice|select|response)"
@@ -101,6 +102,7 @@ def _tables(markdown):
             headers = _cells(line)
             separator = _cells(lines[cursor + 1])
             if len(headers) == len(separator) and all(re.fullmatch(r":?-+:?", cell) for cell in separator):
+                start_line = cursor
                 cursor += 2
                 rows = []
                 while cursor < len(lines) and "|" in lines[cursor] and not lines[cursor].lstrip().startswith(("#", ">")):
@@ -111,6 +113,7 @@ def _tables(markdown):
                     "table_index": index, "heading": next(reversed(headings.values()), ""),
                     "path": tuple(headings.values()), "headers": headers, "rows": rows,
                     "intro": " ".join(before[-5:]),
+                    "start_line": start_line, "end_line": cursor,
                 }
                 index += 1
                 before.clear()
@@ -249,13 +252,30 @@ def scale_table_selections(markdown):
             yield table["path"], labels
 
 
-def has_model_stats_table(markdown):
-    """Allow evidence/quote tables, but reserve objective numeric tables for Python."""
-    return bool(re.search(r"<\s*table\b", markdown, re.I)) or any(
+def _is_model_stats_table(table):
+    return (
         _find(table["headers"], rf"{_MEAN}|{_SAMPLE}|{_COUNT}|{_PERCENT}|中位数|标准差|四分位数|^\d+\s*分$") is not None
         or (re.fullmatch(_METRIC_HEADER, table["headers"][0], re.I)
             and _find([row[0] for row in table["rows"]], rf"{_MEAN}|{_SAMPLE}|中位数|标准差|四分位数") is not None)
-        for table in _tables(markdown)
+    )
+
+
+def has_model_stats_table(markdown):
+    """Allow evidence/quote tables, but reserve objective numeric tables for Python."""
+    return bool(re.search(_HTML_TABLE_START, markdown, re.I)) or any(
+        _is_model_stats_table(table) for table in _tables(markdown)
+    )
+
+
+def strip_model_stats_tables(markdown: str) -> str:
+    """Remove the tables reserved for Python while preserving the rest of the Part."""
+    lines = markdown.splitlines(keepends=True)
+    tables = [table for table in _tables(markdown) if _is_model_stats_table(table)]
+    for table in reversed(tables):
+        del lines[table["start_line"]:table["end_line"]]
+    return re.sub(
+        rf"{_HTML_TABLE_START}[^<>]*>.*?<\s*/\s*table\s*>|{_HTML_TABLE_START}(?:[^<>\r\n]*>)?",
+        "", "".join(lines), flags=re.I | re.S,
     )
 
 
