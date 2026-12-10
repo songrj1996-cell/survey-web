@@ -15,7 +15,10 @@ window.GroupTasks = (() => {
     }
   };
   const statusNames = {paused:'已暂停',pausing:'暂停中',awaiting_ai_confirmation:'待确认 AI 作答',draft:'待配置',input_issues:'输入待处理',ready:'待标注',queued:'排队中',running:'标注中',incomplete:'待补齐',annotation_done:'标注完成',awaiting_confirmation:'待确认',confirmed:'可结算'};
-  let task = null, step = 1, dirty = false, listFilter = '', groupFilter = '', qualityFilter = '', showAllInputs = false, pollBusy = false;
+  let task = null, step = 1, dirty = false, groupFilter = '', qualityFilter = '', showAllInputs = false, pollBusy = false;
+  const emptyListFilters = () => ({search:'', status:'', group:'', owner:'', dateFrom:'', dateTo:''});
+  let listFilters = emptyListFilters(), listPopup = '', dateDraft = null, listRequest = 0;
+  let lastCardMarkup='', lastFacetMarkup='';
   let settingsView=false, requestBusy=0, resultTab='quality', recordBusy=false, recordNotice='';
   let uploadDraft=null, requestedStage='';
   let selectedResponse = '', latestList = [], clipboardPreview = null, configuredGroups = [], aiChoices = null;
@@ -140,28 +143,244 @@ window.GroupTasks = (() => {
     if(ruleSave)return;
     if(home){
       if(!await mayLeave())return;
-      task=null;step=1;settingsView=false;requestedStage='';uploadDraft=null;resultTab='quality';recordNotice='';selectedResponse='';listFilter='';groupFilter='';qualityFilter='';showAllInputs=false;aiChoices=null;clipboardPreview=null;changedFields.clear();
+      task=null;step=1;settingsView=false;requestedStage='';uploadDraft=null;resultTab='quality';recordNotice='';selectedResponse='';listFilters=emptyListFilters();groupFilter='';qualityFilter='';showAllInputs=false;aiChoices=null;clipboardPreview=null;changedFields.clear();
     }
     root.classList.remove('panel--hidden');if(dirty)return;if(task)await load(task.id);else await list();
   }
   async function list() {
     if(ruleSave)return;
+    const requestId=++listRequest;
+    listPopup='';dateDraft=null;
+    lastCardMarkup='';lastFacetMarkup='';
+    task=null;settingsView=false;resultTab='quality';recordNotice='';ruleValidation=null;
+    root.classList.remove('workflow-annotation');
+    root.innerHTML = `<div class="workflow-heading"><div><h1 class="panel__title">质量标注</h1><p class="panel__desc">从任务规则到反馈质量与奖励，记录和进度随时可继续。</p></div>${btn('new','新建任务',true,!PlatformPermissions.canUse('annotate'))}</div>
+      <div id="gw-list-summary"></div>
+      <div id="gw-list-loading" class="workflow-empty" role="status">正在加载…</div>
+      <div id="gw-list-content" hidden><div class="workflow-toolbar gw-list-toolbar">
+        <div class="gw-list-fields"><input id="gw-list-filter" type="search" aria-label="搜索任务或负责人" placeholder="搜索任务或负责人" value="${h(listFilters.search)}"><div id="gw-list-facets"></div></div>
+        <div class="gw-list-tools"><span id="gw-list-count" class="workflow-muted" role="status"></span><button id="gw-list-reset" type="button" class="btn btn--ghost" data-gw-filter="reset" hidden>重置筛选</button>${btn('list','刷新列表')}<span class="workflow-muted">后台标注不受页面关闭影响</span></div>
+      </div><div id="gw-task-list"></div></div>`;
     try {
-      const data = await api('/api/group-tasks'); task = null; settingsView=false; resultTab='quality'; recordNotice=''; ruleValidation=null; root.classList.remove('workflow-annotation');
-      root.innerHTML = `<div class="workflow-heading"><div><h1 class="panel__title">质量标注</h1><p class="panel__desc">从任务规则到反馈质量与奖励，记录和进度随时可继续。</p></div>${btn('new','新建任务',true,!PlatformPermissions.canUse('annotate'))}</div>
-        <div id="gw-list-summary" class="workflow-summary"></div><div class="workflow-toolbar"><input id="gw-list-filter" aria-label="搜索任务" placeholder="搜索任务或负责人" value="${h(listFilter)}">${btn('list','刷新列表')}<span class="workflow-muted">后台标注不受页面关闭影响</span></div><div id="gw-task-list"></div>`;
+      const data = await api('/api/group-tasks');
+      if(requestId!==listRequest||task)return;
       renderList(data.tasks);
-      $('gw-list-filter').oninput = e => { listFilter=e.target.value; renderList(latestList); };
-    } catch(e) { error(e); }
+      $('gw-list-filter').oninput = e => { listFilters.search=e.target.value; renderList(latestList); };
+      $('gw-list-loading').hidden=true;
+      $('gw-list-content').hidden=false;
+    } catch(e) {
+      if(e.scopeChanged||requestId!==listRequest||task)return;
+      $('gw-list-loading').innerHTML=`任务列表加载失败。 ${btn('list','刷新列表')}`;
+      error(e);
+    }
   }
+
+  const listStatuses = [
+    ['running','标注中','标注中',t=>['running','pausing'].includes(t.status)],
+    ['queued','排队中','排队中',t=>t.status==='queued'],
+    ['pending','待处理任务','待处理',t=>!['confirmed','annotation_done'].includes(t.status)],
+    ['ready','可结算任务','可结算',t=>t.status==='confirmed'&&!t.settlement],
+    ['settled','已结算任务','已结算',t=>Boolean(t.settlement)],
+  ];
+  const taskGroups = t => t.rules.group_names?.length?t.rules.group_names:[t.rules.group_name];
+
+  function listOptions(key, all, values) {
+    const chosen=listFilters[key];
+    const options=[...new Set([...values,chosen].filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh-CN'));
+    return [['',all],...options.map(value=>[value,value])];
+  }
+
+  function listSelect(key, label, options) {
+    const chosen=listFilters[key], open=listPopup===key, id='gw-list-menu-'+key;
+    return `<div class="gw-list-popover" data-list-popover="${key}">
+      <button type="button" class="gw-filter-trigger" data-gw-filter="open" data-key="${key}" aria-haspopup="listbox" aria-expanded="${open}" aria-controls="${id}" ${chosen?'data-active':''}>${label}：${h(options.find(([value])=>value===chosen)[1])}<span aria-hidden="true">⌄</span></button>
+      <div class="gw-filter-menu" id="${id}" role="listbox" aria-label="${label}" ${open?'':'hidden'}>${open?options.map(([value,text])=>`<button type="button" role="option" tabindex="-1" aria-selected="${value===chosen}" data-gw-filter="option" data-key="${key}" data-value="${h(value)}"><span>${h(text)}</span>${value===chosen?'<span aria-hidden="true">✓</span>':''}</button>`).join(''):''}</div>
+    </div>`;
+  }
+
+  function dateKey(date) {
+    return [date.getFullYear(),date.getMonth()+1,date.getDate()].map((part,i)=>String(part).padStart(i?2:4,'0')).join('-');
+  }
+
+  function monthOf(value) {
+    const [year,month]=value.split('-').map(Number);
+    return new Date(year,month-1,1);
+  }
+
+  function calendar() {
+    const {month,from,to}=dateDraft;
+    const year=month.getFullYear(), index=month.getMonth();
+    const issued=new Set(latestList.map(t=>t.rules.payout_date));
+    const offset=(month.getDay()+6)%7;
+    const days=Array.from({length:new Date(year,index+1,0).getDate()},(_,i)=>{
+      const key=dateKey(new Date(year,index,i+1));
+      const selected=Boolean(from&&key>=from&&key<=to);
+      return `<button type="button" class="gw-calendar-day${key===from||key===to?' is-edge':''}" data-gw-filter="day" data-value="${key}" aria-pressed="${selected}" aria-label="${key}${issued.has(key)?'，有发奖任务':''}">${i+1}${issued.has(key)?'<i aria-hidden="true"></i>':''}</button>`;
+    }).join('');
+    return `<div class="gw-calendar-heading">
+        <button type="button" data-gw-filter="month" data-value="-1" aria-label="上个月">‹</button>
+        <strong aria-live="polite">${year} 年 ${index+1} 月</strong>
+        <button type="button" data-gw-filter="month" data-value="1" aria-label="下个月">›</button>
+      </div><div class="gw-calendar-grid">${['一','二','三','四','五','六','日'].map(day=>`<span>${day}</span>`).join('')}${'<span aria-hidden="true"></span>'.repeat(offset)}${days}</div>
+      <p class="gw-calendar-range workflow-muted" aria-live="polite">${from?(from===to?from:from+' ~ '+to):'请选择开始日期和结束日期'}</p>
+      <div class="gw-calendar-actions">
+        <button type="button" class="btn btn--ghost" data-gw-filter="week">近7天</button>
+        <button type="button" class="btn btn--ghost" data-gw-filter="this-month">本月</button>
+        <button type="button" class="btn btn--ghost" data-gw-filter="clear-date">清空</button>
+        <button type="button" class="btn btn--primary" data-gw-filter="apply-date">确定</button>
+      </div>`;
+  }
+
+  function renderListFacets() {
+    const open=listPopup==='date', {dateFrom:from,dateTo:to}=listFilters;
+    const markup=[
+      listSelect('status','状态',[['','全部状态'],...listStatuses.map(([key,,label])=>[key,label])]),
+      listSelect('group','群组',listOptions('group','全部群组',latestList.flatMap(taskGroups))),
+      listSelect('owner','负责人',listOptions('owner','全部负责人',latestList.map(t=>t.owner_name))),
+      `<div class="gw-list-popover gw-date-control" data-list-popover="date">
+        <button type="button" class="gw-filter-trigger" data-gw-filter="open" data-key="date" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="gw-date-menu" ${from?'data-active':''}>发奖日期：${!from?'全部':from===to?from:from+' ~ '+to}<span aria-hidden="true">⌄</span></button>
+        <div id="gw-date-menu" class="gw-filter-menu gw-calendar" role="dialog" aria-label="发奖日期范围" ${open?'':'hidden'}>${open?calendar():''}</div>
+      </div>`,
+    ].join('');
+    if(lastFacetMarkup!==markup){
+      $('gw-list-facets').innerHTML=markup;
+      lastFacetMarkup=markup;
+    }
+  }
+
   function renderList(items) {
     latestList=items;
-    $('gw-list-summary').innerHTML=[['标注中',items.filter(t=>['running','pausing'].includes(t.status)).length],['排队中',items.filter(t=>t.status==='queued').length],['待处理任务',items.filter(t=>!['confirmed','annotation_done'].includes(t.status)).length],['可结算任务',items.filter(t=>t.status==='confirmed'&&!t.settlement).length],['已结算任务',items.filter(t=>t.settlement).length]].map(([label,value])=>`<span>${label}<strong>${value}</strong></span>`).join('');
-    const filtered = items.filter(t => `${t.rules.name} ${t.owner_name}`.toLowerCase().includes(listFilter.toLowerCase())).sort((a,b)=>Number(['running','queued','pausing'].includes(b.status))-Number(['running','queued','pausing'].includes(a.status)));
+    const {search,status,group,owner,dateFrom,dateTo}=listFilters;
+    const focusedCard=document.activeElement?.dataset?.listStatus;
+    const cards=$('gw-list-summary');
+    const cardMarkup=listStatuses.map(([key,label,,matches])=>`<button type="button" class="gw-status-card gw-status-card--${key}" data-gw-filter="card" data-list-status="${key}" aria-pressed="${status===key}"><span>${label}</span><small>${status===key?'已筛选':'点击筛选'}</small><strong>${items.filter(matches).length}</strong></button>`).join('');
+    if(lastCardMarkup!==cardMarkup){
+      cards.innerHTML=cardMarkup;
+      lastCardMarkup=cardMarkup;
+      if(focusedCard)cards.querySelector(`[data-list-status="${focusedCard}"]`)?.focus();
+    }
+    if(!listPopup)renderListFacets();
+    const matchesStatus=listStatuses.find(([key])=>key===status)?.[3];
+    const query=search.trim().toLowerCase();
+    const filtered = items.filter(t=>{
+      const groups=taskGroups(t), date=t.rules.payout_date;
+      return (!query||[t.rules.name,t.owner_name,...groups].some(value=>String(value??'').toLowerCase().includes(query)))
+        && (!matchesStatus||matchesStatus(t)) && (!group||groups.includes(group)) && (!owner||t.owner_name===owner)
+        && (!dateFrom||Boolean(date&&date>=dateFrom&&date<=dateTo));
+    }).sort((a,b)=>Number(['running','queued','pausing'].includes(b.status))-Number(['running','queued','pausing'].includes(a.status)));
+    const count=$('gw-list-count'), countText=`匹配 ${filtered.length} / ${items.length} 个任务`;
+    if(count.textContent!==countText)count.textContent=countText;
+    $('gw-list-reset').hidden=!(query||status||group||owner||dateFrom);
     $('gw-task-list').innerHTML = filtered.length ? `<div class="workflow-table-wrap"><table class="workflow-table"><thead><tr><th>任务</th><th>负责人</th><th>发奖日期</th><th>状态与进度</th><th></th></tr></thead><tbody>${filtered.map(t=>{
       const s=listState(t);
       return `<tr><td><strong>${h(t.rules.name||'未命名任务')}</strong><small>${t.rules.group_name?h(t.rules.group_name)+' · ':''}${t.summary.player_count} 位玩家 · ${t.summary.feedback_count} 份反馈</small></td><td>${h(t.owner_name)}</td><td>${h(t.rules.payout_date||'待确认')}</td><td class="gw-list-status"><span class="workflow-badge gw-list-badge--${s.tone}">${h(s.label)}</span>${t.settlement&&s.label!=='已结算'?settlementBadge(t):''}${progressBar(t)}<small>${h(progress(t))}</small><small class="gw-list-hint gw-list-hint--${s.tone}">${h(s.hint)}</small>${settlementWarning(t)}${t.settlement&&s.label!=='已结算'?`<small>${h(settlementNote(t))}</small>`:''}</td><td>${btn('view',s.button,false,false,`data-id="${h(t.id)}" data-result-ready="${Boolean(t.annotation?.complete)}"`)}${runControls(t)}${t.can_edit?btn('settings','任务设置',false,false,`data-id="${t.id}"`):''}</td></tr>`;
     }).join('')}</tbody></table></div>` : '<div class="workflow-empty">尚无匹配任务。新建任务后，依次设置规则、上传核查、标注与计奖。</div>';
+  }
+
+  const filterTrigger = key => root.querySelector(`[data-gw-filter="open"][data-key="${key}"]`);
+
+  function closeListPopup(restoreFocus=false) {
+    if(!listPopup)return;
+    const key=listPopup;
+    listPopup='';dateDraft=null;
+    renderListFacets();
+    if(restoreFocus)filterTrigger(key)?.focus();
+  }
+
+  function toggleListPopup(key, focus='selected') {
+    if(listPopup===key){closeListPopup(true);return;}
+    listPopup=key;
+    if(key==='date'){
+      const {dateFrom:from,dateTo:to}=listFilters;
+      dateDraft={from,to,month:monthOf(from||dateKey(new Date())),awaitingEnd:false};
+    }
+    renderListFacets();
+    if(key==='date'){
+      const target=root.querySelector('#gw-date-menu .gw-calendar-day.is-edge')||root.querySelector('#gw-date-menu button');
+      target?.focus();
+    }else{
+      const options=[...root.querySelectorAll(`#gw-list-menu-${key} [role="option"]`)];
+      const target=focus==='last'?options.at(-1):focus==='first'?options[0]:options.find(option=>option.getAttribute('aria-selected')==='true');
+      target?.focus();
+    }
+  }
+
+  function handleListFilter(event) {
+    const control=event.target.closest('[data-gw-filter]');
+    if(!control)return false;
+    const {gwFilter:action,key,value,listStatus}=control.dataset;
+    if(action==='open'){toggleListPopup(key);return true;}
+    if(action==='reset'){
+      closeListPopup();
+      listFilters=emptyListFilters();
+      $('gw-list-filter').value='';
+      renderList(latestList);
+      $('gw-list-filter').focus();
+    }else if(action==='card'){
+      closeListPopup();
+      listFilters.status=listFilters.status===listStatus?'':listStatus;
+      renderList(latestList);
+    }else if(action==='option'){
+      listFilters[key]=value;
+      closeListPopup(true);
+      renderList(latestList);
+    }else if(action==='apply-date'){
+      listFilters.dateFrom=dateDraft.from;
+      listFilters.dateTo=dateDraft.to;
+      closeListPopup(true);
+      renderList(latestList);
+    }else{
+      const draft=dateDraft;
+      if(action==='month'){
+        draft.month=new Date(draft.month.getFullYear(),draft.month.getMonth()+Number(value),1);
+      }else if(action==='day'){
+        if(draft.awaitingEnd){
+          [draft.from,draft.to]=[draft.from,value].sort();
+        }else{
+          draft.from=draft.to=value;
+        }
+        draft.awaitingEnd=!draft.awaitingEnd;
+      }else{
+        const today=new Date(), start=new Date(today);
+        if(action==='week')start.setDate(start.getDate()-6);
+        if(action==='this-month')start.setDate(1);
+        draft.from=action==='clear-date'?'':dateKey(start);
+        draft.to=action==='clear-date'?'':dateKey(action==='this-month'?new Date(today.getFullYear(),today.getMonth()+1,0):today);
+        draft.awaitingEnd=false;
+        if(draft.from)draft.month=monthOf(draft.from);
+      }
+      renderListFacets();
+      const replacement=[...root.querySelectorAll('#gw-date-menu [data-gw-filter]')].find(button=>button.dataset.gwFilter===action&&button.dataset.value===value);
+      replacement?.focus();
+    }
+    return true;
+  }
+
+  function handleListFilterKey(event) {
+    const popover=event.target.closest('[data-list-popover]');
+    if(!popover)return false;
+    const key=popover.dataset.listPopover;
+    if(event.key==='Escape'&&listPopup===key){
+      closeListPopup(true);
+      event.preventDefault();
+      return true;
+    }
+    if(event.key==='Tab'&&listPopup===key&&key!=='date'){
+      closeListPopup(true);
+      return false;
+    }
+    if(key==='date'||!['ArrowDown','ArrowUp','Home','End'].includes(event.key))return false;
+    event.preventDefault();
+    if(listPopup!==key){
+      toggleListPopup(key,event.key==='Home'?'first':['ArrowUp','End'].includes(event.key)?'last':'selected');
+      return true;
+    }
+    const options=[...popover.querySelectorAll('[role="option"]')];
+    const index=options.indexOf(event.target);
+    const next=event.key==='Home'?0:event.key==='End'?options.length-1:
+      (index+(event.key==='ArrowDown'?1:-1)+options.length)%options.length;
+    options[next]?.focus();
+    return true;
   }
   async function load(id) { await fetchGroups(); task=await api(`/api/group-tasks/${id}`); render(); }
   const pipelineLabels = {
@@ -239,6 +458,7 @@ window.GroupTasks = (() => {
       ${canOpenQualityBatch(lock) ? btn('open-reward-batch','前往奖励批次处理 →',true) : ''}</div>`;
   }
   function render() {
+    listPopup='';dateDraft=null;
     step=Math.min(step,maxStep()); if(step===3&&!task.rules.ai_detect)step=4;
     if(!settingsView&&step===2&&!task.headers?.length)step=1;
     if(ruleValidation&&(ruleValidation.taskId!==task.id||ruleValidation.settings!==settingsView||!settingsView&&step!==1))ruleValidation=null;
@@ -1661,12 +1881,14 @@ for (const filterId of [
     updateFieldState(e.target);renderRuleValidation();
   });
   window.addEventListener('click',event=>{
+    if(listPopup&&!event.target.closest?.('[data-list-popover]'))closeListPopup();
     root.querySelectorAll('.gw-task-group-select').forEach(control=>{
       const inside=event.composedPath?.().includes(control)||control.contains(event.target);
       if(!inside&&control.querySelector('[data-group-summary]').getAttribute('aria-expanded')==='true')setGroupMenu(control,false);
     });
   });
   root.addEventListener('keydown',event=>{
+    if(handleListFilterKey(event))return;
     const tab=event.target.closest('[data-gw="result-tab"]');
     if(tab&&['ArrowLeft','ArrowRight','Home','End'].includes(event.key)){
       event.preventDefault();
@@ -1680,6 +1902,7 @@ for (const filterId of [
     }
   });
   root.addEventListener('click',async e=>{
+    if(handleListFilter(e))return;
     if(handleGroupControl(e))return;
     const date=e.target;
     if(date.matches?.('input[type="date"][data-rule="payout_date"]')){
@@ -1694,7 +1917,12 @@ for (const filterId of [
     if(pollBusy||requestBusy||annState.qualityReviewSaving||root.classList.contains('panel--hidden')||document.hidden)return;
     pollBusy=true;
     try {
-      if(!task){const data=await api('/api/group-tasks');if(!task&&$('gw-task-list'))renderList(data.tasks);}
+      if(!task){
+        const requestId=listRequest;
+        if($('gw-list-content')?.hidden)return;
+        const data=await api('/api/group-tasks');
+        if(!task&&requestId===listRequest&&$('gw-task-list'))renderList(data.tasks);
+      }
       else {const before=task,id=task.id,latest=await api(`/api/group-tasks/${id}`);if(task!==before||requestBusy||annState.qualityReviewSaving)return;
         $('gw-progress').textContent=progress(latest);$('gw-task-meta').textContent=`${latest.rules.group_name?latest.rules.group_name+' · ':''}${latest.owner_name} · ${statusNames[latest.status]}`;
         $('gw-progress-track').innerHTML=progressBar(latest);
@@ -1720,7 +1948,7 @@ for (const filterId of [
   },3000);
   window.addEventListener('group-management-scope-changed', () => {
     scopeEpoch++; task=null; dirty=false; settingsView=false; resultTab='quality';recordNotice=''; aiChoices=null; clipboardPreview=null;ruleSave=null;ruleSaveNotice=null;ruleValidation=null;uploadDraft=null;requestedStage='';
-    changedFields.clear(); latestList=[]; step=1;
+    changedFields.clear(); latestList=[]; step=1; listFilters=emptyListFilters();listPopup='';dateDraft=null;
     Object.assign(annState, {headers:[], headersZh:[], openTextCols:[], aiResults:[], reviewAiResults:[],
       qualityResults:[], qualityCount:0, aiReviewedIds:new Set(), confirmedAiIds:new Set(),
       qualityReviewPlayerId:null, qualityReviewSaving:false, aiReviewSaving:false});

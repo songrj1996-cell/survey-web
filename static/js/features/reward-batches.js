@@ -30,6 +30,9 @@ window.RewardBatches = (() => {
     if(home){rewardTab='create';dates.clear();selectedTasks.clear();selectedOthers.clear();selectedImports.clear();preview=null;previewDraft=null;batch=null;generationKey=null;}
     if(batchId){rewardTab='batches';batch=null;}
     root.classList.remove('panel--hidden');
+    const wizard=typeof rrGoStep==='function' ? $('rr-wizard') : null;
+    if(wizard)$('rr-wizard-parking').append(wizard);
+    root.innerHTML='<header class="rb-module-heading"><div class="workflow-heading"><h1 class="panel__title">奖励整理</h1></div></header><div id="rb-loading" class="workflow-empty" role="status">正在加载…</div>';
     try{
       data=await api('/api/reward-batches/choices');
       if(batchId){
@@ -44,7 +47,12 @@ window.RewardBatches = (() => {
         target.focus({preventScroll:true});
         target.scrollIntoView({block:'start'});
       }
-    }catch(e){if(!e.scopeChanged)showToast(e.message,'error');}
+    }catch(e){
+      if(e.scopeChanged)return;
+      const loading=$('rb-loading');
+      if(loading)loading.innerHTML=`奖励列表加载失败。 ${button('refresh','刷新奖励列表')}`;
+      showToast(e.message,'error');
+    }
   }
   function render(){
     const wizard=typeof rrGoStep==='function' ? $('rr-wizard') : null;

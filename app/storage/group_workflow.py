@@ -127,6 +127,32 @@ def list_records(kind: str) -> list[dict]:
         return [_read(path) for path in sorted(directory.glob("*.json"))]
 
 
+def iter_record_changes(kind: str, known):
+    """Yield current paths and revisions, reading a document only on a cache miss."""
+    if kind not in _KINDS:
+        raise ValueError("无效的存储类型")
+    directory = (_root() / kind).resolve()
+
+    def revision(path):
+        info = path.stat()
+        return info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns
+
+    for path in sorted(directory.glob("*.json")):
+        try:
+            stamp = revision(path)
+            if known.get(path) == stamp:
+                yield path, stamp, None
+                continue
+            # Do not hold the workflow lock across the scan or while deriving summaries.
+            with locked():
+                stamp = revision(path)
+                document = _read(path)
+        except FileNotFoundError:
+            continue
+        if document is not None:
+            yield path, stamp, document
+
+
 def create(kind: str, identifier: str, document: dict) -> dict:
     with locked():
         path = _path(kind, identifier)

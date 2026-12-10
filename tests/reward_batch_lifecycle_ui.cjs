@@ -62,7 +62,10 @@ function environment(){
 }
 async function checks(){
   const env=environment(),{$,click}=env;
-  await env.context.window.RewardBatches.open();
+  const loading=env.context.window.RewardBatches.open();
+  assert.match($('reward-batches-panel').innerHTML,/<h1[^>]*>奖励整理<\/h1>[\s\S]*role="status">正在加载…/);
+  await loading;
+  assert.doesNotMatch($('reward-batches-panel').innerHTML,/id="rb-loading"/);
   assert.match($('reward-batches-panel').innerHTML,/class="rb-feature-tabs"[\s\S]*>发起新发奖<[\s\S]*>发奖批次记录<[\s\S]*>其他奖励 \/ 导入 Excel</);
   assert.doesNotMatch($('rb-body').innerHTML,/rb-history/);
   await click('batch');
