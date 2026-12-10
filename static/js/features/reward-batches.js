@@ -1,5 +1,6 @@
 window.RewardBatches = (() => {
   const root=$('reward-batches-panel'),h=value=>esc(String(value??''));
+  const SKIP_IDENTITY_CHOICE='__skip__';
   let scopeEpoch=0,lifecycleBusy=false,otherDraft=null;
   const request=window.workflowRequest;
   const api=async(...args)=>{
@@ -195,13 +196,17 @@ window.RewardBatches = (() => {
   function renderPreview(){
     const p=preview;
     const issueCount=p.identity_issues.length+p.unresolved_conflicts.length;
+    const generationHint=previewDraft||issueCount?'请保存待处理身份与冲突的决定，再生成 TXT 批次。':
+      p.ready?'生成批次后可下载正式 TXT。':'本次没有可发放奖励。';
     const tabs=[['issues','异常与名单差异 ('+issueCount+')'],['accounts','按人核对'],['tasks','按任务核对'],
       ['excluded','本次不发放 ('+p.excluded_rows.length+')'],['txt','TXT 预览']];
     const choiceByRow=previewDraft?.identities||p.identity_choices;
     const identity=p.identity_issues.map(issue=>'<article class="workflow-subcard"><strong>'+h(issue.player_id)+' · '+h(issue.task)+'</strong><p class="workflow-error">'+h(issue.message)+'</p>'+
       (issue.can_choose?'<select data-rb-identity="'+h(issue.row_id)+'" aria-label="选择 '+h(issue.player_id)+' '+h(issue.task)+' 的名单身份"><option value="">请选择匹配身份</option>'+
       issue.candidates.map(candidate=>'<option value="'+h(candidate.key)+'" '+(candidate.key===(choiceByRow[issue.row_id]??issue.selected_key)?'selected':'')+'>'+h(candidate.group_name)+' · '+h(candidate.ori)+' · '+h(candidate.status)+' · 第 '+candidate.row_number+' 行</option>').join('')+'</select>':
-      '<p class="workflow-muted">请在「名单来源」检查身份和群内状态，修正后重新读取名单。</p>')+'</article>').join('');
+      '<p class="workflow-muted">请在「名单来源」检查身份和群内状态，修正后重新读取名单。若确认本次无需发放，可勾选下方选项。</p>'+
+      '<label class="rr-review-confirm"><input type="checkbox" data-rb-identity-skip="'+h(issue.row_id)+'" '+
+      (choiceByRow[issue.row_id]===SKIP_IDENTITY_CHOICE?'checked':'')+'> 确认本次不发放（跳过该身份，移入「本次不发放」）</label>')+'</article>').join('');
     const conflicts=p.conflicts.map(conflict=>{
       const draft=previewDraft?.conflicts[conflict.conflict_id];
       const saved=draft?.reviewed??Object.hasOwn(p.selections,conflict.conflict_id);
@@ -235,7 +240,7 @@ window.RewardBatches = (() => {
       (p.generation_difference?'<div class="workflow-notice"><strong>生成前发现名单变化，请重新核对</strong><p>原预览 '+p.generation_difference.before_total+' 钻 → 当前 '+p.generation_difference.after_total+' 钻</p></div>':'')+
       '<div class="rb-preview-tabs" role="tablist" aria-label="预览核对">'+tabs.map(([id,label])=>button('preview-tab',label,false,false,'id="rb-preview-tab-'+id+'" data-tab="'+id+'" role="tab" aria-controls="rb-preview-panel-'+id+'" aria-selected="'+(previewTab===id)+'"')).join('')+'</div>'+
       tabs.map(([id])=>'<div class="rb-preview-pane" id="rb-preview-panel-'+id+'" role="tabpanel" aria-labelledby="rb-preview-tab-'+id+'" data-rb-preview-pane="'+id+'" '+(previewTab===id?'':'hidden')+'>'+content[id]+'</div>').join('')+
-      '<div class="rb-source-footer"><span class="workflow-muted">'+(p.ready&&!previewDraft?'生成批次后可下载正式 TXT。':'请保存待处理身份与冲突的决定，再生成 TXT 批次。')+'</span>'+button('generate','核对最新名单并生成 TXT 批次',true,!p.ready||Boolean(previewDraft))+'</div></section>';
+      '<div class="rb-source-footer"><span class="workflow-muted">'+generationHint+'</span>'+button('generate','核对最新名单并生成 TXT 批次',true,!p.ready||Boolean(previewDraft))+'</div></section>';
   }
   function sourceLocation(row){
     return [row.sheet,row.source_filename,row.import_sheet].filter(Boolean).map(h).join(' / ');
@@ -342,7 +347,7 @@ window.RewardBatches = (() => {
   }
   root.addEventListener('change',event=>{
     const input=event.target;
-    if(!input.matches('[data-rb-identity],[data-conflict-row],[data-conflict-reviewed]'))return;
+    if(!input.matches('[data-rb-identity],[data-rb-identity-skip],[data-conflict-row],[data-conflict-reviewed]'))return;
     if(input.matches('[data-conflict-row]'))input.closest('[data-conflict]').querySelector('[data-conflict-reviewed]').checked=false;
     previewDraft=readPreviewDraft();
     root.querySelector('[data-rb=generate]').disabled=true;
@@ -350,6 +355,9 @@ window.RewardBatches = (() => {
   function readPreviewDraft(){
     const identities={...preview.identity_choices};
     root.querySelectorAll('[data-rb-identity]').forEach(input=>{identities[input.dataset.rbIdentity]=input.value;});
+    root.querySelectorAll('[data-rb-identity-skip]').forEach(input=>{
+      identities[input.dataset.rbIdentitySkip]=input.checked?SKIP_IDENTITY_CHOICE:'';
+    });
     const conflicts=Object.fromEntries([...root.querySelectorAll('[data-conflict]')].map(group=>[
       group.dataset.conflict,{
         reviewed:group.querySelector('[data-conflict-reviewed]').checked,

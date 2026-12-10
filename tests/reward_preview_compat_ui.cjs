@@ -14,18 +14,24 @@ async function check(nativeUUID){
   const root=$('reward-batches-panel'),requests=[],toasts=[];
   const crypto={getRandomValues:array=>webcrypto.getRandomValues(array)};
   if(nativeUUID)crypto.randomUUID=()=>webcrypto.randomUUID();
-  let nextError=null,revision=1,previewNumber=0,blocked=false;
+  let nextError=null,revision=1,previewNumber=0,blocked=false,missingIdentity=false,identityChoices={};
+  const identityIssue={row_id:'missing-row',player_id:'missing-player',task:'合成奖励',message:'最新名单中无此身份',can_choose:false};
+  const identitySkipped=()=>identityChoices[identityIssue.row_id]==='__skip__';
   const preview=()=>({id:`preview-${previewNumber}`,revision,selection:{dates:['2026-10-09']},roster_snapshot:{read_at:'synthetic'},
-    result:{unique_accounts:1,total_diamonds:100,accounts:[],txt_preview:'1\t2\t301-100'},identity_issues:[],unresolved_conflicts:[],
+    result:{unique_accounts:1,total_diamonds:100,accounts:[],txt_preview:'1\t2\t301-100'},
+    identity_issues:missingIdentity&&!identitySkipped()?[identityIssue]:[],unresolved_conflicts:blocked?['blocked']:[],
     roster_changes:[],conflicts:blocked?[{conflict_id:'blocked',account:'123(456)',reasons:['cross_sheet_account','cross_sheet_same_task'],rows:[]}]:[],
-    identity_choices:{},selections:{},excluded_rows:[],ready:!blocked});
+    identity_choices:identityChoices,selections:{},
+    excluded_rows:identitySkipped()?[{...identityIssue,total_reward:25,exclusion_reason:'人工确认不发放（最新名单中无此身份）'}]:[],
+    ready:!blocked&&(!missingIdentity||identitySkipped())});
   const api=async(url,options={})=>{
     requests.push({url,...options});
     if(nextError){const error=nextError;nextError=null;throw error;}
     if(url.endsWith('/choices'))return {tasks:[],other_rewards:[],imports:[],groups:[],batches:[]};
     if(url.endsWith('/generate'))return {id:'saved-batch',created_at:'synthetic',owner_name:'合成操作者',dates:['2026-10-09'],
       unique_accounts:1,total_diamonds:100,accounts:[],task_versions:{},note_full:'',txt_preview:'1\t2\t301-100'};
-    if(options.method==='POST'){previewNumber++;revision=1;}else revision++;
+    if(options.method==='POST'){previewNumber++;revision=1;identityChoices={};}
+    else{revision++;identityChoices=options.body.identity_choices;}
     return preview();
   };
   const context={window:{crypto,workflowRequest:api},$,esc:String,PlatformPermissions:{canUse:()=>true},workflowTime:String,
@@ -66,6 +72,35 @@ async function check(nativeUUID){
   await click('generate');assertKey();assert.notEqual(key(),beforeChange);saved();
   assert.equal(generated().at(-1).body.expected_revision,revision);
   assert.equal(toasts.some(t=>/randomUUID|not a function/.test(t.message)),false);
-  console.log(`${nativeUUID?'Native UUID':'HTTP fallback'}: preview, refresh, resolve, 409 recovery, retry key and download link passed.`);
+
+  missingIdentity=true;
+  await click('choices');await click('preview');
+  assert.match($('rb-body').innerHTML,/data-rb-identity-skip="missing-row"\s*>\s*确认本次不发放（跳过该身份，移入「本次不发放」）/);
+  assert.match($('rb-body').innerHTML,/data-rb="generate" disabled/);
+  const checkbox={dataset:{rbIdentitySkip:identityIssue.row_id},checked:false,
+    matches:selector=>selector.split(',').includes('[data-rb-identity-skip]')};
+  const generateButton={disabled:false};
+  root.querySelector=selector=>selector==='[data-rb=generate]'?generateButton:null;
+  root.querySelectorAll=selector=>selector==='[data-rb-identity-skip]'?[checkbox]:[];
+  const toggleSkip=checked=>{checkbox.checked=checked;root.listeners.change({target:checkbox});};
+  toggleSkip(true);
+  assert.equal(generateButton.disabled,true);
+  toggleSkip(false);
+  await click('resolve');
+  assert.deepEqual(Object.entries(requests.at(-1).body.identity_choices),[]);
+  assert.match($('rb-body').innerHTML,/data-rb-identity-skip="missing-row"/);
+  toggleSkip(true);
+  const generatedBeforeSave=generated().length;
+  await click('generate');
+  assert.equal(generated().length,generatedBeforeSave);
+  await click('resolve');
+  assert.deepEqual(Object.entries(requests.at(-1).body.identity_choices),[['missing-row','__skip__']]);
+  assert.doesNotMatch($('rb-body').innerHTML,/data-rb-identity-skip/);
+  assert.match($('rb-body').innerHTML,/本次不发放 \(1\)[\s\S]*人工确认不发放（最新名单中无此身份）/);
+  assert.doesNotMatch($('rb-body').innerHTML,/data-rb="generate" disabled/);
+  await click('generate');
+  assert.equal(generated().length,generatedBeforeSave+1);
+  saved();
+  console.log(`${nativeUUID?'Native UUID':'HTTP fallback'}: preview, refresh, resolve, 409 recovery, retry key, download link and manual identity skip passed.`);
 }
 (async()=>{await check(true);await check(false);})().catch(error=>{console.error(error);process.exitCode=1;});

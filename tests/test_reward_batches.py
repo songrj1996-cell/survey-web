@@ -6,7 +6,7 @@ from fastapi import HTTPException
 
 from test_group_tasks import WorkflowCase, LOGIN, snapshot, entry
 from app.schemas.group_tasks import QualityOverride, TaskRules
-from app.schemas.reward_batches import RewardSelection, BatchGenerate, OtherRewardCreate, OtherRewardBulkCreate, BatchAction
+from app.schemas.reward_batches import RewardSelection, BatchGenerate, BatchResolution, OtherRewardCreate, OtherRewardBulkCreate, BatchAction
 from app.services import group_tasks as tasks, reward_batches as rewards
 from app.storage import group_workflow as store
 
@@ -309,6 +309,59 @@ class RewardBatchTests(WorkflowCase):
         result=rewards.preview_view(current)
         self.assertEqual(len(result["identity_issues"]),1)
         self.assertEqual(result["excluded_rows"],[])
+
+    def test_skip_missing_identity_and_generate_txt_for_remaining_player(self):
+        _, _, selection = self.prepare()
+        missing = entry(player="1234567890123456788", ori="10001(2001)")
+        missing.update(key="group_a_3", row_number=3)
+        with patch.object(rewards, "read_roster_snapshot", AsyncMock(return_value=snapshot([entry(), missing]))):
+            record = asyncio.run(rewards.create_other_reward(OtherRewardCreate(
+                payout_date="2026-10-14", source_id="group_a", player_id=missing["player_id"],
+                amount=25, reason="合成抽奖",
+            ), LOGIN))
+        selection.other_reward_ids = [record["id"]]
+        fresh = snapshot()
+        with patch.object(rewards, "read_roster_snapshot", AsyncMock(return_value=fresh)):
+            preview = asyncio.run(rewards.create_preview(selection, LOGIN))
+            self.assertFalse(preview["ready"])
+            issue, = preview["identity_issues"]
+            self.assertEqual(issue["player_id"], missing["player_id"])
+            self.assertEqual(issue["message"], "最新名单中无此身份")
+            self.assertFalse(issue["can_choose"])
+            resolved = rewards.resolve_preview(preview["id"], BatchResolution(
+                expected_revision=preview["revision"], identity_choices={issue["row_id"]: "__skip__"},
+            ), LOGIN)
+            refreshed = asyncio.run(rewards.create_preview(selection, LOGIN))
+
+        self.assertTrue(resolved["ready"])
+        self.assertEqual(resolved["identity_issues"], [])
+        excluded, = resolved["excluded_rows"]
+        self.assertEqual(excluded["player_id"], missing["player_id"])
+        self.assertEqual(excluded["exclusion_reason"], "人工确认不发放（最新名单中无此身份）")
+        self.assertEqual(refreshed["identity_choices"], {})
+        self.assertEqual(refreshed["identity_issues"], [issue])
+        self.assertFalse(refreshed["ready"])
+
+        batch = self.generate(resolved, roster=fresh)
+        self.assertEqual(batch["excluded_rows"], [excluded])
+        self.assertEqual(rewards.download_batch(batch["id"], LOGIN)[0], b"6389\t818043063\t301-500\r\n")
+
+    def test_skipping_only_identity_issue_with_no_payable_rows_cannot_generate(self):
+        _, _, selection = self.prepare()
+        fresh = snapshot([entry(player="unrelated-player")])
+        with patch.object(rewards, "read_roster_snapshot", AsyncMock(return_value=fresh)):
+            preview = asyncio.run(rewards.create_preview(selection, LOGIN))
+        issue, = preview["identity_issues"]
+        resolved = rewards.resolve_preview(preview["id"], BatchResolution(
+            expected_revision=preview["revision"], identity_choices={issue["row_id"]: "__skip__"},
+        ), LOGIN)
+
+        self.assertEqual(resolved["identity_issues"], [])
+        self.assertEqual(resolved["selected_rows"], [])
+        self.assertFalse(resolved["ready"])
+        with self.assertRaises(HTTPException) as caught:
+            self.generate(resolved, roster=fresh)
+        self.assertEqual(caught.exception.status_code, 409)
 
     def test_other_reward_is_independent_and_positive(self):
         task,preview,_=self.prepare()

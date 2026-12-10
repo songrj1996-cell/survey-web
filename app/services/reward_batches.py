@@ -19,6 +19,9 @@ from app.services.task_records import aggregate_players
 from app.storage import group_workflow as store
 
 
+SKIP_IDENTITY_CHOICE = "__skip__"
+
+
 def _ledger():
     return store.read("ledger", "payouts") or {"batches": {}, "claims": {}, "idempotency": {}}
 
@@ -307,9 +310,13 @@ def _reconcile(rows, snapshot, identity_choices):
                 message = str(exc)
                 can_choose = False
         if message:
-            issues.append({"row_id": row["row_id"], "player_id": row["player_id"], "task": row["task"],
-                           "message": message, "can_choose": can_choose,
-                           "candidates": candidates, "selected_key": selected or ""})
+            if not can_choose and selected == SKIP_IDENTITY_CHOICE:
+                row["exclusion_reason"] = f"人工确认不发放（{message}）"
+                excluded.append(row)
+            else:
+                issues.append({"row_id": row["row_id"], "player_id": row["player_id"], "task": row["task"],
+                               "message": message, "can_choose": can_choose,
+                               "candidates": candidates, "selected_key": selected or ""})
             continue
         row.update(identity=identity, account=ori, uid=uid, zoneid=zoneid, sheet=identity["group_name"])
         before = row.get("previous_identity") or {"ori": row.get("previous_account", ""), "status": row.get("previous_status", "")}
