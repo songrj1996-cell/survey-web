@@ -1,5 +1,6 @@
 """Product entry and frozen inputs for the replacement, using synthetic data."""
 from copy import deepcopy
+import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -9,7 +10,7 @@ from app.core.llm_model_registry import check_configuration, environment_default
 from app.schemas.llm_model_settings import ModelConfiguration
 from app.schemas.requests import ReportVersionRequest
 from app.services import llm_model_settings, report_history, report_modes, report_versions, survey_service
-from app.services.report_postwrite_inputs import freeze_inputs
+from app.services.report_postwrite_inputs import freeze_inputs, qa_context, validate_frozen
 from tests.test_report_postwrite_audit import session
 from tests.test_report_postwrite_flow import events, fake_collect, quick_plan_fixture, runtime
 
@@ -24,8 +25,6 @@ BACKGROUND = {
 
 class QuickPostwriteTest(unittest.IsolatedAsyncioTestCase):
     async def test_new_quick_writes_with_confirmed_plan_and_selected_sources_only(self):
-        import json
-
         current = {**session(), "report_mode": "quick", "qualitative_context": BACKGROUND,
                    "selected_question_keys": ["1", "3"]}
         current["plan"] = quick_plan_fixture(current, [
@@ -207,6 +206,68 @@ class QuickPostwriteTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frozen["postwrite_packet"], original_packet)
         page = report_modes.report_source_page({"input_snapshot": frozen}, limit=1)
         self.assertEqual(page["items"][0]["ids"]["Synthetic ID"], "A-1")
+
+    def test_qa_context_maps_frozen_player_ids_without_changing_writer_packet(self):
+        discord = "What is your Discord UserID?"
+        adv = "What is your account for ADV server?"
+        source = {
+            "report_mode": "quick",
+            "rows": [["Feedback", discord, adv], ["Synthetic feedback", "000123", "ADV-A"],
+                     ["More synthetic feedback", "", "ADV-B"]],
+            "confirmed_columns": [
+                {"role": "open_text", "name": "Feedback", "column_indexes": [0]},
+                {"role": "id", "name": discord, "column_indexes": [1]},
+                {"role": "mlbbid", "name": adv, "column_indexes": [2]},
+            ],
+        }
+        frozen = freeze_inputs(source)
+        original_packet = deepcopy(frozen["postwrite_packet"])
+        report_modes.freeze_source_player_fields(frozen, source)
+        self.assertEqual(validate_frozen(frozen), original_packet)
+        before_qa = deepcopy(frozen)
+        report = "# 合成报告\n\n玩家 P00002 提供了反馈。"
+        audit = {"status": "partial"}
+        for quick in (True, False):
+            with self.subTest(quick=quick):
+                intro, raw_payload = qa_context(report, frozen, audit, quick=quick).split("\n", 1)
+                self.assertIn("sources.source_units 中的 player", intro)
+                self.assertIn("player_ids", intro)
+                expected = {"report": report, "sources": original_packet,
+                            "player_ids": {"P00002": {discord: "000123", adv: "ADV-A"},
+                                           "P00003": {adv: "ADV-B"}}}
+                if not quick:
+                    expected["audit"] = audit
+                self.assertEqual(json.loads(raw_payload), expected)
+        self.assertEqual(frozen, before_qa)
+        self.assertEqual(validate_frozen(frozen), original_packet)
+
+    def test_qa_context_merges_nonempty_player_ids_across_questions(self):
+        frozen = {"postwrite_packet": {}, "source_questions": [
+            {"sources": [{"source_id": "P00002", "ids": {"Discord": "000123"}}]},
+            {"sources": [{"source_id": "P00002", "ids": {
+                "Discord": "", "ADV": "ADV-A", "Blank": "  ", "Number": 123, "Missing": None,
+            }}]},
+        ]}
+        payload = json.loads(qa_context("# 合成报告", frozen, quick=True).split("\n", 1)[1])
+        self.assertEqual(payload["player_ids"], {"P00002": {"Discord": "000123", "ADV": "ADV-A"}})
+
+    def test_qa_context_accepts_old_snapshots_without_player_ids(self):
+        packet = freeze_inputs(session())["postwrite_packet"]
+        snapshots = (
+            {"postwrite_packet": packet},
+            {"postwrite_packet": packet, "source_questions": [{"sources": [
+                {"source_id": "P00002"}, {"source_id": "P00003", "ids": {}},
+            ]}]},
+        )
+        for frozen in snapshots:
+            for quick in (True, False):
+                with self.subTest(has_source_questions="source_questions" in frozen, quick=quick):
+                    intro, raw_payload = qa_context("# 合成报告", frozen, quick=quick).split("\n", 1)
+                    self.assertNotIn("player_ids", intro)
+                    expected = {"report": "# 合成报告", "sources": packet}
+                    if not quick:
+                        expected["audit"] = None
+                    self.assertEqual(json.loads(raw_payload), expected)
 
     def test_retired_catalog_key_is_readable_only_in_an_exact_frozen_configuration(self):
         configuration = ModelConfiguration.model_validate(environment_defaults()).model_dump()
