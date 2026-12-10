@@ -46,19 +46,16 @@ def _require_fresh_preview(ledger, identifier):
 
 
 def choices(login):
-    require_permission(login, "reward")
+    permissions = _get_user_permission_levels(login)
+    require_permission(login, "reward", permissions=permissions)
     access = record_scope(login)
-    may_write = not config.FEISHU_LOGIN_REQUIRED or _get_user_permission_levels(login).get("reward") == "use"
+    may_write = not config.FEISHU_LOGIN_REQUIRED or permissions.get("reward") == "use"
     ledger = _ledger()
     settlements = tasks._paid_task_settlements(ledger)
-    available = []
-    for task in store.list_records("tasks"):
-        if not task.get("deleted_at") and access.can_read(task):
-            item = tasks.task_view(task, login, summary=True, access=access, settlements=settlements)
-            item["consumed"] = ledger["claims"].get("task:" + task["id"])
-            item["selectable"] = (tasks.reward_ready(task)
-                                  and may_write and not item["consumed"])
-            available.append(item)
+    available = tasks.task_list_items(access, can_edit=permissions.get("annotate") == "use", settlements=settlements)
+    for item in available:
+        item["consumed"] = ledger["claims"].get("task:" + item["id"])
+        item["selectable"] = item["reward_ready"] and may_write and not item["consumed"]
     others = []
     for record in store.list_records("other_rewards"):
         if access.can_read(record):

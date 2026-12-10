@@ -15,6 +15,7 @@ from app.core import config
 from app.core.parsing import parse_file_with_cell_metadata
 from app.core.player_identity import PlayerIdentityIndex, player_identity_key
 from app.schemas.group_tasks import FeedbackMapping, TaskRules
+from app.services import auth
 from app.services.feature_access import owner_identity, require_permission
 from app.services.group_access import record_scope, require_record
 from app.services.llm_model_settings import model_operation
@@ -23,6 +24,12 @@ from app.storage import group_workflow as store
 LABELS = ("优秀反馈", "有效反馈", "无效反馈")
 ACTIVE_RUNS = {"queued", "running"}
 EDITABLE_SETTINGS = {"name", "payout_date", "base_reward", "excellent_reward", "group_source_id", "group_name", "group_source_ids", "group_names"}
+_SUMMARY_OMIT = {
+    "feedback", "feedback_versions", "events", "uploads", "headers", "duplicate_groups", "input_issues",
+    "confirmation_issues", "roster_snapshot", "runs", "quality_review_completed_key",
+    "can_edit", "settlement", "settlement_unavailable", "quality_edit_lock", "queue_position", "consumed", "selectable",
+}
+_task_summary_cache = {}
 
 
 def now() -> str:
@@ -696,22 +703,34 @@ def reward_source_task(task):
 
 
 def reward_ready(task):
-    current = reward_source_task(task)
+    current = _copy_for_checks(task)
+    current.update(roster_snapshot=None, roster_error="")
+    _refresh_checks(current)
+    return _reward_ready_from_checks(current, readiness_issues(current))
+
+
+def _reward_ready_from_checks(current, issues, complete=None):
     return (not current.get("deleted_at") and (current.get("run") or {}).get("status") not in ACTIVE_RUNS
-            and annotation_settings(current)["quality"] and not readiness_issues(current) and annotation_complete(current))
+            and annotation_settings(current)["quality"] and not issues
+            and (annotation_complete(current) if complete is None else complete))
 
 
-def annotation_status(task):
+def annotation_status(task, *, issues=None):
     options = annotation_settings(task)
+    if issues is None:
+        issues = readiness_issues(task)
     eligible = [row for row in task["feedback"] if not row.get("excluded") and row.get("gate", {}).get("status") in ("pass", "not_applicable")]
     ai_complete = all(row.get("ai_complete") for row in eligible)
     review_ids = [row["id"] for row in eligible if row.get("ai_complete") and float((row.get("ai") or {}).get("ai_prob", 0)) >= config.ANNOTATE_AI_REVIEW_THRESHOLD]
-    reviewed_ids = [row["id"] for row in eligible if row["id"] in review_ids and (row.get("ai_reviewed") or task.get("ai_confirmation_complete"))]
-    quality_complete = all(row.get("confirmed_ai") or quality_result_complete(task, row) for row in eligible)
+    review_id_set = set(review_ids)
+    reviewed_ids = [row["id"] for row in eligible if row["id"] in review_id_set and (row.get("ai_reviewed") or task.get("ai_confirmation_complete"))]
+    quality_rows = [row for row in eligible if not row.get("confirmed_ai")]
+    quality_done = sum(quality_result_complete(task, row) for row in quality_rows)
+    quality_complete = quality_done == len(quality_rows)
     ai_confirmed = not eligible or task.get("ai_confirmation_complete", False)
-    complete = not readiness_issues(task) and (not options["ai_detect"] or ai_complete and ai_confirmed) and (not options["quality"] or quality_complete)
+    complete = not issues and (not options["ai_detect"] or ai_complete and ai_confirmed) and (not options["quality"] or quality_complete)
     phase = "columns"
-    if not readiness_issues(task):
+    if not issues:
         if options["ai_detect"] and not ai_complete:
             phase = "ai_progress"
         elif options["ai_detect"] and not ai_confirmed:
@@ -724,8 +743,7 @@ def annotation_status(task):
             "quality_complete": quality_complete, "review_ids": review_ids, "reviewed_ids": reviewed_ids,
             "review_threshold": config.ANNOTATE_AI_REVIEW_THRESHOLD, "high_threshold": config.ANNOTATE_AI_HIGH_THRESHOLD,
             "total": len(eligible), "ai_done": sum(bool(row.get("ai_complete")) for row in eligible),
-            "quality_total": sum(not row.get("confirmed_ai") for row in eligible),
-            "quality_done": sum(quality_result_complete(task, row) for row in eligible if not row.get("confirmed_ai"))}
+            "quality_total": len(quality_rows), "quality_done": quality_done}
 
 
 def _pending_quality_review(task: dict, annotation: dict) -> dict | None:
@@ -843,21 +861,28 @@ def stage_complete(task: dict, row: dict, stage: str) -> bool:
     return bool(row.get("ai_complete")) if stage == "ai" else effective_result(task, row)["complete"]
 
 
-def workflow_state(task: dict) -> dict:
+def workflow_state(task: dict, *, issues=None, complete=None, confirmation_issues=None) -> dict:
+    if issues is None:
+        issues = readiness_issues(task)
+    if complete is None:
+        complete = annotation_complete(task)
     maximum = 1
     if not rule_issues(task):
         maximum = 2
-        if not readiness_issues(task):
+        if not issues:
             maximum = 3
             eligible = [row for row in task["feedback"] if not row.get("excluded") and row.get("gate", {}).get("status") in ("pass", "not_applicable")]
             ai_reviewed = task.get("ai_confirmation_complete") and all(row.get("ai_complete") for row in eligible)
             if not task["rules"]["ai_detect"] or not eligible or ai_reviewed:
                 maximum = 4
-            if annotation_complete(task):
+            if complete:
                 maximum = 5
-                if task.get("confirmed_version") == task["version"] and not readiness_issues(task, settlement=True):
-                    maximum = 6
-    return {"max_step": maximum, "ai_enabled": task["rules"]["ai_detect"], "annotation_complete": annotation_complete(task)}
+                if task.get("confirmed_version") == task["version"]:
+                    if confirmation_issues is None:
+                        confirmation_issues = readiness_issues(task, settlement=True)
+                    if not confirmation_issues:
+                        maximum = 6
+    return {"max_step": maximum, "ai_enabled": task["rules"]["ai_detect"], "annotation_complete": complete}
 
 
 def readiness_issues(task: dict, *, settlement=False) -> list[dict]:
@@ -952,27 +977,22 @@ def _paid_task_settlements(ledger=None):
     return result
 
 
-def task_view(task: dict, login, *, summary=False, access=None, settlements=None) -> dict:
-    from app.services.task_records import aggregate_players
-    # Re-evaluate legacy saved checks under the current workflow without rewriting history.
-    task = deepcopy(task)
-    _refresh_checks(task)
-    result = deepcopy(task)
-    if not summary and task.get("headers") and "column_types" not in task:
-        from app.services.annotate_workflow import group_column_metadata
-        metadata = group_column_metadata([task["headers"], *[row["cells"] for row in task["feedback"]]])
-        result.update({key: value for key, value in metadata.items() if key not in result})
-    access = access or record_scope(login)
-    from app.services.auth import _get_user_permission_levels
-    permissions = _get_user_permission_levels(login)
-    result["can_edit"] = access.can_read(task) and permissions.get("annotate") == "use"
+def _copy_for_checks(task):
+    # Checks replace fields on the task and each row, leaving nested inputs intact.
+    return {**task, "feedback": [row.copy() for row in task["feedback"]]}
+
+
+def _task_view_fields(task, *, summary):
+    result = {key: value for key, value in task.items() if key not in _SUMMARY_OMIT} if summary else task.copy()
+    issues = readiness_issues(task)
+    annotation = annotation_status(task, issues=issues)
+    complete = annotation_complete(task)
     result["rules_locked"] = rules_locked(task)
     result["annotation_inputs_locked"] = annotation_inputs_locked(task)
-    result["reward_ready"] = reward_ready(task)
-    for saved_run in [result.get("run"), *result.get("runs", [])]:
-        if saved_run:
-            saved_run.pop("owner_login", None)
-            saved_run.pop("pause_login", None)
+    if task.get("roster_snapshot") or task.get("roster_error"):
+        result["reward_ready"] = reward_ready(task)
+    else:
+        result["reward_ready"] = _reward_ready_from_checks(task, issues, complete)
     retained = [row for row in task["feedback"] if not row.get("excluded")]
     outcomes = [effective_result(task, row) for row in retained]
     result["summary"] = {
@@ -989,9 +1009,9 @@ def task_view(task: dict, login, *, summary=False, access=None, settlements=None
         status = "pausing" if run.get("pause_requested") else run["status"]
     elif not task["feedback"]:
         status = "draft"
-    elif readiness_issues(task):
+    elif issues:
         status = "input_issues"
-    elif not annotation_settings(task)["quality"] and annotation_status(task)["complete"]:
+    elif not annotation["options"]["quality"] and annotation["complete"]:
         status = "annotation_done"
     elif task["rules"]["ai_detect"] and not task.get("ai_confirmation_complete") and all(stage_complete(task, row, "ai") for row in retained) and any(row.get("gate", {}).get("status") in ("pass", "not_applicable") for row in retained):
         status = "awaiting_ai_confirmation"
@@ -1002,65 +1022,124 @@ def task_view(task: dict, login, *, summary=False, access=None, settlements=None
     else:
         status = "awaiting_confirmation"
     result["status"] = status
+    if run:
+        saved_run = {key: value for key, value in run.items() if key not in ("owner_login", "pause_login")}
+        if run.get("stage") == "quality":
+            # Recheck cached progress for display only.
+            complete_ids = {row["id"] for row in task["feedback"] if stage_complete(task, row, "quality")}
+            saved_run["completed_ids"] = [identifier for identifier in run.get("completed_ids", []) if identifier in complete_ids]
+        result["run"] = saved_run
+    confirmation_issues = None if summary else readiness_issues(task, settlement=True)
+    result["workflow"] = workflow_state(task, issues=issues, complete=complete, confirmation_issues=confirmation_issues)
+    result["annotation"] = annotation
+    result["annotation_issues"] = issues
     if summary:
-        settlement_map = _paid_task_settlements() if settlements is None else settlements
-    else:
-        try:
-            ledger = _read_payout_ledger()
-            active_batch = _active_quality_batch(task["id"], ledger)
-        except (OSError, ValueError):
-            settlement_map = {"__unavailable__": True}
-            result["quality_edit_lock"] = {"status": "unavailable"}
-        else:
-            settlement_map = _paid_task_settlements(ledger) if settlements is None else settlements
-            if active_batch:
-                batch_id, batch = active_batch
-                result["quality_edit_lock"] = {
-                    "batch_id": batch_id,
-                    "status": batch.get("status", "pending"),
-                    "can_open": bool(permissions.get("reward")) and access.can_read(batch),
-                }
+        return result
+    result["confirmation_issues"] = confirmation_issues
+    return result
+
+
+def _apply_settlement(result, settlement_map):
     if settlement_map.get("__unavailable__"):
         result["settlement_unavailable"] = True
-    paid = settlement_map.get(task["id"])
+    paid = settlement_map.get(result["id"])
     if paid:
-        result["settlement"] = {**paid, "changed": paid["version"] != task["version"]}
-    result["workflow"] = workflow_state(task)
-    result["annotation"] = annotation_status(task)
-    result.pop("quality_review_completed_key", None)
-    if not summary:
-        result["annotation"]["quality_review"] = _pending_quality_review(task, result["annotation"])
-    if (result.get("run") or {}).get("stage") == "quality":
-        # Recheck cached progress for display only; never rewrite a saved run on read.
-        complete_ids = {row["id"] for row in task["feedback"] if stage_complete(task, row, "quality")}
-        result["run"]["completed_ids"] = [identifier for identifier in result["run"].get("completed_ids", [])
-                                            if identifier in complete_ids]
-    result["annotation_issues"] = readiness_issues(task)
-    result["confirmation_issues"] = readiness_issues(task, settlement=True)
-    if result.get("roster_snapshot"):
-        result["roster_snapshot"].pop("entries", None)
+        result["settlement"] = {**paid, "changed": paid["version"] != result["version"]}
+
+
+def task_view(task: dict, login, *, summary=False, access=None, settlements=None) -> dict:
+    # Re-evaluate legacy saved checks under the current workflow without rewriting history.
+    task = _copy_for_checks(task) if summary else deepcopy(task)
+    _refresh_checks(task)
+    result = _task_view_fields(task, summary=summary)
+    access = access or record_scope(login)
+    permissions = auth._get_user_permission_levels(login)
+    result["can_edit"] = access.can_read(task) and permissions.get("annotate") == "use"
     if summary:
-        for key in ("feedback", "feedback_versions", "events", "uploads", "headers", "duplicate_groups", "input_issues", "confirmation_issues", "roster_snapshot", "runs"):
-            result.pop(key, None)
-        return result
+        settlement_map = _paid_task_settlements() if settlements is None else settlements
+        _apply_settlement(result, settlement_map)
+        return deepcopy(result)
+
+    try:
+        ledger = _read_payout_ledger()
+        active_batch = _active_quality_batch(task["id"], ledger)
+    except (OSError, ValueError):
+        settlement_map = {"__unavailable__": True}
+        result["quality_edit_lock"] = {"status": "unavailable"}
+    else:
+        settlement_map = _paid_task_settlements(ledger) if settlements is None else settlements
+        if active_batch:
+            batch_id, batch = active_batch
+            result["quality_edit_lock"] = {
+                "batch_id": batch_id,
+                "status": batch.get("status", "pending"),
+                "can_open": bool(permissions.get("reward")) and access.can_read(batch),
+            }
+    _apply_settlement(result, settlement_map)
+    if task.get("headers") and "column_types" not in task:
+        from app.services.annotate_workflow import group_column_metadata
+        metadata = group_column_metadata([task["headers"], *[row["cells"] for row in task["feedback"]]])
+        result.update({key: value for key, value in metadata.items() if key not in result})
+    result.pop("quality_review_completed_key", None)
+    result["annotation"]["quality_review"] = _pending_quality_review(task, result["annotation"])
+    for saved_run in result.get("runs", []):
+        if saved_run:
+            saved_run.pop("owner_login", None)
+            saved_run.pop("pause_login", None)
+    if result.get("roster_snapshot"):
+        result["roster_snapshot"] = result["roster_snapshot"].copy()
+        result["roster_snapshot"].pop("entries", None)
     result.pop("feedback_versions", None)
     for row in result["feedback"]:
         row["outcome"] = effective_result(task, row)
         row["answers"] = [{"column": index, "question": task["headers"][index], "question_zh": (task.get("headers_zh") or task["headers"])[index], "answer": _cell(row, index)}
                           for index in (task.get("mapping") or {}).get("open_text_cols", [])]
+    from app.services.task_records import aggregate_players
     result["players"] = aggregate_players(task)
     return result
 
 
+def task_list_items(access, *, can_edit, settlements, with_queue=False):
+    global _task_summary_cache
+    # Publish a fresh snapshot so missing files and old directories are dropped.
+    previous = _task_summary_cache
+    current = {}
+    visible = []
+    queued = []
+    revisions = {path: entry[0] for path, entry in previous.items()}
+    for path, stamp, document in store.iter_record_changes("tasks", revisions):
+        if document is None:
+            public = previous[path][1]
+        elif document.get("deleted_at"):
+            run = document.get("run") or {}
+            public = {"id": document["id"], "deleted_at": document["deleted_at"],
+                      "run": {key: run[key] for key in ("status", "schedule_at", "queued_at", "id") if key in run}}
+        else:
+            _refresh_checks(document)
+            public = _task_view_fields(document, summary=True)
+        current[path] = (stamp, public)
+        run = public.get("run") or {}
+        if with_queue and run.get("status") == "queued":
+            queued.append((run.get("schedule_at", run["queued_at"]), run["id"], public["id"]))
+        if not public.get("deleted_at") and access.can_read(public):
+            item = deepcopy(public)
+            item["can_edit"] = can_edit
+            _apply_settlement(item, settlements)
+            visible.append(item)
+    _task_summary_cache = current
+    if with_queue:
+        queued.sort(key=lambda entry: entry[:2])
+        positions = {item[2]: index for index, item in enumerate(queued, start=1)}
+        for item in visible:
+            item["queue_position"] = positions.get(item["id"])
+    return visible
+
+
 def list_tasks(login, *, feature="annotate") -> list[dict]:
-    require_permission(login, feature)
+    permissions = auth._get_user_permission_levels(login)
+    require_permission(login, feature, permissions=permissions)
     access = record_scope(login)
-    settlements = _paid_task_settlements()
-    result = [task_view(task, login, summary=True, access=access, settlements=settlements) for task in store.list_records("tasks") if not task.get("deleted_at") and access.can_read(task)]
+    result = task_list_items(access, can_edit=permissions.get("annotate") == "use",
+                             settlements=_paid_task_settlements(), with_queue=True)
     result.sort(key=lambda item: item["created_at"], reverse=True)
-    queue = sorted((item for item in store.list_records("tasks") if (item.get("run") or {}).get("status") == "queued"),
-                   key=lambda item: (item["run"].get("schedule_at", item["run"]["queued_at"]), item["run"]["id"]))
-    positions = {item["id"]: index + 1 for index, item in enumerate(queue)}
-    for item in result:
-        item["queue_position"] = positions.get(item["id"])
     return result

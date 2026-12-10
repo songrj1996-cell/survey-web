@@ -57,6 +57,7 @@ function environment(){
     querySelector(selector){if(!this.queries.has(selector))this.queries.set(selector,new Element());return this.queries.get(selector);}
     insertAdjacentHTML(where,html){this.innerHTML+=html;}
     getBoundingClientRect(){return {right:100};}
+    focus(){}
   }
   const nodes=new Map(),requests=[],toasts=[];
   const $=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
@@ -78,6 +79,11 @@ function environment(){
 }
 async function checks(){
   const env=environment(),{tests,$}=env;
+  const loading=env.context.window.GroupTasks.list();
+  assert.match($('group-tasks-panel').innerHTML,/<h1[^>]*>质量标注<\/h1>[\s\S]*role="status">正在加载…/);
+  await loading;
+  assert.equal($('gw-list-loading').hidden,true);
+  assert.equal($('gw-list-content').hidden,false);
   for(const [name,task,label,tone,button] of cases){
     const before=JSON.stringify(task),state=tests.listState(task);
     assert.equal(state.label,label,name);assert.equal(state.tone,tone,name);assert.equal(state.button,button,name);
@@ -104,8 +110,8 @@ async function checks(){
   tests.renderList([fixture({status:'confirmed',annotation:completeAnnotation,settlement:paid}),fixture({status:'confirmed',annotation:completeAnnotation})]);
   assert.match($('gw-task-list').innerHTML,/gw-list-badge--settled/);
   assert.match($('gw-task-list').innerHTML,/data-gw="settings"/,'settlement cannot disable task settings');
-  assert.match($('gw-list-summary').innerHTML,/可结算任务<strong>1/);
-  assert.match($('gw-list-summary').innerHTML,/已结算任务<strong>1/);
+  assert.match($('gw-list-summary').innerHTML,/可结算任务<\/span><small>点击筛选<\/small><strong>1/);
+  assert.match($('gw-list-summary').innerHTML,/已结算任务<\/span><small>点击筛选<\/small><strong>1/);
   tests.renderList([fixture({status:'incomplete',run:run(),settlement:{...paid,changed:true}})]);
   assert.match($('gw-task-list').innerHTML,/gw-list-badge--error/);
   assert.match($('gw-task-list').innerHTML,/gw-settled-badge/);
@@ -132,6 +138,58 @@ async function checks(){
   env.setItems([stopped,recovered]);await env.context.window.GroupTasks.list();
   $('gw-list-filter').oninput({target:{value:'无匹配项'}});assert.match($('gw-task-list').innerHTML,/尚无匹配任务/);
   $('gw-list-filter').oninput({target:{value:''}});
+  const september=fixture({id:'sept',owner_name:'研究员甲',status:'confirmed',
+    rules:{name:'九月体验',group_names:['青鸟小组','体验小组'],payout_date:'2026-09-30'}});
+  const october=fixture({id:'oct',owner_name:'研究员乙',status:'confirmed',settlement:paid,
+    rules:{name:'十月体验',group_name:'青鸟小组',payout_date:'2026-10-01'}});
+  const undated=fixture({id:'undated',owner_name:'研究员甲',status:'draft',
+    rules:{name:'日期待定',group_name:'体验小组',payout_date:null}});
+  env.setItems([september,october,undated]);await env.context.window.GroupTasks.list();
+  const panel=$('group-tasks-panel');
+  const filter=(gwFilter,fields={})=>panel.listeners.click({target:{closest:selector=>
+    selector==='[data-gw-filter]'?{dataset:{gwFilter,...fields}}:null}});
+  await filter('card',{listStatus:'ready'});
+  assert.match($('gw-list-summary').innerHTML,/data-list-status="ready" aria-pressed="true"/);
+  assert.match($('gw-list-facets').innerHTML,/状态：可结算/);
+  assert.equal($('gw-list-count').textContent,'匹配 1 / 3 个任务');
+  await filter('card',{listStatus:'ready'});
+  assert.equal($('gw-list-count').textContent,'匹配 3 / 3 个任务');
+  $('gw-list-filter').oninput({target:{value:'青鸟'}});
+  assert.equal($('gw-list-count').textContent,'匹配 2 / 3 个任务');
+  await filter('open',{key:'owner'});
+  assert.match($('gw-list-facets').innerHTML,/aria-expanded="true" aria-controls="gw-list-menu-owner"/);
+  assert.match($('gw-list-facets').innerHTML,/role="listbox" aria-label="负责人"/);
+  await filter('option',{key:'owner',value:'研究员甲'});
+  assert.equal($('gw-list-count').textContent,'匹配 1 / 3 个任务');
+  env.setItems([october,undated]);await env.poll();
+  assert.equal($('gw-list-count').textContent,'匹配 0 / 2 个任务');
+  assert.match($('gw-list-facets').innerHTML,/负责人：研究员甲/);
+  env.setItems([october]);await env.context.window.GroupTasks.list();
+  await filter('open',{key:'owner'});
+  assert.match($('gw-list-facets').innerHTML,/aria-selected="true"[^>]*data-value="研究员甲"/);
+  await filter('reset');
+  assert.equal($('gw-list-count').textContent,'匹配 1 / 1 个任务');
+  env.setItems([september,october,undated]);await env.poll();
+  await filter('open',{key:'date'});
+  await filter('day',{value:'2026-10-01'});
+  await filter('month',{value:'-1'});
+  await filter('day',{value:'2026-09-30'});
+  await filter('apply-date');
+  assert.equal($('gw-list-count').textContent,'匹配 2 / 3 个任务');
+  assert.match($('gw-list-facets').innerHTML,/发奖日期：2026-09-30 ~ 2026-10-01/);
+  await env.context.window.GroupTasks.open({home:true});
+  assert.equal($('gw-list-count').textContent,'匹配 3 / 3 个任务');
+  assert.match($('gw-list-facets').innerHTML,/发奖日期：全部/);
+  await filter('open',{key:'date'});
+  await filter('day',{value:'2026-09-30'});
+  await filter('apply-date');
+  assert.equal($('gw-list-count').textContent,'匹配 1 / 3 个任务');
+  assert.match($('gw-list-facets').innerHTML,/发奖日期：2026-09-30</);
+  await filter('open',{key:'date'});
+  assert.match($('gw-list-facets').innerHTML,/2026-09-30，有发奖任务/);
+  await filter('clear-date');
+  await filter('apply-date');
+  assert.equal($('gw-list-count').textContent,'匹配 3 / 3 个任务');
   // Use the actual delegated list button handler. It must open the matching stage without POSTing.
   for(const selected of [stopped,fixture({run:run('ai'),annotation:aiAnnotation,workflow:{max_step:3},rules:{name:'AI 合成任务',ai_detect:true}})]){
     env.setSelected(selected);

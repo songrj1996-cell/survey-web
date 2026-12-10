@@ -18,10 +18,10 @@ def owner_identity(login: dict | None) -> dict:
     return result
 
 
-def require_permission(login: dict | None, feature: str, *, write: bool = False) -> None:
+def require_permission(login: dict | None, feature: str, *, write: bool = False, permissions=None) -> None:
     if not config.FEISHU_LOGIN_REQUIRED:
         return
-    level = _get_user_permission_levels(login).get(feature)
+    level = (_get_user_permission_levels(login) if permissions is None else permissions).get(feature)
     if not level or (write and level != "use"):
         raise HTTPException(403, "当前账号没有此操作权限")
     if feature == "members" and not _is_admin(login):
