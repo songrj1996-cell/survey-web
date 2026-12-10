@@ -5,7 +5,7 @@ import re
 import uuid
 
 from fastapi import HTTPException
-from app.core.player_identity import player_identity_key
+from app.core.player_identity import PlayerIdentityIndex, player_identity_key
 
 from app.schemas.reward_roster import RewardAnalyzeRequest
 from app.services import group_tasks as tasks
@@ -124,32 +124,31 @@ async def create_other_rewards_bulk(request, login):
     snapshot = await read_roster_snapshot(login)
     if request.source_id not in {source["id"] for source in snapshot["sources"]}:
         raise HTTPException(422, "所属群已停用或不存在，请刷新后重新选择")
-    by_player = defaultdict(list)
-    for row in snapshot["entries"]:
-        if row["source_id"] == request.source_id:
-            by_player[player_identity_key(row["player_id"])].append(row)
+    by_player = PlayerIdentityIndex(
+        (row["player_id"], row) for row in snapshot["entries"] if row["source_id"] == request.source_id
+    )
     records, issues, seen = [], [], {}
     created_at = tasks.now()
     for line_number, raw in enumerate(request.player_ids_text.splitlines(), 1):
         player_id = player_identity_key(raw)
         if not player_id:
             continue
+        candidates = by_player.matches(player_id) if len(player_id) <= 200 else []
+        identity = candidates[0] if len(candidates) == 1 else None
+        seen_key = player_identity_key(identity["player_id"]) if identity is not None else player_id
         issue = ""
-        if player_id in seen:
-            issue = f"playerid 与第 {seen[player_id]} 行重复"
+        if seen_key in seen:
+            issue = f"playerid 与第 {seen[seen_key]} 行重复"
         elif len(player_id) > 200:
             issue = "playerid 过长，请确认每行只有一个玩家"
-        else:
-            candidates = by_player.get(player_id, [])
-            if len(candidates) != 1:
-                issue = "所选群找不到该 playerid" if not candidates else "所选群存在多个匹配身份，请核对名单"
-            elif candidates[0]["identity_error"]:
-                issue = "名单身份或游戏账号错误，请核对名单"
-        seen.setdefault(player_id, line_number)
+        elif identity is None:
+            issue = "所选群找不到该 playerid" if not candidates else "所选群存在多个匹配身份，请核对名单"
+        elif identity["identity_error"]:
+            issue = "名单身份或游戏账号错误，请核对名单"
+        seen.setdefault(seen_key, line_number)
         if issue:
             issues.append({"line_number": line_number, "player_id": raw.strip(), "message": issue})
             continue
-        identity = candidates[0]
         records.append({"id": f"{identifier}_{len(records)}", **owner, "payout_date": payload["payout_date"],
                         "source_id": request.source_id, "player_id": identity["player_id"], "amount": request.amount,
                         "reason": payload["reason"], "candidate_key": identity["key"], "identity": identity,
@@ -255,9 +254,7 @@ def _collect_sources(selection, login):
 
 
 def _reconcile(rows, snapshot, identity_choices):
-    by_player = defaultdict(list)
-    for entry in snapshot["entries"]:
-        by_player[player_identity_key(entry["player_id"])].append(entry)
+    by_player = PlayerIdentityIndex((entry["player_id"], entry) for entry in snapshot["entries"])
     source_ids_by_name = defaultdict(set)
     for source in snapshot["sources"]:
         source_ids_by_name[source["id"].casefold()].add(source["id"])
@@ -272,7 +269,6 @@ def _reconcile(rows, snapshot, identity_choices):
             row["exclusion_reason"] = "任务中已手动排除该玩家奖励"
             excluded.append(row)
             continue
-        player_key = player_identity_key(row["player_id"])
         source_id = row.get("source_id")
         import_group = row.get("group", "") if row.get("source_kind") == "import" else ""
         group_issue = ""
@@ -282,8 +278,10 @@ def _reconcile(rows, snapshot, identity_choices):
                 source_id = next(iter(group_ids))
             else:
                 group_issue = f"导入所属群组“{import_group}”未唯一匹配当前名单来源"
-        candidates = [entry for entry in by_player[player_key] if player_key
-                      and not group_issue and (not source_id or entry["source_id"] == source_id)]
+        candidates = []
+        if not group_issue:
+            accept_source = (lambda entry: entry["source_id"] == source_id) if source_id else None
+            candidates = by_player.matches(row["player_id"], accept=accept_source)
         # Retired memberships cannot compete with an active identity. Unknown states
         # remain candidates so that missing configuration never silently pays a player.
         current_candidates = [entry for entry in candidates if entry.get("eligible") is not False]

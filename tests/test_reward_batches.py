@@ -64,6 +64,28 @@ class RewardBatchTests(WorkflowCase):
         _, _, issues, _ = rewards._reconcile([row], snapshot([entry(), entry(player='\u202a' + row['player_id'] + '\u202c', source='group_b')]), {})
         self.assertEqual(len(issues[0]['candidates']), 2)
 
+    def test_fresh_roster_uses_exact_match_within_selected_source_before_numeric_fallback(self):
+        exact = entry(player='0123', eligible=False)
+        alternative = entry(player='123', source='group_b', ori='1234567(2345)')
+        previous = entry(player='0123', source='group_b')
+        row = {'row_id': 'synthetic', 'player_id': '0123', 'task': '合成任务', 'sheet': '',
+               'source_kind': 'other', 'date': '2026-10-14', 'row_number': 1,
+               'total_reward': 100, 'previous_identity': previous}
+        fresh = snapshot([alternative, exact])
+        eligible, excluded, issues, _ = rewards._reconcile([row], fresh, {})
+        self.assertFalse(eligible or issues)
+        self.assertEqual(excluded[0]['matching_identities'], [exact])
+
+        row['source_id'] = 'group_b'
+        original = deepcopy(row)
+        eligible, excluded, issues, changes = rewards._reconcile([row], fresh, {})
+        self.assertFalse(excluded or issues)
+        self.assertEqual(eligible[0]['identity'], alternative)
+        self.assertEqual(eligible[0]['player_id'], '0123')
+        self.assertEqual(eligible[0]['previous_identity'], previous)
+        self.assertEqual(changes[0]['fields'], ['account'])
+        self.assertEqual(row, original)
+
     def test_unmatched_player_exclusion_persists_into_txt_and_stales_on_restore(self):
         from app.schemas.group_tasks import FeedbackCorrection
         task = self.make_task(labels=('优秀反馈', '有效反馈'))
@@ -158,6 +180,39 @@ class RewardBatchTests(WorkflowCase):
         self.assertTrue(preview['ready']);self.assertEqual(preview['result']['total_diamonds'],600)
         self.assertEqual(preview['result']['unique_accounts'],1)
         self.assertEqual(self.generate(preview)['total_diamonds'],600)
+
+    def test_two_tasks_with_and_without_leading_zero_export_one_account_with_both_sources(self):
+        padded_id, plain_id = '087881982316', '87881982316'
+        first = self.make_task(labels=('优秀反馈',))
+        second = self.make_task(labels=('有效反馈',))
+        tasks.update_rules(second['id'], second['version'], TaskRules(**{**second['rules'], 'name': '第二项任务'}), LOGIN)
+
+        def seed(current, player_id):
+            current['feedback'][0]['cells'][0] = player_id
+            current.update(roster_snapshot=None, confirmed_version=None)
+            tasks._refresh_checks(current)
+
+        selected = {}
+        for task, player_id in ((first, padded_id), (second, plain_id)):
+            store.mutate('tasks', task['id'], lambda current: seed(current, player_id))
+            selected[task['id']] = store.read('tasks', task['id'])['version']
+        store.create('sources', 'group_a', {'id': 'group_a', 'revision': 1, 'enabled': True})
+        roster_identity = entry(player=plain_id)
+        fresh = snapshot([roster_identity])
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=fresh)):
+            preview = asyncio.run(rewards.create_preview(RewardSelection(dates=['2026-10-14'], task_versions=selected), LOGIN))
+
+        self.assertTrue(preview['ready'])
+        self.assertEqual(preview['result']['unique_accounts'], 1)
+        self.assertEqual(preview['result']['total_diamonds'], 300)
+        self.assertEqual({row['player_id'] for row in preview['source_rows']}, {padded_id, plain_id})
+        self.assertEqual({row['task_id'] for row in preview['source_rows']}, set(selected))
+        self.assertTrue(all(row['identity'] == roster_identity for row in preview['selected_rows']))
+        batch = self.generate(preview, roster=fresh)
+        self.assertEqual(batch['source_rows'], preview['source_rows'])
+        self.assertEqual(batch['accounts'][0]['account'], roster_identity['ori'])
+        self.assertEqual(batch['accounts'][0]['player_ids'], [padded_id, plain_id])
+        self.assertEqual(batch['txt_preview'], '6389\t818043063\t301-300\r\n')
 
     def test_deleted_task_blocks_old_preview_but_keeps_historical_batch_and_claims(self):
         task,preview,_=self.prepare()
@@ -834,6 +889,26 @@ class OtherRewardBulkTests(WorkflowCase):
                 player_ids_text='001234567890123456789\n\u200e001234567890123456789'))
         self.assertEqual(caught.exception.detail['issues'][0]['line_number'], 2)
         self.assertEqual(len(store.list_records('other_rewards')), 1)
+
+    def test_numeric_aliases_can_resolve_but_cannot_duplicate_the_same_roster_row(self):
+        padded_id, plain_id = '087881982316', '87881982316'
+        roster_entry = entry(player=plain_id)
+        fresh = snapshot([roster_entry])
+        with self.assertRaises(HTTPException) as caught:
+            self.save(self.request(player_ids_text=f'{padded_id}\n{plain_id}'), roster=fresh)
+        self.assertEqual(caught.exception.status_code, 422)
+        self.assertEqual(caught.exception.detail['issues'][0]['line_number'], 2)
+        self.assertEqual(store.list_records('other_rewards'), [])
+
+        saved = self.save(self.request(player_ids_text=padded_id), roster=fresh)
+        self.assertEqual(saved['records'][0]['player_id'], plain_id)
+        self.assertEqual(saved['records'][0]['identity'], roster_entry)
+
+    def test_exact_bulk_matches_keep_two_distinct_roster_ids(self):
+        first = entry(player='0123')
+        second = {**entry(player='123', ori='1234567(2345)'), 'key': 'group_a_3', 'row_number': 3}
+        result = self.save(self.request(player_ids_text='0123\n123'), roster=snapshot([first, second]))
+        self.assertEqual([row['identity'] for row in result['records']], [first, second])
 
     def test_empty_players_reason_and_disabled_group_do_not_save(self):
         for changes in ({'player_ids_text': ' \n\t\n\u200e'}, {'player_ids_text': 'x' * 201},

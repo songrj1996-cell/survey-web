@@ -13,7 +13,7 @@ from fastapi import HTTPException
 
 from app.core import config
 from app.core.parsing import parse_file_with_cell_metadata
-from app.core.player_identity import player_identity_key
+from app.core.player_identity import PlayerIdentityIndex, player_identity_key
 from app.schemas.group_tasks import FeedbackMapping, TaskRules
 from app.services.feature_access import owner_identity, require_permission
 from app.services.group_access import record_scope, require_record
@@ -320,9 +320,7 @@ def _refresh_checks(task: dict) -> None:
         return
     snapshot = task.get("roster_snapshot")
     entries = (snapshot or {}).get("entries", [])
-    by_player = defaultdict(list)
-    for entry in entries:
-        by_player[player_identity_key(entry["player_id"])].append(entry)
+    by_player = PlayerIdentityIndex((entry["player_id"], entry) for entry in entries)
     if not snapshot or task.get("roster_error"):
         task["input_issues"].append({"kind": "roster", "message": task.get("roster_error") or "请读取已配置的飞书名单以核查身份"})
     for row in task["feedback"]:
@@ -337,8 +335,7 @@ def _refresh_checks(task: dict) -> None:
             row["issues"].append({"kind": "identity", "message": row["cell_issues"][str(mapping["id_col"])]})
         if row["adv"] and str(mapping.get("adv_col")) in row.get("cell_issues", {}) and "adv" not in edits:
             row["issues"].append({"kind": "adv", "message": "ADV：" + row["cell_issues"][str(mapping["adv_col"])]})
-        player_key = player_identity_key(row["player_id"])
-        candidates = by_player.get(player_key, []) if player_key else []
+        candidates = by_player.matches(row["player_id"])
         active = [item for item in candidates if item.get("eligible") is True]
         chosen = [item for item in active if item["key"] == edits.get("candidate_key")]
         row["reward_excluded"] = row["player_id"] in task.get("reward_exclusions", {})
