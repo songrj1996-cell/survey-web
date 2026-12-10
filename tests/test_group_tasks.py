@@ -9,8 +9,10 @@ from unittest.mock import patch, AsyncMock
 from fastapi import HTTPException
 from openpyxl import Workbook
 
+import annotate
 from app.core import config
-from app.schemas.group_tasks import (TaskRules, FeedbackMapping, DuplicateDecision, QualityOverride, FeedbackCorrection)
+from app.schemas.group_tasks import (TaskRules, FeedbackMapping, DuplicateDecision, QualityOverride,
+                                     FeedbackCorrection, TaskSettingsUpdate)
 from app.services import group_tasks as tasks
 from app.storage import group_workflow as store
 
@@ -38,10 +40,13 @@ class WorkflowCase(unittest.TestCase):
         self.addCleanup(self.patch.stop)
         self.addCleanup(self.tmp.cleanup)
 
-    def make_task(self, labels=("优秀反馈","优秀反馈","有效反馈","无效反馈"), requires_count=False, repeat=True, counts=None):
+    def make_task(self, labels=("优秀反馈","优秀反馈","有效反馈","无效反馈"), requires_count=False, repeat=True, counts=None,
+                  alternate_ids=None):
         created=tasks.create_task(TaskRules(name="合成体验任务", payout_date="2026-10-14", base_reward=100, excellent_reward=100,
                                           allow_repeat=repeat,requires_count=requires_count,min_count=3 if requires_count else None,ai_detect=False), LOGIN)
         rows=["playerid,回答,实际次数,ADV"]+[f"1234567890123456789,完整回答{i},{(counts or [3]*len(labels))[i]}," for i in range(len(labels))]
+        if alternate_ids is not None:
+            rows = [f"{line},{value}" for line, value in zip(rows, ("备用身份", *alternate_ids), strict=True)]
         created=tasks.upload_feedback(created["id"],created["version"],"feedback.csv","\n".join(rows).encode("utf-8-sig"),LOGIN)
         created=tasks.set_mapping(created["id"],created["version"],FeedbackMapping(id_col=0,open_text_cols=[1],count_col=2,adv_col=3),LOGIN)
         def seed(task):
@@ -56,6 +61,27 @@ class WorkflowCase(unittest.TestCase):
 
 
 class GroupTaskTests(WorkflowCase):
+    def test_id_detection_prefers_explicit_discord_id_over_username(self):
+        headers = ["时间戳", "你的Discord用户名是什么？", "你的Discord ID是什么？", "体验反馈"]
+        rows = [headers, ["2026-10-14", "testname", "1234567890123456789", "合成反馈"],
+                ["2026-10-15", "anothername", "1234567890123456788", "合成反馈"]]
+        self.assertEqual(annotate.detect_id_column(headers, rows), 2)
+        self.assertEqual(tasks._mapping_guess(headers, rows)["id_col"], 2)
+
+    def test_id_detection_ranks_samples_and_matches_strong_headers_without_rows(self):
+        for header in ("devid", "Dev ID", "Discord_ID", "player id", "WhatsAppId", "MLBB ID", "用户id", "Respondent ID"):
+            with self.subTest(header=header):
+                self.assertEqual(tasks._mapping_guess(["Discord", header])["id_col"], 1)
+
+        headers = ["Discord ID", "Dev ID"]
+        rows = [headers, ["testname", "001234567890"], ["anothername"], ["someone", "001234567891"]]
+        self.assertEqual(annotate.detect_id_column(headers, rows), 1)
+        self.assertEqual(tasks._mapping_guess(headers, rows)["id_col"], 1)
+        headers = ["Enter a valid Discord username", "WhatsApp", "Respondent"]
+        rows = [headers, ["123456789012", "testname", "001234567890"]]
+        self.assertEqual(annotate.detect_id_column(headers, rows), 2)
+        self.assertEqual(annotate.detect_id_column(["日期", "编号"], [["日期", "编号"]]), 1)
+
     def test_hidden_formatting_matches_both_sides_without_rewriting_sources(self):
         plain = entry()['player_id']
         for roster_id, feedback_id in (('\u202a' + plain + '\u202c', plain),
@@ -375,7 +401,6 @@ class GroupTaskTests(WorkflowCase):
                 TaskRules(group_source_ids=identifiers)
 
     def test_settings_preserve_annotations_and_lock_analysis_rules(self):
-        from app.schemas.group_tasks import TaskSettingsUpdate
         task=self.make_task(labels=('有效反馈',))
         task=tasks.override_quality(task['id'],task['feedback'][0]['id'],QualityOverride(expected_version=task['version'],label='优秀反馈',note='人工复核'),LOGIN)
         store.create('sources','note_only',{'id':'note_only','name':'仅备注群','enabled':True})
@@ -387,6 +412,113 @@ class GroupTaskTests(WorkflowCase):
         for key,value in [('requires_count',True),('allow_repeat',False),('announcement','改变标注依据'),('ai_detect',True)]:
             with self.assertRaises(HTTPException):
                 tasks.update_rules(task['id'],updated['version'],TaskRules(**{**updated['rules'],key:value}),LOGIN)
+
+    def test_change_id_column_preserves_annotation_and_rechecks_inputs(self):
+        new_ids = ("123456789000001", "123456789000001", "123456789000002", "")
+        task = self.make_task(repeat=False, requires_count=True, alternate_ids=new_ids)
+
+        def seed_completed(current):
+            current["rules"]["ai_detect"] = True
+            current["ai_confirmation_complete"] = True
+            current["run"] = {"id": "finished", "status": "completed", "stage": "quality", "completed_ids": []}
+            for index, row in enumerate(current["feedback"]):
+                row.update(ai={"ai_prob": 25, "reason": "合成检测"}, ai_complete=True,
+                           ai_reviewed=True, ai_decision={"is_ai": False}, confirmed_ai=False)
+                if index == 0:
+                    row["corrections"].update(player_id="legacy-player-id", count=4, adv="manual-adv",
+                                              candidate_key="group_a_2")
+                    row["manual_quality"] = {"label": "有效反馈", "note": "人工复核"}
+                    row["reviews"] = [{"kind": "quality", "note": "人工复核"}]
+            tasks._refresh_checks(current)
+
+        store.mutate("tasks", task["id"], seed_completed)
+        task = store.read("tasks", task["id"])
+        old_group = task["duplicate_groups"][0]
+        tasks.resolve_duplicate(task["id"], DuplicateDecision(expected_version=task["version"],
+                                group_id=old_group["id"], keep_response_id=task["feedback"][1]["id"]), LOGIN)
+        store.mutate("tasks", task["id"], lambda current: current.update(
+            roster_error="旧名单读取错误", confirmed_version=current["version"]))
+        before = store.read("tasks", task["id"])
+        self.assertTrue(tasks.annotation_complete(before))
+        self.assertTrue(before["duplicate_decisions"])
+        self.assertTrue(before["roster_snapshot"])
+
+        fields = {key: before["rules"][key] for key in ("name", "payout_date", "base_reward", "excellent_reward")}
+        view = tasks.update_settings(task["id"], TaskSettingsUpdate(expected_version=before["version"], id_col=4, **fields), LOGIN)
+        current = store.read("tasks", task["id"])
+
+        self.assertEqual(view["version"], before["version"] + 1)
+        self.assertEqual(current["version"], view["version"])
+        self.assertEqual(current["mapping"], {**before["mapping"], "id_col": 4})
+        self.assertEqual(current["duplicate_decisions"], {})
+        self.assertIsNone(current["roster_snapshot"])
+        self.assertEqual(current["roster_error"], "")
+        self.assertIsNone(current["confirmed_version"])
+        self.assertEqual([row["player_id"] for row in view["feedback"]], list(new_ids))
+        self.assertEqual(len(view["duplicate_groups"]), 1)
+        group = view["duplicate_groups"][0]
+        self.assertEqual(set(group["response_ids"]), {row["id"] for row in current["feedback"][:2]})
+        self.assertNotEqual(group["id"], old_group["id"])
+        self.assertIsNone(group["keep_response_id"])
+        self.assertFalse(any(row["excluded"] or row["identity"] for row in view["feedback"]))
+        self.assertIn("duplicate", {issue["kind"] for issue in view["input_issues"]})
+        self.assertTrue(any(issue["kind"] == "identity" and issue["response_id"] == current["feedback"][-1]["id"]
+                            for issue in view["input_issues"]))
+
+        for row, original in zip(current["feedback"], before["feedback"], strict=True):
+            for key in ("ai", "ai_complete", "ai_reviewed", "ai_decision", "confirmed_ai", "quality",
+                        "quality_complete", "manual_quality", "reviews", "judgment_history", "cells"):
+                self.assertEqual(row.get(key), original.get(key), key)
+            self.assertEqual(row["corrections"],
+                             {key: value for key, value in original["corrections"].items() if key != "player_id"})
+        self.assertEqual(current["feedback"][0]["count"], 4)
+        self.assertEqual(current["feedback"][0]["adv"], "manual-adv")
+        self.assertTrue(current["ai_confirmation_complete"])
+        self.assertEqual(current["run"], before["run"])
+
+    def test_id_column_settings_http_validation_and_locks(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.routers import group_tasks as routes
+
+        task = self.make_task(labels=("有效反馈",), alternate_ids=("123456789000001",))
+        app = FastAPI()
+        app.include_router(routes.router)
+        url = f"/api/group-tasks/{task['id']}/settings"
+        payload = {key: task["rules"][key] for key in ("name", "payout_date", "base_reward", "excellent_reward")}
+        payload.update(expected_version=task["version"], id_col=4)
+
+        with patch.object(routes, "_current_login", AsyncMock(return_value=LOGIN)), TestClient(app) as client:
+            for bad_index in (-1, 1, 2, 3, len(task["headers"]), True, "4", None):
+                with self.subTest(id_col=bad_index):
+                    response = client.put(url, json={**payload, "id_col": bad_index, "name": "不应部分保存"})
+                    self.assertEqual(response.status_code, 422, response.text)
+                    self.assertEqual(store.read("tasks", task["id"]), task)
+
+            for run in ({"status": "queued"}, {"status": "running"},
+                        {"status": "running", "pause_requested": True}, {"status": "pausing"}, {"status": "paused"}):
+                with self.subTest(run=run):
+                    store.mutate("tasks", task["id"], lambda current: current.update(run=run))
+                    response = client.put(url, json=payload)
+                    self.assertEqual(response.status_code, 409, response.text)
+                    self.assertIn("暂时不能修改", response.json()["detail"])
+                    self.assertEqual(store.read("tasks", task["id"])["mapping"]["id_col"], 0)
+
+            store.mutate("tasks", task["id"], lambda current: current.update(run=None))
+            batch = {"status": "pending", "task_versions": {task["id"]: {"version": task["version"]}}}
+            store.create("ledger", "payouts", {"batches": {"batch_test": batch}, "claims": {f"task:{task['id']}": "batch_test"}})
+            response = client.put(url, json=payload)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual(response.json()["detail"]["code"], "quality_edit_locked")
+            self.assertIn("未作废的奖励批次", response.json()["detail"]["message"])
+            self.assertEqual(store.read("tasks", task["id"]), task)
+
+            store.mutate("ledger", "payouts", lambda ledger: ledger["batches"]["batch_test"].update(status="voided"))
+            response = client.put(url, json=payload)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["mapping"]["id_col"], 4)
+            self.assertEqual(response.json()["version"], task["version"] + 1)
+            self.assertEqual(client.put(url, json=payload).status_code, 409)
 
     def test_upload_is_immutable_even_before_model_runs(self):
         task=self.make_task(labels=(None,))

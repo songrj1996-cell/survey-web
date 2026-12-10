@@ -380,8 +380,45 @@ window.GroupTasks = (() => {
     dirty=true;
     return true;
   }
+  function idColumnLockReason(current) {
+    const status = current.status;
+    if(status==='queued')return '任务正在排队，处理结束后可改选玩家唯一 ID 列。';
+    if(status==='running')return '任务正在标注，处理结束后可改选玩家唯一 ID 列。';
+    if(status==='pausing')return '任务正在暂停，暂时不能改选玩家唯一 ID 列。';
+    if(status==='paused')return '任务已暂停，请继续并完成标注后再改选玩家唯一 ID 列。';
+    if(current.quality_edit_lock?.status==='unavailable')return '暂时无法核对发奖批次占用，请稍后重试。';
+    if(current.quality_edit_lock?.status==='paid')return '任务关联的发奖批次已发放，无法改选玩家唯一 ID 列。';
+    if(current.quality_edit_lock)return '任务已被已保存的发奖批次引用，暂时不能改选玩家唯一 ID 列。';
+    return current.can_edit ? '' : '当前任务仅可查看。';
+  }
+  function idColumnHint(current, value) {
+    return idColumnLockReason(current) || (value!=='' && Number(value)!==task.mapping.id_col
+      ? '将按新列重算 player_id，并重置重复提交判定与名单快照；已有 AI 与人工标注结果会完整保留。'
+      : '仅重算玩家身份与名单核对，保留已有 AI/人工标注结果');
+  }
+  function syncIdColumnSetting(current) {
+    const field=root.querySelector('[data-settings-id-col]');
+    if(!field)return;
+    field.disabled=Boolean(ruleSave || idColumnLockReason(current));
+    const hint=$('gw-id-column-hint');
+    const message=idColumnHint(current,field.value);
+    if(hint.textContent!==message)hint.textContent=message;
+  }
+  function idColumnSetting() {
+    const mapping=task.mapping;
+    if(!task.uploads?.length||!mapping)return '';
+    const excluded=new Set([...mapping.open_text_cols,mapping.count_col,mapping.adv_col,...(task.empty_col_idxs||[])]);
+    const selectable=index=>!excluded.has(index) && task.feedback.some(row=>String(row.cells[index]??'').trim());
+    const options=task.headers.map((name,index)=>!selectable(index)?'':
+      `<option value="${index}" ${index===mapping.id_col?'selected':''}>${h(name||'未命名列')}（第 ${index+1} 列）</option>`).join('');
+    const currentExcluded=!selectable(mapping.id_col);
+    return `<label class="workflow-field"><span>玩家唯一 ID 列</span>
+      <select data-settings-id-col aria-describedby="gw-id-column-hint" ${disabled()}>
+        ${currentExcluded?`<option value="" selected disabled>当前是第 ${mapping.id_col+1} 列，请改选有效列</option>`:''}${options}
+      </select><small id="gw-id-column-hint" class="workflow-muted" aria-live="polite">${idColumnHint(task,String(mapping.id_col))}</small></label>`;
+  }
   function renderSettings() {
-    $('gw-content').innerHTML=`<div class="gw-m3-settings"><section><h2>任务设置</h2><div class="workflow-form-grid">${ruleField('name','任务名称')}${ruleField('payout_date','奖励发放日期','date','请手动确认发奖日期')}${ruleField('base_reward','每份基础奖励（钻石）','number')}${ruleField('excellent_reward','每份优秀额外奖励（钻石）','number','额外追加，不包含基础奖励')}${groupSetting()}</div><p class="workflow-muted">标注依据和原始反馈已固定。反馈有变化时，请新建任务。</p><div class="workflow-toolbar">${btn('save-settings','保存设置',true,!editable())}</div></section><section class="gw-delete-card"><h2>删除任务</h2><p class="workflow-muted">删除整条任务及标注记录，已生成的历史发奖批次保留。</p>${['queued','running','pausing'].includes(task.status)?'<p class="workflow-muted">正在排队、标注或暂停中，请等待任务已暂停或处理结束后再删除。</p>':task.status==='paused'?'<p class="workflow-muted">任务已暂停，可以删除；删除后将无法继续本任务。</p>':''}${btn('delete-task','删除任务',false,!deletable())}</section></div>`;
+    $('gw-content').innerHTML=`<div class="gw-m3-settings"><section><h2>任务设置</h2><div class="workflow-form-grid">${ruleField('name','任务名称')}${ruleField('payout_date','奖励发放日期','date','请手动确认发奖日期')}${ruleField('base_reward','每份基础奖励（钻石）','number')}${ruleField('excellent_reward','每份优秀额外奖励（钻石）','number','额外追加，不包含基础奖励')}${groupSetting()}${idColumnSetting()}</div><p class="workflow-muted">标注依据和原始反馈已固定。反馈有变化时，请新建任务。</p><div class="workflow-toolbar">${btn('save-settings','保存设置',true,!editable())}</div></section><section class="gw-delete-card"><h2>删除任务</h2><p class="workflow-muted">删除整条任务及标注记录，已生成的历史发奖批次保留。</p>${['queued','running','pausing'].includes(task.status)?'<p class="workflow-muted">正在排队、标注或暂停中，请等待任务已暂停或处理结束后再删除。</p>':task.status==='paused'?'<p class="workflow-muted">任务已暂停，可以删除；删除后将无法继续本任务。</p>':''}${btn('delete-task','删除任务',false,!deletable())}</section></div>`;
   }
   function renderRules() {
     const uploaded=task.uploads?.at(-1);
@@ -1428,7 +1465,9 @@ for (const filterId of [
         step=!incomplete&&task.headers?.length&&maxStep()>=2?2:1;
       }
       aiChoices=null;dirty=Boolean(uploadDraft);changedFields.clear();ruleSave=null;
-      const message=path==='settings'?'任务设置已保存，标注结果保持不变'
+      const message=path==='settings'?(Object.hasOwn(body,'id_col')
+        ?'已保存玩家唯一 ID 列，已重算玩家身份与重复提交，请重新核对名单。标注结果已保留。'
+        :'任务设置已保存，标注结果保持不变')
         :incomplete?'规则草稿已保存'
         :maxStep()<2?'规则已保存，请补齐任务名称、日期、奖励和次数要求'
         :step===2?'任务规则与反馈表已保存':'任务规则已保存，请选择反馈表后继续';
@@ -1467,6 +1506,11 @@ for (const filterId of [
       if(validateRuleForm())return;
       const body={};root.querySelectorAll('[data-rule]').forEach(el=>{body[el.dataset.rule]=['base_reward','excellent_reward'].includes(el.dataset.rule)?el.value===''?null:Number(el.value):el.value;});
       body.group_source_ids=selectedGroupIds();
+      const idColumn=root.querySelector('[data-settings-id-col]');
+      if(idColumn && idColumn.value!=='' && Number(idColumn.value)!==task.mapping.id_col){
+        if(idColumn.disabled)throw new Error($('gw-id-column-hint').textContent);
+        body.id_col=Number(idColumn.value);
+      }
       await saveRuleForm('settings',body);return;
     }
     if(name==='delete-task'){
@@ -1608,6 +1652,11 @@ for (const filterId of [
     if(el.matches('[data-task-group]'))updateGroupSummary(el);
   });
   root.addEventListener('change',e=>{
+    if(task && e.target.matches?.('[data-settings-id-col]')){
+      dirty=true;
+      syncIdColumnSetting(task);
+      return;
+    }
     if(!task||!e.target.dataset?.rule)return;
     updateFieldState(e.target);renderRuleValidation();
   });
@@ -1652,6 +1701,7 @@ for (const filterId of [
         const previousLock = task.quality_edit_lock, nextLock = latest.quality_edit_lock;
         const lockChanged = previousLock?.batch_id !== nextLock?.batch_id || previousLock?.status !== nextLock?.status
           || previousLock?.can_open !== nextLock?.can_open;
+        if(dirty && settingsView)syncIdColumnSetting(latest);
         if(latest.updated_at!==task.updated_at||latest.status!==task.status||lockChanged){
           if(!dirty){
             const wasProgress=['ai_progress','quality_progress'].includes(task.annotation?.phase)&&step>=3;
