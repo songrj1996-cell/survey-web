@@ -42,6 +42,7 @@ class TaskSettingsUpdate(BaseModel):
     excellent_reward: StrictInt = Field(ge=0, le=2147483647)
     group_source_id: str = Field(default="", max_length=128)
     group_source_ids: list[GroupSourceId] | None = Field(default=None, max_length=100)
+    id_col: StrictInt | None = Field(default=None, ge=0)
 
 
 class FeedbackMapping(BaseModel):

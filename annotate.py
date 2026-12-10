@@ -7,6 +7,7 @@
 两个功能可独立使用，也可组合（先 AI 识别，用户确认后再打标）。
 """
 
+from collections.abc import Sequence
 import io
 import json
 import re
@@ -26,6 +27,7 @@ from app.core.config import (
     ANNOTATE_QUALITY_SHORT_TEXT_MAX_CHARS,
     ANNOTATE_QUALITY_SHORT_TEXT_MAX_WORDS,
 )
+from app.core.player_identity import player_identity_key
 
 QUALITY_LABELS = {"无效反馈", "有效反馈", "优秀反馈", "N/A"}
 QUALITY_POLICY_VERSION = 5
@@ -149,19 +151,56 @@ _BOLD_FONT    = Font(bold=True)
 # 列检测
 # ============================================================
 
+_STRONG_ID_HEADER = re.compile(
+    r"(?<![a-z])(?:discord|dev|player|whatsapp|mlbb|玩家|用户|respondent|user)[\s_-]*id(?![a-z])"
+)
+_WEAK_ID_HEADER = re.compile(r"discord|whatsapp|respondent")
+_NAME_HEADER = re.compile(r"user[\s_-]*name|nick[\s_-]*name|用户名|昵称")
+_ID_WORD = re.compile(r"(?<![a-z])id(?![a-z])")
+_TIMESTAMP_HEADER = re.compile(r"timestamp|时间戳|提交时间|submitted at")
+_LONG_ID = re.compile(r"[0-9]{9,20}")
+
+
+def guess_id_column(headers: list[str], rows: Sequence[list] = ()) -> int | None:
+    """Rank matching headers using up to 100 data rows, excluding the header row."""
+    samples = rows[1:101]
+    best_index = None
+    best_score = 0.0
+    for index, header in enumerate(headers):
+        name = header.casefold().strip()
+        strong_header = _STRONG_ID_HEADER.search(name)
+        if _NAME_HEADER.search(name) and not (strong_header or _ID_WORD.search(name)):
+            continue
+        if strong_header:
+            header_score = 4
+        elif name == "id":
+            header_score = 3
+        elif _WEAK_ID_HEADER.search(name):
+            header_score = 1
+        else:
+            continue
+        values = [
+            value for row in samples
+            if index < len(row) and row[index] is not None and (value := player_identity_key(row[index]))
+        ]
+        numeric_share = sum(_LONG_ID.fullmatch(value) is not None for value in values) / len(values) if values else 0
+        score = header_score + 2 * numeric_share
+        if score > best_score:
+            best_index, best_score = index, score
+    return best_index
+
+
 def detect_id_column(headers: list[str], rows: list[list]) -> int:
-    """检测玩家 ID 列。
-    优先匹配常见 ID 关键词，找不到时默认第二列（index 1），与用户 prompt 约定一致。
-    """
-    for i, h in enumerate(headers):
-        hl = h.lower().strip()
-        if any(kw in hl for kw in [
-            "discordid", "discord_id", "discord", "whatsapp",
-            "mlbbid", "mlbb_id", "player_id", "playerid",
-            "玩家id", "用户id", "respondent",
-        ]):
-            return i
-    return min(1, len(headers) - 1)
+    """检测玩家 ID 列，证据不足时优先沿用第二列。"""
+    guess = guess_id_column(headers, rows)
+    if guess is not None:
+        return guess
+    default = min(1, len(headers) - 1)
+    if default >= 0 and _NAME_HEADER.search(headers[default].casefold()):
+        return next((i for i, h in enumerate(headers)
+                     if h.strip() and not _NAME_HEADER.search(h.casefold())
+                     and not _TIMESTAMP_HEADER.search(h.casefold())), default)
+    return default
 
 
 def detect_open_text_columns(rows: list[list], headers: list[str]) -> list[int]:

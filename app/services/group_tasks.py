@@ -64,7 +64,7 @@ def _ensure_version(task: dict, version: int, *, allow_busy=False, allow_paused=
     if task["version"] != version:
         raise HTTPException(409, "任务已更新，请刷新后核对新版本再操作")
     run_status = (task.get("run") or {}).get("status")
-    if not allow_busy and (run_status in ACTIVE_RUNS or run_status == "paused" and not allow_paused):
+    if not allow_busy and (run_status in ACTIVE_RUNS or run_status == "pausing" or run_status == "paused" and not allow_paused):
         raise HTTPException(409, "排队、标注或暂停中的任务暂时不能修改或删除；已暂停任务可继续或删除，暂时不能编辑")
 
 
@@ -138,16 +138,18 @@ def _rules_metadata(rules, previous=None):
     return updated
 
 
+def _apply_rules(task, rules: TaskRules) -> dict:
+    previous = task["rules"]
+    updated = _rules_metadata(rules, previous)
+    if rules_locked(task) and any(previous.get(key) != value for key, value in updated.items() if key not in EDITABLE_SETTINGS):
+        raise HTTPException(409, "新建配置已完成，数据校验、重复提交和标注依据不能修改；请新建任务")
+    task["rules"] = updated
+    task["rules_initialized"] = not rule_issues(task)
+    return {"before": previous, "after": updated, "model_context_changed": False}
+
+
 def update_rules(task_id, version, rules: TaskRules, login):
-    def mutate(task):
-        previous = task["rules"]
-        updated = _rules_metadata(rules, previous)
-        if rules_locked(task) and any(previous.get(key) != value for key, value in updated.items() if key not in EDITABLE_SETTINGS):
-            raise HTTPException(409, "新建配置已完成，数据校验、重复提交和标注依据不能修改；请新建任务")
-        task["rules"] = updated
-        task["rules_initialized"] = not rule_issues(task)
-        return {"before": previous, "after": updated, "model_context_changed": False}
-    return _change(task_id, login, version, "修改任务规则", mutate)
+    return _change(task_id, login, version, "修改任务规则", lambda task: _apply_rules(task, rules))
 
 
 def rules_locked(task):
@@ -158,14 +160,40 @@ def annotation_inputs_locked(task):
     return bool(task.get("run") or task.get("runs") or any(row.get("ai") or row.get("quality") for row in task.get("feedback", [])))
 
 
+def _update_id_column(task: dict, id_col: int | None) -> dict:
+    mapping = task.get("mapping")
+    if not mapping or not task.get("uploads"):
+        raise HTTPException(409, "请先上传反馈并确认列映射，再修改玩家唯一 ID 列")
+    if id_col is None or not 0 <= id_col < len(task["headers"]):
+        raise HTTPException(422, "玩家唯一 ID 列必须在表头范围内")
+    if id_col in (*mapping["open_text_cols"], mapping.get("count_col"), mapping.get("adv_col")):
+        raise HTTPException(422, "玩家唯一 ID 列不能与主观题、数据校验或 ADV 列重叠")
+    previous = mapping["id_col"]
+    if id_col == previous:
+        return {}
+    mapping["id_col"] = id_col
+    task.update(duplicate_decisions={}, roster_snapshot=None, roster_error="")
+    for row in task["feedback"]:
+        row["corrections"].pop("player_id", None)
+    return {"id_col": {"before": previous, "after": id_col}}
+
+
 def update_settings(task_id, request, login):
-    current = load_task(task_id, login, write=True)
-    values = request.model_dump(mode="json", exclude={"expected_version"}, exclude_unset=True)
+    updates_id_column = "id_col" in request.model_fields_set
+    values = request.model_dump(mode="json", exclude={"expected_version", "id_col"}, exclude_unset=True)
     if "group_source_id" in values and "group_source_ids" not in values:
         values["group_source_ids"] = None  # Legacy callers still send a single group.
-    if not values["name"].strip():
-        raise HTTPException(422, "请填写任务名称")
-    return update_rules(task_id, request.expected_version, TaskRules(**{**current["rules"], **values}), login)
+
+    def mutate(task):
+        if not request.name.strip():
+            raise HTTPException(422, "请填写任务名称")
+        details = _apply_rules(task, TaskRules(**{**task["rules"], **values}))
+        if updates_id_column:
+            details.update(_update_id_column(task, request.id_col))
+        return details
+
+    action = "保存任务设置与玩家唯一 ID 列" if updates_id_column else "修改任务规则"
+    return _change(task_id, login, request.expected_version, action, mutate)
 
 
 def delete_task(task_id, version, login):
@@ -182,10 +210,13 @@ def delete_task(task_id, version, login):
     return {"id": task_id, "deleted": True}
 
 
-def _mapping_guess(headers: list[str]) -> dict:
+def _mapping_guess(headers: list[str], rows=()) -> dict:
+    from annotate import guess_id_column
+
     def find(words):
         return next((i for i, h in enumerate(headers) if re.sub(r"[ _-]", "", str(h)).casefold() in words), None)
-    player = find({"playerid", "discordid", "whatsappid", "玩家id", "discord/whatsappid"})
+
+    player = guess_id_column(headers, rows)
     count = find({"实际对局次数", "实际体验次数", "对局次数", "matches", "matchcount", "actualmatches"})
     adv = find({"adv", "adv账号", "advaccount"})
     return {"id_col": player, "count_col": count, "adv_col": adv, "open_text_cols": []}
@@ -220,7 +251,7 @@ def upload_feedback(task_id, version, filename: str, content: bytes, login):
             })
         task["headers"] = [str(item) if item is not None else "" for item in rows[0]]
         task["mapping"] = None
-        task["mapping_suggestion"] = _mapping_guess(task["headers"])
+        task["mapping_suggestion"] = _mapping_guess(task["headers"], rows)
         from app.services.annotate_workflow import group_column_metadata
         task.update(group_column_metadata([task["headers"], *rows[1:]]))
         task["roster_snapshot"] = None
@@ -954,7 +985,7 @@ def task_view(task: dict, login, *, summary=False, access=None, settlements=None
     run = task.get("run") or {}
     if run.get("status") == "paused":
         status = "paused"
-    elif run.get("status") in ACTIVE_RUNS:
+    elif run.get("status") in ACTIVE_RUNS or run.get("status") == "pausing":
         status = "pausing" if run.get("pause_requested") else run["status"]
     elif not task["feedback"]:
         status = "draft"

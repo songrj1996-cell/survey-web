@@ -266,6 +266,75 @@ async function verifyRuleEditSafety() {
   console.log('Group workflow UI contracts passed: permissions, parent tri-state, empty defaults, structured errors, announcement draft protection, polling and leave protection.');
   console.log('Task group multiselect passed: legacy selection, settings/rules submission, empty selection and inactive groups.');
 
+  await click('settings',{id:'task'});
+  assert.doesNotMatch($('gw-content').innerHTML,/玩家唯一 ID 列/,'the control requires an uploaded and mapped file');
+  const originalSettings = fetchedTask;
+  const idTask = {...fetchedTask,version:4,status:'awaiting_confirmation',
+    headers:['Discord 用户名','主观题','实际次数','ADV','Dev ID','','名下无数据'],
+    uploads:[{filename:'合成.csv'}],empty_col_idxs:[5],
+    feedback:[{cells:['syntheticname','合成答复','3','synthetic','01234567890','','  ']}],
+    mapping:{id_col:0,open_text_cols:[1],count_col:2,adv_col:3}};
+  fetchedTask=idTask;
+  const idField=new Element('select');
+  idField.value='0';
+  idField.matches=selector=>selector==='[data-settings-id-col]';
+  const originalQuery=panel.querySelector;
+  panel.querySelector=selector=>selector==='[data-settings-id-col]'?idField:originalQuery(selector);
+  await click('settings',{id:'task'});
+  const idSettingsHtml=()=>$('gw-content').innerHTML;
+  const idHint=()=>$('gw-id-column-hint').textContent;
+  const changeId=value=>{idField.value=value;panel.listeners.change({target:idField});};
+  assert.match(idSettingsHtml(),/玩家唯一 ID 列/);
+  assert.match(idSettingsHtml(),/<option value="0" selected>Discord 用户名/);
+  assert.match(idSettingsHtml(),/<option value="4" >Dev ID/);
+  assert.doesNotMatch(idSettingsHtml(),/<option value="[12356]"/);
+  assert.match(idSettingsHtml(),/仅重算玩家身份与名单核对/);
+  changeId('4');
+  assert.match(idHint(),/将按新列重算 player_id.*已有 AI 与人工标注结果会完整保留/);
+  changeId('0');
+  assert.match(idHint(),/仅重算玩家身份与名单核对/);
+  await click('save-settings');
+  assert.equal(Object.hasOwn(requests.at(-1).options.body,'id_col'),false);
+
+  changeId('4');
+  fetchedTask={...idTask,status:'running'};
+  await poll();
+  assert.equal(idField.disabled,true);
+  assert.match(idHint(),/任务正在标注/);
+  fetchedTask={...idTask,quality_edit_lock:{batch_id:'synthetic-batch',status:'pending'}};
+  await poll();
+  assert.equal(idField.disabled,true);
+  assert.match(idHint(),/已保存的发奖批次/);
+  fetchedTask=idTask;
+  await poll();
+  assert.equal(idField.disabled,false);
+  assert.match(idHint(),/将按新列重算 player_id/);
+  assert.equal(idField.value,'4','polling preserves the selected draft');
+
+  requestHook=async(url,options)=>{
+    if(!url.endsWith('/settings'))return;
+    assert.equal(options.method,'PUT');
+    assert.equal(options.body.id_col,4);
+    assert.equal(options.body.expected_version,4);
+    fetchedTask={...idTask,version:5,mapping:{...idTask.mapping,id_col:4}};
+    return fetchedTask;
+  };
+  await click('save-settings');
+  assert.match(idSettingsHtml(),/<option value="4" selected>Dev ID/);
+  assert.match($('gw-rule-save-status').textContent,/已重算玩家身份与重复提交.*重新核对名单/);
+  assert.equal(ui.window.groupWorkflowHasDraft(),false);
+  requestHook=undefined;
+
+  for(const status of ['queued','running','pausing','paused']){
+    fetchedTask={...idTask,status};
+    await click('settings',{id:'task'});
+    assert.match(idSettingsHtml(),/<select data-settings-id-col[^>]+disabled/);
+    assert.match(idSettingsHtml(),/排队|正在标注|正在暂停|已暂停/);
+  }
+  panel.querySelector=originalQuery;
+  fetchedTask=originalSettings;
+  console.log('ID column settings passed: eligible options, pending hint, active/batch locks, draft preservation and save refresh.');
+
   // Exercise the actual delegated handlers, not just the presence of a label.
   const quality={overall:'优秀反馈',overall_reason:'合成判断',q_labels:{col_1:'优秀反馈'},q_reasons:{col_1:'具体体验'}};
   const feedback=['group_a','group_b'].map((group,i)=>({id:'response'+i,source_row:i+2,player_id:'10000000000000000'+i,excluded:false,quality_complete:true,quality,
