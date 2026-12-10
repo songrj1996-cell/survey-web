@@ -81,6 +81,47 @@ class GroupTaskTests(WorkflowCase):
             self.assertEqual(player_identity_key(value), value)
         self.assertNotEqual(player_identity_key('83866270215'), player_identity_key('83866370215'))
 
+    def test_roster_identity_index_matches_only_ascii_number_variants_on_exact_miss(self):
+        from app.core.player_identity import PlayerIdentityIndex
+
+        index = PlayerIdentityIndex((value, value) for value in ('0123', '123', '00', '87_player', '+87', '１２３'))
+        self.assertEqual(index.matches('0123'), ['0123'])
+        self.assertEqual(index.matches('123'), ['123'])
+        self.assertEqual(index.matches('00123'), ['0123', '123'])
+        self.assertEqual(index.matches('0'), ['00'])
+        self.assertEqual(index.matches('87_player'), ['87_player'])
+        for value in ('087_player', '+087', '０１２３', '0123.0', '12-3', '', ' '):
+            with self.subTest(value=value):
+                self.assertEqual(index.matches(value), [])
+        self.assertEqual(PlayerIdentityIndex([('０123', 'non-ASCII')]).matches('123'), [])
+
+    def test_quality_roster_matches_both_directions_without_rewriting_ids(self):
+        for feedback_id, roster_id in (('087881982316', '87881982316'), ('87881982316', '087881982316')):
+            with self.subTest(feedback_id=feedback_id):
+                task = self.make_task(labels=('有效反馈',))
+                row = task['feedback'][0]
+                row['cells'][0] = feedback_id
+                identity = entry(player=roster_id)
+                task['roster_snapshot'] = snapshot([identity])
+                tasks._refresh_checks(task)
+                self.assertEqual(row['player_id'], feedback_id)
+                self.assertEqual(row['cells'][0], feedback_id)
+                self.assertEqual(row['identity'], identity)
+                self.assertEqual(row['identity_selection'], 'automatic')
+                self.assertFalse(tasks.readiness_issues(task, settlement=True))
+
+    def test_quality_roster_prefers_exact_player_even_if_alternative_is_active(self):
+        task = self.make_task(labels=('有效反馈',))
+        row = task['feedback'][0]
+        row['cells'][0] = '0123'
+        exact = entry(player='0123', eligible=False)
+        alternative = entry(player='123', source='group_b')
+        task['roster_snapshot'] = snapshot([alternative, exact])
+        tasks._refresh_checks(task)
+        self.assertEqual(row['identity_candidates'], [exact])
+        self.assertIsNone(row['identity'])
+        self.assertTrue(row['reward_exclusion_available'])
+
     def test_hidden_formatting_collision_and_empty_ids_cannot_automatch(self):
         plain = entry()['player_id']
         task = self.roster_task([entry(), entry(player='\u202a' + plain + '\u202c', source='group_b')])

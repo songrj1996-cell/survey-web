@@ -4,7 +4,7 @@ from html import escape
 import re
 
 from fastapi import HTTPException
-from app.core.player_identity import player_identity_key
+from app.core.player_identity import PlayerIdentityIndex
 
 
 def aggregate_players(task: dict) -> list[dict]:
@@ -87,17 +87,23 @@ async def clipboard_records(task_id: str, version: int, login, source_id: str = 
     players = [p for p in aggregate_players(task) if not p["reward_excluded"] and (not source_id or p["source_id"] == source_id)]
     if not players:
         raise HTTPException(409, "当前复制范围没有记录")
-    references = {}
+    references, player_indexes = {}, {}
     for source in {p["source_id"] for p in players}:
-        references[source] = await validate_formula_reference(source, login)
+        reference = await validate_formula_reference(source, login)
+        references[source] = reference
+        player_indexes[source] = PlayerIdentityIndex(reference.get("player_ids", {}).items())
     books = {r["target_spreadsheet"] for r in references.values()}
     if len(books) != 1:
         raise HTTPException(409, "各群公式目标工作簿不同，请按群分别复制")
     rows, html_rows = [], []
     for player in players:
         reference = references[player["source_id"]]
-        lookup_id = reference.get("player_ids", {}).get(player_identity_key(player["player_id"]),
-                    (player.get("identity") or {}).get("player_id", player["player_id"]))
+        candidates = player_indexes[player["source_id"]].matches(player["player_id"])
+        if len(candidates) > 1:
+            raise HTTPException(409, "当前名单有多个仅前导零不同的 playerid，请核对名单后再复制")
+        lookup_id = (
+            candidates[0] if candidates else (player.get("identity") or {}).get("player_id", player["player_id"])
+        )
         cells = [task["rules"]["payout_date"], _text(task["rules"]["name"]), _text(lookup_id, force_text=True),
                  lookup_formula(reference, reference["ori_col"]), _text(player["adv"], force_text=bool(player["adv"])),
                  lookup_formula(reference, reference["status_col"]), "是" if player["form_valid"] else "否",

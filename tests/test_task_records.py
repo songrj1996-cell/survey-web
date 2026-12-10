@@ -1,17 +1,18 @@
 import asyncio
 from unittest.mock import AsyncMock, patch
 
-from test_group_tasks import WorkflowCase, LOGIN
+from fastapi import HTTPException
+
+from test_group_tasks import WorkflowCase, LOGIN, entry, snapshot
 from app.services import group_tasks as tasks
 from app.services.task_records import aggregate_players, clipboard_records, lookup_formula, _text
+from app.storage import group_workflow as store
 
 
 class TaskRecordsTests(WorkflowCase):
     def test_clipboard_uses_exact_current_roster_id_for_match_formula(self):
         from html import escape
         from copy import deepcopy
-        from test_group_tasks import entry, snapshot
-        from app.storage import group_workflow as store
         task = self.make_task(labels=('优秀反馈',))
         original = deepcopy(task['feedback'][0])
         old_id = '\u202a' + entry()['player_id'] + '\u202c'
@@ -31,6 +32,34 @@ class TaskRecordsTests(WorkflowCase):
         self.assertEqual(task['feedback'][0]['cells'], original['cells'])
         self.assertEqual(task['feedback'][0]['quality'], original['quality'])
         self.assertEqual(task['players'][0]['total'], 200)
+
+    def test_clipboard_uses_original_current_id_for_numeric_fallback_and_prefers_exact(self):
+        task = self.make_task(labels=('优秀反馈',))
+
+        def seed(current):
+            current['feedback'][0]['cells'][0] = '0123'
+            current['roster_snapshot'] = snapshot([entry(player='0123')])
+
+        store.mutate('tasks', task['id'], seed)
+        task = tasks.confirm_task(task['id'], task['version'], LOGIN)
+        reference = {'sheet_title': '名单', 'player_col': 0, 'ori_col': 1, 'status_col': 2,
+                     'target_spreadsheet': 'testbook', 'group_name': '测试群'}
+        for player_ids, expected in (({'123': '\u200e123'}, '\u200e123'),
+                                     ({'123': '123', '0123': '\u200e0123'}, '\u200e0123')):
+            with self.subTest(player_ids=player_ids):
+                ref = {**reference, 'player_ids': player_ids}
+                with patch('app.services.roster_sources.validate_formula_reference', AsyncMock(return_value=ref)):
+                    result = asyncio.run(clipboard_records(task['id'], task['version'], LOGIN))
+                self.assertEqual(result['text'].split('\t')[2], _text(expected, force_text=True))
+                self.assertIn(expected, result['html'])
+                self.assertIn('MATCH(INDEX($C:$C,ROW())', result['text'])
+        self.assertEqual(task['players'][0]['player_id'], '0123')
+
+        ref = {**reference, 'player_ids': {'123': '123', '00123': '00123'}}
+        with patch('app.services.roster_sources.validate_formula_reference', AsyncMock(return_value=ref)):
+            with self.assertRaises(HTTPException) as caught:
+                asyncio.run(clipboard_records(task['id'], task['version'], LOGIN))
+        self.assertEqual(caught.exception.status_code, 409)
 
     def test_unmatched_excluded_player_does_not_enter_clipboard(self):
         from test_group_tasks import entry, snapshot
