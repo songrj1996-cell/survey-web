@@ -401,7 +401,45 @@ window.RewardBatches = (() => {
           await open();showToast('批次已作废，请重新选择奖励来源','success');
         }else{render();showToast('已确认发放，关联质量标注任务已结算','success');}
       }
-      if(action==='copy-txt'&&batch&&batchStatus(batch)!=='voided'){await navigator.clipboard.writeText(batch.txt_preview);showToast('已复制本批次 TXT 内容','success');}
+      if (action === 'copy-txt' && batch && batchStatus(batch) !== 'voided') {
+        const text = batch.txt_preview;
+        let copied = false;
+        try {
+          const clipboard = navigator.clipboard;
+          if (typeof clipboard?.writeText === 'function') {
+            await clipboard.writeText(text);
+            copied = true;
+          }
+        } catch {
+          // The Clipboard API may be blocked even when it is available.
+        }
+
+        if (!copied) {
+          let textarea;
+          try {
+            textarea = document.createElement('textarea');
+            textarea.readOnly = true;
+            textarea.value = text;
+            textarea.style.position = 'fixed';
+            textarea.style.left = '-9999px';
+            textarea.style.top = '0';
+            document.body.appendChild(textarea);
+            textarea.select();
+            textarea.setSelectionRange(0, textarea.value.length);
+            copied = document.execCommand('copy');
+          } catch {
+            // Some browsers also block the fallback copy command.
+          } finally {
+            textarea?.remove();
+          }
+        }
+
+        if (copied) {
+          showToast('已复制本批次 TXT 内容', 'success');
+        } else {
+          showToast('复制失败，请手动全选下方 TXT 内容复制', 'error');
+        }
+      }
       if(action==='view-quality'){
         const taskIds=Object.keys(batch?.task_versions||{});
         await switchMode('annotate',{home:true});

@@ -60,6 +60,58 @@ function environment(){
     answer:value=>{answer=value;},allow:value=>{allowed=value;},fail:()=>{fail=true;},hold:value=>{waitForAction=value;},
     setSaved:value=>{saved=value;},allowBatchRead:value=>{allowBatchRead=value;}};
 }
+async function checkClipboard(){
+  const cases=[
+    {name:'native clipboard',clipboard:'available'},
+    {name:'missing clipboard',fallback:true},
+    {name:'rejected clipboard write',clipboard:'rejects',fallback:true},
+    {name:'copy command refused',clipboard:'rejects',fallback:false},
+    {name:'copy command throws',fallback:'throws'},
+  ];
+  for(const {name,clipboard,fallback} of cases){
+    const env=environment();
+    const txt=`${env.saved.txt_preview}\n6390\t818043064\t301-500`;
+    env.setSaved({...env.saved,txt_preview:txt});
+    if(clipboard==='rejects'){
+      env.context.navigator.clipboard.writeText=async text=>{
+        env.copies.push(text);
+        throw Error('合成剪贴板权限拒绝');
+      };
+    }else if(!clipboard){
+      env.context.navigator.clipboard=undefined;
+    }
+
+    const calls=[];
+    let attached=null;
+    const textarea={style:{},select(){calls.push(['select',attached===this]);},
+      setSelectionRange(start,end){calls.push(['range',start,end]);},
+      remove(){calls.push(['remove',attached===this]);attached=null;}};
+    env.context.document={
+      createElement(tag){calls.push(['create',tag]);return textarea;},
+      body:{appendChild(element){attached=element;calls.push(['append',element===textarea]);}},
+      execCommand(command){
+        calls.push([command,attached?.value,attached?.readOnly]);
+        if(fallback==='throws')throw Error('合成复制命令不可用');
+        return fallback;
+      },
+    };
+
+    await env.context.window.RewardBatches.open({batchId:env.saved.id});
+    await env.click('copy-txt');
+    const succeeded=clipboard==='available'||fallback===true;
+    assert.deepEqual(env.toasts,succeeded
+      ?[['已复制本批次 TXT 内容','success']]
+      :[['复制失败，请手动全选下方 TXT 内容复制','error']],name);
+    assert.deepEqual(env.copies,clipboard?[txt]:[],name);
+    if(fallback===undefined){
+      assert.deepEqual(calls,[],name);
+    }else{
+      assert.deepEqual(calls,[['create','textarea'],['append',true],['select',true],['range',0,txt.length],
+        ['copy',txt,true],['remove',true]],name);
+      assert.equal(attached,null,name);
+    }
+  }
+}
 async function checks(){
   const env=environment(),{$,click}=env;
   const loading=env.context.window.RewardBatches.open();
@@ -121,7 +173,9 @@ async function checks(){
   await route.context.window.RewardBatches.open({batchId:route.saved.id});
   assert.doesNotMatch(route.$('rb-body').innerHTML,/已保存发奖批次/);
   assert.match(route.toasts.at(-1)[0],/无权查看/);
+  await checkClipboard();
   console.log('Reward batch lifecycle UI passed: confirmation/cancel, no reason, failure/retry, dates retained, claims released, void TXT disabled, paid history, duplicate clicks, read-only, legacy and escaping.');
+  console.log('Reward batch TXT copy passed: native clipboard, missing/rejected clipboard fallback, refused/thrown copy command, toasts and textarea cleanup.');
 }
 function serve(){
   const http=require('node:http');
