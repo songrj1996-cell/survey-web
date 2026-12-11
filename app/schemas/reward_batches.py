@@ -46,3 +46,9 @@ class BatchAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_revision: StrictInt = Field(ge=1)
     confirmed: StrictBool
+
+
+class BatchRename(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: StrictInt = Field(ge=1)
+    name: str = Field(min_length=1, max_length=100)

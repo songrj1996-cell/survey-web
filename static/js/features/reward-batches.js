@@ -16,10 +16,13 @@ window.RewardBatches = (() => {
   };
   let data={tasks:[],other_rewards:[],imports:[],groups:[],batches:[]},dates=new Set(),selectedTasks=new Set(),selectedOthers=new Set(),selectedImports=new Set(),preview=null,batch=null,generationKey=null;
   let rewardTab='create',previewTab='issues',previewDraft=null,previewBusy=false;
+  let renameDraft=null;
   const button=(action,label,primary=false,disabled=false,extra='')=>`<button type="button" class="btn ${primary?'btn--primary':'btn--ghost'}" data-rb="${action}" ${disabled?'disabled':''} ${extra}>${label}</button>`;
   const batchStatus=b=>b.status||'pending';
+  const batchTitle=b=>b.name||('#'+String(b.id||'').slice(0,8));
+  const canRenameBatch=b=>b&&batchStatus(b)!=='voided'&&PlatformPermissions.canUse('reward')&&b.can_manage!==false;
   const batchBadge=b=>`<span class="workflow-badge rb-status--${h(batchStatus(b))}">${h({pending:'待发放',paid:'已发放',voided:'已作废'}[batchStatus(b)]||'状态待确认')}</span>`;
-  const batchHistoryRow=item=>`<button type="button" class="rb-history-item" data-rb="batch" data-id="${h(item.id)}" aria-current="${batch?.id===item.id}"><span>${batchBadge(item)} <strong>${item.total_diamonds} 钻</strong></span><strong title="${h(item.id)}">#${h(item.id.slice(0,8))}</strong><small>${h(item.dates.join('、'))} · ${h(item.owner_name)} · ${item.unique_accounts} 个账号</small></button>`;
+  const batchHistoryRow=item=>`<button type="button" class="rb-history-item" data-rb="batch" data-id="${h(item.id)}" aria-current="${batch?.id===item.id}"><span>${batchBadge(item)} <strong>${item.total_diamonds} 钻</strong></span><strong title="编号 #${h(item.id.slice(0,8))}">${h(batchTitle(item))}</strong><small>${h(item.dates.join('、'))} · ${h(item.owner_name)} · ${item.unique_accounts} 个账号</small></button>`;
   function createGenerationKey(){
     if(typeof window.crypto.randomUUID==='function')return window.crypto.randomUUID();
     // getRandomValues also works on HTTP pages where randomUUID is unavailable.
@@ -28,6 +31,7 @@ window.RewardBatches = (() => {
     return Array.from(bytes,byte=>byte.toString(16).padStart(2,'0')).join('');
   }
   async function open({home=false,batchId=null}={}){
+    renameDraft=null;
     if(home){rewardTab='create';dates.clear();selectedTasks.clear();selectedOthers.clear();selectedImports.clear();preview=null;previewDraft=null;batch=null;generationKey=null;}
     if(batchId){rewardTab='batches';batch=null;}
     root.classList.remove('panel--hidden');
@@ -259,6 +263,7 @@ window.RewardBatches = (() => {
     const status=batchStatus(batch);
     const pending=status==='pending',voided=status==='voided';
     const manage=pending&&PlatformPermissions.canUse('reward')&&batch.can_manage!==false;
+    const canRename=canRenameBatch(batch),editing=canRename&&renameDraft!==null;
     const canViewQuality=Object.keys(batch.task_versions||{}).length&&window.PlatformPermissions?.allowed?.('annotate')!==false;
     const actionNote=status==='paid'
       ? `已由 ${h(batch.paid_by)} 于 ${h(workflowTime(batch.paid_at))} 确认已发放。此记录由操作者确认。`
@@ -270,9 +275,17 @@ window.RewardBatches = (() => {
       return `<p>${h(entry.rules.name)} · 批次来源版本 ${entry.version}${current?` · 任务当前版本 ${current.version}`:''}</p>`;
     }).join('');
     return `<section class="workflow-card rb-batch-detail">
-      <div class="workflow-heading"><div>
-        <h2 title="${h(batch.id)}">已保存发奖批次 #${h(batch.id.slice(0,8))} ${batchBadge(batch)}</h2>
-        <p class="workflow-muted">${h(workflowTime(batch.created_at))} · ${h(batch.owner_name)} · ${h(batch.dates.join('、'))}</p>
+      <div class="workflow-heading"><div class="rb-batch-heading-text">
+        <div class="rb-batch-title-row">
+          <h2 title="${h(batch.id)}">已保存发奖批次${editing?'':` · ${h(batchTitle(batch))}`}</h2>
+          ${batchBadge(batch)}
+          ${canRename&&!editing?button('edit-name','编辑名称'):''}
+        </div>
+        ${editing?`<div class="rb-batch-rename-form">
+          <input id="rb-batch-name-input" type="text" maxlength="100" aria-label="批次名称" value="${h(renameDraft)}">
+          ${button('save-name','保存',true)}${button('cancel-name','取消')}
+        </div>`:''}
+        <p class="workflow-muted">${h(workflowTime(batch.created_at))} · ${h(batch.owner_name)} · ${h(batch.dates.join('、'))} · #${h(batch.id.slice(0,8))}</p>
       </div>${button('choices','返回来源选择')}</div>
       <div class="workflow-summary"><span>账号 <strong>${batch.unique_accounts}</strong></span><span>总额 <strong>${batch.total_diamonds} 钻</strong></span></div>
       <p class="workflow-notice">${actionNote}</p>
@@ -288,6 +301,33 @@ window.RewardBatches = (() => {
       <details><summary>来源版本与金额</summary>${taskVersions}<pre class="workflow-pre">${h(batch.note_full)}</pre></details>
       ${versionDifferences()}
     </section>`;
+  }
+  function finishBatchRename(){
+    renameDraft=null;
+    renderHistory();
+    root.querySelector('[data-rb="edit-name"]')?.focus();
+  }
+  async function saveBatchName(){
+    if(lifecycleBusy||renameDraft===null||!canRenameBatch(batch))return;
+    const input=$('rb-batch-name-input');
+    const name=input.value.trim();
+    if(!name){showToast('批次名称不能为空','error');input.focus();return;}
+    const target=batch;
+    lifecycleBusy=true;
+    input.readOnly=true;
+    try{
+      const updated=await api(`/api/reward-batches/${target.id}/name`,{method:'PATCH',body:{expected_revision:target.revision||1,name}});
+      if(batch!==target||renameDraft===null||root.classList.contains('panel--hidden'))return;
+      batch={...target,...updated};
+      data.batches=data.batches.map(item=>item.id===target.id?{...item,...updated}:item);
+      finishBatchRename();
+      showToast('批次名称已更新','success');
+    }catch(e){
+      if(!e.scopeChanged&&batch===target&&renameDraft!==null)showToast(e.message,'error',7000);
+    }finally{
+      lifecycleBusy=false;
+      input.readOnly=false;
+    }
   }
   function versionDifferences(){
     const differences=batch?.current_source_differences||[];
@@ -352,6 +392,13 @@ window.RewardBatches = (() => {
     previewDraft=readPreviewDraft();
     root.querySelector('[data-rb=generate]').disabled=true;
   });
+  root.addEventListener('keydown',async event=>{
+    if(event.target.id!=='rb-batch-name-input'||event.isComposing||!['Enter','Escape'].includes(event.key))return;
+    event.preventDefault();
+    if(lifecycleBusy||renameDraft===null)return;
+    if(event.key==='Enter')await saveBatchName();
+    else finishBatchRename();
+  });
   function readPreviewDraft(){
     const identities={...preview.identity_choices};
     root.querySelectorAll('[data-rb-identity]').forEach(input=>{identities[input.dataset.rbIdentity]=input.value;});
@@ -379,7 +426,7 @@ window.RewardBatches = (() => {
     try{
       const action=b.dataset.rb;
       if(action==='feature-tab'){
-        rewardTab=b.dataset.tab;render();return;
+        renameDraft=null;rewardTab=b.dataset.tab;render();return;
       }
       if(action==='preview-tab'){
         previewTab=b.dataset.tab;
@@ -387,6 +434,14 @@ window.RewardBatches = (() => {
         root.querySelectorAll('[data-rb-preview-pane]').forEach(panel=>panel.hidden=panel.dataset.rbPreviewPane!==previewTab);
         return;
       }
+      if(action==='edit-name'){
+        if(canRenameBatch(batch)){
+          renameDraft=batchTitle(batch);renderHistory();$('rb-batch-name-input').focus();
+        }
+        return;
+      }
+      if(action==='save-name'){await saveBatchName();return;}
+      if(action==='cancel-name'){if(renameDraft!==null)finishBatchRename();return;}
       if(action==='void'||action==='confirm-paid'){
         if(!batch||batchStatus(batch)!=='pending'||batch.can_manage===false||!PlatformPermissions.canUse('reward'))return;
         const target=batch,epoch=scopeEpoch;
@@ -394,6 +449,7 @@ window.RewardBatches = (() => {
         const message=action==='void'?`确认此批次尚未实际发放，并作废？\n${target.dates.join('、')} · ${target.unique_accounts} 个账号 · ${target.total_diamonds} 钻\n作废后释放奖励来源，返回重新选择。已下载的旧 TXT 请停止使用。`:
           `确认已经按本批次 TXT 完成实际发放？\n${target.dates.join('、')} · ${target.unique_accounts} 个账号 · ${target.total_diamonds} 钻\n确认后关联质量标注任务显示“已结算”，此批次不能再作废。`;
         if(!await workflowConfirm(message,action==='void'?'作废批次':'确认已发放')||scopeEpoch!==epoch||batch?.id!==target.id)return;
+        renameDraft=null;
         batch=await api(`/api/reward-batches/${target.id}/${action}`,{method:'POST',body:{expected_revision:target.revision||1,confirmed:true}});
         data.batches=data.batches.map(item=>item.id===batch.id?{...item,...batch}:item);
         if(action==='void'){
@@ -482,7 +538,7 @@ window.RewardBatches = (() => {
         showToast('批次已保存，可下载 TXT','success');
       }
       if(action==='history'){
-        rewardTab='batches';
+        renameDraft=null;rewardTab='batches';
         render();
         if(!batch&&data.batches.length){
           const target=data.batches.at(-1);
@@ -491,7 +547,9 @@ window.RewardBatches = (() => {
         }
       }
       if(action==='batch'){
-        batch=await api(`/api/reward-batches/${encodeURIComponent(b.dataset.id)}`);rewardTab='batches';render();
+        if(renameDraft!==null){renameDraft=null;renderHistory();}
+        batch=await api(`/api/reward-batches/${encodeURIComponent(b.dataset.id)}`);
+        renameDraft=null;rewardTab='batches';render();
       }
     }catch(err){
       if(['void','confirm-paid'].includes(b.dataset.rb)&&batch&&!err.scopeChanged){
@@ -509,7 +567,7 @@ window.RewardBatches = (() => {
   window.addEventListener?.('group-management-scope-changed',()=>{
     scopeEpoch++;data={tasks:[],other_rewards:[],imports:[],groups:[],batches:[]};
     dates.clear();selectedTasks.clear();selectedOthers.clear();selectedImports.clear();
-    preview=null;batch=null;generationKey=null;otherDraft=null;rewardTab='create';previewDraft=null;previewBusy=false;
+    preview=null;batch=null;generationKey=null;otherDraft=null;rewardTab='create';previewDraft=null;previewBusy=false;renameDraft=null;
     if(typeof rrReset==='function'){rrReset(false);$('rr-wizard-parking').append($('rr-wizard'));}
     root.innerHTML='';
     if(!root.classList.contains('panel--hidden'))open();

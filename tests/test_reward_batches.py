@@ -430,6 +430,40 @@ class RewardBatchTests(WorkflowCase):
         self.assertEqual(rewards._ledger(), before, 'retry cannot release replacement claims')
         self.assertEqual(rewards._ledger()['claims']['task:'+task['id']], replacement['id'])
 
+    def test_batch_names_use_creation_day_in_utc_plus_eight_and_count_voided_batches(self):
+        _, preview, selection = self.prepare()
+        with patch.object(tasks, 'now', return_value='2026-12-09T16:00:00+00:00'):
+            first = self.generate(preview)
+        self.assertEqual(first['name'], '261210-1批')
+        rewards.void_batch(first['id'], self.action(), LOGIN)
+        with patch.object(rewards, 'read_roster_snapshot', AsyncMock(return_value=snapshot())):
+            fresh = asyncio.run(rewards.create_preview(selection, LOGIN))
+        with patch.object(tasks, 'now', return_value='2026-12-10T15:59:59+00:00'):
+            second = self.generate(fresh, key='replacement-generation-key')
+        self.assertEqual(second['name'], '261210-2批')
+        self.assertEqual(rewards._ledger()['batches'][second['id']]['name'], second['name'])
+
+    def test_legacy_batch_names_use_date_time_and_id_without_rewriting_ledger(self):
+        _, preview, _ = self.prepare()
+        with patch.object(tasks, 'now', return_value='2026-12-09T16:00:00+00:00'):
+            batch = self.generate(preview)
+
+        def legacy(ledger):
+            base = ledger['batches'][batch['id']]
+            base.pop('name')
+            ledger['batches'].update({
+                '0-earlier-id': {**base, 'id': '0-earlier-id', 'name': '保留自定义名称'},
+                'previous-day': {**base, 'id': 'previous-day', 'created_at': '2026-12-09T15:59:59+00:00'},
+            })
+
+        store.mutate('ledger', 'payouts', legacy)
+        before = rewards._ledger()
+        names = {item['id']: item['name'] for item in rewards.choices(LOGIN)['batches']}
+        self.assertEqual(names, {batch['id']: '261210-2批', '0-earlier-id': '保留自定义名称', 'previous-day': '261209-1批'})
+        self.assertEqual(rewards.get_batch(batch['id'], LOGIN)['name'], '261210-2批')
+        self.assertEqual(self.generate(preview)['name'], '261210-2批')
+        self.assertEqual(rewards._ledger(), before)
+
     def test_void_download_replay_and_paid_confirmation_are_blocked(self):
         _, preview, _ = self.prepare()
         batch = self.generate(preview)
@@ -776,6 +810,84 @@ class RewardBatchTests(WorkflowCase):
                     response = await client.post('/api/reward-batches/'+batch['id']+'/void', json={'confirmed':True})
                     self.assertEqual(response.status_code, 422)
         asyncio.run(scenario())
+
+    def test_rename_endpoint_accepts_pending_and_paid_and_enforces_validation(self):
+        import httpx
+        from fastapi import FastAPI
+        from app.core import config
+        from app.routers import reward_batches as router_module
+        from app.services import feature_access
+
+        _, preview, _ = self.prepare()
+        batch = self.generate(preview)
+        identifier = batch['id']
+        route = f'/api/reward-batches/{identifier}'
+        app = FastAPI()
+        app.include_router(router_module.router)
+
+        async def scenario():
+            with patch.object(router_module, '_current_login', AsyncMock(return_value=LOGIN)):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://synthetic.test') as client:
+                    before = rewards._ledger()
+                    for payload in ({'name': ''}, {'name': ' \t '}, {'name': '奖' * 101},
+                                    {'name': '新名称', 'expected_revision': '1'}, {'name': '新名称', 'extra': True}):
+                        with self.subTest(payload=payload):
+                            response = await client.patch(route + '/name', json={'expected_revision': 1, **payload})
+                            self.assertEqual(response.status_code, 422)
+                            if payload['name'] == ' \t ':
+                                self.assertEqual(response.json()['detail'], '批次名称不能为空')
+                    with patch.object(config, 'FEISHU_LOGIN_REQUIRED', True), patch.object(
+                            feature_access, '_get_user_permission_levels', return_value={'reward': 'view'}):
+                        response = await client.patch(route + '/name', json={'expected_revision': 1, 'name': '无权改名'})
+                        self.assertEqual(response.status_code, 403)
+                    self.assertEqual(rewards._ledger(), before)
+
+                    response = await client.patch(route + '/name', json={'expected_revision': 1, 'name': '  待发放批次  '})
+                    self.assertEqual(response.status_code, 200)
+                    pending = response.json()
+                    self.assertEqual((pending['name'], pending['revision'], pending['status']), ('待发放批次', 2, 'pending'))
+                    self.assertEqual(pending['renamed_by'], LOGIN['name'])
+                    self.assertEqual(pending['events'][-1]['action'], 'rename')
+                    self.assertEqual(pending['events'][-1]['at'], pending['renamed_at'])
+                    self.assertEqual(rewards._ledger()['claims'], before['claims'])
+
+                    response = await client.patch(route + '/name', json={'expected_revision': 1, 'name': '过期名称'})
+                    self.assertEqual(response.status_code, 409)
+                    self.assertEqual(response.json()['detail'], '批次状态已变化，请刷新后重新核对')
+                    response = await client.post(route + '/confirm-paid', json={'expected_revision': 2, 'confirmed': True})
+                    self.assertEqual(response.status_code, 200)
+                    response = await client.patch(route + '/name', json={'expected_revision': 3, 'name': '已发放批次'})
+                    self.assertEqual(response.status_code, 200)
+                    paid = response.json()
+                    self.assertEqual((paid['name'], paid['revision'], paid['status']), ('已发放批次', 4, 'paid'))
+                    self.assertEqual([event['action'] for event in paid['events']], ['rename', 'paid', 'rename'])
+                    self.assertEqual(paid['txt_preview'], batch['txt_preview'])
+                    self.assertEqual(rewards.choices(LOGIN)['batches'][0]['name'], paid['name'])
+
+        asyncio.run(scenario())
+
+    def test_rename_endpoint_rejects_voided_batches(self):
+        import httpx
+        from fastapi import FastAPI
+        from app.routers import reward_batches as router_module
+
+        _, preview, _ = self.prepare()
+        batch = self.generate(preview)
+        voided = rewards.void_batch(batch['id'], self.action(), LOGIN)
+        before = rewards._ledger()
+        app = FastAPI()
+        app.include_router(router_module.router)
+
+        async def scenario():
+            with patch.object(router_module, '_current_login', AsyncMock(return_value=LOGIN)):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://synthetic.test') as client:
+                    response = await client.patch(f"/api/reward-batches/{batch['id']}/name",
+                                                  json={'expected_revision': voided['revision'], 'name': '作废后改名'})
+                    self.assertEqual(response.status_code, 409)
+                    self.assertEqual(response.json()['detail'], '已作废批次不能修改名称')
+
+        asyncio.run(scenario())
+        self.assertEqual(rewards._ledger(), before)
 
 
     def test_unreadable_ledger_blocks_task_writes_but_preserves_result_reads(self):
