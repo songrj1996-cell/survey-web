@@ -5,7 +5,7 @@ const root=path.resolve(__dirname,'..');
 const source=fs.readFileSync(path.join(root,'static/js/features/reward-batches.js'),'utf8');
 const escapeHtml=value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 function fixture(){
-  return {id:'synthetic-batch',status:'pending',revision:1,can_manage:true,created_at:'2026-10-30T06:30:00Z',owner_name:'合成研究员',
+  return {id:'synthetic-batch',name:'261030-1批',status:'pending',revision:1,can_manage:true,created_at:'2026-10-30T06:30:00Z',owner_name:'合成研究员',
     dates:['2026-10-30'],unique_accounts:1,total_diamonds:500,accounts:[{account:'818043063(6389)',total_diamonds:500,
       sources:[{task:'合成体验任务',sheet:'测试群',player_id:'synthetic-player',date:'2026-10-30',normal_reward:300,excellent_reward:200,other_reward:0,total_reward:500}]}],
     task_versions:{'synthetic-task':{version:6,rules:{name:'合成体验任务'}}},txt_preview:'6389\t818043063\t301-500',note_full:'合成核对说明'};
@@ -34,6 +34,13 @@ function environment(){
   const choices=()=>({tasks:[{...taskFixture(),selectable:saved.status==='voided',consumed:saved.status==='voided'?null:saved.id}],other_rewards:[],imports:[],groups:[],batches:[saved]});
   const api=async(url,options={})=>{
     requests.push({url,...options});
+    if(options.method==='PATCH'){
+      assert.equal(url,`/api/reward-batches/${saved.id}/name`);
+      assert.equal(options.body.expected_revision,saved.revision||1);
+      if(fail){fail=false;throw Error('合成改名保存失败');}
+      saved={...saved,name:options.body.name,revision:(saved.revision||1)+1};
+      return structuredClone(saved);
+    }
     if(options.method==='POST'){
       if(waitForAction)await waitForAction;
       if(fail){fail=false;throw Error('合成保存失败');}
@@ -51,14 +58,75 @@ function environment(){
     PlatformPermissions:{canUse:()=>allowed},navigator:{clipboard:{writeText:async text=>copies.push(text)}},
     showToast:(...args)=>toasts.push(args)};
   vm.createContext(context);vm.runInContext(source,context);
-  async function click(action){
-    const button={dataset:{rb:action,id:saved.id},isConnected:true,disabled:false};
+  async function click(action,tab){
+    const button={dataset:{rb:action,id:saved.id,tab},isConnected:true,disabled:false};
     await $('reward-batches-panel').listeners.click({target:{closest:()=>button}});
     assert.equal(button.disabled,false);
   }
-  return {$,context,requests,toasts,copies,confirmations,click,get saved(){return saved;},
+  async function press(key){
+    let prevented=false;
+    await $('reward-batches-panel').listeners.keydown({key,target:{id:'rb-batch-name-input'},preventDefault:()=>{prevented=true;}});
+    assert.equal(prevented,true);
+  }
+  return {$,context,requests,toasts,copies,confirmations,click,press,get saved(){return saved;},
     answer:value=>{answer=value;},allow:value=>{allowed=value;},fail:()=>{fail=true;},hold:value=>{waitForAction=value;},
     setSaved:value=>{saved=value;},allowBatchRead:value=>{allowBatchRead=value;}};
+}
+async function renameChecks(){
+  const env=environment(),{$,click,press}=env;
+  const html=()=>$('rb-body').innerHTML;
+  const input=$('rb-batch-name-input');
+  const patches=()=>env.requests.filter(request=>request.method==='PATCH');
+  await env.context.window.RewardBatches.open({batchId:env.saved.id});
+  assert.match(html(),/<strong title="编号 #syntheti">261030-1批<\/strong>/);
+  assert.match(html(),/已保存发奖批次 · 261030-1批/);
+  assert.match(html(),/合成研究员 · 2026-10-30 · #syntheti/);
+
+  await click('edit-name');
+  assert.match(html(),/id="rb-batch-name-input"[^>]*maxlength="100"[^>]*value="261030-1批"/);
+  input.value='   ';
+  await click('save-name');
+  assert.equal(patches().length,0);
+  assert.equal(env.toasts.at(-1)[0],'批次名称不能为空');
+  await press('Escape');
+  assert.doesNotMatch(html(),/id="rb-batch-name-input"/);
+  await click('edit-name');
+  await click('cancel-name');
+  assert.doesNotMatch(html(),/id="rb-batch-name-input"/);
+
+  await click('edit-name');
+  input.value='  本周 <补发>  ';
+  env.fail();await click('save-name');
+  assert.match(html(),/id="rb-batch-name-input"/);
+  assert.equal(input.value,'  本周 <补发>  ');
+  assert.equal(env.saved.name,'261030-1批');
+  assert.equal(env.toasts.at(-1)[0],'合成改名保存失败');
+  await click('save-name');
+  assert.equal(patches().at(-1).url,'/api/reward-batches/synthetic-batch/name');
+  assert.equal(patches().at(-1).body.expected_revision,1);
+  assert.equal(patches().at(-1).body.name,'本周 <补发>');
+  assert.equal(env.saved.revision,2);
+  assert.match(html(),/<strong title="编号 #syntheti">本周 &lt;补发&gt;<\/strong>/);
+  assert.match(html(),/已保存发奖批次 · 本周 &lt;补发&gt;/);
+  assert.doesNotMatch(html(),/id="rb-batch-name-input"/);
+  assert.deepEqual(env.toasts.at(-1),['批次名称已更新','success']);
+
+  env.setSaved({...env.saved,status:'paid'});await click('batch');
+  await click('edit-name');input.value='已发放后改名';await press('Enter');
+  assert.equal(patches().at(-1).body.expected_revision,2);
+  assert.match(html(),/已保存发奖批次 · 已发放后改名/);
+  for(const action of ['batch','refresh','feature-tab']){
+    await click('edit-name');
+    await click(action,'create');
+    assert.doesNotMatch(html(),/id="rb-batch-name-input"/);
+  }
+  env.allow(false);await click('batch');
+  assert.doesNotMatch(html(),/data-rb="edit-name"/);
+  env.allow(true);env.setSaved({...env.saved,can_manage:false});await click('batch');
+  assert.doesNotMatch(html(),/data-rb="edit-name"/);
+  env.setSaved({...env.saved,can_manage:true,status:'voided'});await click('batch');
+  assert.doesNotMatch(html(),/data-rb="edit-name"/);
+  console.log('Reward batch rename UI passed: list/detail names, validation, PATCH and revision, escaping, keyboard controls, retry, navigation reset, read-only and voided.');
 }
 async function checks(){
   const env=environment(),{$,click}=env;
@@ -122,6 +190,7 @@ async function checks(){
   assert.doesNotMatch(route.$('rb-body').innerHTML,/已保存发奖批次/);
   assert.match(route.toasts.at(-1)[0],/无权查看/);
   console.log('Reward batch lifecycle UI passed: confirmation/cancel, no reason, failure/retry, dates retained, claims released, void TXT disabled, paid history, duplicate clicks, read-only, legacy and escaping.');
+  await renameChecks();
 }
 function serve(){
   const http=require('node:http');
@@ -135,6 +204,10 @@ function serve(){
       const finish=value=>{dialog.close();dialog.remove();resolve(value);};dialog.querySelector('#qa-cancel').onclick=()=>finish(false);dialog.querySelector('#qa-confirm').onclick=()=>finish(true);dialog.oncancel=e=>{e.preventDefault();finish(false);};dialog.showModal();
     });
     window.workflowRequest=async(url,options={})=>{
+      if(options.method==='PATCH'){
+        if(url!=='/api/reward-batches/'+saved.id+'/name'||saved.status==='voided'||options.body.expected_revision!==saved.revision)throw Error('合成批次状态已变化');
+        saved={...saved,name:options.body.name,revision:saved.revision+1};return structuredClone(saved);
+      }
       if(options.method==='POST'){
         if(saved.status!=='pending'||options.body.expected_revision!==saved.revision)throw Error('合成批次状态已变化');
         const action=url.endsWith('/void')?'voided':'paid';saved={...saved,status:action,revision:2,paid_at:new Date().toISOString(),paid_by:'合成发奖人',voided_at:new Date().toISOString(),voided_by:'合成研究员'};

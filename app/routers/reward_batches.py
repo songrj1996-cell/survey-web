@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Request
 from app.core.responses import _make_download_response
-from app.schemas.reward_batches import BatchAction, BatchGenerate, BatchResolution, OtherRewardCreate, OtherRewardBulkCreate, RewardSelection
+from app.schemas.reward_batches import BatchAction, BatchGenerate, BatchRename, BatchResolution, OtherRewardCreate, OtherRewardBulkCreate, RewardSelection
 from app.services.auth import _current_login
 from app.services import reward_batches as service
 
@@ -50,6 +50,11 @@ async def generate(preview_id: str, body: BatchGenerate, request: Request):
 @router.get("/{batch_id}")
 async def batch(batch_id: str, request: Request):
     return service.get_batch(batch_id, await _current_login(request))
+
+
+@router.patch("/{batch_id}/name")
+async def rename_batch(batch_id: str, body: BatchRename, request: Request):
+    return service.rename_batch(batch_id, body, await _current_login(request))
 
 
 @router.get("/{batch_id}/download")

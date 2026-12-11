@@ -1,6 +1,7 @@
 """Fresh roster settlement, immutable batches and atomic source claims."""
 from collections import defaultdict
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import re
 import uuid
 
@@ -20,14 +21,39 @@ from app.storage import group_workflow as store
 
 
 SKIP_IDENTITY_CHOICE = "__skip__"
+_BATCH_TIMEZONE = timezone(timedelta(hours=8))
 
 
 def _ledger():
     return store.read("ledger", "payouts") or {"batches": {}, "claims": {}, "idempotency": {}}
 
 
-def _batch_view(batch, login):
+def _batch_date_prefix(created_at):
+    try:
+        timestamp = datetime.fromisoformat(created_at)
+    except (TypeError, ValueError):
+        return None
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(_BATCH_TIMEZONE).strftime("%y%m%d")
+
+
+def _default_batch_names(batches):
+    by_date = defaultdict(list)
+    for batch in batches:
+        prefix = _batch_date_prefix(batch.get("created_at"))
+        if prefix:
+            by_date[prefix].append(batch)
+    return {
+        batch["id"]: f"{prefix}-{index}批"
+        for prefix, same_day in by_date.items()
+        for index, batch in enumerate(sorted(same_day, key=lambda item: (item["created_at"], item["id"])), 1)
+    }
+
+
+def _batch_view(batch, login, fallback_name=None):
     result = deepcopy(batch)
+    result["name"] = batch.get("name") or fallback_name
     result.setdefault("status", "pending")
     result.setdefault("revision", 1)
     result["can_manage"] = (not config.FEISHU_LOGIN_REQUIRED
@@ -35,11 +61,12 @@ def _batch_view(batch, login):
     return result
 
 
-def _replay_batch(batch, login):
+def _replay_batch(batch, login, batches):
     require_record(batch, login, write=True)
     if batch.get("status") == "voided":
         raise HTTPException(409, "原批次已作废，请重新选择来源并预览，不能重放原生成请求")
-    return _batch_view(batch, login)
+    fallback = _default_batch_names(batches.values()).get(batch["id"]) if not batch.get("name") else None
+    return _batch_view(batch, login, fallback)
 
 
 def _require_fresh_preview(ledger, identifier):
@@ -81,8 +108,10 @@ def choices(login):
             "estimated_totals": dict(totals), "can_delete": may_write, "selectable": may_write,
         })
     groups = [{"id": source["id"], "name": source["name"]} for source in store.list_records("sources") if source["enabled"]]
+    default_names = _default_batch_names(ledger["batches"].values())
     return {"tasks": available, "other_rewards": others, "imports": imports, "groups": groups,
             "batches": [{**{key: batch.get(key) for key in ("id", "created_at", "owner_name", "dates", "total_diamonds", "unique_accounts")},
+                         "name": batch.get("name") or default_names.get(batch["id"]),
                          "status": batch.get("status", "pending"), "revision": batch.get("revision", 1)}
                         for batch in ledger["batches"].values() if access.can_read(batch)]}
 
@@ -420,13 +449,14 @@ async def generate_batch(identifier, request, login):
     require_permission(login, "reward", write=True)
     owner = owner_identity(login)
     idempotency = tasks.fingerprint([owner["owner_key"], request.idempotency_key])
-    previous = _ledger()["idempotency"].get(idempotency)
+    ledger = _ledger()
+    previous = ledger["idempotency"].get(idempotency)
     if previous:
-        batch = require_record(_ledger()["batches"][previous], login, write=True)
+        batch = require_record(ledger["batches"][previous], login, write=True)
         if batch["preview_id"] != identifier:
             raise HTTPException(409, "此生成标识已用于另一份预览")
-        return _replay_batch(batch, login)
-    _require_fresh_preview(_ledger(), identifier)
+        return _replay_batch(batch, login, ledger["batches"])
+    _require_fresh_preview(ledger, identifier)
     preview = require_record(store.read("previews", identifier), login, write=True)
     if preview["revision"] != request.expected_revision:
         raise HTTPException(409, "预览版本已变化，请重新核对")
@@ -453,7 +483,7 @@ async def generate_batch(identifier, request, login):
             existing = ledger["batches"][repeated]
             if existing["preview_id"] != identifier:
                 raise HTTPException(409, "此生成标识已用于另一份预览")
-            return _replay_batch(existing, login)
+            return _replay_batch(existing, login, ledger["batches"])
         _require_fresh_preview(ledger, identifier)
         current = require_record(store.read("previews", identifier), login, write=True)
         if current["revision"] != request.expected_revision:
@@ -481,7 +511,11 @@ async def generate_batch(identifier, request, login):
         if any(key in ledger["claims"] for key in claim_keys):
             raise HTTPException(409, "来源或同日同任务账号奖励已进入历史批次，不能再次计入；请查看批次及版本差异")
         batch_id = uuid.uuid4().hex
-        batch = {"id": batch_id, "status": "pending", "revision": 1, "preview_id": identifier, "preview_revision": current["revision"], "created_at": tasks.now(), **owner,
+        created_at = tasks.now()
+        prefix = _batch_date_prefix(created_at)
+        sequence = 1 + sum(_batch_date_prefix(item.get("created_at")) == prefix for item in ledger["batches"].values())
+        batch = {"id": batch_id, "name": f"{prefix}-{sequence}批", "status": "pending", "revision": 1,
+                 "preview_id": identifier, "preview_revision": current["revision"], "created_at": created_at, **owner,
                  "dates": current["selection"]["dates"], "selection": current["selection"], "task_versions": current["task_versions"],
                  "source_rows": current["source_rows"], "roster_snapshot": snapshot, "selections": current["selections"],
                  "identity_choices": current["identity_choices"], "selected_rows": resolved["selected_rows"],
@@ -520,11 +554,13 @@ def _change_batch_status(identifier, request, login, target):
                                                "operator_name": operator["owner_name"], "operator_key": operator["owner_key"]})
         return batch
     try:
-        require_record(_ledger()["batches"].get(identifier), login, write=True)
+        batches = _ledger()["batches"]
+        require_record(batches.get(identifier), login, write=True)
         result = store.mutate_with_backup("ledger", "payouts", update)
     except OSError:
         raise HTTPException(503, "批次备份或保存失败，未确认操作成功，请刷新核对后重试") from None
-    return _batch_view(result, login)
+    fallback = _default_batch_names(batches.values()).get(identifier) if not result.get("name") else None
+    return _batch_view(result, login, fallback)
 
 
 def void_batch(identifier, request, login):
@@ -535,9 +571,42 @@ def confirm_paid(identifier, request, login):
     return _change_batch_status(identifier, request, login, "paid")
 
 
+def rename_batch(identifier, request, login):
+    require_permission(login, "reward", write=True)
+    name = request.name.strip()
+    if not name:
+        raise HTTPException(422, "批次名称不能为空")
+    if len(name) > 100:
+        raise HTTPException(422, "批次名称不能超过 100 个字符")
+    operator = owner_identity(login)
+
+    def update(ledger):
+        batch = require_record(ledger["batches"].get(identifier), login, write=True)
+        if batch.get("status") == "voided":
+            raise HTTPException(409, "已作废批次不能修改名称")
+        revision = batch.get("revision", 1)
+        if revision != request.expected_revision:
+            raise HTTPException(409, "批次状态已变化，请刷新后重新核对")
+        at = tasks.now()
+        batch.update(name=name, revision=revision + 1, renamed_at=at, renamed_by=operator["owner_name"])
+        batch.setdefault("events", []).append({"action": "rename", "at": at,
+                                               "operator_name": operator["owner_name"], "operator_key": operator["owner_key"]})
+        return batch
+
+    try:
+        require_record(_ledger()["batches"].get(identifier), login, write=True)
+        result = store.mutate_with_backup("ledger", "payouts", update)
+    except OSError:
+        raise HTTPException(503, "批次名称备份或保存失败，请刷新核对后重试") from None
+    return _batch_view(result, login)
+
+
 def get_batch(identifier, login):
     require_permission(login, "reward")
-    batch = _batch_view(require_record(_ledger()["batches"].get(identifier), login), login)
+    batches = _ledger()["batches"]
+    saved = require_record(batches.get(identifier), login)
+    fallback = _default_batch_names(batches.values()).get(identifier) if not saved.get("name") else None
+    batch = _batch_view(saved, login, fallback)
     differences = []
     for task_id, frozen in batch["task_versions"].items():
         current = store.read("tasks", task_id)

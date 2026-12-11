@@ -16493,6 +16493,25 @@ body {
 .rb-extras-layout { grid-template-columns:minmax(0,5fr) minmax(0,7fr); }
 #reward-batches-panel .workflow-card { display:flex; flex-direction:column; gap:12px; }
 #reward-batches-panel :is(.rb-preview,.rb-batch-detail) { padding:20px; gap:16px; }
+#reward-batches-panel .rb-batch-heading-text { min-width:0; }
+#reward-batches-panel :is(.rb-batch-title-row,.rb-batch-rename-form) {
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:8px;
+}
+#reward-batches-panel .rb-batch-title-row h2 { overflow-wrap:anywhere; }
+#reward-batches-panel .rb-batch-rename-form { margin:6px 0; }
+#reward-batches-panel .rb-batch-rename-form input {
+  flex:1 1 180px;
+  min-width:0;
+  padding:6px 10px;
+  border:1px solid var(--border);
+  border-radius:8px;
+  background:var(--surface);
+  color:var(--text);
+  font:inherit;
+}
 #reward-batches-panel .rr-config-module__head { align-items:flex-start; margin:0; }
 #reward-batches-panel .rr-config-module__head p { margin:4px 0 0; }
 .rb-source-section { display:grid; gap:8px; }
@@ -16554,6 +16573,7 @@ body {
 }
 .rb-history-item[aria-current=true] { border-color:var(--accent); background:var(--accent-soft); }
 .rb-history-item > span:first-child { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+#reward-batches-panel .rb-history-item > strong { overflow-wrap:anywhere; }
 .rb-history-item small { color:var(--text-2); font-size:12px; }
 #reward-batches-panel .rb-batch-detail > details {
   padding:12px;
