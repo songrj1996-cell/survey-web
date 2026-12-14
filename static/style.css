@@ -17035,6 +17035,21 @@ body {
   background: repeating-linear-gradient(45deg, var(--report-chart-low-fill) 0 5px, var(--report-chart-low-stripe) 5px 8px);
 }
 
+.report-chart-rollup-note,
+.markdown-body .report-chart-rollup-note {
+  margin: 8px 0 0;
+  padding: 8px 0 0;
+  border: 0;
+  border-top: 1px solid var(--report-chart-line);
+  color: var(--report-chart-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.report-chart-rollup-note p {
+  margin: 0;
+}
+
 .report-chart-original {
   overflow-x: auto;
 }

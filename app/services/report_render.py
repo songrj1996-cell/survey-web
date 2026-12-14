@@ -31,6 +31,7 @@ from app.core.config import (
     REPORT_DISCLAIMER,
 )
 from app.core.runtime_logging import runtime_log
+from app.services.stats_presentation import fold_categorical_tables
 
 
 _RESEARCH_BACKGROUND_FIELDS = (
@@ -164,7 +165,8 @@ def _strip_stats_chart_blocks(md: str) -> str:
 def _prep_export_md(md: str, mode: str = "") -> str:
     """补免责声明，去掉网页标记，并保留章节链接的显示文案。"""
     prepared = _strip_core_markers(_inject_disclaimer(md, mode=mode))
-    return _strip_part_jump_links(_strip_stats_chart_blocks(prepared))
+    prepared = _strip_part_jump_links(_strip_stats_chart_blocks(prepared))
+    return prepared if mode in {"comment", "interview", "annotate"} else fold_categorical_tables(prepared)
 
 
 def _drop_first_h1(md: str) -> str:
@@ -643,6 +645,8 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
         return md
 
     prepared = _inject_disclaimer(md, mode=mode) if include_disclaimer else md
+    if mode not in {"comment", "interview", "annotate"}:
+        prepared = fold_categorical_tables(prepared)
     linked_parts = {target for _, _, _, target in _part_jump_links(prepared)}
     lines = prepared.splitlines()
     sections, literal = _feishu_section_ranges(lines)

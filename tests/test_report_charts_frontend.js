@@ -19,8 +19,10 @@ const snapshots = JSON.parse(execFileSync('python', ['-c', `
 import asyncio, json
 from app.services.report_charts import build_report_charts
 from app.services.report_postwrite_inputs import audit_body_index
+from app.services.stats_presentation import fold_categorical_tables
 from survey_stats import build_scale_distribution_catalog
 from tests.test_report_charts import RATINGS, MATRIX, CHOICE, ratings_fixture
+from tests.test_stats_presentation import LOW_SHARE_TABLE
 
 async def fixtures():
     md = RATINGS.replace("| 指标", "${claim}\\n\\n| 指标")
@@ -29,6 +31,7 @@ async def fixtures():
         "quick": (md, "quick", "standard", scale),
         "insight": ("# 合成洞察\\n" + MATRIX, "insight", "standard", []),
         "statistics": ("# 合成统计\\n\\n" + CHOICE, "statistics", "quantitative", []),
+        "rollup": (fold_categorical_tables("# 合成归并\\n\\n" + LOW_SHARE_TABLE), "statistics", "quantitative", []),
         "crosstab": ("# 合成跑数表\\n\\n" + CHOICE.replace("频数 | 占比", "总体").replace(
             "| --- | --- | --- |", "| --- | --- |").replace("| 12 |", "|").replace("| 8 |", "|"),
             "statistics", "crosstab", []),
@@ -43,6 +46,7 @@ async def fixtures():
                                       "selection_blocks": audit_body_index(body)}
             report["input_snapshot"] = {"report_engine": "postwrite-v1"}
         result[key] = report
+    result["rollup"]["raw_rollup_fixture"] = "# 合成归并\\n\\n" + LOW_SHARE_TABLE
     print(json.dumps(result, ensure_ascii=False))
 
 asyncio.run(fixtures())
@@ -84,7 +88,7 @@ async function run() {
         }
         return route.fulfill({status: 404, body: ''});
       }
-      const match = url.pathname.match(/^\/api\/history\/(quick|insight|statistics|crosstab)(?:\/versions\/(\d+))?$/);
+      const match = url.pathname.match(/^\/api\/history\/(quick|insight|statistics|crosstab|rollup)(?:\/versions\/(\d+))?$/);
       if (match) {
         const active = snapshots[match[1]];
         const v = Number(match[2] || url.searchParams.get('version') || 2);
@@ -94,6 +98,8 @@ async function run() {
         } else if (match[1] === 'insight') {
           legacy.report_md = legacy.report_md.replace('30 (30%) | 40 (40%) | 30 (30%)', '67.2% (84 人) | 32.8%（41份） | 0% (0)')
             .replace('50 (50%)', '50人次（50％）');
+        } else if (match[1] === 'rollup') {
+          legacy.report_md = active.raw_rollup_fixture;
         }
         return route.fulfill({json: version(v === 2 ? active : legacy, v)});
       }
@@ -337,6 +343,38 @@ async function run() {
     assert.equal(await view('环形图').count(), 0);
     await view('棒棒糖图').click();
     await verifySvg();
+
+    await open('rollup');
+    const rollupNote = '所有占比低于 0.5% 的选项已汇入“其他”（共 2 项，合计 0.3%）；完整明细可以通过追问功能获取。';
+    for (const versionNumber of [2, 1]) {
+      assert.equal(await page.evaluate(v => loadHistoryReportVersion(v), versionNumber), true);
+      for (const name of ['横向条形图', '纵向柱状图', '棒棒糖图', '环形图']) {
+        await view(name).click();
+        assert.equal(await block.locator('.report-chart-card .report-chart-rollup-note').innerText(), rollupNote);
+        assert.equal(await block.locator('svg g[aria-label="其他（占比 < 0.5% 项） · 0.3%"]').count(), 1);
+      }
+      await view('原表格').click();
+      assert.equal(await block.locator('.report-chart-original .report-chart-rollup-note').innerText(), rollupNote);
+      const rows = await block.locator('tbody tr').allTextContents();
+      assert.equal(rows.length, 4);
+      assert.match(rows.at(-1), /其他（占比 < 0\.5% 项）\s*3\s*0\.3%/);
+    }
+    await view('横向条形图').click();
+    await page.evaluate(() => {
+      window.rollupPngText = [];
+      const draw = CanvasRenderingContext2D.prototype.fillText;
+      CanvasRenderingContext2D.prototype.fillText = function (value, ...args) {
+        window.rollupPngText.push(value);
+        return draw.call(this, value, ...args);
+      };
+      navigator.clipboard.write = async items => {
+        window.rollupPng = await (items[0].data ? items[0].data['image/png'] : items[0].getType('image/png'));
+      };
+    });
+    await view('复制图片').click();
+    await view('已复制').waitFor();
+    assert(await page.evaluate(() => window.rollupPng.type === 'image/png'));
+    assert.match(await page.evaluate(() => window.rollupPngText.join('')), /合计 0\.3%.*完整明细可以通过追问功能获取/);
 
     // Wrong index is recoverable via contents. Matching headings and headers
     // alongside different figures must leave the table alone.

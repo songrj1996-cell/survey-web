@@ -15,6 +15,10 @@
   const LOW_BORDER = 'var(--report-chart-low-border)';
   const LOW_WARNING = '样本量 < 5，均值不稳定，谨慎解读';
   const LOW_LEGEND = '灰色斜纹虚线柱表示该分组样本量 < 5（均值不稳定，谨慎解读）';
+  const ROLLUP_NOTICE = '所有占比低于 0.5% 的选项已汇入“其他”';
+  const ROLLUP_SUFFIX = '；完整明细可以通过追问功能获取。';
+  const rollupNotePattern = /^所有占比低于 0\.5% 的选项已汇入“其他”(?:（共 \d+ 项，合计 \d+(?:\.\d+)?%）)?；完整明细可以通过追问功能获取。$/;
+  const categoryViews = [['horizontal_bar', '横向条形图'], ['vertical_bar', '纵向柱状图'], ['lollipop', '棒棒糖图']];
   const PALETTE = Array.from({ length: 6 }, (_, index) => `var(--report-chart-color-${index + 1})`);
   const cleanups = new WeakMap();
   const actionHeaders = ['建议内容', '优先级', '产品动作', '验证方式', '依据', '不确定性/前提'];
@@ -68,6 +72,7 @@
   };
   const format = value => String(Number(value.toFixed(2)));
   const percent = value => `${format(value)}%`;
+  const categoryPercent = (row, value) => row.rolled_up ? `${value.toFixed(1)}%` : percent(value);
   const color = index => PALETTE[index % PALETTE.length];
 
   function mark(svg, description, reveal) {
@@ -373,13 +378,13 @@
     const low = row => supportsLowSample(kind) && row.low_sample === true;
     const hasLow = rows.some(low);
     const value = row => row.value ?? row.pct ?? row.count;
-    const show = number => data.unit === '%' ? percent(number) : `${format(number)}${data.unit === '分' ? ' 分' : ''}`;
+    const show = (number, row) => data.unit === '%' ? categoryPercent(row || {}, number) : `${format(number)}${data.unit === '分' ? ' 分' : ''}`;
     const sampleSize = row => Number.isFinite(row.n) ? `n=${format(row.n)}` : '';
     const annotation = row => [sampleSize(row), '样本<5'].filter(Boolean).join('，');
     const categoryLabel = (row, limit) => low(row)
       ? `${fit(row.label.replace(/\s*\*+$/, ''), limit - 1)}*` : fit(row.label, limit);
     const barMark = (svg, row, n) => {
-      const description = `${row.label} · ${show(n)}`;
+      const description = `${row.label} · ${show(n, row)}`;
       return low(row) ? mark(svg, `${description}\n${annotation(row)}\n${LOW_WARNING}`, reveal) : mark(svg, description);
     };
     const bar = (group, row, pattern, x, y, barWidth, barHeight) => {
@@ -416,7 +421,7 @@
           const group = barMark(svg, row, n);
           const labelStyle = { 'text-anchor': 'middle', fill: low(row) ? MUTED : INK };
           bar(group, row, pattern, x - barWidth / 2, Math.min(y, yOf(0)), barWidth, Math.max(1, Math.abs(y - yOf(0))));
-          text(group, x, Math.min(y, yOf(0)) - 5, show(n), labelStyle);
+          text(group, x, Math.min(y, yOf(0)) - 5, show(n, row), labelStyle);
           text(group, x, bottom + 23, categoryLabel(row, Math.floor(gap / 12)), labelStyle);
           if (low(row)) {
             const noteStyle = { ...labelStyle, 'font-size': 10 };
@@ -448,7 +453,7 @@
       } else {
         bar(group, row, pattern, Math.min(xOf(0), xOf(n)), y - 9, Math.max(1, Math.abs(xOf(n) - xOf(0))), 18);
       }
-      const valueLabel = low(row) && !wrapNote ? `${show(n)}（${annotation(row)}）` : show(n);
+      const valueLabel = low(row) && !wrapNote ? `${show(n, row)}（${annotation(row)}）` : show(n, row);
       text(group, xOf(Math.max(0, n)) + 9, y + 4, valueLabel, { fill, 'font-weight': 600 });
       if (low(row) && wrapNote) text(group, left, y + 24, annotation(row), { fill });
     });
@@ -465,7 +470,8 @@
     let offset = 0;
     rows.forEach((row, i) => {
       const span = circumference * row.pct / total;
-      const group = mark(svg, `${row.label} · ${percent(row.pct)}`);
+      const value = categoryPercent(row, row.pct);
+      const group = mark(svg, `${row.label} · ${value}`);
       if (span > 0) shape(group, 'circle', {
         cx: width * 0.27, cy: height / 2, r: radius, fill: 'none', stroke: color(i), 'stroke-width': 22,
         'stroke-dasharray': `${Math.max(0, span - 1.8)} ${circumference}`, 'stroke-dashoffset': -offset,
@@ -476,7 +482,7 @@
       const x = width * 0.51;
       rect(group, x, y, 11, 11, color(i));
       text(group, x + 18, y + 10, fit(row.label, Math.floor((width - x - 82) / 12)));
-      text(group, width - 18, y + 10, percent(row.pct), { 'text-anchor': 'end', 'font-weight': 600 });
+      text(group, width - 18, y + 10, value, { 'text-anchor': 'end', 'font-weight': 600 });
     });
     return svg;
   }
@@ -518,6 +524,69 @@
   const scoreCell = new RegExp(String.raw`^(${chartNumber})\s*分?\s*\*?$`);
   const sampleCell = new RegExp(String.raw`^${countValue}\s*(?:\\?\*|＊)?$`);
   const chartNumericValue = number => Number(number?.replaceAll(',', ''));
+  const categoryHeader = /^(?:选项(?:名称)?|类别(?:名称)?|分类|答案|取值|(?:玩家|用户)?画像(?:取值|类别)?)$/;
+  const shareHeader = /^(?:(?:选择|回答|样本|人数|总体)?(?:占比|比例|百分比)(?:\s*[(（][%％][)）])?|[%％])$/;
+  const countHeader = /^(?:频数|选择人数|人数|计数|次数|回答人数|回答数|数量|样本量)$/;
+  const overallHeader = /^(?:总体|全部|整体|总计|total|overall)$/i;
+  const comparisonContext = /^(?:\d+(?:\.\d+)*[.、 \t]+)?(?:[^\n]*[：:｜][ \t]*)?(?:矩阵题|交叉(?:表|分析|对比)|(?:量表|评分)(?:横向)?(?:比较|对比))/m;
+
+  function originalTableContainer(table) {
+    return table.parentElement?.classList.contains('report-table-scroll') ? table.parentElement : table;
+  }
+
+  // Historical attachments and raw Markdown use the same table shape as the server rollup.
+  function categoryRollup(table) {
+    const { headers, rows, heading, caption } = table;
+    if (headers.length < 2 || headers.length > 3 || !categoryHeader.test(headers[0])) return null;
+    const context = `${heading}\n${caption}`;
+    if (comparisonContext.test(context)) return null;
+    const shares = headers.slice(1).filter(label => shareHeader.test(label));
+    const countIndex = headers.findIndex((label, i) => i > 0 && countHeader.test(label));
+    const overall = headers.length === 2 && overallHeader.test(headers[1]);
+    if ((!overall && shares.length !== 1) || (countIndex > 0) !== (headers.length === 3)) return null;
+    if (rows.some(row => row.length !== headers.length)) return null;
+    const options = rows.map((row, index) => ({ row, index })).filter(({ row }) => !totalLabel.test(row[0]));
+    if (!options.length || options.some(({ row }) => !row[0])) return null;
+    if (options.every(({ row }) => scoreCell.test(row[0])) && (headers[0] === '取值'
+      || options.every(({ row }) => row[0].endsWith('分')) || /评分|打分|量表|均分/.test(context))) return null;
+    const pctIndex = overall ? 1 : headers.indexOf(shares[0]);
+    const values = options.map(({ row }) => pctCell(row[pctIndex]));
+    if (values.some(([pct]) => pct == null)) return null;
+    const absorbed = options.flatMap(({ index }, i) => values[i][0] < 0.5 ? [index] : []);
+    if (absorbed.length < 2) return null;
+    const omitted = new Set(absorbed);
+    const label = options.some(({ row, index }) => row[0] === '其他' && !omitted.has(index))
+      ? '其他（占比 < 0.5% 项）' : '其他';
+    const sum = values.reduce((total, [pct], i) => omitted.has(options[i].index) ? total + pct : total, 0);
+    const pct = Math.round((sum + Number.EPSILON * sum * absorbed.length) * 10) / 10;
+    const counts = options.flatMap(({ row, index }, i) => {
+      if (!omitted.has(index)) return [];
+      const count = countIndex > 0 ? chartNumericValue(row[countIndex].match(sampleCell)?.[1]) : values[i][1];
+      return [Number.isInteger(count) && count >= 0 ? count : null];
+    });
+    const count = counts.includes(null) ? null : counts.reduce((total, value) => total + value, 0);
+    const row = Array(headers.length).fill('');
+    row[0] = label;
+    row[pctIndex] = `${pct.toFixed(1)}%`;
+    if (countIndex > 0) row[countIndex] = count == null ? '—' : String(count);
+    else if (count != null) row[pctIndex] += ` (${count})`;
+    const note = `${ROLLUP_NOTICE}（共 ${absorbed.length} 项，合计 ${pct.toFixed(1)}%）${ROLLUP_SUFFIX}`;
+    return { omitted, row, note, category: { label, pct, count, rolled_up: true } };
+  }
+
+  function applyTableRollup(table, savedNote) {
+    if (table.noteNode) return table.noteNode;
+    if (table.rollup) {
+      const { omitted, row } = table.rollup;
+      const elements = [...table.node.querySelectorAll('tbody tr')];
+      const summary = elements[[...omitted][0]].cloneNode(true);
+      row.forEach((value, i) => { summary.cells[i].textContent = value; });
+      for (const index of omitted) elements[index].remove();
+      table.node.tBodies[table.node.tBodies.length - 1].append(summary);
+    }
+    const note = table.rollup?.note || savedNote;
+    return note ? element('div', 'report-chart-rollup-note', note) : null;
+  }
 
   function withTableSamples(table, data) {
     if (!data.categories?.length) return data;
@@ -536,6 +605,7 @@
     }
     if (!byLabel.size) return data;
     const categories = data.categories.map(category => {
+      if (category.rolled_up) return category;
       const cell = byLabel.get(category.label);
       if (!cell) return category;
       const raw = originalCellText(cell);
@@ -564,8 +634,9 @@
     const { heading, headers } = table;
     const rows = table.rows.filter(row => row[0] && !totalLabel.test(row[0]));
     if (same(headers, actionHeaders)) return null;
-    const pctIndex = headers.findIndex(label => /占比|比例|百分比|^%$/.test(label));
-    const countIndex = headers.findIndex(label => /^(?:频数|选择人数|人数|计数|次数)$/.test(label));
+    const pctIndex = headers.length === 2 && overallHeader.test(headers[1]) ? 1
+      : headers.findIndex((label, i) => i > 0 && /占比|比例|百分比|^[%％]$/.test(label));
+    const countIndex = headers.findIndex((label, i) => i > 0 && countHeader.test(label));
     const data = { title: heading };
     // Metric rows also identify older comparisons whose first header uses another label.
     const meanRow = rows.find(row => meanLabel.test(row[0]));
@@ -606,13 +677,15 @@
       if (data.categories.length < (headers[0] === '量表题目' ? 1 : 2)) return null;
       data.unit = '分';
       choices = [['horizontal_bar', '横向条形图'], ['vertical_bar', '纵向柱状图']];
-    } else if (rows.length < 2) {
+    } else if (rows.length < (table.noteNode ? 1 : 2)) {
       return null;
-    } else if (/^(?:选项|取值|分值|分数|画像|答案|类别)/.test(headers[0]) && (pctIndex > 0 || countIndex > 0)) {
+    } else if ((categoryHeader.test(headers[0]) || /^(?:选项|取值|分值|分数|画像|答案|类别)/.test(headers[0]))
+      && (pctIndex > 0 || countIndex > 0)) {
       const categories = rows.map(row => {
-        const pct = pctIndex > 0 ? pctCell(row[pctIndex] || '')[0] : null;
+        const [pct, embeddedCount] = pctIndex > 0 ? pctCell(row[pctIndex] || '') : [null, null];
         const raw = row[countIndex] || '';
-        const count = /^\d[\d,]*$/.test(raw) ? Number(raw.replaceAll(',', '')) : null;
+        const parsed = chartNumericValue(raw.match(sampleCell)?.[1]);
+        const count = countIndex > 0 ? (Number.isInteger(parsed) && parsed >= 0 ? parsed : null) : embeddedCount;
         return { label: row[0], pct, count };
       });
       if (!categories.every(row => (pctIndex > 0 ? row.pct != null : row.count != null))) return null;
@@ -719,6 +792,7 @@
     const key = card.querySelector('.report-chart-key');
     const showKey = !key.hidden && key.getClientRects().length > 0 && getComputedStyle(key).visibility === 'visible';
     const lowKey = card.querySelector('.report-chart-low-key');
+    const rollupKey = card.querySelector('.report-chart-rollup-note');
     const insetX = 15, insetY = 13; // Card padding plus the 1px border.
     const lineHeight = 18;
     const keyTextInset = 21;
@@ -726,6 +800,8 @@
     ctx.font = detailFont;
     const lowKeyLines = lowKey.hidden ? [] : wrapPngText(ctx, clean(lowKey), svgWidth - keyTextInset);
     const lowKeyHeight = lowKeyLines.length ? 8 + lineHeight * lowKeyLines.length : 0;
+    const rollupLines = rollupKey.hidden ? [] : wrapPngText(ctx, clean(rollupKey), svgWidth);
+    const rollupHeight = rollupLines.length ? 8 + lineHeight * rollupLines.length : 0;
     const subtitleWidth = ctx.measureText(subtitle).width;
     const subtitleLines = wrapPngText(ctx, subtitle, svgWidth);
     ctx.font = titleFont;
@@ -736,7 +812,8 @@
     const subtitleOffset = subtitleLines.length && !sharedRow && titleHeight ? titleHeight + 6 : 0;
     const chartY = insetY + Math.max(titleHeight, subtitleOffset + subtitleLines.length * lineHeight) + 8;
     const width = svgWidth + insetX * 2;
-    const height = chartY + svgHeight + (showKey ? 26 : 0) + lowKeyHeight + insetY;
+    const footerY = chartY + svgHeight + (showKey ? 26 : 0);
+    const height = footerY + lowKeyHeight + rollupHeight + insetY;
     // Keep the complete card within the browser canvas size and area limits.
     const scale = Math.min(2, 16384 / Math.max(width, height), Math.sqrt(32e6 / (width * height)));
     png.width = Math.floor(width * scale);
@@ -759,7 +836,7 @@
     subtitleLines.forEach((line, index) => ctx.fillText(line, subtitleX, firstLineY + subtitleOffset + index * lineHeight));
     if (showKey) drawPngBoxKey(ctx, key, resolveColors, insetX, chartY + svgHeight, svgWidth);
     if (lowKeyHeight) {
-      const keyY = chartY + svgHeight;
+      const keyY = footerY;
       ctx.fillStyle = resolveColors(GRID);
       ctx.fillRect(insetX, keyY, svgWidth, 1);
       ctx.save();
@@ -781,6 +858,13 @@
       ctx.restore();
       ctx.fillStyle = resolveColors(MUTED);
       lowKeyLines.forEach((line, i) => ctx.fillText(line, insetX + keyTextInset, keyY + 17 + i * lineHeight));
+    }
+    if (rollupHeight) {
+      const y = footerY + lowKeyHeight;
+      ctx.fillStyle = resolveColors(GRID);
+      ctx.fillRect(insetX, y, svgWidth, 1);
+      ctx.fillStyle = resolveColors(MUTED);
+      rollupLines.forEach((line, i) => ctx.fillText(line, insetX, y + 17 + i * lineHeight));
     }
 
     const clone = svg.cloneNode(true);
@@ -823,11 +907,35 @@
   }
 
   function mount(table, item, key, compact) {
-    const choices = item.recommended.filter(choice => Object.hasOwn(renders, choice.type)).slice(0, 3);
+    const rollup = table.rollup;
+    const savedNote = compact ? '' : rollupNotePattern.test(item.data?.category_rollup_note) ? item.data.category_rollup_note
+      : item.data?.categories?.some(row => row.rolled_up) ? ROLLUP_NOTICE + ROLLUP_SUFFIX : '';
+    const note = clean(table.noteNode) || rollup?.note || savedNote;
+    const choices = item.recommended.filter(choice => Object.hasOwn(renders, choice.type)).slice(0, note ? 4 : 3);
     if (!choices.length || !item.data) return null;
-    const data = withTableSamples(table, item.data);
+    const original = originalTableContainer(table.node);
+    let data = withTableSamples(table.node, item.data);
+    if (note && data.unit === '%' && data.categories?.length) {
+      let categories = data.categories;
+      if (rollup && !savedNote) {
+        const options = table.rows.flatMap((row, i) => totalLabel.test(row[0]) ? [] : [i]);
+        categories = categories.filter((row, i) => !rollup.omitted.has(options[i])).concat(rollup.category);
+      } else if (!categories.some(row => row.rolled_up)) {
+        categories = categories.map((row, i) => i === categories.length - 1 ? { ...row, rolled_up: true } : row);
+      }
+      data = { ...data, categories };
+      const views = [...categoryViews];
+      const total = categories.reduce((sum, row) => sum + row.pct, 0);
+      if (!savedNote && categories.length >= 2 && categories.length <= 6 && total >= 95 && total <= 105
+        && !overallHeader.test(table.headers[1]) && !/多选|可复选|选择人数|多值画像/.test(`${table.heading} ${table.caption} ${table.headers.join(' ')}`)) {
+        views.push(['donut', '环形图']);
+      }
+      for (const [type, label] of views) {
+        if (!choices.some(choice => choice.type === type)) choices.push({ type, label });
+      }
+    }
     const hasLow = data.categories?.some(row => row.low_sample === true);
-    const original = table.parentElement?.classList.contains('report-table-scroll') ? table.parentElement : table;
+    const originalNote = applyTableRollup(table, savedNote);
     const block = element('div', 'report-chart-block');
     const tools = element('div', 'report-chart-tools');
     const group = element('div', 'report-chart-switch');
@@ -847,6 +955,7 @@
     const tooltip = element('div', 'report-chart-tooltip');
     const boxKey = element('div', 'report-chart-key');
     const lowKey = element('div', 'report-chart-low-key', LOW_LEGEND);
+    const rollupKey = element('div', 'report-chart-rollup-note', note);
     for (const [kind, label] of [
       ['box', '箱体 · 中间 50%'], ['median', '横线 · 中位数'],
       ['mean', '菱形 · 均值'], ['outlier', '红圈 · 离群值'],
@@ -855,11 +964,15 @@
     status.setAttribute('role', 'status');
     const originalPanel = element('div', 'report-chart-original');
     details.append(title, subtitle);
-    card.append(details, plot, tooltip, boxKey, lowKey);
+    card.append(details, plot, tooltip, boxKey, lowKey, rollupKey);
     tools.append(group, png);
     block.append(tools, card, originalPanel, status);
     original.before(block);
     originalPanel.append(original);
+    if (originalNote) {
+      originalNote.classList.add('report-chart-rollup-note');
+      originalPanel.append(originalNote);
+    }
     let current;
     let lastWidth;
     let copying = false;
@@ -905,6 +1018,7 @@
       originalPanel.hidden = Boolean(choice);
       boxKey.hidden = choice?.type !== 'boxplot';
       lowKey.hidden = !hasLow || !supportsLowSample(choice?.type);
+      rollupKey.hidden = !note;
       png.disabled = !choice || copying;
       clearCopyFeedback();
       reveal('');
@@ -981,17 +1095,28 @@
       }
       const headers = [...node.querySelectorAll('thead th')].map(clean);
       const rows = [...node.querySelectorAll('tbody tr')].map(row => [...row.cells].map(originalCellText));
-      tables.push({ node, heading, headers, rows, signature: rowSignature(rows) });
+      const original = originalTableContainer(node);
+      const preceding = original.previousElementSibling;
+      const caption = preceding?.tagName === 'P' ? clean(preceding) : '';
+      const following = original.nextElementSibling;
+      const table = { node, heading, headers, rows, caption, signature: rowSignature(rows) };
+      if (ctx.qaMessageIndex == null && !node.closest('.report-chart-block')) {
+        if (rollupNotePattern.test(clean(following))) table.noteNode = following;
+        else table.rollup = categoryRollup(table);
+      }
+      tables.push(table);
     }
     const matched = new Set();
     const mounted = new Map();
     const apply = (table, item) => {
       if (!item || !table || table.node.closest('.report-chart-block') || matched.has(table.node)) return;
-      matched.add(table.node);
       const scope = ctx.qaMessageIndex == null ? '' : `:qa-${ctx.qaMessageIndex}`;
       const key = `survey_report_chart_pref:${reportId || ctx.id || 'session'}:v${ctx.selectedVersion || ctx.activeVersion || 1}${scope}:${item.block_id}`;
-      const result = mount(table.node, item, key, Boolean(scope));
-      if (result) mounted.set(result.plot, result);
+      const result = mount(table, item, key, Boolean(scope));
+      if (result) {
+        matched.add(table.node);
+        mounted.set(result.plot, result);
+      }
     };
     if (ctx.reportCharts == null) {
       tables.forEach((table, index) => apply(table, legacyItem(table, index)));
@@ -1008,6 +1133,11 @@
           const candidates = tables.filter(matches);
           if (candidates.length === 1) apply(candidates[0], item);
         }
+      }
+    }
+    for (const table of tables) {
+      if (table.rollup && !matched.has(table.node)) {
+        originalTableContainer(table.node).after(applyTableRollup(table));
       }
     }
     if (!mounted.size) return;

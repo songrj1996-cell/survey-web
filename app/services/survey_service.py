@@ -195,6 +195,7 @@ from app.services.stats_presentation import (
     SCALE_COMPARISON_TITLE,
     SCALE_SCOPE_LIMIT,
     describe_scale_options,
+    fold_categorical_tables,
     inject_qualitative_stats,
     parse_partial_stats_spec,
     parse_scale_selection,
@@ -3845,6 +3846,7 @@ async def _full_report_stream(
             appendix = render_stats_appendix(
                 sess.get("stats_blocks") or [],
                 sess.get("stats_source") or "python",
+                fold=False,
             )
             if appendix:
                 full_report = "\n\n".join((full_report.rstrip(), appendix))
@@ -3975,6 +3977,8 @@ async def _full_report_stream(
             status=viewpoint_output["status"],
         )
         qa_context_md = _build_qa_context(sess, full_report)
+        # Apply display totals after the raw numbers have been checked and passed to follow-up.
+        full_report = fold_categorical_tables(full_report)
         writer_model = ",".join(dict.fromkeys(writer_models_used))
         yield _analysis_progress("finalize", "active", "正在整理报告中的统计图表")
         report_charts = await build_report_charts(

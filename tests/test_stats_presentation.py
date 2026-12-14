@@ -1,12 +1,17 @@
 from copy import deepcopy
 import hashlib
+from io import BytesIO
 import unittest
+from zipfile import ZipFile
 
 import crosstab_parser
 import survey_plan
-from app.services.report_render import _prep_export_md
+from app.services.report_render import _prep_export_md, _prep_feishu_export_md, markdown_to_docx
 from app.services.stats_presentation import (
+    CATEGORY_ROLLUP_NOTE,
+    fold_categorical_tables,
     inject_qualitative_stats,
+    is_category_rollup_note,
     parse_partial_stats_spec,
     parse_scale_selection,
     render_qualitative_stats_by_part,
@@ -17,6 +22,15 @@ from survey_stats import build_comparison_fact_catalog, build_scale_distribution
 
 
 TRACK_PROFILE_LABEL = "**按「最常玩的英雄职业」分组（量表均值对比）**"
+LOW_SHARE_TABLE = """| 选项 | 频数 | 占比 |
+| --- | --- | --- |
+| 主选项 | 980 | 98.0% |
+| 其他 | 12 | 1.2% |
+| 边界 | 5 | 0.5% |
+| 小项 A | 2 | 0.2% |
+| 小项 B | 1 | 0.1% |
+""".rstrip()
+LOW_SHARE_NOTE = "所有占比低于 0.5% 的选项已汇入“其他”（共 2 项，合计 0.3%）；完整明细可以通过追问功能获取。"
 
 
 def _track_profile_stats(*, flat=False, uneven=False):
@@ -49,6 +63,66 @@ def _track_profile_stats(*, flat=False, uneven=False):
 
 
 class StatsPresentationTests(unittest.TestCase):
+    def test_rollup_uses_strict_threshold_and_preserves_existing_other(self):
+        result = fold_categorical_tables(LOW_SHARE_TABLE)
+        self.assertIn("| 其他 | 12 | 1.2% |", result)
+        self.assertIn("| 边界 | 5 | 0.5% |", result)
+        self.assertTrue(result.endswith(f"| 其他（占比 < 0.5% 项） | 3 | 0.3% |\n\n> {LOW_SHARE_NOTE}"))
+        self.assertNotIn("小项", result)
+        self.assertEqual(fold_categorical_tables(result), result)
+
+        rare_other = LOW_SHARE_TABLE.replace("| 其他 | 12 | 1.2% |", "| **其他** | 4 | 0.4% |")
+        folded = fold_categorical_tables(rare_other)
+        self.assertEqual(folded.count("| 其他 |"), 1)
+        self.assertIn("| 其他 | 7 | 0.7% |", folded)
+        self.assertIn("共 3 项，合计 0.7%", folded)
+
+        lone_rare = LOW_SHARE_TABLE.rsplit("\n", 1)[0]
+        self.assertEqual(fold_categorical_tables(lone_rare), lone_rare)
+
+    def test_rollup_appendix_and_export_keep_raw_blocks_for_follow_up(self):
+        table = LOW_SHARE_TABLE.replace("选项 | 频数", "画像取值 | 频数")
+        blocks = [{"title": "画像", "part": "Part 1 概况", "table_markdown": table}]
+        raw_blocks = deepcopy(blocks)
+        appendix = render_stats_appendix(blocks, "python")
+        self.assertEqual(blocks, raw_blocks)
+        self.assertIn(LOW_SHARE_NOTE, appendix)
+        self.assertNotIn("小项 A", appendix)
+        for prepare in (_prep_export_md, _prep_feishu_export_md):
+            with self.subTest(prepare=prepare.__name__):
+                body = "# 合成报告\n\n### 样本画像\n\n" + table
+                export = prepare(body, "standard")
+                self.assertIn(LOW_SHARE_NOTE, export)
+                self.assertNotIn("小项 A", export)
+                self.assertIn("小项 A", body)
+                with ZipFile(BytesIO(markdown_to_docx(export))) as archive:
+                    document = archive.read("word/document.xml").decode()
+                self.assertIn(LOW_SHARE_NOTE, document)
+                self.assertIn("其他（占比 &lt; 0.5% 项）", document)
+
+    def test_rollup_supports_percent_only_and_embedded_counts(self):
+        table = "| 类别 | 总体 |\n| --- | --- |\n| A | 990 (99%) |\n| B | 1 人 (0.15%) |\n| C | 2人次（0.20％） |"
+        rendered = fold_categorical_tables(table)
+        self.assertIn("| 其他 | 0.4% (3) |", rendered)
+        self.assertIn("共 2 项，合计 0.4%", rendered)
+        percent_only = table.replace("总体", "占比").replace("1 人 (0.15%)", "0.15%").replace("2人次（0.20％）", "0.20％")
+        self.assertIn("| 其他 | 0.4% |", fold_categorical_tables(percent_only))
+        self.assertTrue(is_category_rollup_note(f"> {CATEGORY_ROLLUP_NOTE}"))
+
+        compact_table = "选项 | 占比\n--- | ---\n甲 | 100%\n乙 | 0.01%\n丙 | 0.02%"
+        rendered = fold_categorical_tables(compact_table)
+        self.assertTrue(rendered.startswith("| 选项 | 占比 |\n| --- | --- |\n| 甲 | 100% |"))
+        self.assertIn("| 其他 | 0.0% |", rendered)
+
+    def test_scale_matrix_cross_table_and_fenced_examples_are_excluded(self):
+        scale = "| 取值 | 频数 | 占比 |\n| --- | --- | --- |\n| 1 | 2 | 0.2% |\n| 2 | 3 | 0.3% |\n| 3 | 10 | 1.0% |\n| 4 | 10 | 1.0% |\n| 5 | 975 | 97.5% |"
+        cross = LOW_SHARE_TABLE.replace("频数 | 占比", "A 组占比 | B 组占比")
+        matrix = "### 2.1 矩阵题\n\n" + LOW_SHARE_TABLE
+        for markdown in (scale, scale.replace("取值", "分值"), scale.replace("取值", "评分"),
+                         scale.replace("取值", "分数"), cross, matrix, f"```md\n{LOW_SHARE_TABLE}\n```"):
+            with self.subTest(markdown=markdown):
+                self.assertEqual(fold_categorical_tables(markdown), markdown)
+
     def test_comparison_selection_controls_previous_tables(self):
         columns = [{"index": i, "name": name, "role": "scale", "min": 1, "max": 5}
                    for i, name in enumerate(("曲目 A", "曲目 B", "曲目 C"))]

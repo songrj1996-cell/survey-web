@@ -16,9 +16,13 @@ from fastapi import HTTPException
 import survey_stats
 from app.services import export_download, history_service, report_charts, report_history
 from app.services import report_render, report_versions, survey_service
+from app.services.report_engine import _build_qa_context
+from app.services.report_postwrite_inputs import qa_context as postwrite_qa_context
+from app.services.stats_presentation import CATEGORY_ROLLUP_NOTE, fold_categorical_tables
 from app.storage import history as history_storage
 from tests.test_report_postwrite_flow import quick_plan_fixture, runtime
 from tests.test_survey_report_versions import _base_session, _event_payloads, _isolated_report_runtime, _writer
+from tests.test_stats_presentation import LOW_SHARE_NOTE, LOW_SHARE_TABLE
 
 
 RATINGS = """# 合成报告
@@ -91,6 +95,31 @@ class ScaleDistributionTests(unittest.TestCase):
 
 
 class ChartRecommendationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rollup_views_agree_for_raw_and_folded_report_tables(self):
+        raw = "## 功能偏好\n\n" + LOW_SHARE_TABLE
+        folded = fold_categorical_tables(raw)
+        for report in (raw, folded):
+            charts = await report_charts.build_report_charts(report, use_llm=False)
+            item = charts["items"][0]
+            self.assertEqual(set(types(charts)), {"horizontal_bar", "vertical_bar", "lollipop", "donut"})
+            self.assertEqual(item["data"]["category_rollup_note"], LOW_SHARE_NOTE)
+            self.assertEqual([row["label"] for row in item["data"]["categories"]][:3], ["主选项", "其他", "边界"])
+            self.assertEqual(item["data"]["categories"][-1],
+                             {"label": "其他（占比 < 0.5% 项）", "pct": 0.3, "count": 3, "rolled_up": True})
+        self.assertIn(f"<stats>\n{raw}\n</stats>", _build_qa_context({"stats_md": raw}, folded))
+        postwrite = postwrite_qa_context(folded, {"postwrite_packet": {"statistics_markdown": raw}}, quick=True)
+        self.assertEqual(json.loads(postwrite.split("\n", 1)[1])["sources"]["statistics_markdown"], raw)
+
+        generic = await report_charts.build_report_charts(folded.replace(LOW_SHARE_NOTE, CATEGORY_ROLLUP_NOTE), use_llm=False)
+        self.assertEqual(generic["items"][0]["data"]["category_rollup_note"], CATEGORY_ROLLUP_NOTE)
+
+    async def test_low_share_scale_scores_are_all_charted(self):
+        markdown = "| 取值 | 频数 | 占比 |\n| --- | --- | --- |\n| 1 | 2 | 0.2% |\n| 2 | 3 | 0.3% |\n| 3 | 10 | 1.0% |\n| 4 | 10 | 1.0% |\n| 5 | 975 | 97.5% |"
+        charts = await report_charts.build_report_charts(markdown, use_llm=False)
+        data = charts["items"][0]["data"]
+        self.assertNotIn("category_rollup_note", data)
+        self.assertEqual([row["label"] for row in data["categories"]], ["1", "2", "3", "4", "5"])
+
     async def test_abbreviated_rating_names_require_matching_sample_mean_and_unique_part(self):
         pool = survey_stats.build_scale_distribution_catalog(*ratings_fixture())
         for dist in pool:

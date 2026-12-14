@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter
+from decimal import Decimal, ROUND_HALF_UP
+from html import unescape
 import json
 import math
 import re
@@ -12,6 +14,24 @@ _PART_HEADING_RE = re.compile(r"^##\s+(Part\s+\d+\b.*)$")
 _QUESTION_HEADING_RE = re.compile(r"^###\s+(.+)$")
 _PERCENT_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
 _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_OTHER = "其他"
+_LOW_SHARE_OTHER = "其他（占比 < 0.5% 项）"
+_LOW_SHARE = Decimal("0.5")  # Fixed report display rule, in percentage points.
+_ROLLUP_NOTICE = "所有占比低于 0.5% 的选项已汇入“其他”"
+_ROLLUP_SUFFIX = "；完整明细可以通过追问功能获取。"
+CATEGORY_ROLLUP_NOTE = _ROLLUP_NOTICE + _ROLLUP_SUFFIX
+_CATEGORY_HEADER = re.compile(r"(?:选项(?:名称)?|类别(?:名称)?|分类|答案|取值|(?:玩家|用户)?画像(?:取值|类别)?)")
+_SHARE_HEADER = re.compile(r"(?:(?:选择|回答|样本|人数|总体)?(?:占比|比例|百分比)(?:\s*[(（][%％][)）])?|[%％])")
+_COUNT_HEADER = re.compile(r"(?:频数|选择人数|人数|计数|次数|回答人数|回答数|数量|样本量)")
+_OVERALL_HEADER = re.compile(r"总体|全部|整体|总计|total|overall", re.I)
+_TOTAL_ROW = re.compile(r"总计|合计|总体|总样本|total|overall", re.I)
+_COMPARE_CONTEXT = re.compile(
+    r"^(?:\d+(?:\.\d+)*[.、 \t]+)?(?:[^\n]*[：:｜][ \t]*)?"
+    r"(?:矩阵题|交叉(?:表|分析|对比)|(?:量表|评分)(?:横向)?(?:比较|对比))", re.M,
+)
+_SCORE_VALUE = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*分?")
+_DISTRIBUTION_PCT = r"(\+?(?:\d+(?:\.\d+)?|\.\d+))\s*[%％]"
+_DISTRIBUTION_COUNT = r"(\+?\d+(?:,\d{3})*)\s*(?:人次|人|份|条)?"
 _PROFILE_LOW_SAMPLE_NOTE = "> `*` 该画像取值的样本量 < 5，均值不稳定，谨慎解读"
 SCALE_COMPARISON_TITLE = "评分横向对比"
 _QUALITATIVE_NOTICE = "> 以下统计仅用于理解本次定性样本，不作总体推断。"
@@ -174,23 +194,157 @@ def _split_markdown_row(line: str) -> list[str]:
     return [cell.strip() for cell in re.split(r"(?<!\\)\|", row)]
 
 
+def _distribution_text(cell: str) -> str:
+    return unescape(cell).strip().strip("*_`").strip()
+
+
+def _distribution_value(text: str) -> tuple[Decimal | None, int | None]:
+    count = None
+    if match := re.fullmatch(rf"{_DISTRIBUTION_COUNT}\s*[(（]\s*{_DISTRIBUTION_PCT}\s*[)）]", text):
+        count, pct = match.groups()
+    elif match := re.fullmatch(rf"{_DISTRIBUTION_PCT}(?:\s*[(（]\s*{_DISTRIBUTION_COUNT}[)）])?", text):
+        pct, count = match.groups()
+    else:
+        return None, None
+    return Decimal(pct), int(count.replace(",", "")) if count is not None else None
+
+
+def is_category_rollup_note(text: str) -> bool:
+    text = text.strip().removeprefix(">").strip()
+    if text == CATEGORY_ROLLUP_NOTE:
+        return True
+    return bool(re.fullmatch(
+        rf"{re.escape(_ROLLUP_NOTICE)}（共 \d+ 项，合计 \d+(?:\.\d+)?%）{re.escape(_ROLLUP_SUFFIX)}", text,
+    ))
+
+
+def category_rollup(headers: list[str], rows: list[list[str]], *, context: str = "") -> dict | None:
+    """Describe a display-only rollup for a single distribution, with source row positions."""
+    labels = [_distribution_text(header) for header in headers]
+    if not 2 <= len(labels) <= 3 or not _CATEGORY_HEADER.fullmatch(labels[0]):
+        return None
+    if _COMPARE_CONTEXT.search(_distribution_text(context)):
+        return None
+    pct_columns = [i for i, label in enumerate(labels[1:], 1) if _SHARE_HEADER.fullmatch(label)]
+    count_columns = [i for i, label in enumerate(labels[1:], 1) if _COUNT_HEADER.fullmatch(label)]
+    if len(labels) == 2 and _OVERALL_HEADER.fullmatch(labels[1]):
+        pct_columns = [1]
+    if len(pct_columns) != 1 or len(count_columns) != len(labels) - 2:
+        return None
+    if any(len(row) != len(labels) for row in rows):
+        return None
+    names = [_distribution_text(row[0]) for row in rows]
+    options = [i for i, name in enumerate(names) if not _TOTAL_ROW.fullmatch(name)]
+    if not options or any(not names[i] for i in options):
+        return None
+    if all(_SCORE_VALUE.fullmatch(names[i]) for i in options) and (
+        labels[0] == "取值" or all(names[i].endswith("分") for i in options)
+        or re.search(r"评分|打分|量表|均分", context)
+    ):
+        return None
+    pct_at = pct_columns[0]
+    count_at = count_columns[0] if count_columns else None
+    values = {i: _distribution_value(_distribution_text(rows[i][pct_at])) for i in options}
+    if any(pct is None or pct > 100 for pct, _ in values.values()):
+        return None
+    absorbed = [i for i, (pct, _) in values.items() if pct < _LOW_SHARE]
+    if len(absorbed) < 2:
+        return None
+    label = _LOW_SHARE_OTHER if any(names[i] == _OTHER and values[i][0] >= _LOW_SHARE for i in options) else _OTHER
+    pct = sum(values[i][0] for i in absorbed).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    counts = [values[i][1] for i in absorbed]
+    if count_at is not None:
+        count_matches = [re.fullmatch(_DISTRIBUTION_COUNT, _distribution_text(rows[i][count_at])) for i in absorbed]
+        counts = [int(match[1].replace(",", "")) if match else None for match in count_matches]
+    count = sum(counts) if None not in counts else None
+    row = [""] * len(labels)
+    row[0], row[pct_at] = label, f"{pct}%"
+    if count_at is not None:
+        row[count_at] = str(count) if count is not None else "—"
+    elif count is not None:
+        row[pct_at] += f" ({count})"
+    return {
+        "absorbed": absorbed, "row": row, "label": label, "pct": float(pct), "count": count,
+        "note": f"{_ROLLUP_NOTICE}（共 {len(absorbed)} 项，合计 {pct}%）{_ROLLUP_SUFFIX}",
+    }
+
+
 def _table_at(lines: list[str], index: int) -> tuple[dict | None, int]:
     if (
         index + 1 >= len(lines)
-        or not lines[index].strip().startswith("|")
-        or not re.match(r"^\s*\|?\s*:?-{3,}", lines[index + 1])
+        or "|" not in lines[index]
+        or lines[index].lstrip().startswith(("#", ">"))
     ):
+        return None, index + 1
+    headers = _split_markdown_row(lines[index])
+    separators = _split_markdown_row(lines[index + 1])
+    if len(headers) != len(separators) or not all(re.fullmatch(r":?-{3,}:?", cell) for cell in separators):
         return None, index + 1
     table_lines = [lines[index], lines[index + 1]]
     cursor = index + 2
-    while cursor < len(lines) and lines[cursor].strip().startswith("|"):
+    while cursor < len(lines) and "|" in lines[cursor] and not lines[cursor].lstrip().startswith(("#", ">")):
         table_lines.append(lines[cursor])
         cursor += 1
     return {
-        "headers": _split_markdown_row(table_lines[0]),
+        "headers": headers,
         "rows": [_split_markdown_row(line) for line in table_lines[2:]],
         "markdown": "\n".join(table_lines),
     }, cursor
+
+
+def fold_categorical_tables(markdown: str, *, title: str = "") -> str:
+    """Project report Markdown without changing the raw statistics or fenced examples."""
+    lines = markdown.split("\n")
+    result = []
+    fence = ""
+    heading, caption = title, ""
+    index = 0
+    changed = False
+    while index < len(lines):
+        line = lines[index]
+        marker = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line)
+        if marker:
+            token, tail = marker.groups()
+            if not fence:
+                fence = token
+            elif token[0] == fence[0] and len(token) >= len(fence) and not tail.strip():
+                fence = ""
+        if fence or marker or line.startswith(("    ", "\t")):
+            result.append(line)
+            index += 1
+            continue
+        if match := re.match(r"^ {0,3}#{1,6}\s+(.+)$", line):
+            heading, caption = match[1], ""
+        elif re.fullmatch(r"\s*\*\*.+\*\*\s*", line):
+            caption = line.strip()
+        table, end = _table_at(lines, index)
+        if table is None:
+            result.append(line)
+            index += 1
+            continue
+        below = end
+        while below < len(lines) and not lines[below].strip():
+            below += 1
+        following = lines[below] if below < len(lines) else ""
+        context = f"{heading}\n{_distribution_text(caption)}"
+        rollup = None if is_category_rollup_note(following) else category_rollup(
+            table["headers"], table["rows"], context=context,
+        )
+        if rollup:
+            excluded = set(rollup["absorbed"])
+            rows = [table["headers"], _split_markdown_row(lines[index + 1])]
+            rows.extend(row for pos, row in enumerate(table["rows"]) if pos not in excluded)
+            rows.append(rollup["row"])
+            # Word's table reader expects outer pipes even when the source Markdown omits them.
+            result.extend("| " + " | ".join(row) + " |" for row in rows)
+            result.extend(["", "> " + rollup["note"]])
+            if end < len(lines) and lines[end].strip():
+                result.append("")
+            changed = True
+        else:
+            result.extend(lines[index:end])
+        index, caption = end, ""
+    return "\n".join(result) if changed else markdown
 
 
 def _parse_qualitative_stats(stats_md: str) -> tuple[list[str], list[dict]]:
@@ -611,8 +765,8 @@ def inject_qualitative_stats(
     return "\n".join(lines).strip()
 
 
-def render_stats_appendix(blocks: list[dict], stats_source: str) -> str:
-    """每道客观题固定输出完整表格，不交给 AI 决定是否展示。"""
+def render_stats_appendix(blocks: list[dict], stats_source: str, *, fold: bool = True) -> str:
+    """每道客观题固定输出统计表，不交给 AI 决定是否展示。"""
     valid = [block for block in blocks if block.get("table_markdown")]
     if not valid:
         return ""
@@ -624,7 +778,7 @@ def render_stats_appendix(blocks: list[dict], stats_source: str) -> str:
     lines = [
         "## 完整统计附录",
         "",
-        f"> 统计来源：{source_text}。每道客观题均保留完整统计表。",
+        f"> 统计来源：{source_text}。每道客观题均提供统计表。",
     ]
     current_part = None
     for block in valid:
@@ -634,5 +788,6 @@ def render_stats_appendix(blocks: list[dict], stats_source: str) -> str:
             current_part = part
         heading = "####" if part else "###"
         lines.extend(["", f"{heading} {block.get('title') or '未命名题目'}", ""])
-        lines.append(str(block["table_markdown"]).strip())
+        table = str(block["table_markdown"]).strip()
+        lines.append(fold_categorical_tables(table, title=str(block.get("title") or "")) if fold else table)
     return "\n".join(lines).rstrip()

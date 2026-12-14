@@ -15,7 +15,9 @@ from app.core.config import LLM_POSTWRITE_MODEL, LLM_REPORT_MODEL
 from app.core.runtime_logging import runtime_log
 from app.integrations.llm_client import collect_chat_completion
 from app.services.llm_model_settings import business_model_key, model_call_options
-from app.services.stats_presentation import SCALE_COMPARISON_TITLE
+from app.services.stats_presentation import (
+    SCALE_COMPARISON_TITLE, category_rollup, fold_categorical_tables, is_category_rollup_note,
+)
 
 _LABELS = {
     "boxplot": ("箱型图", "看中间 50% 的评分范围、均值和离群值"),
@@ -38,8 +40,8 @@ _COUNT_VALUE = rf"({_NUMBER})\s*(?:人次|人|份|条)?"
 _PCT_FIRST = re.compile(rf"{_PCT_VALUE}(?:\s*[(（]\s*{_COUNT_VALUE}\s*[)）])?")
 _COUNT_FIRST = re.compile(rf"{_COUNT_VALUE}\s*[(（]\s*{_PCT_VALUE}\s*[)）]")
 _SAMPLE = r"^(?:样本量|有效(?:样本(?:量|数)?|数字回答|回答(?:人数|数)?|人数)|回答人数|总样本|该画像总计|n\b)"
-_COUNT = r"^(?:频数|选择人数|人数|计数|次数|回答数|数量)$"
-_PERCENT = r"占比|比例|百分比|^%$"
+_COUNT = r"^(?:频数|选择人数|人数|计数|次数|回答人数|回答数|数量|样本量)$"
+_PERCENT = r"占比|比例|百分比|^[%％]$"
 _MEAN = r"均值|平均分|平均值"
 _METRIC_HEADER = r"指标|统计指标|统计项|量表指标|metric"
 _TOP1 = r"^(?:满分|最高分|top[\s-]*1\b)"
@@ -111,16 +113,27 @@ def _tables(markdown):
                 start_line = cursor
                 cursor += 2
                 rows = []
+                rectangular = True
                 while cursor < len(lines) and "|" in lines[cursor] and not lines[cursor].lstrip().startswith(("#", ">")):
                     row = _cells(lines[cursor])
+                    rectangular = rectangular and len(row) == len(headers)
                     rows.append((row + [""] * len(headers))[:len(headers)])
                     cursor += 1
+                below = cursor
+                while below < len(lines) and not lines[below].strip():
+                    below += 1
+                note = lines[below].strip() if below < len(lines) else ""
+                has_rollup_note = is_category_rollup_note(note)
                 yield {
                     "table_index": index,
                     "heading": next(reversed(headings.values()), ""),
                     "comparison_title": _plain(comparison_label[1]) if comparison_label else "",
                     "path": tuple(headings.values()), "headers": headers, "rows": rows,
+                    "rectangular": rectangular,
                     "intro": " ".join(before[-5:]),
+                    "caption": _plain(before[-1]) if before and re.fullmatch(r"\s*\*\*.+\*\*\s*", before[-1]) else "",
+                    "rollup_note": note.removeprefix(">").strip() if has_rollup_note else "",
+                    "rollup_note_line": below if has_rollup_note else None,
                     "start_line": start_line, "end_line": cursor,
                 }
                 index += 1
@@ -286,7 +299,8 @@ def strip_model_stats_tables(markdown: str) -> str:
             while not lines[label_line].strip():
                 label_line -= 1
             start = label_line
-        del lines[start:table["end_line"]]
+        note_line = table["rollup_note_line"]
+        del lines[start:note_line + 1 if note_line is not None else table["end_line"]]
     return re.sub(
         rf"{_HTML_TABLE_START}[^<>]*>.*?<\s*/\s*table\s*>|{_HTML_TABLE_START}(?:[^<>\r\n]*>)?",
         "", "".join(lines), flags=re.I | re.S,
@@ -352,7 +366,7 @@ def _composition(values):
 
 def _categories(table, pool, data):
     headers, rows = table["headers"], table["rows"]
-    if not re.search(r"选项|取值|分[值数]|评分|答案|类别|画像", headers[0]):
+    if not re.search(r"选项|取值|分[值数]|评分|答案|类别|分类|画像", headers[0]):
         return []
     pct_at = _find(headers[1:], _PERCENT)
     count_at = _find(headers[1:], _COUNT)
@@ -364,8 +378,8 @@ def _categories(table, pool, data):
         return []
     categories = []
     for row in rows:
-        pct = _percentage(row[pct_at + 1])[0] if pct_at is not None else None
-        count = _number(row[count_at + 1], "[人次份条]?") if count_at is not None else None
+        pct, embedded_count = _percentage(row[pct_at + 1]) if pct_at is not None else (None, None)
+        count = _number(row[count_at + 1], r"(?:人次|人|份|条)?") if count_at is not None else embedded_count
         if count is not None and (count < 0 or not count.is_integer()):
             count = None
         if (pct_at is not None and pct is None) or (pct_at is None and count is None) or not row[0]:
@@ -387,8 +401,23 @@ def _categories(table, pool, data):
             data["stacked_rows"] = [{"label": table["heading"], "pct": dict(zip((f"{v:g}" for v in scores), pcts))}]
             options.insert(2, "rating_stacked")
         return options
+    note = table["rollup_note"]
+    if not note and table["rectangular"]:
+        rollup = category_rollup(headers, rows, context=f"{table['heading']}\n{table['caption']}")
+        if rollup:
+            absorbed = set(rollup["absorbed"])
+            categories = [item for i, item in enumerate(categories) if i not in absorbed]
+            categories.append({key: rollup[key] for key in ("label", "count", "pct")})
+            note = rollup["note"]
+    if note:
+        summary = categories[-1]
+        summary.pop("n", None)
+        summary.pop("low_sample", None)
+        summary["rolled_up"] = True
+        data.update(categories=categories, category_rollup_note=note)
+        pcts = [item["pct"] for item in categories]
     if not multiselect and not segment_total and 2 <= len(pcts) <= 6 and None not in pcts and 95 <= math.fsum(pcts) <= 105:
-        return ["horizontal_bar", "donut", "vertical_bar"]
+        return ["horizontal_bar", "donut", "vertical_bar"] + (["lollipop"] if note else [])
     return options
 
 
@@ -465,8 +494,12 @@ def _chart_items(report_md, scale_distributions, stats_blocks):
     # Restore source names in the appendix only for uniquely matching tables.
     source_tables = {}
     for block in stats_blocks or []:
-        for table in _tables(str(block.get("table_markdown") or "")):
-            source_tables.setdefault(_table_signature(table), []).append(block)
+        markdown = str(block.get("table_markdown") or "")
+        folded = fold_categorical_tables(markdown, title=str(block.get("title") or ""))
+        variants = (markdown,) if folded == markdown else (markdown, folded)
+        signatures = {_table_signature(table) for text in variants for table in _tables(text)}
+        for signature in signatures:
+            source_tables.setdefault(signature, []).append(block)
     for table in _tables(report_md):
         headers = table["headers"]
         if len(headers) < 2 or tuple(headers) == _ACTION:
@@ -479,7 +512,7 @@ def _chart_items(report_md, scale_distributions, stats_blocks):
         if not profile_comparison:
             if headers[0] != "量表题目":
                 rows = [row for row in rows if not re.fullmatch(_TOTAL, row[0], re.I)]
-            if len(rows) < (1 if headers[0] == "量表题目" else 2):
+            if len(rows) < (1 if headers[0] == "量表题目" or table["rollup_note"] else 2):
                 continue
             matches = source_tables.get(_table_signature(table), [])
             source_table = dict(table, rows=rows)
@@ -510,7 +543,7 @@ def _copy(entry, key, limit):
     return ""
 
 
-def _recommendations(types, proposed):
+def _recommendations(types, proposed, *, limit=3):
     choices = {}
     for item in proposed if isinstance(proposed, list) else []:
         if not isinstance(item, dict):
@@ -518,7 +551,9 @@ def _recommendations(types, proposed):
         kind = item.get("type")
         if isinstance(kind, str) and kind in types and kind not in choices:
             choices[kind] = item
-    order = [*choices, *(kind for kind in types if kind not in choices)][:3]
+            if len(choices) == 3:
+                break
+    order = [*choices, *(kind for kind in types if kind not in choices)][:limit]
     result = []
     for kind in order:
         label, subtitle = _LABELS[kind]
@@ -606,7 +641,7 @@ async def build_report_charts(
     """Rank at most three views per table in one bounded, optional request.
 
     The model may omit tables; a rejected, missing or timed-out response ends
-    the stage. Local rule order supplies every remaining legal view.
+    the stage. Local rules fill the display slots and retain all eligible rollup views.
     """
     started = time.perf_counter()
     diagnostics = {"source": "rule_fallback", "reason": "no_eligible_tables", "logical_calls": 0,
@@ -624,7 +659,10 @@ async def build_report_charts(
 
         for item in items:
             item.pop("summary")
-            item["recommended"], ranked = _recommendations(item.pop("eligible_types"), proposals.get(item["block_id"]))
+            item["recommended"], ranked = _recommendations(
+                item.pop("eligible_types"), proposals.get(item["block_id"]),
+                limit=4 if item["data"].get("category_rollup_note") else 3,
+            )
             item["source"] = "llm" if ranked else "rule_fallback"
             diagnostics["model_ranked_tables"] += bool(ranked)
         if diagnostics["model_ranked_tables"]:
