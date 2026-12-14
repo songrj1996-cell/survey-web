@@ -395,6 +395,34 @@
   padding: 0;
 }
 
+/* Excel sheet options shared by survey and annotation uploads. */
+.excel-sheet-picker:not([hidden]) { display: grid; gap: 8px; justify-items: start; min-width: 0; }
+.excel-sheet-status { margin: 0; color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
+.excel-sheet-choices { width: 100%; min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.excel-sheet-title { padding: 0; margin-bottom: 8px; font-size: 13px; font-weight: 600; }
+.excel-sheet-list { display: grid; gap: 8px; max-height: 320px; overflow: auto; padding: 2px; }
+.excel-sheet-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  cursor: pointer;
+}
+.excel-sheet-choice:has(input:checked) { background: var(--accent-soft); border-color: var(--accent); }
+.excel-sheet-choice:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+.excel-sheet-choice input { margin-top: 4px; accent-color: var(--accent); flex: none; }
+.excel-sheet-detail { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.excel-sheet-label { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
+.excel-sheet-detail small { color: var(--text-2); }
+.excel-sheet-recommended, .excel-sheet-warning { font-size: 12px; }
+.excel-sheet-recommended { color: color-mix(in srgb, var(--accent) 65%, var(--text)); }
+.excel-sheet-warning { color: color-mix(in srgb, var(--amber) 65%, var(--text)); }
+#ann-sheet-picker { margin-top: 12px; }
+#ann-upload-actions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+
 /* ── 深色主题（默认）────────────────────────────────── */
 :root {
   --bg: #0b0e1a;

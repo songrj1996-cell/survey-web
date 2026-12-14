@@ -61,28 +61,68 @@ function annGoStep(n) {
 const annUploadZone = $('ann-upload-zone');
 const annFileInput = $('ann-file-input');
 
-annUploadZone.addEventListener('click', () => annFileInput.click());
+let annPendingFile = null;
+let annUploading = false;
+const annSheetPicker = createExcelSheetPicker($('ann-sheet-picker'), {
+  endpoint: '/api/annotate/inspect-sheets',
+  onStateChange: annSheetStateChanged,
+});
+
+function annSheetStateChanged() {
+  $('ann-upload-actions').hidden = !annPendingFile || annUploading;
+  $('ann-confirm-sheet').hidden = !annSheetPicker.hasChoices;
+  if (annPendingFile && annSheetPicker.status === 'ready' && !annSheetPicker.hasChoices) {
+    annHandleUpload(annPendingFile, annSheetPicker.sheetName);
+  }
+}
+
+function annSelectFile(file) {
+  if (annUploading || annState.currentStep !== 1) return;
+  if (file.size > 50 * 1024 * 1024) { showToast('文件超过 50MB 上限', 'error'); return; }
+  if (!/\.(xlsx|csv)$/i.test(file.name)) { showToast('请上传 .xlsx 或 .csv 文件', 'error'); return; }
+  if (/\.csv$/i.test(file.name)) {
+    annResetUploadZone();
+    annHandleUpload(file);
+    return;
+  }
+
+  annPendingFile = file;
+  annUploadZone.querySelector('.upload-zone__primary').textContent = file.name;
+  annUploadZone.querySelector('.upload-zone__secondary').textContent = '点击或拖入其他文件可替换';
+  annSheetPicker.setFile(file);
+}
+
+$('ann-remove-file').addEventListener('click', annResetUploadZone);
+$('ann-confirm-sheet').addEventListener('click', () => {
+  if (annPendingFile && annSheetPicker.hasChoices) annHandleUpload(annPendingFile, annSheetPicker.sheetName);
+});
+annUploadZone.addEventListener('click', () => { if (!annUploading) annFileInput.click(); });
 annUploadZone.addEventListener('dragover', e => { e.preventDefault(); annUploadZone.classList.add('drag-over'); });
 annUploadZone.addEventListener('dragleave', () => annUploadZone.classList.remove('drag-over'));
 annUploadZone.addEventListener('drop', e => {
   e.preventDefault();
   annUploadZone.classList.remove('drag-over');
   const file = e.dataTransfer.files[0];
-  if (file) annHandleUpload(file);
+  if (file) annSelectFile(file);
 });
 annFileInput.addEventListener('change', () => {
-  if (annFileInput.files[0]) annHandleUpload(annFileInput.files[0]);
+  const file = annFileInput.files[0];
+  annFileInput.value = '';
+  if (file) annSelectFile(file);
 });
 
-async function annHandleUpload(file) {
-  const MAX = 50 * 1024 * 1024;
-  if (file.size > MAX) { showToast('文件超过 50MB 上限', 'error'); return; }
+async function annHandleUpload(file, sheetName = null) {
+  if (annUploading) return;
+  annUploading = true;
+  $('ann-upload-actions').hidden = true;
+  $('ann-sheet-picker').toggleAttribute('inert', true);
   annUploadZone.innerHTML = `
     <div class="upload-zone__icon"><div class="spinner" style="width:40px;height:40px;border-width:3px"></div></div>
     <div class="upload-zone__text"><span class="upload-zone__primary">正在上传 ${esc(file.name)}…</span></div>`;
 
   const fd = new FormData();
   fd.append('file', file);
+  if (sheetName !== null) fd.append('sheet_name', sheetName);
   try {
     const resp = await fetch('/api/annotate/upload', { method: 'POST', body: fd });
     const data = await resp.json();
@@ -99,7 +139,7 @@ async function annHandleUpload(file) {
     annState.emptyColIdxs = new Set(data.empty_col_idxs || []);
 
     $('ann-preview-meta').textContent =
-      `${data.filename} · ${data.total_rows} 行数据 · ${data.headers.length} 列`;
+      [data.filename, sheetName, `${data.total_rows} 行数据`, `${data.headers.length} 列`].filter(Boolean).join(' · ');
 
     annRenderColConfig(
       data.headers,
@@ -109,6 +149,7 @@ async function annHandleUpload(file) {
       new Set(data.matrix_col_idxs || []),
       new Set(data.empty_col_idxs || []),
     );
+    annResetUploadZone();
     annGoStep(2);
     if (data.header_translation_warning) {
       showToast(data.header_translation_warning, 'error');
@@ -117,11 +158,21 @@ async function annHandleUpload(file) {
     }
   } catch (e) {
     showToast(`上传失败：${e.message}`, 'error');
-    annResetUploadZone();
+    annResetUploadZone({ keepChoices: annSheetPicker.hasChoices });
+  } finally {
+    annUploading = false;
+    $('ann-sheet-picker').toggleAttribute('inert', false);
+    $('ann-upload-actions').hidden = !annPendingFile;
   }
 }
 
-function annResetUploadZone() {
+function annResetUploadZone({ keepChoices = false } = {}) {
+  if (!keepChoices) {
+    annPendingFile = null;
+    annFileInput.value = '';
+    annSheetPicker.setFile(null);
+    $('ann-upload-actions').hidden = true;
+  }
   annUploadZone.innerHTML = `
     <div class="upload-zone__icon">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
@@ -134,6 +185,10 @@ function annResetUploadZone() {
       <span class="upload-zone__primary">拖放文件到这里，或点击选择</span>
       <span class="upload-zone__secondary">支持 CSV / Excel（最大 50MB）</span>
     </div>`;
+  if (keepChoices) {
+    annUploadZone.querySelector('.upload-zone__primary').textContent = annPendingFile.name;
+    annUploadZone.querySelector('.upload-zone__secondary').textContent = '点击或拖入其他文件可替换';
+  }
 }
 
 // ── ANN STEP 2: 列确认 + 任务 ──────────────────────────────
@@ -1339,7 +1394,6 @@ $('ann-btn-restart').addEventListener('click', () => {
   $('ann-background-block').style.display = 'none';
   annSyncTaskCards();
   annResetUploadZone();
-  annFileInput.value = '';
   annGoStep(1);
   showToast('已重置，请重新上传文件', 'info');
 });

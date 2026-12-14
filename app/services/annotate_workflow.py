@@ -42,7 +42,7 @@ from app.core.config import (
     LLM_ANNOTATE_TRANSLATION_MODEL,
     LLM_ANNOTATE_TRANSLATION_REASONING,
 )
-from app.core.parsing import _parse_file
+from app.core.parsing import parse_file_with_cell_metadata
 from app.core.responses import sse_event
 from app.core.runtime_logging import runtime_log
 from app.core.security import _assign_session_owner, _find_history_for_login
@@ -845,10 +845,12 @@ async def _translate_headers(headers: list) -> tuple[list, str]:
 
 
 @model_operation
-async def handle_annotate_upload(filename: str, content: bytes, login: dict | None) -> dict:
+async def handle_annotate_upload(
+    filename: str, content: bytes, login: dict | None, *, sheet_name: str | None = None,
+) -> dict:
     """解析上传文件、检测列、翻译表头、创建会话，返回前端所需的 result dict。"""
     try:
-        rows = _parse_file(filename, content, normalize_integer_numbers=True)
+        rows, _ = parse_file_with_cell_metadata(filename, content, sheet_name=sheet_name)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

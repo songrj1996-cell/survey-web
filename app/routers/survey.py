@@ -28,7 +28,7 @@ from app.schemas.requests import (
     SurveyAnalysisSettingsRequest,
 )
 from app.services.audit import audit_log
-from app.services.auth import _current_login
+from app.services.auth import _current_login, _login_for_request_logging
 from app.schemas.report_jobs import RetryReportJobRequest, StartPartialRerunJobRequest, StartReportJobRequest
 from app.services import report_jobs
 from app.services.llm_credentials import (
@@ -72,7 +72,8 @@ from app.services.survey_service import (
     validate_report_ready,
 )
 
-from app.services.feature_access import legacy_route_access
+from app.services.feature_access import legacy_route_access, require_permission
+from app.services.upload_inspection import inspect_upload_sheets
 
 router = APIRouter(dependencies=[Depends(legacy_route_access)])
 
@@ -93,6 +94,7 @@ async def upload_file(
     file: UploadFile = File(...),
     source_type: str = Form("google"),
     questionnaire_file: UploadFile | None = File(None),
+    sheet_name: str | None = Form(None),
 ):
     content = await file.read()
     questionnaire_content = (
@@ -108,6 +110,7 @@ async def upload_file(
             questionnaire_file.filename if questionnaire_file is not None else None
         ),
         questionnaire_content=questionnaire_content,
+        sheet_name=sheet_name,
     )
     await audit_log(
         request, "survey", "上传数据",
@@ -488,6 +491,15 @@ async def history_qa(req: HistoryQARequest, request: Request):
 survey_router = router
 router = APIRouter()
 router.include_router(survey_router)
+
+
+@router.post("/api/upload/inspect-sheets")
+async def inspect_survey_sheets(request: Request, file: UploadFile = File(...)):
+    require_permission(_login_for_request_logging(request), "survey", write=True)
+    try:
+        return await inspect_upload_sheets(file.filename or "", await file.read())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/api/report-jobs/start", status_code=202)

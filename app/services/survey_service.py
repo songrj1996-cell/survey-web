@@ -758,6 +758,7 @@ async def handle_survey_upload(
     questionnaire_filename: str | None = None,
     questionnaire_content: bytes | None = None,
     bound_questionnaire: QuestionnaireFamilySurveyBinding | None = None,
+    sheet_name: str | None = None,
 ) -> dict:
     """解析上传文件，创建 session，返回前端所需的 result dict。"""
     if bound_questionnaire is not None:
@@ -800,7 +801,7 @@ async def handle_survey_upload(
         matched_questions = imported["matched_questions"]
     else:
         try:
-            rows = _parse_file(filename, content)
+            rows = _parse_file(filename, content, sheet_name=sheet_name)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -819,6 +820,15 @@ async def handle_survey_upload(
         if bound_questionnaire is not None
         else hashlib.sha256(content).hexdigest()
     )
+    if (
+        sheet_name is not None
+        and filename.lower().endswith(".xlsx")
+        and bound_questionnaire is None
+        and not questionnaire_content
+    ):
+        # Duplicate detection must distinguish two sheets in the same workbook.
+        source_hash = f"{sess['file_sha256']}:{sheet_name}"
+        sess["file_sha256"] = hashlib.sha256(source_hash.encode("utf-8")).hexdigest()
     sess["questionnaire_sha256"] = (
         bound_questionnaire.family.mapping_fingerprint
         if bound_questionnaire is not None

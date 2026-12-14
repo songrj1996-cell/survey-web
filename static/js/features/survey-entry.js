@@ -31,6 +31,16 @@ const surveyEntry = {
   busy: false, sourceBusy: false, columnsLoading: false, preferredFocus: 'insight', focus: 'insight',
   statsSource: 'python', importSignature: '', familyId: '', platform: 'auto',
 };
+const surveySheetPicker = createExcelSheetPicker($('qe-sheet-picker'), {
+  endpoint: '/api/upload/inspect-sheets',
+  onStateChange: renderSurveyEntry,
+});
+
+function syncSurveySheetPicker() {
+  const { responses, questionnaire, statistics } = surveyEntry.files;
+  surveySheetPicker.setFile(questionnaire && !statistics ? null : responses);
+}
+
 const ENTRY_VIEWS = {
   picker: ['选择问卷数据导入方式', '选择本次数据的来源，导入后即可确认分析题目与调研背景。'],
   local: ['上传本地文件并选择报告方式', '只需一份问卷回答数据，下一步可核对题型与补充调研背景。'],
@@ -124,7 +134,8 @@ function renderSurveyEntry() {
     ? '已选择倍市得问卷源文件，调研平台固定为倍市得。未上传统计表时，回答数据需为倍市得 XLSX。'
     : '自动识别会参考配套问卷；仅有回答表时按通用表格读取，请在下一步核对题型。';
   $('qe-upload-rule').hidden = !files.statistics || !!files.questionnaire;
-  $('qe-upload').disabled = locked || !files.responses || (!!files.statistics && !files.questionnaire);
+  const inspecting = ['loading', 'error'].includes(surveySheetPicker.status);
+  $('qe-upload').disabled = locked || inspecting || !files.responses || (!!files.statistics && !files.questionnaire);
   $('qe-upload').textContent = surveyEntry.busy ? '正在读取数据…' : (state.sessionId ? '数据已上传' : '上传文件并继续');
   renderSurveyFocus();
 }
@@ -137,6 +148,7 @@ function entryFileChanged(key, file) {
     return;
   }
   surveyEntry.files[key] = file;
+  syncSurveySheetPicker();
   if (file && key !== 'responses') $('qe-optional-files').open = true;
   surveyEntry.importSignature = '';
   entrySyncFocus();
@@ -310,7 +322,7 @@ function restoreSurveyDataConfirmation(data) {
 async function uploadSurveyEntry() {
   if (surveyUploadIsLocked()) return;
   const { responses, questionnaire, statistics } = surveyEntry.files;
-  if (!responses || (statistics && !questionnaire)) return;
+  if (!responses || (statistics && !questionnaire) || ['loading', 'error'].includes(surveySheetPicker.status)) return;
   if (questionnaire && !statistics && !/\.xlsx$/i.test(responses.name)) {
     entryStatus('配套问卷解析需要倍市得 XLSX 回答数据，请替换回答文件或移除问卷源文件。', true);
     return;
@@ -326,6 +338,8 @@ async function uploadSurveyEntry() {
     body.append('source_type', source);
     if (questionnaire) body.append('questionnaire_file', questionnaire);
   }
+  const sheetName = questionnaire && !statistics ? null : surveySheetPicker.sheetName;
+  if (sheetName !== null) body.append(statistics ? 'data_sheet_name' : 'sheet_name', sheetName);
   entrySetBusy(true);
   entryStatus('正在读取文件，请稍候…');
   try {
@@ -334,7 +348,8 @@ async function uploadSurveyEntry() {
     if (!response.ok) throw new Error(entryError(data, '上传失败'));
     if (!data.session_id || !Array.isArray(data.headers)) throw new Error('上传结果不完整，请重试');
     data.source_type = data.source_type || source;
-    const signature = contextFileSignature(responses);
+    const fileSignature = contextFileSignature(responses);
+    const signature = sheetName === null ? fileSignature : JSON.stringify([fileSignature, sheetName]);
     const draft = loadContextDraft();
     const retain = preserveContextDraftOnNextUpload || draft?.fileSignature === signature;
     currentContextFileSignature = signature;
@@ -343,7 +358,7 @@ async function uploadSurveyEntry() {
     preserveContextDraftOnNextUpload = false;
     surveyEntry.familyId = '';
     entryInitializeSession(data);
-    entryStatus('已上传：' + responses.name);
+    entryStatus('已上传：' + responses.name + (sheetName === null ? '' : ' · ' + sheetName));
     if (statistics) {
       $('col-list').replaceChildren();
       const summary = document.createElement('div');
@@ -535,6 +550,7 @@ function resetUploadZone() {
   $('qe-optional-files').open = false;
   surveyEntry.method = 'local';
   surveyEntry.files = { responses: null, questionnaire: null, statistics: null };
+  syncSurveySheetPicker();
   surveyEntry.preferredFocus = 'insight';
   surveyEntry.focus = 'insight';
   surveyEntry.statsSource = 'python';

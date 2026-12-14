@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=113" />
+  <link rel="stylesheet" href="/static/style.css?v=114" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
   <link rel="stylesheet" href="/static/report-sources.css?v=3" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
@@ -244,6 +244,7 @@
                 </button>
                 <button class="qe-remove" type="button" data-entry-remove="responses" hidden aria-label="移除问卷回答数据">移除</button>
               </div>
+              <div class="excel-sheet-picker" id="qe-sheet-picker" hidden></div>
               <details class="optional-disclosure" id="qe-optional-files">
                 <summary><span>倍市得辅助文件</span><span class="qe-badge">选填</span></summary>
                 <div class="optional-disclosure__body">
@@ -1253,8 +1254,8 @@
           <h1 class="panel__title">数据标注 · 上传文件</h1>
           <p class="panel__desc" data-uitext="ann_panel_upload_desc">上传问卷原始数据，支持 CSV / Excel（最大 50MB）</p>
         </div>
+        <input type="file" id="ann-file-input" accept=".csv,.xlsx" hidden />
         <div class="upload-zone" id="ann-upload-zone">
-          <input type="file" id="ann-file-input" accept=".csv,.xlsx" hidden />
           <div class="upload-zone__icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -1266,6 +1267,11 @@
             <span class="upload-zone__primary">拖放文件到这里，或点击选择</span>
             <span class="upload-zone__secondary">支持 CSV / Excel（最大 50MB）</span>
           </div>
+        </div>
+        <div class="excel-sheet-picker" id="ann-sheet-picker" hidden></div>
+        <div id="ann-upload-actions" hidden>
+          <button class="btn btn--primary" id="ann-confirm-sheet" type="button" hidden>上传所选工作表</button>
+          <button class="btn btn--ghost" id="ann-remove-file" type="button">移除文件</button>
         </div>
       </section>
 
@@ -2254,9 +2260,10 @@
   <script src="/static/js/core/time.js?v=1"></script>
   <script src="/static/js/core/core.js?v=45"></script>
   <script src="/static/js/core/feature-permissions.js?v=7"></script>
+  <script src="/static/js/core/excel-sheet-picker.js?v=1"></script>
   <script src="/static/js/features/report-sources.js?v=2"></script>
   <script src="/static/js/features/survey.js?v=52"></script>
-  <script src="/static/js/features/survey-entry.js?v=12"></script>
+  <script src="/static/js/features/survey-entry.js?v=13"></script>
   <script src="/static/js/features/questionnaire-sources.js?v=6"></script>
   <script src="/static/js/features/report-postwrite-review.js?v=11"></script>
   <script src="/static/js/features/admin-cost.js?v=3"></script>
@@ -2275,7 +2282,7 @@
   <script src="/static/js/features/report-jobs.js?v=4"></script>
   <script src="/static/js/features/nav.js?v=49"></script>
   <script src="/static/js/features/comment.js?v=29"></script>
-<script src="/static/js/features/annotate.js?v=46"></script>
+<script src="/static/js/features/annotate.js?v=47"></script>
 <script src="/static/js/features/annotate_review.js?v=3"></script>
 </body>
 

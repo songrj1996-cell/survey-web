@@ -3,7 +3,7 @@
 文件解析、列结构生成、session 创建全部在 services/crosstab_service。
 后续方案/统计/报告复用 survey 的共享流程，仅上传入口在此。
 """
-from fastapi import APIRouter, Depends, File, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 
 from app.services.audit import audit_log
 from app.services.auth import _current_login
@@ -20,6 +20,7 @@ async def upload_crosstab(
     survey_file: UploadFile = File(...),
     data_file: UploadFile = File(...),
     crosstab_file: UploadFile | None = File(None),
+    data_sheet_name: str | None = Form(None),
 ):
     survey_content = await survey_file.read()
     data_content = await data_file.read()
@@ -31,6 +32,7 @@ async def upload_crosstab(
         ct_content,
         (crosstab_file.filename or "crosstab.xlsx") if crosstab_file else None,
         login,
+        data_sheet_name=data_sheet_name,
     )
     await audit_log(
         request, "survey", "上传跑数表数据",

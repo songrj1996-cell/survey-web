@@ -2,7 +2,7 @@
 
 业务编排、SSE 流程、session 推进、历史落库全部在 services/annotate_workflow。
 """
-from fastapi import APIRouter, Depends, File, Request, UploadFile, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, Query
 from fastapi.responses import StreamingResponse
 
 from app.core.responses import _make_download_response
@@ -25,20 +25,21 @@ from app.services.annotate_workflow import (
     validate_annotate_retry_ids,
 )
 from app.services.audit import audit_log
-from app.services.auth import _current_login, _require_feature
+from app.services.auth import _current_login, _login_for_request_logging, _require_feature
 from app.services.llm_credentials import (
     require_request_llm_api_key,
     run_with_llm_api_key,
     stream_with_llm_api_key,
 )
 from app.services.session_access import require_session_request_access
+from app.services.upload_inspection import inspect_upload_sheets
 
 
 async def _require_annotate_access(request: Request):
     return await _require_feature(request, "annotate")
 
 
-from app.services.feature_access import legacy_route_access
+from app.services.feature_access import legacy_route_access, require_permission
 
 router = APIRouter(dependencies=[Depends(_require_annotate_access), Depends(legacy_route_access)])
 _ANNOTATE_SSE_HEADERS = {
@@ -48,12 +49,16 @@ _ANNOTATE_SSE_HEADERS = {
 
 
 @router.post("/api/annotate/upload")
-async def annotate_upload(request: Request, file: UploadFile = File(...)):
+async def annotate_upload(
+    request: Request,
+    file: UploadFile = File(...),
+    sheet_name: str | None = Form(None),
+):
     content = await file.read()
     login = await _current_login(request)
     api_key = await require_request_llm_api_key(request)
     result = await run_with_llm_api_key(
-        handle_annotate_upload(file.filename or "upload.csv", content, login),
+        handle_annotate_upload(file.filename or "upload.csv", content, login, sheet_name=sheet_name),
         api_key,
         request=request,
         category="annotate",
@@ -221,3 +226,17 @@ async def annotate_history_download(history_id: str, request: Request):
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         download_name,
     )
+
+
+annotate_router = router
+router = APIRouter()
+router.include_router(annotate_router)
+
+
+@router.post("/api/annotate/inspect-sheets")
+async def inspect_annotate_sheets(request: Request, file: UploadFile = File(...)):
+    require_permission(_login_for_request_logging(request), "annotate", write=True)
+    try:
+        return await inspect_upload_sheets(file.filename or "", await file.read())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

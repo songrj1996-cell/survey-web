@@ -75,6 +75,8 @@ async def handle_crosstab_upload(
     ct_content: bytes | None,
     ct_filename: str | None,
     login: dict | None,
+    *,
+    data_sheet_name: str | None = None,
 ) -> dict:
     """解析定量文件；跑数表缺省时改用原问卷结构和 Python 统计。"""
     parsed: dict | None = None
@@ -82,7 +84,7 @@ async def handle_crosstab_upload(
     deterministic_questions: list[dict] | None = None
     if ct_content:
         try:
-            rows = _parse_file(data_filename, data_content)
+            rows = _parse_file(data_filename, data_content, sheet_name=data_sheet_name)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=f"回答数据解析失败：{e}")
         if not rows or len(rows) <= 1:
