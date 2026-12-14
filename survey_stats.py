@@ -259,26 +259,6 @@ def sample_filter_note(summary: dict) -> str:
     )
 
 
-def _sample_statistics_body(rows: list[list], plan: dict) -> list[list]:
-    """Use confirmed numeric aliases in statistics as well as in row eligibility."""
-    body = rows[1:]
-    rules = [plan.get("sample_filter"), *(part.get("filter") for part in plan.get("parts") or [])]
-    indexes = {rule["column_index"] for rule in rules if isinstance(rule, dict)}
-    for column in plan.get("columns") or []:
-        index = column["index"]
-        if index not in indexes or question_type(column) != "scale" or not column.get("value_aliases"):
-            continue
-        normalize = _make_normalizer(column["value_aliases"])
-        for position, row in enumerate(body):
-            cell = _filter_cell(row, index)
-            if not _is_blank(cell):
-                raw = _format_cell(cell).strip()
-                canonical = normalize(raw).strip()
-                if canonical != raw:
-                    body[position] = [*row[:index], canonical, *row[index + 1:]]
-    return body
-
-
 def compute(
     rows: list[list], plan: dict
 ) -> tuple[str, dict[int, list[dict]]]:
@@ -292,8 +272,7 @@ def compute(
         return "<metadata>总样本: 0</metadata>\n\n（表格为空）", {}
 
     headers = rows[0] if rows else []
-    raw_body = rows[1:]
-    body = _sample_statistics_body(rows, plan)
+    body = rows[1:]
 
     cols_by_index: dict[int, dict] = {c["index"]: c for c in plan["columns"]}
     profile_cols_label = [c for c in plan["columns"] if is_profile_dim(c)]
@@ -336,8 +315,7 @@ def compute(
         md_parts.append("")
         part_body = body
         if part.get("filter"):
-            selected = _filter_rows_for_part(raw_body, part, cols_by_index)
-            part_body = _sample_statistics_body([headers, *selected], plan)
+            part_body = _filter_rows_for_part(body, part, cols_by_index)
             md_parts.append(_part_filter_note(part, cols_by_index, len(part_body)))
             md_parts.append("")
         rendered_matrix: set[str] = set()
@@ -377,12 +355,12 @@ def compute(
     for c in plan["columns"]:
         if question_type(c) == "open_text":
             open_text[c["index"]] = _collect_open_text(
-                c["index"], raw_body, headers, mlbb_id_cols + id_cols, profile_cols_label, segment_cols
+                c["index"], body, headers, mlbb_id_cols + id_cols, profile_cols_label, segment_cols
             )
     for c in plan["columns"]:
         if question_type(c) in ("single_choice", "multi_choice"):
             entries = _collect_choice_other_text(
-                c, raw_body, headers, mlbb_id_cols + id_cols, profile_cols_label, segment_cols
+                c, body, headers, mlbb_id_cols + id_cols, profile_cols_label, segment_cols
             )
             if entries:
                 open_text.setdefault(c["index"], []).extend(entries)
@@ -499,10 +477,10 @@ def build_scale_distribution_catalog(rows: list[list], plan: dict) -> list[dict]
         if not scale_columns:
             continue
         part_body = _filter_rows_for_part(body, part, columns)
-        part_body = _sample_statistics_body([headers, *part_body], plan)
         for col in scale_columns:
             index = col["index"]
-            values = sorted(num for num in _scale_numbers(_column_values(part_body, index)) if isfinite(num))
+            normalize = _make_normalizer(col.get("value_aliases"))
+            values = sorted(_scale_numbers(_column_values(part_body, index), normalize))
             if not values:
                 continue
             lo, hi = col.get("min"), col.get("max")
@@ -788,7 +766,7 @@ def _render_column(
     elif role == "scale":
         lo = col.get("min")
         hi = col.get("max")
-        body_md = _render_scale(nonblank_raw, lo, hi)
+        body_md = _render_scale(nonblank_raw, lo, hi, norm)
         body_md += _append_cross_tabs_scale(
             col, raw_values, profile_cols, body, headers,
         )
@@ -856,6 +834,7 @@ def _append_cross_tabs_scale(
     if not profile_cols or is_profile_dim(col):
         return ""
     out = []
+    q_norm = _make_normalizer(col.get("value_aliases"))
     for p_col in profile_cols:
         p_raw = _column_values(body, p_col["index"])
         p_name = p_col.get("name") or _safe_header(headers, p_col["index"])
@@ -866,6 +845,7 @@ def _append_cross_tabs_scale(
             p_raw,
             q_raw,
             p_norm=p_norm,
+            q_norm=q_norm,
             p_single=p_single,
             p_options=p_col.get("options"),
             p_delimiter=p_delimiter,
@@ -923,16 +903,50 @@ def _render_multi_choice(
     return "\n".join(rows)
 
 
-def _scale_numbers(values: list[str]):
+_SCALE_LABELED_NUMBER = _re.compile(
+    rf"""
+    (?P<score>{_SAMPLE_NUMBER.pattern})\s*
+    (?:
+        分
+        | (?:分\s*)? (?:
+            [-–—:：]\s*[^\W\d_].*
+            | \(\s*[^\W\d_].*\)
+            | （\s*[^\W\d_].*）
+        )
+    )
+    """,
+    _re.VERBOSE,
+)
+
+
+def _parse_scale_number(
+    value: str, normalize: Callable[[str], str] | None = None,
+) -> float | None:
+    """Parse a score after alias mapping. Labels must start with text to avoid ranges and dates."""
+    text = (normalize(value) if normalize is not None else value).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        match = _SCALE_LABELED_NUMBER.fullmatch(text)
+        if match is None:
+            return None
+        number = float(match["score"])
+    return number if isfinite(number) else None
+
+
+def _scale_numbers(values: list[str], normalize: Callable[[str], str] | None = None):
     for value in values:
-        try:
-            yield float(value.strip())
-        except (ValueError, TypeError):
-            continue
+        number = _parse_scale_number(value, normalize)
+        if number is not None:
+            yield number
 
 
-def _render_scale(values: list[str], lo: Any, hi: Any) -> str:
-    nums = list(_scale_numbers(values))
+def _render_scale(
+    values: list[str], lo: Any, hi: Any, normalize: Callable[[str], str] | None = None,
+) -> str:
+    nums = list(_scale_numbers(values, normalize))
     invalid = len(values) - len(nums)
 
     if not nums:
@@ -1132,6 +1146,7 @@ def _cross_tab_scale(
     q_raw: list[str],
     *,
     p_norm: Callable[[str], str],
+    q_norm: Callable[[str], str] | None = None,
     p_single: bool = True,
     p_options: list[str] | None = None,
     p_delimiter: str = ",",
@@ -1143,23 +1158,23 @@ def _cross_tab_scale(
     for p, q in zip(p_raw, q_raw):
         if not p.strip() or not q.strip():
             continue
-        try:
-            profiles = (
-                [p_norm(p.strip())]
-                if p_single
-                else list(dict.fromkeys(_split_by_vocab(
-                    p,
-                    p_options,
-                    p_delimiter,
-                    p_norm,
-                    other_label=p_other_label,
-                    other_values=p_other_values,
-                )))
-            )
-            number = float(q.strip())
-            pairs.extend((profile, number) for profile in profiles if profile)
-        except (ValueError, TypeError):
+        number = _parse_scale_number(q, q_norm)
+        if number is None:
             invalid += 1
+            continue
+        profiles = (
+            [p_norm(p.strip())]
+            if p_single
+            else list(dict.fromkeys(_split_by_vocab(
+                p,
+                p_options,
+                p_delimiter,
+                p_norm,
+                other_label=p_other_label,
+                other_values=p_other_values,
+            )))
+        )
+        pairs.extend((profile, number) for profile in profiles if profile)
 
     if not pairs:
         return "（无有效配对数据）"
@@ -1617,9 +1632,13 @@ def _render_matrix(
             "|---|---|---|---|---|",
         ]
         has_low = False
+        invalid = 0
         for m in members:
             row_label = m.get("matrix_row") or _safe_header(headers, m["index"])
-            nums = list(_scale_numbers(_column_values(body, m["index"])))
+            values = [value for value in _column_values(body, m["index"]) if value.strip()]
+            normalize = _make_normalizer(m.get("value_aliases"))
+            nums = list(_scale_numbers(values, normalize))
+            invalid += len(values) - len(nums)
             if not nums:
                 lines.append(f"| {_md_escape(row_label)} | 0 | — | — | — |")
                 continue
@@ -1635,6 +1654,8 @@ def _render_matrix(
         if has_low:
             lines.append("")
             lines.append("> `*` 该子项有效样本量 < 5，均值不稳定，谨慎解读")
+        if invalid:
+            lines.extend(["", f"> 共 {invalid} 条非空回答未能转为分值，未计入矩阵打分统计。"])
         lines.append("")
         lines.append("> （矩阵题 × 画像维度的交叉分析本期暂未提供）")
         return "\n".join(lines)
@@ -1850,15 +1871,10 @@ def _comparison_entity(name: str) -> tuple[str, list[str], str]:
     return entity, aliases, metric
 
 
-def _scale_mean(body: list[list], index: int) -> float | None:
-    values: list[float] = []
-    for row in body:
-        if index >= len(row):
-            continue
-        try:
-            values.append(float(str(row[index]).strip()))
-        except (TypeError, ValueError):
-            continue
+def _scale_mean(
+    body: list[list], index: int, normalize: Callable[[str], str] | None = None,
+) -> float | None:
+    values = list(_scale_numbers(_column_values(body, index), normalize))
     return statistics.mean(values) if values else None
 
 
@@ -1922,7 +1938,8 @@ def build_comparison_fact_catalog(rows: list[list], plan: dict) -> list[dict]:
         scoped_body = _comparison_rows_for_column(body, plan, index)
         if scoped_body is None:
             continue
-        mean = _scale_mean(_sample_statistics_body([headers, *scoped_body], plan), index)
+        normalize = _make_normalizer(column.get("value_aliases"))
+        mean = _scale_mean(scoped_body, index, normalize)
         if mean is None:
             continue
         groups.setdefault(key, []).append({
