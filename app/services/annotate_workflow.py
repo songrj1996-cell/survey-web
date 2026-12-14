@@ -46,6 +46,7 @@ from app.core.parsing import _parse_file
 from app.core.responses import sse_event
 from app.core.runtime_logging import runtime_log
 from app.core.security import _assign_session_owner, _find_history_for_login
+from app.core.time_utils import beijing_now, parse_to_beijing
 from app.services.llm_model_settings import (
     call_model,
     model_attempt_budget,
@@ -617,7 +618,7 @@ def peek_annotate_session(sid: str) -> dict:
 
 
 def _quality_now() -> datetime:
-    return datetime.now()
+    return beijing_now()
 
 
 def _quality_timing_snapshot(sess: dict) -> dict:
@@ -637,7 +638,9 @@ def _start_quality_timing(
     """Start quality wall-clock timing once and preserve it across retries."""
     if str(sess.get("quality_started_at") or "").strip():
         return _quality_timing_snapshot(sess)
-    started = started_at or _quality_now()
+    started = parse_to_beijing(started_at or _quality_now())
+    if started is None:
+        return _quality_timing_snapshot(sess)
     sess["quality_started_at"] = started.isoformat(timespec="milliseconds")
     return _quality_timing_snapshot(sess)
 
@@ -653,15 +656,9 @@ def _complete_quality_timing(
         and sess.get("quality_duration_seconds") is not None
     ):
         return _quality_timing_snapshot(sess)
-    started_text = str(sess.get("quality_started_at") or "").strip()
-    if not started_text:
-        return _quality_timing_snapshot(sess)
-    try:
-        started = datetime.fromisoformat(started_text)
-    except ValueError:
-        return _quality_timing_snapshot(sess)
-    completed = completed_at or _quality_now()
-    if started.tzinfo != completed.tzinfo:
+    started = parse_to_beijing(sess.get("quality_started_at"))
+    completed = parse_to_beijing(completed_at or _quality_now())
+    if started is None or completed is None:
         return _quality_timing_snapshot(sess)
     sess["quality_completed_at"] = completed.isoformat(timespec="milliseconds")
     sess["quality_duration_seconds"] = max(

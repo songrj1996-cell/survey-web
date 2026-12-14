@@ -1,5 +1,6 @@
 """services/admin_audit:审计日志过滤查询。"""
 from app.core.audit import AUDIT_FEATURES
+from app.core.time_utils import BEIJING_TZ, parse_to_beijing
 from app.services.auth import _admin_user_rows
 from app.storage.audit_store import _load_audit_logs
 
@@ -17,23 +18,25 @@ def query_audit_logs(
     feature = (feature or "").strip()
     start = (start or "").strip()
     end = (end or "").strip()
-    if len(start) == 16:
-        start = f"{start}:00"
-    if len(end) == 16:
-        end = f"{end}:59"
+    start_at = parse_to_beijing(start, naive_tz=BEIJING_TZ)
+    end_at = parse_to_beijing(end, naive_tz=BEIJING_TZ)
+    # datetime-local sends minute precision. Include the entire selected end minute.
+    if end_at and len(end) == 16:
+        end_at = end_at.replace(second=59, microsecond=999999)
 
     logs = _load_audit_logs()
     filtered = []
     for item in logs:
-        ts = str(item.get("ts", ""))
-        if start and ts < start:
-            continue
-        if end and ts > end:
-            continue
         if user and str(item.get("user_email", "")).strip().lower() != user:
             continue
         if feature and item.get("feature") != feature:
             continue
+        if start or end:
+            ts = parse_to_beijing(item.get("ts"))
+            if ts is None or (start and (start_at is None or ts < start_at)):
+                continue
+            if end and (end_at is None or ts > end_at):
+                continue
         filtered.append(item)
 
     return {

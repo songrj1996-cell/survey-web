@@ -1,12 +1,12 @@
 """Fresh roster settlement, immutable batches and atomic source claims."""
 from collections import defaultdict
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
 import re
 import uuid
 
 from fastapi import HTTPException
 from app.core.player_identity import PlayerIdentityIndex, player_identity_key
+from app.core.time_utils import parse_to_beijing
 
 from app.schemas.reward_roster import RewardAnalyzeRequest
 from app.services import group_tasks as tasks
@@ -21,7 +21,6 @@ from app.storage import group_workflow as store
 
 
 SKIP_IDENTITY_CHOICE = "__skip__"
-_BATCH_TIMEZONE = timezone(timedelta(hours=8))
 
 
 def _ledger():
@@ -29,13 +28,8 @@ def _ledger():
 
 
 def _batch_date_prefix(created_at):
-    try:
-        timestamp = datetime.fromisoformat(created_at)
-    except (TypeError, ValueError):
-        return None
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.replace(tzinfo=timezone.utc)
-    return timestamp.astimezone(_BATCH_TIMEZONE).strftime("%y%m%d")
+    timestamp = parse_to_beijing(created_at)
+    return timestamp.strftime("%y%m%d") if timestamp else None
 
 
 def _default_batch_names(batches):
@@ -47,7 +41,7 @@ def _default_batch_names(batches):
     return {
         batch["id"]: f"{prefix}-{index}批"
         for prefix, same_day in by_date.items()
-        for index, batch in enumerate(sorted(same_day, key=lambda item: (item["created_at"], item["id"])), 1)
+        for index, batch in enumerate(sorted(same_day, key=lambda item: (parse_to_beijing(item["created_at"]), item["id"])), 1)
     }
 
 

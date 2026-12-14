@@ -41,7 +41,7 @@ def make_member_delete_ui_app():
         window.esc=value=>{const node=document.createElement('span');node.textContent=String(value??'');return node.innerHTML.replace(/"/g,'&quot;');};
         window.showToast=(message,type)=>{const node=$('test-toast');node.textContent=message;node.dataset.type=type;};
         window.refreshFeishuStatus=async()=>{};
-        </script><script src="/static/js/core/feature-permissions.js"></script><script src="/static/js/features/settings.js"></script><script>
+        </script><script src="/static/js/core/time.js"></script><script src="/static/js/core/feature-permissions.js"></script><script src="/static/js/features/settings.js"></script><script>
         workflowRequest('/api/admin/users').then(data=>{PlatformPermissions.apply({feature_catalog:data.feature_catalog,is_admin:true});return loadPermsTab();});
         </script></body></html>'''
 

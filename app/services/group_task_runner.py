@@ -2,7 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime
 from time import perf_counter
 import uuid
 
@@ -13,6 +13,7 @@ from app.core.llm_context import bind_llm_model_snapshot
 from app.core import config
 from app.core.llm_context import bind_llm_api_key, bind_llm_attempt_observer
 from app.core.llm_limits import AttemptGate, bind_attempt_gate
+from app.core.time_utils import BEIJING_TZ, beijing_now, parse_to_beijing
 from app.core.runtime_logging import bind_runtime_operator, reset_runtime_operator, runtime_operator_from_login, runtime_log
 from app.services import group_tasks as tasks
 from app.services.annotate_workflow import annotate_group_feedback, bind_annotate_log_area
@@ -87,11 +88,13 @@ def start_run(task_id, request, login):
     return store.mutate("tasks", task_id, apply)
 
 
+def _elapsed_since(started_at: datetime | None, finished_at: datetime) -> float:
+    return max(0.0, (finished_at - started_at).total_seconds()) if started_at else 0.0
+
+
 def _run_elapsed(run):
-    if not run.get("started_at"):
-        return 0.0
-    return max(0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(run["started_at"])).total_seconds()
-               - run.get("paused_seconds", 0.0))
+    elapsed = _elapsed_since(parse_to_beijing(run.get("started_at")), beijing_now())
+    return max(0.0, elapsed - run.get("paused_seconds", 0.0))
 
 
 def _control_log(level, message, login, **fields):
@@ -133,7 +136,7 @@ def _control_run(task_id, request, login, *, resume):
                     raise HTTPException(409, str(exc)) from exc
                 if snapshot is not None:
                     run["llm_model_snapshot"] = deepcopy(snapshot)
-                paused = max(0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(run["paused_at"])).total_seconds())
+                paused = _elapsed_since(parse_to_beijing(run.get("paused_at")), beijing_now())
                 # A run paused before its first claim has no execution clock to suspend.
                 if run.get("started_at"):
                     run["paused_seconds"] = run.get("paused_seconds", 0.0) + paused
@@ -157,8 +160,8 @@ def _control_run(task_id, request, login, *, resume):
                     messages.append("暂停申请已接受，当前已开始的反馈保存后暂停；期间仍可能调用模型")
                 else:
                     if run["status"] == "queued":
-                        run["queue_wait_seconds"] = run.get("queue_wait_seconds", 0.0) + max(
-                            0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(run.get("schedule_at", run["queued_at"]))).total_seconds())
+                        run["queue_wait_seconds"] = run.get("queue_wait_seconds", 0.0) + _elapsed_since(
+                            tasks.queued_at(run), beijing_now())
                     _mark_paused(task, login)
                     messages.append("任务已暂停，不再开始后续反馈；点击继续任务后恢复")
             task["updated_at"] = tasks.now()
@@ -253,7 +256,7 @@ async def _run_slice(task_id, slots):
 async def _run_slice_impl(task_id, slots):
     save_seconds = 0.0
     execution_started = perf_counter()
-    claim_requested_at = datetime.now(timezone.utc)
+    claim_requested_at = beijing_now()
 
     def measured_mutate(*args, **kwargs):
         nonlocal save_seconds
@@ -271,9 +274,8 @@ async def _run_slice_impl(task_id, slots):
         remaining = [identifier for identifier in run["target_ids"] if identifier not in run["attempted_ids"]]
         picked = remaining[:config.GROUP_TASK_REQUEST_CONCURRENCY]
         run.update(status="running", inflight_ids=picked)
-        waiting_since = datetime.fromisoformat(run.get("schedule_at", run["queued_at"]))
-        run["queue_wait_seconds"] = run.get("queue_wait_seconds", 0.0) + max(
-            0.0, (claim_requested_at - waiting_since).total_seconds())
+        run["queue_wait_seconds"] = run.get("queue_wait_seconds", 0.0) + _elapsed_since(
+            tasks.queued_at(run), claim_requested_at)
         run["started_at"] = run.get("started_at") or tasks.now()
         return deepcopy(task)
     task = measured_mutate("tasks", task_id, claim)
@@ -438,8 +440,9 @@ async def _scheduler():
                                 except Exception:
                                     recover_interrupted_runs({identifier})
                                 del active[identifier]
+                        latest = datetime.max.replace(tzinfo=BEIJING_TZ)
                         queued = sorted((t for t in store.list_records("tasks") if (t.get("run") or {}).get("status") == "queued" and t["id"] not in active),
-                                        key=lambda t: (t["run"].get("schedule_at", t["run"]["queued_at"]), t["run"]["id"]))
+                                        key=lambda t: (tasks.queued_at(t["run"]) or latest, t["run"]["id"]))
                         for task in queued[:max(0, config.GROUP_TASK_CONCURRENCY - len(active))]:
                             active[task["id"]] = asyncio.create_task(_run_slice(task["id"], slots))
                         await asyncio.sleep(0.25)

@@ -2,7 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 import threading
 
 from fastapi import HTTPException
@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from app.core import config
 from app.core.llm_model_registry import active_model_configuration, check_configuration, fingerprint, task_catalog
 from app.core.runtime_logging import runtime_log, bind_runtime_operator, reset_runtime_operator
+from app.core.time_utils import beijing_now, parse_to_beijing
 from app.integrations.llm_model_catalog_client import CatalogClientError, capacity_values, fetch_catalog
 from app.schemas.llm_model_catalog_sync import SyncDocument, SyncReport, SyncScheduleRequest, SyncedModel
 from app.schemas.llm_model_settings import ModelConfiguration
@@ -25,7 +26,7 @@ _SYNC_UNREADABLE = "同步信息暂时无法读取，模型配置仍可使用"
 
 
 def now():
-    return datetime.now(timezone.utc)
+    return beijing_now()
 
 
 async def _io(function, *args):
@@ -37,14 +38,6 @@ async def _io(function, *args):
         with suppress(Exception):
             await pending
         raise
-
-
-def _date(value):
-    try:
-        result = datetime.fromisoformat(value)
-        return result if result.tzinfo is not None else None
-    except (ValueError, TypeError):
-        return None
 
 
 def effective_schedule(document) -> dict:
@@ -59,7 +52,7 @@ def effective_schedule(document) -> dict:
 
 
 def next_attempt(document):
-    attempted = _date(document.get("last_attempt_at"))
+    attempted = parse_to_beijing(document.get("last_attempt_at"))
     if attempted is None:
         return None
     hours = 6 if document.get("last_status") == "failed" else effective_schedule(document)["interval_hours"]

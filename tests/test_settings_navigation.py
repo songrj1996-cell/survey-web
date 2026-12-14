@@ -137,7 +137,7 @@ def make_settings_navigation_ui_app(data_root=None):
         <p>合成身份与合成配置，不发起模型请求。</p><button id="nav-settings">打开设置</button></main>''' + drawer + '''
         <div class="toast-container" id="toast-container" aria-live="polite"></div>
         <script>window.marked={setOptions(){},parse:s=>s};</script>
-        <script src="/static/js/core/core.js"></script><script src="/static/js/core/feature-permissions.js"></script>
+        <script src="/static/js/core/time.js"></script><script src="/static/js/core/core.js"></script><script src="/static/js/core/feature-permissions.js"></script>
         <script src="/static/js/features/model-settings.js"></script><script src="/static/js/features/settings.js"></script>
         <script>
         window.refreshFeishuStatus=async()=>{};

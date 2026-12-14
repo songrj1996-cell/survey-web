@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from app.core import config, security
 from app.core.llm_model_registry import environment_defaults, check_configuration, fingerprint, estimate_candidate_capacity
+from app.core.time_utils import BEIJING_TZ
 from app.integrations import llm_model_catalog_client as client
 from app.routers import admin, settings_api
 from app.schemas.llm_model_catalog_sync import ManualPriceRequest, SyncDocument, SyncScheduleRequest
@@ -451,7 +452,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(summary["enabled"])
             self.assertEqual(summary["source"], "env")
             self.assertEqual(summary["interval_hours"], 72)
-            self.assertEqual(summary["next_attempt_at"], (stamp + timedelta(hours=72)).isoformat())
+            self.assertEqual(summary["next_attempt_at"], (stamp + timedelta(hours=72)).astimezone(BEIJING_TZ).isoformat())
             self.assertEqual(sync.effective_schedule({"schedule": {"enabled": False}}),
                              {"enabled": False, "interval_hours": 72, "source": "ui"})
             self.assertEqual(sync.effective_schedule({"schedule": {"interval_hours": 24}}),
@@ -482,7 +483,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved.status_code, 200, saved.text)
                 summary = saved.json()
                 self.assertEqual(summary["source"], "ui")
-                self.assertEqual(summary["next_attempt_at"], (stamp + timedelta(hours=24)).isoformat())
+                self.assertEqual(summary["next_attempt_at"], (stamp + timedelta(hours=24)).astimezone(BEIJING_TZ).isoformat())
                 persisted = store.read_document()["schedule"]
                 self.assertEqual(persisted["enabled"], True)
                 self.assertEqual(persisted["interval_hours"], 24)

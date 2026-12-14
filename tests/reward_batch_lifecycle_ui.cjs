@@ -298,7 +298,7 @@ function browserShell(){
     window.$=id=>document.getElementById(id);window.esc=${escapeHtml.toString()};
     window.showToast=(message,type)=>{$('qa-notice').textContent=message;$('qa-notice').dataset.type=type;};
     window.formatReportDuration=String;
-    </script><script src="/static/js/core/feature-permissions.js"></script><script>PlatformPermissions.apply({permission_levels:{reward:'use',annotate:'use'},feature_catalog:[]});</script><script src="/static/js/features/reward-batches.js"></script><script src="/static/js/features/group-tasks.js"></script><script>
+    </script><script src="/static/js/core/time.js"></script><script src="/static/js/core/feature-permissions.js"></script><script>PlatformPermissions.apply({permission_levels:{reward:'use',annotate:'use'},feature_catalog:[]});</script><script src="/static/js/features/reward-batches.js"></script><script src="/static/js/features/group-tasks.js"></script><script>
     $('qa-rewards').onclick=()=>{$('group-tasks-panel').classList.add('panel--hidden');RewardBatches.open({home:true});};
     $('qa-quality').onclick=()=>{$('reward-batches-panel').classList.add('panel--hidden');GroupTasks.open({home:true});};
     $('qa-theme').onclick=()=>document.documentElement.dataset.theme=document.documentElement.dataset.theme==='light'?'dark':'light';

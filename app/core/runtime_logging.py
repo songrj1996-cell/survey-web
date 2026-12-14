@@ -15,6 +15,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from app.core.time_utils import BEIJING_TZ, beijing_now
 
 _OUTPUT_LOCK = threading.Lock()
 _ACCESS_OPERATOR_LOCK = threading.Lock()
@@ -149,9 +150,9 @@ _FIELD_VALUE_LABELS = {
 
 def _timestamp(created: float | None = None) -> str:
     moment = (
-        datetime.fromtimestamp(created).astimezone()
+        datetime.fromtimestamp(created, tz=BEIJING_TZ)
         if created is not None
-        else datetime.now().astimezone()
+        else beijing_now()
     )
     return moment.isoformat(sep=" ", timespec="milliseconds")
 

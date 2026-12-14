@@ -25,16 +25,11 @@ window.ModelSettings = (() => {
   const model = id => draft.models.find(m => m.id === id);
   const current = () => draft.tasks[task];
   const button = (label, attrs = '', primary = false, disabled = false) => `<button type="button" class="btn ${primary?'btn--primary':'btn--ghost'}" ${attrs} ${disabled?'disabled':''}>${label}</button>`;
-  const beijingTime = new Intl.DateTimeFormat('sv-SE', {
-    timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium',
-  });
   const syncFrequencies = {12: '每 12 小时', 24: '每天一次', 72: '每 3 天', 168: '每周一次'};
 
   function timeLabel(value, missing = '时间未记录') {
-    if (!value) return missing;
-    const timestamp = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : value + 'Z';
-    const date = new Date(timestamp);
-    return Number.isFinite(date.getTime()) ? beijingTime.format(date) + '（北京时间）' : missing;
+    const time = formatBeijingTime(value);
+    return time ? `${time}（北京时间）` : missing;
   }
 
   function syncFrequencyLabel(hours) {
@@ -123,7 +118,7 @@ window.ModelSettings = (() => {
     }));
     return {
       export_format: configurationFormat,
-      exported_at: new Date().toISOString(),
+      exported_at: formatBeijingTime(new Date()).replace(' ', 'T') + '+08:00',
       source_version: saved.version,
       ...(fromDraft ? {from_draft: true} : {}),
       configuration: {models, tasks},

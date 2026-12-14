@@ -1,12 +1,12 @@
 """Pure business rules for report snapshots stored on sessions or history entries."""
 
 from copy import deepcopy
-from datetime import datetime
 import re
 
 from app.services import llm_cost
 from app.services.llm_model_settings import record_model_snapshot
 from app.core.config import MAX_REPORT_VERSIONS
+from app.core.time_utils import beijing_now_iso
 from app.services.report_modes import is_retired_quick_report, MODE_SNAPSHOT_FIELDS, MODE_OBJECT_FIELDS
 from app.services.report_postwrite_inputs import version_audit_body_index
 
@@ -407,7 +407,7 @@ def append_report_version(
     resolved_created_at = (
         created_at
         or snapshot.get("created_at")
-        or datetime.now().isoformat(timespec="seconds")
+        or beijing_now_iso()
     )
     snapshot_fallback = source
     if versions:

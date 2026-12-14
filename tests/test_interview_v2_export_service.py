@@ -5,7 +5,7 @@ from copy import deepcopy
 from unittest.mock import patch
 
 from app.core import config
-from app.core.interview_v2_export import InterviewV2ExportValidationError
+from app.core.interview_v2_export import EXPORT_PROFILE_VERSION, InterviewV2ExportValidationError
 from app.core.interview_v2_report import InterviewV2ReportValidationError
 from app.schemas.interview_v2_export import InterviewV2ExportArtifactResponse
 from app.services import interview_v2_export_service as service
@@ -71,7 +71,7 @@ class InterviewV2ExportServiceTests(unittest.TestCase):
     @staticmethod
     def _profile():
         return {
-            "profile_version": "approved-docx-evidence-redacted/1.0",
+            "profile_version": EXPORT_PROFILE_VERSION,
             "format": "docx",
             "include_evidence_appendix": True,
             "visible_evidence_fields": [
@@ -104,7 +104,7 @@ class InterviewV2ExportServiceTests(unittest.TestCase):
         return {
             "schema_version": "interview-report-export/1.0",
             "format": "docx",
-            "export_profile_version": "approved-docx-evidence-redacted/1.0",
+            "export_profile_version": EXPORT_PROFILE_VERSION,
             "report_version_id": REPORT,
             "report_version_number": 7,
             "report_revision_payload_sha256": REPORT_SHA,
@@ -250,7 +250,7 @@ class InterviewV2ExportServiceTests(unittest.TestCase):
         request_profile = {
             "format": "docx",
             "include_evidence_appendix": True,
-            "export_profile_version": "approved-docx-evidence-redacted/1.0",
+            "export_profile_version": EXPORT_PROFILE_VERSION,
         }
         fingerprint = service._payload_sha256(
             {
@@ -316,7 +316,7 @@ class InterviewV2ExportServiceTests(unittest.TestCase):
         request_profile = {
             "format": "docx",
             "include_evidence_appendix": True,
-            "export_profile_version": "approved-docx-evidence-redacted/1.0",
+            "export_profile_version": EXPORT_PROFILE_VERSION,
         }
         fingerprint = service._payload_sha256(
             {

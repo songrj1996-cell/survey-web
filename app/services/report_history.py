@@ -7,12 +7,12 @@ from copy import deepcopy
 from difflib import SequenceMatcher
 import re
 import unicodedata
-from datetime import datetime
 
 from fastapi import HTTPException
 
 from app.core.config import MAX_REPORT_VERSIONS
 from app.core.runtime_logging import runtime_log
+from app.core.time_utils import beijing_now_iso
 from app.core.security import (
     _assign_session_owner,
     _find_history_for_login,
@@ -433,7 +433,7 @@ def save_to_history(
         created_at = (
             old_entry.get("created_at")
             if old_entry
-            else datetime.now().isoformat()
+            else beijing_now_iso(timespec="microseconds")
         )
         version_source = _history_version_source(
             sess,
@@ -867,7 +867,7 @@ def confirm_interview_audit_issue(
         )
         issues[issue_index].update({
             "review_status": "confirmed",
-            "reviewed_at": datetime.now().isoformat(timespec="seconds"),
+            "reviewed_at": beijing_now_iso(),
             "reviewed_by": reviewer,
         })
         audit["issues"] = issues
@@ -917,7 +917,7 @@ def save_annotate_to_history(sid: str, sess: dict, result_path: str, download_na
             "report_no": old_entry.get("report_no") if old_entry else _next_history_report_no(history),
             "filename": filename,
             "title": (old_entry or {}).get("title") or f"数据标注结果 - {stem}",
-            "created_at": old_entry.get("created_at") if old_entry else datetime.now().isoformat(),
+            "created_at": old_entry.get("created_at") if old_entry else beijing_now_iso(timespec="microseconds"),
             "report_md": "",
             "plan": None,
             "stats_md": "",
@@ -929,7 +929,7 @@ def save_annotate_to_history(sid: str, sess: dict, result_path: str, download_na
             "row_count": max(0, len(sess.get("rows") or []) - 1),
             "llm_model_stage_snapshots": deepcopy(sess.get("llm_model_stage_snapshots") or {}),
             "annotate_completion": deepcopy(sess.get("completion") or {}),
-            "annotate_updated_at": datetime.now().isoformat(),
+            "annotate_updated_at": beijing_now_iso(timespec="microseconds"),
             "annotate_result_path": result_path,
             "annotate_download_name": download_name,
             "annotate_ai_count": len(sess.get("ai_results") or []),

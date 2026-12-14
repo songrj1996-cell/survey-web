@@ -23,7 +23,10 @@ const document={createElement:tag=>new Element(tag),querySelectorAll:()=>[],getE
 const nav=new Element();document.querySelector=selector=>selector==='.sidebar__nav'?nav:null;
 let response={ok:true,json:async()=>({})};
 const context={window:{},document,FormData:class{},fetch:async()=>response,console};
-vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(root,'static/js/core/feature-permissions.js'),'utf8'),context);
+vm.createContext(context);
+for (const script of ['time.js','feature-permissions.js']) {
+  vm.runInContext(fs.readFileSync(path.join(root,'static/js/core',script),'utf8'),context);
+}
 const permissions=context.window.PlatformPermissions;
 permissions.apply({is_admin:true,feature_catalog:[{key:'groups',label:'群组管理',children:[{key:'annotate',label:'质量标注'},{key:'reward',label:'奖励整理'},{key:'roster',label:'名单来源'}]}],permission_levels:{annotate:'read',reward:'use'}});
 assert.equal(permissions.allowed('annotate'),true);assert.equal(permissions.canUse('annotate'),false);assert.equal(permissions.canUse('reward'),true);assert.equal(permissions.allowed('roster'),false);

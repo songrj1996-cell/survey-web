@@ -29,7 +29,7 @@ def make_model_settings_ui_app():
 
     @app.get("/", response_class=HTMLResponse)
     def page():
-        return '''<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/static/style.css"></head><body style="overflow:auto;height:auto"><div style="padding:16px;max-width:1024px;margin:auto"><div id="model-settings-root"></div></div><script src="/static/js/core/feature-permissions.js"></script><script src="/static/js/features/model-settings.js"></script><script>ModelSettings.load()</script></body></html>'''
+        return '''<!doctype html><html lang="zh-CN" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/static/style.css"></head><body style="overflow:auto;height:auto"><div style="padding:16px;max-width:1024px;margin:auto"><div id="model-settings-root"></div></div><script src="/static/js/core/time.js"></script><script src="/static/js/core/feature-permissions.js"></script><script src="/static/js/features/model-settings.js"></script><script>ModelSettings.load()</script></body></html>'''
 
     return app
 

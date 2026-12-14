@@ -1,9 +1,9 @@
 """提示词和设置维护；页面说明只从代码读取，不写入历史文案文件。"""
 import hashlib
-from datetime import datetime
 
 from fastapi import HTTPException
 
+from app.core.time_utils import beijing_now_iso
 from app.schemas.requests import AppSettingsPatch
 from app.storage.prompts import (
     DEFAULT_PROMPTS,
@@ -64,7 +64,7 @@ def update_prompt(
         if content == current:
             raise HTTPException(status_code=409, detail="提示词内容没有变化")
         p["history"].insert(0, {
-            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "ts": beijing_now_iso(),
             "content": p["current"],
             "note": note or "（未填写修改说明）",
         })

@@ -94,9 +94,8 @@ window.PlatformPermissions = (() => {
 })();
 
 window.workflowTime = value => {
-  const raw = String(value || '');
-  const timestamp = Date.parse(raw && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw) ? raw + 'Z' : raw);
-  return Number.isFinite(timestamp) ? new Date(timestamp + 8 * 3600000).toISOString().slice(0, 19).replace('T', ' ') + ' UTC+8' : '时间未记录';
+  const time = formatBeijingTime(value);
+  return time ? `${time} UTC+8` : '时间未记录';
 };
 
 window.workflowConfirm = (message, acceptLabel = '放弃并继续') => new Promise(resolve => {

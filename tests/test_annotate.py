@@ -312,7 +312,7 @@ class AnnotateRuleTests(unittest.TestCase):
 
                 self.assertEqual(
                     sess["quality_started_at"],
-                    "2026-08-25T10:00:00.000",
+                    "2026-08-25T18:00:00.000+08:00",
                 )
                 self.assertEqual(sess["quality_status"], "running")
 
@@ -341,7 +341,7 @@ class AnnotateRuleTests(unittest.TestCase):
         ):
             annotate_workflow.validate_annotate_session_for_quality(sid)
 
-        self.assertEqual(sess["quality_started_at"], "2026-08-25T10:05:00.000")
+        self.assertEqual(sess["quality_started_at"], "2026-08-25T18:05:00.000+08:00")
 
     def test_quality_prompt_uses_question_requirements_and_simple_reasons(self):
         prompt = DEFAULT_ANNOTATE_QUALITY_SYSTEM_PROMPT
@@ -1585,7 +1585,7 @@ class AnnotateReviewTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 annotate_workflow,
                 "_quality_now",
-                return_value=datetime.fromisoformat("2026-08-25T10:02:05.600"),
+                return_value=datetime.fromisoformat("2026-08-25T18:02:05.600+08:00"),
             ),
         ):
             events = [
@@ -1728,7 +1728,7 @@ class AnnotateReviewTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 annotate_workflow,
                 "_quality_now",
-                return_value=datetime.fromisoformat("2026-08-25T10:01:05.600"),
+                return_value=datetime.fromisoformat("2026-08-25T18:01:05.600+08:00"),
             ),
         ):
             events = [
@@ -1743,7 +1743,7 @@ class AnnotateReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done["quality_duration_seconds"], 66)
         self.assertEqual(
             annotate_workflow.annotate_sessions[sid]["quality_completed_at"],
-            "2026-08-25T10:01:05.600",
+            "2026-08-25T18:01:05.600+08:00",
         )
         self.assertNotIn("missing_quality_ids", annotate_workflow.annotate_sessions[sid])
         self.assertEqual(

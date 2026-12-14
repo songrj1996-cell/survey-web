@@ -10,12 +10,13 @@ from collections import defaultdict
 from copy import deepcopy
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from app.core import config
 from app.core.llm_model_registry import task_catalog
 from app.core.security import _visible_to_owner
+from app.core.time_utils import BEIJING_TZ, beijing_now, beijing_now_iso, parse_to_beijing
 from app.services import llm_cost
 from app.services.llm_model_catalog_sync import catalog_sync_status_summary
 from app.services.report_runtime_logging import log_model_attempt, model_attempt_details
@@ -33,12 +34,8 @@ class UsageUnavailableError(RuntimeError):
     """Usage could not be read; an empty/zero summary would be misleading."""
 
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
 def _iso_now() -> str:
-    return _utc_now().isoformat()
+    return beijing_now_iso(timespec="microseconds")
 
 
 def _owner_id(login: dict | None) -> str:
@@ -311,19 +308,6 @@ def start_llm_usage_task(
     )
 
 
-def _parse_timestamp(value: Any) -> datetime | None:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
 def _public_record(record: dict, prices: dict | None = None) -> dict:
     breakdown, cost = llm_cost.record_cost(record, llm_cost.catalog_prices() if prices is None else prices)
     return {
@@ -415,8 +399,8 @@ def get_user_llm_usage(
     cutoff = _usage_cutoff(selected_period)
     period_records = [_public_record(item, prices) for item in records if _within_period(item, cutoff)]
     period_records.sort(
-        key=lambda item: _parse_timestamp(item.get("started_at"))
-        or datetime.min.replace(tzinfo=timezone.utc),
+        key=lambda item: parse_to_beijing(item.get("started_at"))
+        or datetime.min.replace(tzinfo=BEIJING_TZ),
         reverse=True,
     )
 
@@ -479,13 +463,13 @@ def _owners() -> dict:
 
 
 def _usage_cutoff(period: str) -> datetime | None:
-    return None if period == "all" else _utc_now() - timedelta(days=7 if period == "7d" else 30)
+    return None if period == "all" else beijing_now() - timedelta(days=7 if period == "7d" else 30)
 
 
 def _within_period(record: dict, cutoff: datetime | None) -> bool:
     if cutoff is None:
         return True
-    started = _parse_timestamp(record.get("started_at"))
+    started = parse_to_beijing(record.get("started_at"))
     return started is not None and started >= cutoff
 
 

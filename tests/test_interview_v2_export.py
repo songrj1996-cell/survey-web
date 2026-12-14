@@ -231,8 +231,15 @@ class InterviewV2ExportCoreTests(unittest.TestCase):
         self.assertEqual(7, len(first["manifest"]["section_manifest"]))
         self.assertEqual(2, first["manifest"]["evidence_count"])
         self.assertEqual(5, first["manifest"]["appendix_entry_count"])
+        self.assertEqual("2026-09-02T03:04:05Z", first["manifest"]["approved_at"])
         self.assertRegex(first["manifest_sha256"], r"^[0-9a-f]{64}$")
         InterviewV2ExportManifestResponse.model_validate(first["manifest"])
+
+    def test_legacy_approval_time_rolls_over_to_the_next_beijing_day(self):
+        report = {**_approved_report(), "approved_at": "2026-09-02 16:04:05"}
+        package = build_export_package(report, _evidence_by_id(), is_current_version=True)
+        self.assertIn("批准时间：2026-09-03 00:04:05（北京时间）", package["markdown"])
+        self.assertEqual("2026-09-02T16:04:05Z", package["manifest"]["approved_at"])
 
     def test_document_uses_only_confirmed_display_fields(self):
         report = _approved_report()
@@ -246,7 +253,7 @@ class InterviewV2ExportCoreTests(unittest.TestCase):
         for visible in (
             "正式交付稿 · 已批准",
             "报告版本：V4",
-            "批准时间：2026-09-02 03:04:05 UTC",
+            "批准时间：2026-09-02 11:04:05（北京时间）",
             "证据附录",
             "玩家甲",
             "玩家乙",
@@ -492,6 +499,29 @@ class InterviewV2ExportSchemaTests(unittest.TestCase):
         validated = InterviewV2ExportArtifactResponse.model_validate(response)
         self.assertEqual("READY", validated.status)
         self.assertFalse(hasattr(validated, "created_by"))
+
+        legacy_profile_version = "approved-docx-evidence-redacted/1.0"
+        legacy_profile = {
+            **response["export_profile"],
+            "profile_version": legacy_profile_version,
+        }
+        legacy_response = {
+            **response,
+            "export_profile": legacy_profile,
+            "manifest": {
+                **response["manifest"],
+                "export_profile_version": legacy_profile_version,
+            },
+        }
+        legacy = InterviewV2ExportArtifactResponse.model_validate(legacy_response)
+        self.assertEqual(legacy_profile_version, legacy.export_profile.profile_version)
+
+        with self.assertRaisesRegex(
+            ValidationError, "export profile does not match manifest"
+        ):
+            InterviewV2ExportArtifactResponse.model_validate(
+                {**response, "export_profile": legacy_profile}
+            )
 
         for key, value in (
             ("status", "BUILDING"),

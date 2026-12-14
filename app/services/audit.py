@@ -4,12 +4,12 @@
 """
 import asyncio
 import uuid
-from datetime import datetime
 
 from fastapi import Request
 
 from app.core.audit import AUDIT_FEATURE_LABELS, _audit_user, _client_ip
 from app.core.runtime_logging import runtime_log
+from app.core.time_utils import beijing_now_iso
 from app.services.auth import _current_login
 from app.storage.audit_store import _append_audit_log
 
@@ -26,7 +26,7 @@ def _audit_log_from_login(
 ) -> None:
     entry = {
         "id": str(uuid.uuid4()),
-        "ts": datetime.now().isoformat(timespec="seconds"),
+        "ts": beijing_now_iso(timespec="seconds"),
         "feature": feature,
         "feature_label": AUDIT_FEATURE_LABELS.get(feature, feature),
         "action": action,

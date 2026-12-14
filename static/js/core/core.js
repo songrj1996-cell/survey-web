@@ -383,6 +383,6 @@ function _updateProgressStatus(msg) {
   const el = $('progress-status-text');
   if (!el) return;
   if (!msg) { el.textContent = ''; return; }
-  const t = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const t = formatBeijingTime(new Date()).slice(-8);
   el.textContent = `${t}  ${msg}`;
 }

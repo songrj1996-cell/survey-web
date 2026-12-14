@@ -3,13 +3,13 @@
 读写逻辑全部在 services/settings_service。
 """
 import asyncio
-from datetime import datetime
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 
 from app.core.responses import _make_download_response
 from app.core.security import _is_admin
 from app.core.text import _short_text
+from app.core.time_utils import beijing_now
 from app.schemas.requests import (
     AppSettingsPatch,
     GroupManagementPreferencesPatch,
@@ -273,7 +273,7 @@ async def download_glossary_template(request: Request):
 async def export_glossary_endpoint(request: Request):
     await _require_settings_access(request)
     content = export_glossary_xlsx()
-    filename = f"glossary-export-{datetime.now():%Y%m%d-%H%M%S}.xlsx"
+    filename = f"glossary-export-{beijing_now():%Y%m%d-%H%M%S}.xlsx"
     await audit_log(request, "settings", "导出术语库", filename)
     return _make_download_response(
         content,

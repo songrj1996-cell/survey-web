@@ -1048,7 +1048,7 @@ function renderMemberContent() {
   });
   target.setAttribute('aria-labelledby', history ? 'member-tab-history' : 'member-tab-list');
   if(memberUi.tab==='history') {
-    const events=memberUi.users.flatMap(user=>(user.permission_history||[]).map(event=>({...event,name:event.after?.name||event.before?.name||user.name}))).sort((a,b)=>(Date.parse(b.at)||0)-(Date.parse(a.at)||0));
+    const events=memberUi.users.flatMap(user=>(user.permission_history||[]).map(event=>({...event,name:event.after?.name||event.before?.name||user.name}))).sort((a,b)=>(parseWorkflowTimestamp(b.at)||0)-(parseWorkflowTimestamp(a.at)||0));
     target.innerHTML=`<div class="member-change-list">${events.map(event=>`<article class="member-change-card"><dl class="member-change-meta"><div><dt>操作人</dt><dd>${esc(event.actor_name||'管理员')}</dd></div><div><dt>操作模块</dt><dd>成员与权限</dd></div><div><dt>变更成员</dt><dd>${esc(event.name||'未记录姓名')}</dd></div><div><dt>操作时间</dt><dd><time>${esc(formatMemberChangeTime(event.at))}</time></dd></div></dl><div class="member-change-content"><strong>操作内容</strong><ul>${memberChangeLines(event).map(line=>`<li>${esc(line)}</li>`).join('')}</ul></div></article>`).join('')||'<div class="workflow-empty">尚无成员权限变更记录。保存修改后可在这里核对；更早操作可在用户日志查看。</div>'}</div>`;
     return;
   }
@@ -1152,7 +1152,7 @@ function auditFeatureLabel(features, key) {
 }
 
 function formatAuditTime(ts) {
-  return String(ts || '').replace('T', ' ');
+  return formatBeijingTime(ts, { fallback: ts || '' });
 }
 
 async function loadAuditLogsTab() {
@@ -1187,6 +1187,7 @@ function renderAuditLogsTab(data) {
     <option value="${esc(f.key)}" ${filters.feature === f.key ? 'selected' : ''}>${esc(f.label)}</option>
   `).join('');
   const rows = logs.map((item, idx) => {
+    const timeText = esc(formatAuditTime(item.ts));
     const userText = item.user_name || '未记录姓名';
     const featureText = item.feature_label || auditFeatureLabel(features, item.feature);
     const actionText = item.action || '';
@@ -1194,7 +1195,7 @@ function renderAuditLogsTab(data) {
     const statusText = item.status || 'success';
     return `
     <tr class="audit-row" data-audit-row="${idx}">
-      <td class="audit-time" title="${esc(formatAuditTime(item.ts))}">${esc(formatAuditTime(item.ts))}</td>
+      <td class="audit-time" title="${timeText}">${timeText}</td>
       <td>
         <div class="audit-user" title="${esc(userText)}">${esc(userText)}</div>
 
@@ -1220,8 +1221,8 @@ function renderAuditLogsTab(data) {
   body.innerHTML = `
     <div class="audit-panel">
       <div class="audit-filters">
-        <label>开始时间<input type="datetime-local" id="audit-filter-start" value="${esc(filters.start)}" /></label>
-        <label>结束时间<input type="datetime-local" id="audit-filter-end" value="${esc(filters.end)}" /></label>
+        <label>开始时间（北京时间）<input type="datetime-local" id="audit-filter-start" value="${esc(filters.start)}" /></label>
+        <label>结束时间（北京时间）<input type="datetime-local" id="audit-filter-end" value="${esc(filters.end)}" /></label>
         <label>用户
           <select id="audit-filter-user">
             <option value="">全部用户</option>
@@ -1541,7 +1542,7 @@ function promptCardHTML(prompt) {
         ${view.history.map(item => `
           <div class="history-item">
             <div class="history-item__meta">
-              <span class="history-item__ts">${esc(item.ts)}</span>
+              <span class="history-item__ts">${esc(formatBeijingTime(item.ts, { fallback: item.ts || '' }))}</span>
               <span class="history-item__note">${esc(item.note || '')}</span>
             </div>
             <div class="history-item__preview" title="${esc(item.content || '')}">${esc((item.content || '').slice(0, 120))}</div>

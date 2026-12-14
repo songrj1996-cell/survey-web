@@ -7,6 +7,11 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+# Saved DOCX artifacts retain the profile version they were rendered with.
+_ExportProfileVersion = Literal[
+    "approved-docx-evidence-redacted/1.0",
+    "approved-docx-evidence-redacted/1.1",
+]
 _EXPORT_ARTIFACT_PATTERN = r"^export_[0-9a-f]{32}$"
 _PROJECT_PATTERN = r"^project_[0-9a-f]{32}$"
 _REPORT_PATTERN = r"^report_[0-9a-f]{32}$"
@@ -60,7 +65,7 @@ class InterviewV2ExportCreateRequest(_StrictContract):
 
 
 class InterviewV2ExportProfileResponse(_StrictContract):
-    profile_version: Literal["approved-docx-evidence-redacted/1.0"]
+    profile_version: _ExportProfileVersion
     format: Literal["docx"]
     include_evidence_appendix: Literal[True]
     visible_evidence_fields: list[
@@ -100,7 +105,7 @@ class InterviewV2ExportSectionManifestResponse(_StrictContract):
 class InterviewV2ExportManifestResponse(_StrictContract):
     schema_version: Literal["interview-report-export/1.0"]
     format: Literal["docx"]
-    export_profile_version: Literal["approved-docx-evidence-redacted/1.0"]
+    export_profile_version: _ExportProfileVersion
     report_version_id: str = Field(pattern=_REPORT_PATTERN)
     report_version_number: int = Field(ge=1)
     report_revision_payload_sha256: str = Field(pattern=_SHA256_PATTERN)

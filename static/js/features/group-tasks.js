@@ -292,7 +292,7 @@ window.GroupTasks = (() => {
     listPopup=key;
     if(key==='date'){
       const {dateFrom:from,dateTo:to}=listFilters;
-      dateDraft={from,to,month:monthOf(from||dateKey(new Date())),awaitingEnd:false};
+      dateDraft={from,to,month:monthOf(from||workflowTime(new Date().toISOString()).slice(0,10)),awaitingEnd:false};
     }
     renderListFacets();
     if(key==='date'){
@@ -341,7 +341,8 @@ window.GroupTasks = (() => {
         }
         draft.awaitingEnd=!draft.awaitingEnd;
       }else{
-        const today=new Date(), start=new Date(today);
+        const todayKey=workflowTime(new Date().toISOString()).slice(0,10);
+        const today=new Date(`${todayKey}T12:00:00`), start=new Date(today);
         if(action==='week')start.setDate(start.getDate()-6);
         if(action==='this-month')start.setDate(1);
         draft.from=action==='clear-date'?'':dateKey(start);

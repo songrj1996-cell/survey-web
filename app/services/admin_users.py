@@ -1,12 +1,12 @@
 """Explicit member edits with protected administrators and preserved read restrictions."""
 from copy import deepcopy
-from datetime import datetime, timezone
 import re
 
 from fastapi import HTTPException
 
 from app.core.config import FEISHU_ADMIN_EMAILS, FEISHU_ALLOWED_EMAILS
 from app.core.feature_permissions import ALL_PERMS, permission_levels
+from app.core.time_utils import beijing_now_iso
 from app.storage.whitelist import _PERMS_SCHEMA_VERSION, mutate_whitelist
 
 
@@ -33,7 +33,7 @@ def _perms(values, enabled):
 
 def _history(member, before, actor):
     member.setdefault("permission_history", []).append({
-        "at": datetime.now(timezone.utc).isoformat(), "actor_name": (actor or {}).get("name") or "管理员",
+        "at": beijing_now_iso(timespec="microseconds"), "actor_name": (actor or {}).get("name") or "管理员",
         "before": before, "after": {key: deepcopy(member.get(key)) for key in ("name", "perms", "enabled", "permission_levels")},
         "revision": member["revision"],
     })

@@ -38,6 +38,7 @@ class AnalysisModuleRerunFrontendTests(unittest.TestCase):
           };
           vm.createContext(context);
           const source = fs.readFileSync(process.argv[1], 'utf8').replace(/\\nivV2Mount\\(\\);\\s*$/, '');
+          vm.runInContext(fs.readFileSync('static/js/core/time.js', 'utf8'), context);
           vm.runInContext(source, context);
         """
         script += "vm.runInContext(" + json.dumps(bootstrap + "\n(async () => {\n" + assertions + "\n})()") + ", context).catch(e => { console.error(e); process.exitCode = 1; });"
@@ -47,7 +48,7 @@ class AnalysisModuleRerunFrontendTests(unittest.TestCase):
     def test_markup_dispatch_and_cache_version(self):
         self.assertIn('data-iv-v2-action="analysis-select-module"', JS)
         self.assertIn("ivV2RerunAnalysisModule(ivV2State.selectedAnalysisModuleId)", JS)
-        self.assertIn('/static/js/features/interview-v2.js?v=7', (ROOT / "static/index.html").read_text(encoding="utf-8"))
+        self.assertIn('/static/js/features/interview-v2.js?v=8', (ROOT / "static/index.html").read_text(encoding="utf-8"))
         self.run_js("""
           const html = ivV2AnalysisModuleRerunHtml();
           assert(html.includes('重跑所选模块'));

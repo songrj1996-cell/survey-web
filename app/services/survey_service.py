@@ -59,6 +59,7 @@ from app.core.security import (
     _history_owner_key,
 )
 from app.core.text import _short_text
+from app.core.time_utils import beijing_now, beijing_now_iso, parse_to_beijing
 from app.services.llm_model_settings import task_model_settings, call_model, model_operation, task_model_chain, record_model_snapshot, has_task_model, business_model_key, resume_model_snapshot, model_operation_scope, model_call_options
 from app.integrations.llm_client import collect_chat_completion
 from app.core import config as postwrite_config
@@ -1207,7 +1208,7 @@ def set_survey_columns(session_id: str, columns: list, selected: list[str] | Non
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     sess["confirmed_columns"] = columns
     sess["selected_question_keys"] = selection
-    sess["columns_confirmed_at"] = datetime.now().isoformat(timespec="milliseconds")
+    sess["columns_confirmed_at"] = beijing_now_iso(timespec="milliseconds")
     sess["branch_rules"] = infer_branch_rules(sess.get("rows") or [], analysis_columns(sess))
     _discard_stale_applied_analysis_preset(
         sess,
@@ -1497,7 +1498,7 @@ def confirm_survey_plan(
         _set_sample_scoped_plan(sess, confirmed_plan, _ensure_branch_rules(sess))
     elif confirmed_plan.get("sample_filter"):
         _ensure_branch_rules(sess)
-    sess["plan_approved_at"] = datetime.now().isoformat(timespec="milliseconds")
+    sess["plan_approved_at"] = beijing_now_iso(timespec="milliseconds")
     save_session(session_id, sess)
     try:
         preset = save_analysis_preset(
@@ -1529,18 +1530,13 @@ def _report_completion_timing(
     completed_at: datetime | None = None,
 ) -> dict:
     """Build persisted wall-clock timing from plan approval to report completion."""
-    finished = completed_at or datetime.now()
+    finished = parse_to_beijing(completed_at) or beijing_now()
     result = {
         "report_completed_at": finished.isoformat(timespec="milliseconds"),
     }
     approved_text = str(sess.get("plan_approved_at") or "").strip()
-    if not approved_text:
-        return result
-    try:
-        approved = datetime.fromisoformat(approved_text)
-    except ValueError:
-        return result
-    if approved.tzinfo != finished.tzinfo:
+    approved = parse_to_beijing(approved_text)
+    if approved is None:
         return result
     result["plan_approved_at"] = approved_text
     result["report_duration_seconds"] = max(
@@ -1654,7 +1650,7 @@ def prepare_duplicate_report_rerun(
         "rerun_supplement": supplement,
         "rerun_instruction": version_instruction,
         "rerun_target_version": target_version,
-        "rerun_prepared_at": datetime.now().isoformat(timespec="seconds"),
+        "rerun_prepared_at": beijing_now_iso(),
     })
     save_session(session_id, sess)
     return {
@@ -2499,7 +2495,7 @@ async def _finalize_qa_charts(source: dict, question: str, answer: str) -> tuple
 
 
 def _qa_turn(question: str, answer: str, charts: dict | None) -> list[dict]:
-    now = datetime.now().isoformat()
+    now = beijing_now_iso(timespec="microseconds")
     return [
         {"role": "user", "content": question, "ts": now},
         {"role": "ai", "content": answer, "ts": now, **({"charts": charts} if charts else {})},
@@ -2993,7 +2989,7 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
                     "qa_messages": [],
                     "report_writer_provider": "direct_llm", "report_writer_model": next((c["actual_model"] for c in result.get("calls", []) if c.get("stage") == "writer" and c.get("actual_model")), (task_model_settings("insight.writer") or {}).get("primary", {}).get("model", postwrite_config.LLM_POSTWRITE_MODEL)),
                     "report_duration_seconds": round(time.perf_counter() - started, 3),
-                    "report_completed_at": datetime.now().isoformat(timespec="seconds"), "report_llm_usage": tracker.snapshot()}
+                    "report_completed_at": beijing_now_iso(), "report_llm_usage": tracker.snapshot()}
         record_model_snapshot(snapshot)
         latest = deepcopy(require_session_access(session_id, login, loader=get_session))
         precommit = deepcopy(latest)
@@ -3011,7 +3007,7 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
             else:
                 version = complete_postwrite_audit_version(latest, snapshot, expected_base=base)
             if target_id:
-                latest["rerun_completed_at"] = datetime.now().isoformat(timespec="seconds")
+                latest["rerun_completed_at"] = beijing_now_iso()
             save_session(session_id, latest)
         elif target_id:
             from app.storage.history import mutate_history
@@ -3024,7 +3020,7 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
                 return deepcopy(entry), deepcopy(version)
             committed, version = mutate_history(persist)
             _copy_report_version_state(latest, committed)
-            latest["rerun_completed_at"] = datetime.now().isoformat(timespec="seconds")
+            latest["rerun_completed_at"] = beijing_now_iso()
             save_session(session_id, latest)
         else:
             version = append_report_version(latest, snapshot, kind="regenerate" if base else "initial",
@@ -4041,7 +4037,7 @@ async def _full_report_stream(
             _copy_report_version_state(sess, committed_entry)
             sess["rows_fed"] = False
             sess["rerun_target_version"] = committed_version["version"]
-            sess["rerun_completed_at"] = datetime.now().isoformat(timespec="seconds")
+            sess["rerun_completed_at"] = beijing_now_iso()
             try:
                 save_session(session_id, sess)
             except Exception as save_error:
@@ -4841,7 +4837,7 @@ async def partial_report_rerun_stream(
             "comparison_validation": comparison_validation,
             "analysis_artifacts": updated_artifacts,
             "rerun_details": rerun_details,
-            "report_completed_at": datetime.now().isoformat(timespec="milliseconds"),
+            "report_completed_at": beijing_now_iso(timespec="milliseconds"),
             "report_duration_seconds": elapsed_seconds,
         }
         if distributions:

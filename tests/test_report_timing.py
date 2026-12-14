@@ -17,11 +17,11 @@ class ReportCompletionTimingTests(unittest.TestCase):
     def test_duration_runs_from_plan_approval_to_successful_completion(self):
         timing = survey_service._report_completion_timing(
             {"plan_approved_at": "2026-08-25T10:00:00.000"},
-            completed_at=datetime.fromisoformat("2026-08-25T10:12:34.600"),
+            completed_at=datetime.fromisoformat("2026-08-25T18:12:34.600+08:00"),
         )
 
         self.assertEqual(timing["plan_approved_at"], "2026-08-25T10:00:00.000")
-        self.assertEqual(timing["report_completed_at"], "2026-08-25T10:12:34.600")
+        self.assertEqual(timing["report_completed_at"], "2026-08-25T18:12:34.600+08:00")
         self.assertEqual(timing["report_duration_seconds"], 755)
 
     def test_missing_or_invalid_approval_time_does_not_invent_duration(self):
@@ -35,7 +35,7 @@ class ReportCompletionTimingTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     timing,
-                    {"report_completed_at": "2026-08-25T10:12:34.600"},
+                    {"report_completed_at": "2026-08-25T18:12:34.600+08:00"},
                 )
 
 

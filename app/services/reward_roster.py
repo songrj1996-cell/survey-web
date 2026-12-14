@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
 
@@ -24,6 +24,7 @@ from app.core.config import (
     REWARD_ROSTER_SESSION_TTL_SECONDS,
 )
 from app.core.security import _assign_session_owner
+from app.core.time_utils import beijing_now_iso
 from app.schemas.reward_roster import RewardAnalyzeRequest, RewardResolveRequest
 from app.storage import group_workflow as workflow_store
 
@@ -118,7 +119,7 @@ def delete_import(session_id: str, login) -> dict:
     def remove(current):
         require_record(current, login)
         if not current.get("deleted_at"):
-            current.update(deleted_at=datetime.now(timezone.utc).isoformat(), deleted_by=owner_identity(login))
+            current.update(deleted_at=beijing_now_iso(timespec="microseconds"), deleted_by=owner_identity(login))
         return {"id": session_id, "deleted": True}
     # Keep the original upload, frozen batches and claims for audit and duplicate protection.
     return workflow_store.mutate("imports", session_id, remove)
@@ -224,7 +225,7 @@ def create_reward_session(filename: str, content: bytes, login: dict | None) -> 
         "filename": Path(filename).name,
         "content": content,
         "sheets": sheets,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": beijing_now_iso(timespec="microseconds"),
         "touched_at": _now(),
         "analysis": None,
         "result": None,

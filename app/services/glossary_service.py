@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
 from io import BytesIO
 import hashlib
 import json
@@ -19,6 +18,7 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.worksheet.datavalidation import DataValidation
 
+from app.core.time_utils import beijing_now_iso
 from app.storage import glossary as glossary_storage
 
 
@@ -54,7 +54,7 @@ _PROTECTED_TEXT_PATTERNS = (
 
 
 def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return beijing_now_iso(timespec="seconds")
 
 
 def _surface_key(value: str) -> str:

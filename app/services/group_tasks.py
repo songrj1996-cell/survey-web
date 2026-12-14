@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from app.core import config
 from app.core.parsing import parse_file_with_cell_metadata
 from app.core.player_identity import PlayerIdentityIndex, player_identity_key
+from app.core.time_utils import BEIJING_TZ, beijing_now_iso, parse_to_beijing
 from app.schemas.group_tasks import FeedbackMapping, TaskRules
 from app.services import auth
 from app.services.feature_access import owner_identity, require_permission
@@ -33,7 +34,11 @@ _task_summary_cache = {}
 
 
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return beijing_now_iso(timespec="microseconds")
+
+
+def queued_at(run: dict) -> datetime | None:
+    return parse_to_beijing(run.get("schedule_at") or run.get("queued_at"))
 
 
 def fingerprint(value) -> str:
@@ -1120,7 +1125,7 @@ def task_list_items(access, *, can_edit, settlements, with_queue=False):
         current[path] = (stamp, public)
         run = public.get("run") or {}
         if with_queue and run.get("status") == "queued":
-            queued.append((run.get("schedule_at", run["queued_at"]), run["id"], public["id"]))
+            queued.append((queued_at(run) or datetime.max.replace(tzinfo=BEIJING_TZ), run["id"], public["id"]))
         if not public.get("deleted_at") and access.can_read(public):
             item = deepcopy(public)
             item["can_edit"] = can_edit
@@ -1141,5 +1146,6 @@ def list_tasks(login, *, feature="annotate") -> list[dict]:
     access = record_scope(login)
     result = task_list_items(access, can_edit=permissions.get("annotate") == "use",
                              settlements=_paid_task_settlements(), with_queue=True)
-    result.sort(key=lambda item: item["created_at"], reverse=True)
+    earliest = datetime.min.replace(tzinfo=BEIJING_TZ)
+    result.sort(key=lambda item: parse_to_beijing(item.get("created_at")) or earliest, reverse=True)
     return result

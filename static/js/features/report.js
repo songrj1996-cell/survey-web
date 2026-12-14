@@ -2116,14 +2116,7 @@ function updateReportContextSwitch() {
   if (historyInfo && isHistory) {
     const ctx = state.historyReport;
     const modeLabel = ctx.mode === 'comment' ? '评论分析' : ctx.mode === 'annotate' ? '数据标注' : '问卷分析';
-    let createdText = '';
-    if (ctx.createdAt) {
-      const created = new Date(ctx.createdAt);
-      if (!Number.isNaN(created.getTime())) {
-        const pad = value => String(value).padStart(2, '0');
-        createdText = `${created.getFullYear()}-${pad(created.getMonth() + 1)}-${pad(created.getDate())} ${pad(created.getHours())}:${pad(created.getMinutes())}`;
-      }
-    }
+    const createdText = formatBeijingTime(ctx.createdAt, { seconds: false });
     const duration = formatReportDuration(ctx.reportDurationSeconds);
     const durationText = duration ? `总耗时 ${duration}` : '';
     historyInfo.textContent = [ctx.reportNo, createdText, modeLabel, durationText].filter(Boolean).join(' · ');
@@ -2902,7 +2895,7 @@ function renderReportVersionManageList() {
     return `<div class="report-version-delete-row">
       <div class="report-version-delete-row__content">
         <div class="report-version-delete-row__title">V${item.version}${isActive ? ' · 当前生效' : ''}</div>
-        <div class="report-version-delete-row__meta">${esc(item.created_at || '生成时间未记录')}</div>
+        <div class="report-version-delete-row__meta">${esc(formatBeijingTime(item.created_at, { fallback: '生成时间未记录' }))}</div>
         <div class="report-version-delete-row__instruction">${esc(note)}</div>
       </div>
       <div class="report-version-delete-row__actions">

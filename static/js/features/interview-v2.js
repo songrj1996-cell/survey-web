@@ -170,10 +170,7 @@ function ivV2Esc(str) {
 }
 
 function ivV2FormatTime(value) {
-  if (!value) return '--';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleString('zh-CN', { hour12: false });
+  return formatBeijingTime(value, { fallback: value ? String(value) : '--' });
 }
 
 function ivV2FormatSize(bytes) {

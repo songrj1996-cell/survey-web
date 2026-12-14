@@ -8,10 +8,12 @@ import re
 import tempfile
 import threading
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
 from app.core.config import HISTORY_FILE
+from app.core.time_utils import BEIJING_TZ, parse_to_beijing
 
 
 _HISTORY_LOCK = threading.RLock()
@@ -160,7 +162,8 @@ def _assign_history_report_numbers(history: list) -> bool:
     used.discard(0)
     next_no = max(used or {0}) + 1
     missing = [h for h in history if not h.get("report_no")]
-    missing.sort(key=lambda h: h.get("created_at", ""))
+    earliest = datetime.min.replace(tzinfo=BEIJING_TZ)
+    missing.sort(key=lambda h: parse_to_beijing(h.get("created_at")) or earliest)
     for h in missing:
         while next_no in used:
             next_no += 1

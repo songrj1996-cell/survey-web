@@ -5,7 +5,6 @@ from contextlib import asynccontextmanager, contextmanager
 from functools import wraps
 import inspect
 import time
-from datetime import datetime, timezone
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -21,6 +20,7 @@ from app.core.llm_model_registry import (
     task_catalog,
 )
 from app.core.runtime_logging import runtime_log
+from app.core.time_utils import beijing_now_iso
 from app.core.llm_context import bind_llm_model_snapshot, current_llm_model_snapshot, bind_llm_model_budget, current_llm_model_budget
 from app.schemas.llm_model_settings import ImportModelSettingsRequest, ModelConfiguration, ModelSettingsDocument
 from app.storage import llm_model_settings as storage
@@ -226,7 +226,7 @@ async def publish_model_settings(request, actor_name: str) -> dict:
         if fingerprint(configuration) == fingerprint(projected_previous):
             raise HTTPException(status_code=409, detail="配置没有变化，无需保存新版本")
         entry = {"version": version + 1, "configuration": configuration,
-                 "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 "created_at": beijing_now_iso(),
                  "actor_name": str(actor_name or "管理员")[:100], "note": request.note,
                  "restored_from": request.restored_from}
         history = [document["current"], *document["history"]] if document else []

@@ -64,15 +64,7 @@ function profileUsageNumber(value) {
 }
 
 function profileUsageDate(value) {
-  const parsed = new Date(value || '');
-  if (Number.isNaN(parsed.getTime())) return '时间未知';
-  return new Intl.DateTimeFormat('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(parsed);
+  return formatBeijingTime(value, { seconds: false, fallback: '时间未知' });
 }
 
 function profileUsageTokenText(record) {

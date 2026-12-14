@@ -321,6 +321,7 @@ const context = {
 };
 context.globalThis = context;
 vm.createContext(context);
+vm.runInContext(fs.readFileSync('static/js/core/time.js', 'utf8'), context);
 vm.runInContext(source, context, { filename: 'interview-v2.js' });
 
 vm.runInContext(`(async () => {

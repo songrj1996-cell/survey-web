@@ -196,11 +196,7 @@ function promptDuplicateReport(report) {
   if (!modal || !duplicateReportHistoryId(report)) return Promise.resolve(null);
   const versionCount = Number(report?.version_count || 1) || 1;
   const activeVersion = Number(report?.active_version || versionCount) || versionCount;
-  let createdText = '';
-  if (report?.created_at) {
-    const created = new Date(report.created_at);
-    if (!Number.isNaN(created.getTime())) createdText = created.toLocaleString('zh-CN', { hour12: false });
-  }
+  const createdText = formatBeijingTime(report?.created_at);
   $('duplicate-report-number').textContent = String(report?.report_no || '已有报告');
   $('duplicate-report-name').textContent = String(report?.title || '分析报告');
   $('duplicate-report-meta').textContent = [

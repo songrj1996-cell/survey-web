@@ -8,7 +8,7 @@ persisting those bytes so later downloads never regenerate a different file.
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import timezone
 import hashlib
 import re
 import unicodedata
@@ -20,10 +20,11 @@ from app.core.interview_v2_report import (
     payload_sha256,
     validate_report_approval,
 )
+from app.core.time_utils import parse_to_beijing
 
 
 EXPORT_SCHEMA_VERSION = "interview-report-export/1.0"
-EXPORT_PROFILE_VERSION = "approved-docx-evidence-redacted/1.0"
+EXPORT_PROFILE_VERSION = "approved-docx-evidence-redacted/1.1"
 EXPORT_FORMAT = "docx"
 EXPORT_MEDIA_TYPE = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -159,21 +160,12 @@ def _approved_timestamp(value: object) -> tuple[str, str]:
     raw = _text(value)
     if not raw:
         _fail("EXPORT_APPROVAL_METADATA_INVALID", "approved_at is required")
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise InterviewV2ExportValidationError(
-            "EXPORT_APPROVAL_METADATA_INVALID",
-            "approved_at must be an ISO-8601 timestamp",
-        ) from exc
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        _fail(
-            "EXPORT_APPROVAL_METADATA_INVALID",
-            "approved_at must include a timezone",
-        )
+    parsed = parse_to_beijing(raw)
+    if len(raw) <= 10 or parsed is None:
+        _fail("EXPORT_APPROVAL_METADATA_INVALID", "approved_at must be an ISO-8601 timestamp")
     utc_value = parsed.astimezone(timezone.utc)
     canonical = utc_value.isoformat(timespec="seconds").replace("+00:00", "Z")
-    display = utc_value.strftime("%Y-%m-%d %H:%M:%S UTC")
+    display = parsed.strftime("%Y-%m-%d %H:%M:%S（北京时间）")
     return canonical, display
 
 

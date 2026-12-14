@@ -291,13 +291,7 @@ function filterHistoryList(list) {
 }
 
 function historyDateKey(value) {
-  if (!value) return '';
-  const d = new Date(value);
-  if (!Number.isNaN(d.getTime())) {
-    const pad = n => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  }
-  return String(value).slice(0, 10);
+  return formatBeijingTime(value).slice(0, 10);
 }
 
 function historyTypeKey(mode) {
@@ -465,12 +459,7 @@ function historyQuantityText(h) {
 }
 
 function formatTime(iso) {
-  if (!iso) return '';
-  try {
-    const d = new Date(iso);
-    const pad = n => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  } catch { return iso; }
+  return formatBeijingTime(iso, { seconds: false, fallback: iso || '' });
 }
 
 function setHistoryVersionExpansion(id, focusId = id) {
