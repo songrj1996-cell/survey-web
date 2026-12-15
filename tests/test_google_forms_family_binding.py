@@ -2,17 +2,20 @@ from __future__ import annotations
 
 import unittest
 
+from app.core.research_assets import structured_sha256
+from app.integrations.google_forms_client import GoogleFormCapture
 from app.integrations.google_forms_responses_client import (
     GoogleFileUploadAnswer,
     GoogleFormResponse,
     GoogleFormResponsesCapture,
     GoogleResponseAnswer,
 )
-from app.schemas.questionnaire import CanonicalQuestionType
-from app.schemas.questionnaire_families import QuestionnaireFamilyStatus
+from app.schemas.questionnaire import CanonicalQuestionType, QuestionnaireSnapshot
+from app.schemas.questionnaire_families import QuestionnaireFamily, QuestionnaireFamilyStatus
 from app.services.google_forms_family_binding import (
     bind_google_forms_family_responses,
 )
+from app.services.google_forms_questionnaire_mapping import map_google_form_capture
 from app.services.questionnaire_family_mapping import (
     FamilyVariantSnapshot,
     build_questionnaire_family,
@@ -66,6 +69,81 @@ def _response(
 
 
 class GoogleFormsFamilyBindingTests(unittest.TestCase):
+    def test_forms_scale_ranges_survive_mapping_storage_and_binding(self):
+        form = {
+            "formId": "FORM_SCALE", "info": {"title": TITLE},
+            "items": [
+                {"itemId": f"item-{i}", "title": f"评分 {i}",
+                 "questionItem": {"question": {"questionId": f"q{i}", **definition}}}
+                for i, definition in enumerate([
+                    {"scaleQuestion": {"low": 0, "high": 10}},
+                    {"ratingQuestion": {"ratingScaleLevel": 7}},
+                    {"scaleQuestion": {"low": 5, "high": 5}},
+                    {"scaleQuestion": {"low": False, "high": 5}},
+                    {"ratingQuestion": {"ratingScaleLevel": 1}},
+                    {"ratingQuestion": {"ratingScaleLevel": 3.5}},
+                ])
+            ],
+        }
+        mapped = map_google_form_capture(
+            GoogleFormCapture("FORM_SCALE", form, ()), owner_ref=OWNER, retrieved_at=NOW,
+        ).bundle.snapshot
+        legacy_id = "qsn_" + structured_sha256([mapped.document_id, mapped.content_hash])[:24]
+        self.assertNotEqual(mapped.snapshot_id, legacy_id)
+        self.assertNotIn("scale_min", mapped.canonical_questions[2].model_dump(mode="json"))
+        source = QuestionnaireSnapshot.model_validate_json(mapped.model_dump_json())
+        self.assertEqual([q.canonical_type for q in source.canonical_questions[:2]],
+                         [CanonicalQuestionType.SCALE, CanonicalQuestionType.RATING])
+        expected = [(0, 10), (1, 7)] + [(None, None)] * 4
+        self.assertEqual([(q.scale_min, q.scale_max) for q in source.canonical_questions], expected)
+        family = build_questionnaire_family(
+            owner_ref=OWNER, title=TITLE, now=NOW,
+            variants=[FamilyVariantSnapshot(language="zh", snapshot=source)],
+        )
+        family = QuestionnaireFamily.model_validate_json(family.model_dump_json())
+        self.assertEqual([(q.scale_min, q.scale_max) for q in family.canonical_questions], expected)
+        capture = GoogleFormResponsesCapture("FORM_SCALE", (), page_count=1)
+        binding = bind_google_forms_family_responses(family, [capture])
+        scales = [c for c in binding.session_columns() if c["role"] == "scale"]
+        self.assertEqual([(c.get("scale_min"), c.get("scale_max")) for c in scales], expected)
+
+        # 显式量程优先。旧版题目没有量程字段时，仍可使用数值选项。
+        payload = family.model_dump(mode="json")
+        self.assertNotIn("scale_max", payload["canonical_questions"][2])
+        for question in payload["canonical_questions"][:2]:
+            question["options"] = [
+                {"canonical_option_key": f"opt-{n}", "label": str(n)} for n in (2, 4)
+            ]
+        payload["canonical_questions"][1].pop("scale_min")
+        payload["canonical_questions"][1].pop("scale_max")
+        restored = QuestionnaireFamily.model_validate(payload)
+        columns = bind_google_forms_family_responses(restored, [capture]).columns_detected
+        self.assertEqual([(c.scale_min, c.scale_max) for c in columns[:2]], [(0, 10), (2, 4)])
+
+    def test_family_uses_later_declared_range_but_does_not_merge_conflicting_scales(self):
+        def variant(language, high):
+            form_id = f"FORM_{language}"
+            question = _question("score", "score-id", "评分", CanonicalQuestionType.SCALE)
+            if high is not None:
+                question.scale_min, question.scale_max = 1, high
+            source = snapshot(form_id, language).model_copy(update={
+                "canonical_questions": [question], "question_count": 1,
+            })
+            return FamilyVariantSnapshot(language=language, snapshot=source)
+
+        family = build_questionnaire_family(
+            owner_ref=OWNER, title=TITLE, now=NOW,
+            variants=[variant("en", None), variant("id", 10)],
+        )
+        self.assertEqual(family.status, QuestionnaireFamilyStatus.READY)
+        question, = family.canonical_questions
+        self.assertEqual((question.scale_min, question.scale_max), (1, 10))
+        conflicting = build_questionnaire_family(
+            owner_ref=OWNER, title=TITLE, now=NOW,
+            variants=[variant("en", 5), variant("id", 10)],
+        )
+        self.assertEqual(conflicting.status, QuestionnaireFamilyStatus.NEEDS_REVIEW)
+
     def test_provider_declared_other_exposes_only_unmatched_response_candidates(self):
         en = snapshot("FORM_EN", "en", include_other=True)
         declared = [("en", "FORM_EN", en)]

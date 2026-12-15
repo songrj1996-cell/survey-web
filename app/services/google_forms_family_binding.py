@@ -192,14 +192,19 @@ def _question_columns(
             else None
         )
         scale_min = scale_max = None
-        if role == "scale" and options:
+        if (
+            role == "scale" and question.scale_min is not None
+            and question.scale_max is not None and question.scale_min < question.scale_max
+        ):
+            scale_min, scale_max = question.scale_min, question.scale_max
+        elif role == "scale" and options:
             numeric: list[int] = []
             for value in options:
                 try:
                     numeric.append(int(value))
                 except ValueError:
                     pass
-            if numeric:
+            if len(set(numeric)) >= 2:
                 scale_min, scale_max = min(numeric), max(numeric)
         detected.append(SnapshotDetectedColumn(
             name_zh=question.title,

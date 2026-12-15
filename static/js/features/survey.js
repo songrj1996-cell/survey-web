@@ -1223,6 +1223,7 @@ $('plan-input').addEventListener('keydown', e => {
 });
 
 async function confirmPlan(text) {
+  const isApprove = text.toLowerCase() === 'ok';
   const reportStyle = selectedReportStyle();
   lockReportStyleSelection(true);
   $('plan-input').disabled = true;
@@ -1238,7 +1239,7 @@ async function confirmPlan(text) {
     let newPartFilterPreviews;
     let newSampleScopeTotalRows;
 
-    if (text.toLowerCase() === 'ok') {
+    if (isApprove) {
       $('plan-thinking').style.display = 'flex';
       $('plan-thinking').querySelector('.thinking-block__title').textContent = '正在确认方案…';
       $('plan-stream-text').textContent = '';
@@ -1335,9 +1336,9 @@ async function confirmPlan(text) {
       }
     }
   } catch (e) {
-    showBlockingFlowError('方案修订失败', e.message);
+    showBlockingFlowError(isApprove ? '方案确认失败' : '方案修订失败', e.message);
     lockReportStyleSelection(false);
-    // 修订失败时恢复方案卡片（隐藏 thinking 区，避免用户看到空白）
+    // 失败时恢复方案卡片（隐藏 thinking 区，避免用户看到空白）
     if (state.planData) {
       $('plan-thinking').style.display = 'none';
       $('plan-card').style.display = 'block';

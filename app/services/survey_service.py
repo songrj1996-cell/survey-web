@@ -98,6 +98,7 @@ from app.services.questionnaire_import import (
     parse_questionnaire_translations,
 )
 from app.services.google_forms_family_binding import QuestionnaireFamilySurveyBinding
+from app.services.scale_ranges import fill_missing_scale_ranges
 from app.services.qualitative_viewpoints import (
     build_viewpoint_diagnostics,
     build_report_viewpoint_stats,
@@ -1216,6 +1217,7 @@ def set_survey_columns(session_id: str, columns: list, selected: list[str] | Non
         selection = selected_question_keys(columns, selected)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    fill_missing_scale_ranges(sess.get("rows") or [], columns)
     sess["confirmed_columns"] = columns
     sess["selected_question_keys"] = selection
     sess["columns_confirmed_at"] = beijing_now_iso(timespec="milliseconds")
@@ -1484,6 +1486,7 @@ def confirm_survey_plan(
     rows = sess.get("rows") or []
     current_plan = sess.get("plan") or {}
     _require_resolved_sample_filter_scope(current_plan)
+    repaired = fill_missing_scale_ranges(rows, sess.get("confirmed_columns") or [])
     if plan is not None:
         _require_resolved_sample_filter_scope(plan)
         try:
@@ -1497,6 +1500,11 @@ def confirm_survey_plan(
             raise HTTPException(status_code=409, detail="全局样本筛选已变化，请重新查看方案后确认。")
     else:
         confirmed_plan = current_plan
+        # 未随请求提交方案时，沿用已展开的旧方案，只同步本次补齐的量程。
+        if repaired:
+            for column in confirmed_plan.get("columns") or []:
+                if column.get("role") in ("scale", "matrix_scale") and column.get("index") in repaired:
+                    column["min"], column["max"] = repaired[column["index"]]
     if (confirmed_plan.get("sample_filter") or _has_part_conditions(confirmed_plan)) and (
         sess.get("mode") == "crosstab" or sess.get("stats_source") == "external_crosstab"
     ):

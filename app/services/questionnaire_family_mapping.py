@@ -153,6 +153,13 @@ def _family_other_option_count(question: FamilyCanonicalQuestion) -> int:
     return sum(option.is_other for option in question.options)
 
 
+def _scale_ranges_compatible(canonical: FamilyCanonicalQuestion, question: CanonicalQuestion) -> bool:
+    # 旧快照可能没有量程。两边都明确时，不把不同量程的分数合并统计。
+    left = (canonical.scale_min, canonical.scale_max)
+    right = (question.scale_min, question.scale_max)
+    return None in left or None in right or left == right
+
+
 def _compatible(left: CanonicalQuestion, right: CanonicalQuestion) -> bool:
     return (
         left.canonical_type == right.canonical_type
@@ -338,6 +345,9 @@ def _variant_mapping(
     *,
     confidence: float,
 ) -> tuple[FamilyVariantQuestionMapping, bool]:
+    if canonical.scale_min is None and provider_question.scale_min is not None:
+        canonical.scale_min = provider_question.scale_min
+        canonical.scale_max = provider_question.scale_max
     provider_option_labels = list(semantic.options)
     if len(provider_option_labels) != len(provider_question.options):
         provider_option_labels = [
@@ -505,6 +515,7 @@ def build_questionnaire_family(
                 for canonical in canonical_questions
                 if canonical.role == FamilyQuestionRole.OPTIONAL_RESPONDENT_METADATA
                 and canonical.canonical_type == question.canonical_type
+                and _scale_ranges_compatible(canonical, question)
                 and len(canonical.options) == len(question.options)
                 and _family_other_option_count(canonical)
                 == _other_option_count(question)
@@ -682,6 +693,7 @@ def build_questionnaire_family(
                 for canonical in core_canonicals
                 if not any(m.variant_id == variant_id for m in canonical.variant_mappings)
                 and canonical.canonical_type == question.canonical_type
+                and _scale_ranges_compatible(canonical, question)
                 and len(canonical.options) == len(question.options)
                 and _family_other_option_count(canonical)
                 == _other_option_count(question)

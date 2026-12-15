@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, model_validator
 
-from app.schemas.questionnaire import CanonicalQuestionType
+from app.schemas.questionnaire import CanonicalQuestionType, QuestionScaleBounds
 from app.schemas.research_assets import ContractModel
 
 
@@ -102,7 +102,7 @@ class FamilyCanonicalRow(ContractModel):
     label: str = Field(min_length=1, max_length=100_000)
 
 
-class FamilyCanonicalQuestion(ContractModel):
+class FamilyCanonicalQuestion(QuestionScaleBounds):
     canonical_question_key: str = Field(min_length=1, max_length=128)
     canonical_type: CanonicalQuestionType
     role: FamilyQuestionRole

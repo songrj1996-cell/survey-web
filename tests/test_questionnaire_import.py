@@ -234,6 +234,25 @@ def _multilingual_readable_response_bytes() -> bytes:
 
 
 class BestedQuestionnaireImportTests(unittest.TestCase):
+    def test_single_column_scales_use_numeric_options_then_answers_in_both_layouts(self):
+        questionnaire = _workbook_bytes({
+            "问卷内容": [
+                ["题号", "题目"], ["Q1[量表题]", "推荐度"], ["选项", ""],
+                ["1", "0"], ["2", "5"], ["3", "10"], ["Q2[打分题]", "满意度"],
+            ],
+        })
+        for headers in (["推荐度", "满意度"], ["Q1", "Q2"]):
+            with self.subTest(headers=headers):
+                response = _workbook_bytes({
+                    "data": [headers, ["5", "2"], ["5", "7"]],
+                    "code": [["1", "Q1.推荐度"], ["2", "Q2.满意度"]],
+                })
+                imported = parse_bested_qualitative_upload(response, questionnaire)
+                self.assertEqual(
+                    [(q["role"], q["scale_min"], q["scale_max"]) for q in imported["questions"]],
+                    [("scale", 0, 10), ("scale", 2, 7)],
+                )
+
     def test_description_question_without_response_column_does_not_break_qid_mapping(self):
         questionnaire = _workbook_bytes({
             "问卷内容": [

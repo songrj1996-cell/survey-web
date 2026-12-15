@@ -235,6 +235,16 @@ vm.runInContext('const originalConfirmPlan = confirmPlan; confirmPlan = text => 
   assert.equal(keyPrevented, true);
   assert.equal(requests[3].body.user_text, 'Keyboard revision');
   assert.deepEqual(errors, []);
+  sandbox.consumeSSEPost = async () => { throw new Error('synthetic failure'); };
+  await sandbox.confirmPlan('OK');
+  await sandbox.confirmPlan('Change chapter order');
+  assert.deepEqual(errors, [
+    ['方案确认失败', 'synthetic failure'],
+    ['方案修订失败', 'synthetic failure'],
+  ]);
+  assert.equal(element('plan-card').style.display, 'block');
+  assert.equal(element('plan-input').disabled, false);
+  assert.equal(statsCalls, 2);
   for (const draft of [null, {name: 'Original'}, {name: 'Changed'}]) {
     sandbox.columnEditor = draft && {draft, initial: JSON.stringify({name: 'Original'})};
     let prevented = false;

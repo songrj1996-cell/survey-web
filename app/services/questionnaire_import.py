@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 
 import openpyxl
 
+from app.services.scale_ranges import infer_scale_range
+
 
 _QUESTION_RE = re.compile(r"^Q(\d+)\[([^\]]+)\]$")
 _CODE_QUESTION_RE = re.compile(r"^Q(\d+)\.(.*)$", re.DOTALL)
@@ -983,6 +985,10 @@ def parse_bested_qualitative_upload(
             if role == "single_choice":
                 detected["options"] = list(question.options)
                 detected["options_original"] = list(question.options)
+            elif role == "scale":
+                detected["scale_min"], detected["scale_max"] = infer_scale_range(
+                    normalized_columns[target_index], options=question.options,
+                )
             detected_questions.append(detected)
             used_indexes.add(source_index)
             cursor = source_index + 1
@@ -1151,6 +1157,10 @@ def parse_bested_qualitative_upload(
         if role == "single_choice":
             detected["options"] = list(question.options)
             detected["options_original"] = list(question.options)
+        elif role == "scale":
+            detected["scale_min"], detected["scale_max"] = infer_scale_range(
+                normalized_columns[target_index], options=question.options,
+            )
         detected_questions.append(detected)
         used_indexes.add(source_index)
         cursor = source_index + 1

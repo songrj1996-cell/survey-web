@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Literal
 
-from pydantic import Field, JsonValue, model_validator
+from pydantic import Field, JsonValue, model_serializer, model_validator
 
 from app.schemas.research_assets import (
     ContractModel,
@@ -120,7 +120,21 @@ class BranchRule(ContractModel):
         return self
 
 
-class CanonicalQuestion(ContractModel):
+class QuestionScaleBounds(ContractModel):
+    scale_min: int | None = Field(default=None, strict=True)
+    scale_max: int | None = Field(default=None, strict=True)
+
+    @model_serializer(mode="wrap")
+    def _serialize_question(self, handler):
+        # 保留无量程题目的旧 JSON 结构，避免改变问卷家族映射指纹。
+        data = handler(self)
+        for key in ("scale_min", "scale_max"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
+
+class CanonicalQuestion(QuestionScaleBounds):
     question_id: str = Field(min_length=1)
     provider_question_id: str | None = None
     provider_item_id: str | None = Field(default=None, min_length=1)

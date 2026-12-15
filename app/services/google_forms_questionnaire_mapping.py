@@ -595,6 +595,7 @@ def _google_question(
     if not isinstance(provider_question_id, str) or not provider_question_id:
         provider_question_id = None
     canonical_type = CanonicalQuestionType.UNKNOWN
+    scale_min = scale_max = None
     options: list[CanonicalOption] = []
     branching: list[BranchRule] = []
     warnings: list[ImportWarning] = []
@@ -614,8 +615,17 @@ def _google_question(
         canonical_type = CanonicalQuestionType.OPEN_TEXT
     elif "scaleQuestion" in question:
         canonical_type = CanonicalQuestionType.SCALE
+        scale = question["scaleQuestion"]
+        if isinstance(scale, dict):
+            low, high = scale.get("low"), scale.get("high")
+            if type(low) is int and type(high) is int and low < high:
+                scale_min, scale_max = low, high
     elif "ratingQuestion" in question:
         canonical_type = CanonicalQuestionType.RATING
+        rating = question["ratingQuestion"]
+        level = rating.get("ratingScaleLevel") if isinstance(rating, dict) else None
+        if type(level) is int and level >= 2:
+            scale_min, scale_max = 1, level
     elif "dateQuestion" in question:
         canonical_type = CanonicalQuestionType.DATE
     elif "timeQuestion" in question:
@@ -645,6 +655,8 @@ def _google_question(
         title=title,
         description=description,
         required=bool(question.get("required", False)),
+        scale_min=scale_min,
+        scale_max=scale_max,
         options=options,
         branching=branching,
         mapping_status=(MappingStatus.EXACT if supported else MappingStatus.PARTIAL),
@@ -893,8 +905,6 @@ def map_google_form_capture(
     definition_hash = provider_definition_sha256(raw_form)
     source_id = _stable_id("src", "google_forms", owner, capture.form_id)
     document_id = _stable_id("doc", source_id, definition_hash)
-    snapshot_id = _stable_id("qsn", document_id, definition_hash)
-    collection_id = _stable_id("rac", owner, snapshot_id)
     info = raw_form.get("info") if isinstance(raw_form.get("info"), dict) else {}
     title = info.get("title") if isinstance(info.get("title"), str) else ""
     revision = (
@@ -957,6 +967,12 @@ def map_google_form_capture(
         canonical_questions.append(question)
         supported_by_item[item_id] = supported
         exact = exact and supported
+    # 已存快照不可变。仅带显式量程的新映射需要与旧版快照区分。
+    if any(question.scale_min is not None for question in canonical_questions):
+        snapshot_id = _stable_id("qsn", document_id, definition_hash, "scale-range-v1")
+    else:
+        snapshot_id = _stable_id("qsn", document_id, definition_hash)
+    collection_id = _stable_id("rac", owner, snapshot_id)
     canonical_by_item = {
         question.provider_item_id: question
         for question in canonical_questions
