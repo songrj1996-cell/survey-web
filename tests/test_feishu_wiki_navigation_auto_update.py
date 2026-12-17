@@ -1,4 +1,4 @@
-"""Offline event/queue/API acceptance; all filesystem writes are isolated."""
+"""Offline event, polling and API acceptance; all filesystem writes are isolated."""
 import asyncio
 import base64
 from copy import deepcopy
@@ -27,7 +27,7 @@ from app.core import config
 from app.integrations import feishu_client as feishu
 from app.routers import feishu as routes
 from app.services import feishu_navigation_auto_update as service
-from app.services.feishu_evidence_navigation import prepare_wiki_navigation_updates
+from app.services.feishu_evidence_navigation import navigation_document_identity, prepare_wiki_navigation_updates
 from app.storage import feishu_navigation as storage
 from tests.test_feishu_evidence_navigation import DOC, wiki_fixture, apply_block_updates, sample_report, FULL
 
@@ -147,6 +147,35 @@ class RegistryTests(unittest.TestCase):
             self.assertIsNotNone(storage.claim_job(lease_seconds=60, max_attempts=3, now=now))
         self.assertIsNone(storage.claim_job(lease_seconds=60, max_attempts=3, now=283))
         self.assertEqual(storage.list_records()[0]["status"], "failed")
+
+    def test_poll_claim_is_opt_in_and_crashes_still_exhaust_the_lease_budget(self):
+        storage.register_document(DOC, ORIGIN, now=100)
+        first = storage.claim_job(lease_seconds=60, max_attempts=3, now=100)
+        storage.finish_job(DOC, first["claim_id"], {"status": "watching", "watch_next_at": 130}, now=100)
+        self.assertIsNone(storage.claim_job(lease_seconds=60, max_attempts=3, now=130))
+        for attempt, now in enumerate((130, 190, 250), 1):
+            job = storage.claim_job(lease_seconds=60, max_attempts=3, poll_watching=True, now=now)
+            self.assertEqual(job.get("watch_poll", False), attempt == 1)
+            self.assertEqual(job["attempts"], attempt)
+        self.assertIsNone(storage.claim_job(lease_seconds=60, max_attempts=3, poll_watching=True, now=310))
+        record, = storage.list_records()
+        self.assertEqual((record["status"], record["watch_next_at"]), ("failed", 0))
+        self.assertNotIn("watch_poll", record)
+        self.assertFalse(storage.finish_job(DOC, job["claim_id"], {"status": "watching"}))
+
+    def test_legacy_waiting_record_has_no_implicit_poll_or_unrestricted_updates(self):
+        storage.register_document(DOC, ORIGIN, now=100)
+        with storage._registry() as documents:
+            documents[DOC].pop("watch_checks")
+            documents[DOC].pop("watch_next_at")
+            documents[DOC]["status"] = "watching"
+        self.assertIsNone(storage.claim_job(lease_seconds=60, max_attempts=3, poll_watching=True, now=200))
+        self.assertTrue(storage.enqueue_event(DOC, "legacy", cooldown=30, now=200))
+        job = storage.claim_job(lease_seconds=60, max_attempts=3, now=200)
+        with self.assertRaises(ValueError):
+            storage.finish_job(DOC, job["claim_id"], {"status": "watching", "attempts": 0})
+        storage.finish_job(DOC, job["claim_id"], {"status": "completed_with_skips", "watch_next_at": 300})
+        self.assertEqual(storage.list_records()[0]["watch_next_at"], 0)
 
     def test_move_event_racing_lookup_schedules_one_followup(self):
         storage.register_document(DOC, ORIGIN, now=100)
@@ -428,6 +457,208 @@ class AutoUpdateTests(unittest.IsolatedAsyncioTestCase):
                         await feishu.resolve_navigation_wiki_url(DOC, ORIGIN)
                     else:
                         await feishu.get_navigation_snapshot(DOC)
+
+
+class IntranetPollingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT))
+        self.enterContext(patch.object(storage, "FEISHU_NAVIGATION_DATA_DIR", Path(directory)))
+        self.enterContext(patch.multiple(
+            config, FEISHU_WIKI_AUTO_UPDATE_ENABLED=True, FEISHU_NAVIGATION_WATCH_POLL_ENABLED=True,
+            FEISHU_EVENT_VERIFICATION_TOKEN="", FEISHU_EVENT_ENCRYPT_KEY="",
+            FEISHU_NAVIGATION_WATCH_TTL_SECONDS=604800, FEISHU_NAVIGATION_NOTIFICATIONS_ENABLED=True,
+            FEISHU_NAVIGATION_SEED_DOC_URLS=[], FEISHU_NAVIGATION_MAX_ATTEMPTS=3,
+            FEISHU_NAVIGATION_COOLDOWN_SECONDS=30,
+        ))
+        self.enterContext(patch.multiple(feishu, FEISHU_APP_ID=APP, FEISHU_APP_SECRET="synthetic-secret"))
+        self.subscribe = self.enterContext(patch.object(feishu, "subscribe_navigation_events", AsyncMock()))
+        self.resolve = self.enterContext(patch.object(feishu, "resolve_navigation_wiki_url", AsyncMock(return_value=None)))
+        self.clock = self.enterContext(patch.object(time, "time", return_value=1700000000))
+
+    def claim(self):
+        return storage.claim_job(lease_seconds=60, max_attempts=3, poll_watching=True)
+
+    async def run_due(self, when):
+        self.clock.return_value = when
+        job = self.claim()
+        self.assertIsNotNone(job)
+        await service.process_navigation_job(job)
+        self.subscribe.assert_not_awaited()
+        return storage.list_records()[0]
+
+    def test_docx_identity_accepts_bare_and_tenant_hosts_only(self):
+        for host in ("feishu.cn", "tenant.feishu.cn", "larksuite.com", "tenant.larksuite.com"):
+            url = f"https://{host}/docx/{DOC}"
+            self.assertEqual(navigation_document_identity(url + "?from=export#abc"), (DOC, url))
+        for host in ("evilfeishu.cn", "feishu.cn.example.com", "evillarksuite.com", "user@feishu.cn"):
+            with self.assertRaises(ValueError):
+                navigation_document_identity(f"https://{host}/docx/{DOC}")
+
+    async def test_lifespan_claims_due_watch_without_event_keys(self):
+        self.assertTrue(await service.register_exported_navigation(DOC, ORIGIN))
+        record = await self.run_due(time.time())
+        self.clock.return_value = record["watch_next_at"]
+        started = asyncio.Event()
+
+        async def observe(job):
+            started.set()
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(service, "process_navigation_job", side_effect=observe) as process,
+            patch.object(service, "_notification_worker", AsyncMock()),
+            patch.object(service, "runtime_log") as log,
+        ):
+            async with service.navigation_lifespan(None):
+                await asyncio.wait_for(started.wait(), timeout=2)
+                self.assertTrue(process.await_args.args[0]["watch_poll"])
+                self.assertIn("内网有界轮询模式", log.call_args.args[2])
+
+    async def test_callback_still_returns_503_without_event_keys(self):
+        self.assertTrue(await service.register_exported_navigation(DOC, ORIGIN))
+        app = FastAPI()
+        app.include_router(routes.router)
+        async with REAL_CLIENT(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            body, headers = signed_event()
+            response = await client.post("/api/feishu/events", content=body, headers=headers)
+            self.assertEqual(response.status_code, 503)
+        self.assertEqual(storage.list_records()[0]["event_ids"], [])
+
+    async def test_missing_app_credentials_prevent_registration_and_worker(self):
+        with patch.object(feishu, "FEISHU_APP_SECRET", ""), patch.object(service, "_worker", AsyncMock()) as worker:
+            self.assertFalse(await service.register_exported_navigation(DOC, ORIGIN))
+            with self.assertRaises(service.NavigationEventUnavailable):
+                await service.register_existing_document(ORIGIN)
+            async with service.navigation_lifespan(None):
+                await asyncio.sleep(0)
+            worker.assert_not_awaited()
+        self.assertEqual(storage.list_records(), [])
+
+    async def test_poll_opt_out_and_event_mode_do_not_schedule_rechecks(self):
+        self.assertTrue(await service.register_existing_document(ORIGIN))
+        with patch.object(config, "FEISHU_NAVIGATION_WATCH_POLL_ENABLED", False):
+            record = await self.run_due(time.time())
+        self.assertEqual((record["status"], record["watch_next_at"]), ("watching", 0))
+        self.assertTrue(storage.enqueue_event(DOC, "check", cooldown=0))
+        with patch.multiple(config, FEISHU_EVENT_VERIFICATION_TOKEN=TOKEN, FEISHU_EVENT_ENCRYPT_KEY=KEY):
+            await service.process_navigation_job(self.claim())
+        self.subscribe.assert_awaited_once_with(DOC)
+        self.assertEqual(storage.list_records()[0]["watch_next_at"], 0)
+        self.clock.return_value += 604800
+        self.assertIsNone(self.claim())
+
+    async def test_normal_checks_back_off_without_spending_retry_budget(self):
+        self.assertTrue(await service.register_exported_navigation(DOC, ORIGIN, recipient_open_id="ou_exporter"))
+        now = time.time()
+        for checks, delay in enumerate((30, 60, 120, 300, 600, 1800, 3600, 7200, 21600, 21600), 1):
+            record = await self.run_due(now)
+            self.assertEqual((record["status"], record["attempts"], record["watch_checks"]), ("watching", 0, checks))
+            self.assertEqual(record["watch_next_at"], now + delay)
+            self.assertEqual(record["notifications"], {})
+            now += delay
+            self.clock.return_value = now - 1
+            self.assertIsNone(self.claim())
+
+    async def test_ordinary_report_move_rewrites_nested_part_links_and_queues_verified_result(self):
+        from app.services import export_service
+        report = ("# 普通报告\n\n## 核心结论\n\n[查看 Part 2](#part-2) 和 [查看 Part 3](#part-3)\n\n"
+                  "## Part 2 详情\n\n内容二\n\n## Part 3 详情\n\n内容三")
+        with (
+            patch.object(feishu, "create_doc_via_bot", AsyncMock(return_value=(ORIGIN, DOC, "docx"))),
+            patch.object(feishu, "send_message_to_user", AsyncMock()),
+        ):
+            await export_service._export_to_feishu(report, {"open_id": "ou_exporter"})
+        waiting = await self.run_due(time.time())
+        self.assertEqual(waiting["status"], "watching")
+
+        def run(text, url=None):
+            style = {"bold": True, "link": {"url": url}} if url else {}
+            return {"text_run": {"content": text, "text_element_style": style}}
+
+        blocks = [
+            {"block_id": DOC, "children": ["empty", "core", "box", "p2", "p3"]},
+            {"block_id": "empty", "parent_id": DOC, "heading1": {"elements": None}},
+            {"block_id": "core", "parent_id": DOC, "heading2": {"elements": [run("核心结论")]}},
+            {"block_id": "box", "parent_id": DOC, "callout": {}, "children": ["source"]},
+            {"block_id": "source", "parent_id": "box", "text": {"elements": [
+                run("查看 Part 2", quote(ORIGIN + "#p2", safe="")), run(" 和 "), run("查看 Part 3", ORIGIN + "#p3"),
+            ]}},
+            {"block_id": "p2", "parent_id": DOC, "heading2": {"elements": [run("Part 2 详情")]}},
+            {"block_id": "p3", "parent_id": DOC, "heading2": {"elements": [run("Part 3 详情")]}},
+        ]
+
+        async def snapshot(token):
+            return {"revision_id": 4, "blocks": deepcopy(blocks)}
+
+        async def update(token, revision, updates):
+            self.assertEqual((token, revision), (DOC, 4))
+            apply_block_updates(blocks, updates)
+            return len(updates)
+
+        self.resolve.return_value = WIKI
+        with (
+            patch.object(feishu, "get_navigation_snapshot", side_effect=snapshot) as read,
+            patch.object(feishu, "update_navigation_blocks", side_effect=update) as write,
+        ):
+            record = await self.run_due(waiting["watch_next_at"])
+        self.resolve.assert_awaited_with(DOC, ORIGIN)
+        self.assertEqual((write.await_count, read.await_count), (1, 2))
+        self.assertEqual((record["status"], record["watch_next_at"], record["updated_blocks"]), ("completed", 0, 1))
+        self.assertEqual(blocks[4]["text"]["elements"], [
+            run("查看 Part 2", quote(WIKI + "#p2", safe="")), run(" 和 "), run("查看 Part 3", quote(WIKI + "#p3", safe="")),
+        ])
+        notice = storage.claim_notification(lease_seconds=15, max_attempts=3, ttl_seconds=86400)
+        self.assertEqual((notice["recipient_open_id"], notice["stage"], notice["url"]), ("ou_exporter", "completed", WIKI))
+        self.assertIsNone(self.claim())
+
+    async def test_ttl_stops_at_registration_deadline_even_after_worker_downtime(self):
+        self.assertTrue(await service.register_existing_document(ORIGIN))
+        started = time.time()
+        with patch.object(config, "FEISHU_NAVIGATION_WATCH_TTL_SECONDS", 60):
+            await self.run_due(started)
+            record = await self.run_due(started + 30)
+            self.assertEqual(record["watch_next_at"], started + 60)
+            record = await self.run_due(started + 61)
+        self.assertEqual((record["status"], record["watch_next_at"]), ("watching", 0))
+        self.assertEqual(self.resolve.await_count, 2)
+        self.clock.return_value += 604800
+        self.assertIsNone(self.claim())
+
+    async def test_poll_errors_have_a_separate_bounded_retry_budget(self):
+        await service.register_existing_document(ORIGIN)
+        record = await self.run_due(time.time())
+        self.resolve.side_effect = TimeoutError()
+        when = record["watch_next_at"]
+        for attempt, status in enumerate(("pending", "pending", "failed"), 1):
+            record = await self.run_due(when)
+            self.assertEqual((record["status"], record["attempts"], record["watch_next_at"]), (status, attempt, 0))
+            self.assertEqual(record["next_at"], when + 30 * attempt)
+            when = record["next_at"]
+        self.clock.return_value = when
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.resolve.await_count, 4)
+
+    async def test_successful_lookup_resets_errors_and_resumes_existing_backoff(self):
+        await service.register_existing_document(ORIGIN)
+        self.resolve.side_effect = [None, TimeoutError(), TimeoutError(), None, TimeoutError()]
+        waiting = await self.run_due(time.time())
+        first = await self.run_due(waiting["watch_next_at"])
+        second = await self.run_due(first["next_at"])
+        recovered = await self.run_due(second["next_at"])
+        self.assertEqual((recovered["attempts"], recovered["last_error"], recovered["watch_checks"]), (0, "", 2))
+        self.assertEqual(recovered["watch_next_at"], time.time() + 60)
+        retry = await self.run_due(recovered["watch_next_at"])
+        self.assertEqual((retry["status"], retry["attempts"]), ("pending", 1))
+
+    async def test_retry_due_at_ttl_retains_last_error_without_another_request(self):
+        await service.register_existing_document(ORIGIN)
+        with patch.object(config, "FEISHU_NAVIGATION_WATCH_TTL_SECONDS", 60):
+            record = await self.run_due(time.time())
+            self.resolve.side_effect = TimeoutError()
+            retry = await self.run_due(record["watch_next_at"])
+            record = await self.run_due(retry["next_at"])
+        self.assertEqual((record["status"], record["last_error"], record["watch_next_at"]), ("failed", "TimeoutError", 0))
+        self.assertEqual(self.resolve.await_count, 2)
 
 
 if __name__ == "__main__":

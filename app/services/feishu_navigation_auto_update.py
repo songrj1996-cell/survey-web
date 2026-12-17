@@ -1,4 +1,4 @@
-"""Event-driven repair of registered quick-report navigation after Wiki moves."""
+"""Repair registered report links after Wiki moves, by event or bounded polling."""
 from __future__ import annotations
 
 import asyncio
@@ -15,16 +15,21 @@ from app.services.feishu_evidence_navigation import (
 from app.storage import feishu_navigation as storage
 
 _EVENTS = {"drive.file.read_v1", "drive.file.edit_v1", "drive.file.title_updated_v1"}
+_WATCH_DELAYS = (30, 60, 120, 300, 600, 1800, 3600, 7200, 21600)
 
 
 class NavigationEventUnavailable(RuntimeError):
     pass
 
 
+def app_credentials_ready() -> bool:
+    return bool(feishu_client.FEISHU_APP_ID and feishu_client.FEISHU_APP_SECRET)
+
+
 def verification_ready() -> bool:
     return bool(
         config.FEISHU_EVENT_VERIFICATION_TOKEN and config.FEISHU_EVENT_ENCRYPT_KEY
-        and feishu_client.FEISHU_APP_ID and feishu_client.FEISHU_APP_SECRET
+        and app_credentials_ready()
     )
 
 
@@ -33,8 +38,8 @@ async def register_exported_navigation(doc_token: str, doc_url: str, *, recipien
     if not config.FEISHU_WIKI_AUTO_UPDATE_ENABLED:
         return False
     try:
-        if not verification_ready():
-            raise NavigationEventUnavailable("event_verification_not_configured")
+        if not app_credentials_ready():
+            raise NavigationEventUnavailable("app_credentials_not_configured")
         parsed_token, canonical = navigation_document_identity(doc_url)
         if parsed_token != doc_token:
             raise ValueError("exported document identity mismatch")
@@ -55,7 +60,7 @@ async def register_exported_navigation(doc_token: str, doc_url: str, *, recipien
 async def register_existing_document(doc_url: str) -> bool:
     """Explicit admin bootstrap; never discovers/scans the user's other documents."""
     token, canonical = navigation_document_identity(doc_url)
-    if not config.FEISHU_WIKI_AUTO_UPDATE_ENABLED or not verification_ready():
+    if not config.FEISHU_WIKI_AUTO_UPDATE_ENABLED or not app_credentials_ready():
         raise NavigationEventUnavailable("automatic_navigation_not_configured")
     return await asyncio.to_thread(storage.register_document, token, canonical)
 
@@ -85,18 +90,47 @@ async def accept_navigation_event(body: bytes, headers: dict) -> dict:
     return {"code": 0}
 
 
+def _watching_result(job: dict, deadline: float | None, *, expired: bool) -> dict:
+    """Schedule only successful, in-window checks. A late retry keeps its error."""
+    result = {"status": "watching", "last_error": ""}
+    if deadline is None:
+        return result
+    if expired and (error := job.get("last_error")):
+        runtime_log("飞书链接维护", "error", "知识库查询失败且已到轮询时限，停止重试", error=error)
+        return {"status": "failed", "last_error": error, "watch_next_at": 0}
+
+    now = time.time()
+    checks = job.get("watch_checks", 0)
+    if not expired:
+        result["watch_checks"] = checks + 1
+    if expired or now >= deadline:
+        result["watch_next_at"] = 0
+        runtime_log("飞书链接维护", "info", "等待移入知识库已到时限，已停止轮询这份文档")
+    else:
+        delay = _WATCH_DELAYS[min(checks, len(_WATCH_DELAYS) - 1)]
+        result["watch_next_at"] = min(now + delay, deadline)
+    return result
+
+
 async def process_navigation_job(job: dict) -> None:
     token = job["doc_token"]
     subscribed, changed = job["subscribed"], 0
     result = {}
     try:
         async with asyncio.timeout(config.FEISHU_NAVIGATION_JOB_TIMEOUT_SECONDS):
-            if not subscribed:
+            event_mode = verification_ready()
+            if event_mode and not subscribed:
                 await feishu_client.subscribe_navigation_events(token)
                 subscribed = True
-            wiki_url = await feishu_client.resolve_navigation_wiki_url(token, job["doc_url"])
+            deadline = None
+            if not event_mode and config.FEISHU_NAVIGATION_WATCH_POLL_ENABLED:
+                deadline = job["created_at"] + config.FEISHU_NAVIGATION_WATCH_TTL_SECONDS
+            # A late worker must not start another lookup after the deadline.
+            # A confirmed move may still need a bounded retry to finish the repair.
+            expired = deadline is not None and time.time() >= deadline and not job.get("wiki_url")
+            wiki_url = None if expired else await feishu_client.resolve_navigation_wiki_url(token, job["doc_url"])
             if wiki_url is None:
-                result = {"status": "watching", "last_error": ""}
+                result = _watching_result(job, deadline, expired=expired)
             else:
                 await asyncio.to_thread(
                     storage.mark_navigation_started, token, job["claim_id"], wiki_url,
@@ -145,7 +179,7 @@ async def process_navigation_job(job: dict) -> None:
         runtime_log(
             "飞书链接维护",
             "warning" if retry else "error",
-            "证据链接自动更新未完成，将自动重试" if retry else "证据链接自动更新最终失败",
+            "知识库链接自动更新未完成，将自动重试" if retry else "知识库链接自动更新最终失败",
             status=result["status"], error=reason,
         )
     result.update(subscribed=subscribed, updated_blocks=job["updated_blocks"] + changed)
@@ -242,6 +276,7 @@ async def _worker(stop: asyncio.Event) -> None:
                 lease_seconds=config.FEISHU_NAVIGATION_JOB_TIMEOUT_SECONDS + 15,
                 max_attempts=config.FEISHU_NAVIGATION_MAX_ATTEMPTS,
                 notify=config.FEISHU_NAVIGATION_NOTIFICATIONS_ENABLED,
+                poll_watching=not verification_ready() and config.FEISHU_NAVIGATION_WATCH_POLL_ENABLED,
             )
             if job:
                 await process_navigation_job(job)
@@ -264,13 +299,20 @@ async def navigation_lifespan(app):
     if not config.FEISHU_WIKI_AUTO_UPDATE_ENABLED:
         yield
         return
-    if not verification_ready():
+    if not app_credentials_ready():
         runtime_log(
             "飞书链接维护", "warning",
-            "自动更新未启动：飞书事件验证配置不完整",
+            "自动更新未启动，缺少飞书应用 ID 或密钥",
         )
         yield
         return
+    if verification_ready():
+        mode = "事件驱动模式"
+    elif config.FEISHU_NAVIGATION_WATCH_POLL_ENABLED:
+        mode = f"内网有界轮询模式，首次复查间隔 {_WATCH_DELAYS[0]} 秒"
+    else:
+        mode = "未配置完整事件验证且轮询已关闭，仅在登记后检查一次"
+    runtime_log("飞书链接维护", "info", f"知识库链接自动更新已启动，{mode}")
     stop = asyncio.Event()
     task = asyncio.create_task(_worker(stop), name="feishu-navigation")
     notifications = (asyncio.create_task(_notification_worker(stop), name="feishu-navigation-notifications")
