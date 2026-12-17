@@ -353,7 +353,10 @@ def _prepare_feishu_part_navigation(md: str) -> tuple[str, dict | None]:
     for target in unique_targets.values():
         if target["key"] in used:
             nodes.setdefault(target["key"], dict(target, links=[]))
-    return clean, {"headings": headings, "nodes": list(nodes.values()), "include_nested": True}
+    return clean, {
+        "headings": headings, "nodes": list(nodes.values()),
+        "include_nested": True, "allow_partial_resolution": True,
+    }
 
 
 def _case_inline_body(raw: str) -> str:
@@ -606,7 +609,7 @@ def _feishu_section_ranges(lines: list[str]) -> tuple[list[tuple[int, int, str, 
             fence = marker[1]
             literal.add(i)
             continue
-        heading = re.match(r"^ {0,3}(#{1,2})[ \t]+(.+?)\s*$", line)
+        heading = re.match(r"^ {0,3}(#{1,2})[ \t]+(\S.*?)\s*$", line)
         if not (heading or stripped in (CORE_START, CORE_END) or _FEISHU_DETAIL_DIVIDER.fullmatch(stripped)):
             continue
         if section:
@@ -699,7 +702,7 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
         stripped = line.strip()
         if stripped in (CORE_START, CORE_END) or i in notes:
             continue
-        if re.match(r"^ {0,3}#\s+", line):
+        if re.match(r"^ {0,3}#(?:\s|$)", line):
             continue
         if i in background_notes:
             output.append(f"*{background_notes[i]}*")
@@ -781,7 +784,8 @@ def _extract_feishu_callout_sections(md: str, *, player_cases: bool = False) -> 
             continue
         start, end, title, _ = section
         body = _strip_part_jump_links("\n".join(
-            lines[i] for i in range(start + 1, end) if i not in notes
+            lines[i] for i in range(start + 1, end)
+            if i not in notes and (i in literal or not re.fullmatch(r" {0,3}#\s*", lines[i]))
         )).split("\n")
         if kind == "background":
             existing = _feishu_sample_notes(lines, start, end, literal)

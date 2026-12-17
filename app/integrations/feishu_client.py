@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import Counter
 from copy import deepcopy
 import hashlib
 import hmac
@@ -658,6 +659,14 @@ def _heading_level(block: dict) -> int:
     return 0
 
 
+def _empty_heading(block: dict) -> bool:
+    """Only discard blank headings, never embedded content or child blocks."""
+    level = _heading_level(block)
+    if not level or block.get("children") or _block_text(block).strip():
+        return False
+    return all(set(element) == {"text_run"} for element in block[f"heading{level}"].get("elements", []))
+
+
 async def _list_doc_blocks(client: httpx.AsyncClient, headers: dict, doc_token: str) -> list[dict]:
     blocks = []
     page_token = ""
@@ -755,12 +764,60 @@ def _link_text_elements(elements: list[dict], links: list[dict], targets: dict[s
     return result
 
 
-def _block_navigation_updates(blocks: list[dict], doc_token: str, doc_url: str, plan: dict) -> list[dict]:
-    """Resolve an entire ordered heading/text plan before preparing any edits.
+def _partial_navigation_links(node: dict, elements: list[dict], targets: dict[str, str]) -> list[dict]:
+    """Map planned spans to the original runs without changing imported whitespace."""
+    text = "".join(element["text_run"]["content"] for element in elements)
+    planned = node["text"]
+    leading = len(text) - len(text.lstrip())
+    offsets = None
+    if text.strip() != planned:
+        # The normalized index guarantees identical words. Only non-space
+        # characters have unambiguous positions inside changed whitespace.
+        offsets = dict(zip(
+            (i for i, char in enumerate(planned) if not char.isspace()),
+            (i for i, char in enumerate(text) if not char.isspace()),
+            strict=True,
+        ))
 
-    Exact section, block kind and complete text must identify a unique block.
+    existing = []
+    offset = 0
+    for element in elements:
+        run = element["text_run"]
+        end = offset + len(run["content"])
+        link = run.get("text_element_style", {}).get("link")
+        if link and end > offset:
+            existing.append((offset, end, unquote(link.get("url", ""))))
+        offset = end
+
+    links = []
+    previous_end = 0
+    for link in sorted(node["links"], key=lambda item: item["start"]):
+        start, end = link["start"], link["end"]
+        url = targets.get(link["target"])
+        if not url or not 0 <= start < end <= len(planned):
+            continue
+        if offsets is None:
+            start, end = start + leading, end + leading
+        elif start in offsets and end - 1 in offsets:
+            start, end = offsets[start], offsets[end - 1] + 1
+        else:
+            continue
+        if start < previous_end or any(
+            left < end and start < right and other != unquote(url)
+            for left, right, other in existing
+        ):
+            continue
+        links.append(dict(link, start=start, end=end))
+        previous_end = end
+    return links
+
+
+def _block_navigation_updates(blocks: list[dict], doc_token: str, doc_url: str, plan: dict) -> list[dict]:
+    """Resolve strict evidence plans or independently verifiable chapter links.
+
     Section headings stay at the root even when the source text is in a callout.
     """
+    partial = plan.get("allow_partial_resolution", False)
     base_url = urldefrag(doc_url)[0]
     parsed = urlsplit(base_url)
     if parsed.scheme not in {"https", "http"} or not parsed.netloc:
@@ -788,7 +845,7 @@ def _block_navigation_updates(blocks: list[dict], doc_token: str, doc_url: str, 
     body_kinds = ("text", "bullet", "ordered")
     for block in root:
         level = _heading_level(block)
-        if level:
+        if level and _block_text(block).strip():
             heading_kind = f"heading{level}"
             headings.append({"kind": heading_kind, "text": _block_text(block).strip()})
             section += 1
@@ -796,51 +853,95 @@ def _block_navigation_updates(blocks: list[dict], doc_token: str, doc_url: str, 
                 index_block(block, section, (heading_kind,))
         index_block(block, section, body_kinds)
         root_sections[block["block_id"]] = section
-    if headings != plan["headings"]:
+    same_headings = headings == plan["headings"]
+    if not same_headings and not partial:
         raise ValueError("document headings do not match navigation plan")
     if plan.get("include_nested"):
+        in_table = set()
         for block in _report_body_blocks(blocks, doc_token):
+            if partial and ("table" in block or block.get("block_type") == _BT_TABLE or block.get("parent_id") in in_table):
+                in_table.add(block["block_id"])
+                continue
             if block["block_id"] in root_sections:
                 section = root_sections[block["block_id"]]
             else:
                 index_block(block, section, body_kinds)
+    by_text, by_normalized_text = {}, {}
+    if partial:
+        for (section, kind, text), group in candidates.items():
+            if not same_headings:
+                by_text.setdefault((kind, text), []).extend(group)
+            normalized = (kind, " ".join(text.split()))
+            by_normalized_text.setdefault(normalized, []).extend((section, block) for block in group)
+
     resolved = {}
-    used_ids = set()
+    block_counts = Counter()
+    key_counts = Counter(node["key"] for node in plan["nodes"])
     for node in plan["nodes"]:
-        matches = candidates.get((node["section"], node["kind"], node["text"]), [])
+        kind, text = node["kind"], node["text"]
+        if same_headings:
+            matches = candidates.get((node["section"], kind, text), [])
+        else:
+            matches = by_text.get((kind, text), [])
+        if partial and not matches and node["links"]:
+            normalized = by_normalized_text.get((kind, " ".join(text.split())), [])
+            if len(normalized) == 1 and (not same_headings or normalized[0][0] == node["section"]):
+                matches = [normalized[0][1]]
         if len(matches) != 1 or not matches[0].get("block_id"):
+            if partial:
+                continue
             raise ValueError("missing or ambiguous navigation block")
         block = matches[0]
-        if node["key"] in resolved or block["block_id"] in used_ids:
+        block_counts[block["block_id"]] += 1
+        if key_counts[node["key"]] > 1 or block_counts[block["block_id"]] > 1:
+            if partial:
+                continue
             raise ValueError("duplicate navigation block")
-        elements = block[node["kind"]].get("elements", [])
+        elements = block[kind].get("elements", [])
         if any(set(element) != {"text_run"} for element in elements):
+            if partial:
+                continue
             raise ValueError("unsupported navigation text elements")
-        used_ids.add(block["block_id"])
         resolved[node["key"]] = block
-    targets = {
-        key: quote(f"{base_url}#{quote(block['block_id'], safe='')}", safe="")
-        for key, block in resolved.items()
-    }
-    updates = []
+    # Two plan nodes may collapse onto the same imported text. Neither wins.
+    if partial:
+        resolved = {key: block for key, block in resolved.items() if block_counts[block["block_id"]] == 1}
+    targets = {}
     for node in plan["nodes"]:
-        if node["links"]:
-            block = resolved[node["key"]]
-            elements = block[node["kind"]]["elements"]
-            # Imports may add surrounding whitespace to list paragraphs. Shift
-            # spans without removing any of those characters or relaxing the
-            # complete-text match inside the whitespace.
+        block = resolved.get(node["key"])
+        # A heading can itself contain a link. Relax whitespace for sources only.
+        if block and _block_text(block).strip() == node["text"]:
+            targets[node["key"]] = quote(f"{base_url}#{quote(block['block_id'], safe='')}", safe="")
+    updates = []
+    planned = sum(len(node["links"]) for node in plan["nodes"])
+    confirmed = 0
+    for node in plan["nodes"]:
+        if not node["links"] or node["key"] not in resolved:
+            continue
+        block = resolved[node["key"]]
+        elements = block[node["kind"]]["elements"]
+        if partial:
+            links = _partial_navigation_links(node, elements, targets)
+            if not links:
+                continue
+        else:
+            # Imports may add surrounding whitespace to list paragraphs.
             text = _block_text(block)
             leading = len(text) - len(text.lstrip())
             links = [dict(link, start=link["start"] + leading, end=link["end"] + leading) for link in node["links"]]
-            linked = _link_text_elements(elements, links, targets)
-            if linked != elements:
-                updates.append({"block_id": block["block_id"], "update_text_elements": {"elements": linked}})
+        linked = _link_text_elements(elements, links, targets)
+        confirmed += len(links)  # Includes equivalent links already present on replay.
+        if linked != elements:
+            updates.append({"block_id": block["block_id"], "update_text_elements": {"elements": linked}})
+    if partial and confirmed < planned:
+        if not confirmed:
+            raise ValueError("no resolvable navigation links")
+        runtime_log("飞书导出", "warning", f"已确认 {confirmed} 处章节跳转，另有 {planned - confirmed} 处无法确认，保留原文")
     return updates
 
 
 async def apply_block_navigation(
-    doc_token: str, doc_url: str, plan: dict, *, timeout_seconds: float = 45.0,
+    doc_token: str, doc_url: str, plan: dict, *, timeout_seconds: float = 90.0,
 ) -> bool:
     """Best-effort in-document links with a total budget, including rate limits.
 
@@ -869,11 +970,19 @@ async def apply_block_navigation(
                         return False
         return True
     except Exception as exc:
-        # Do not log source text, API response bodies, URLs or credentials.
+        # URL parsing and API clients can also raise ValueError with sensitive details.
+        safe_reasons = {
+            "invalid document URL", "incomplete document blocks", "missing document blocks",
+            "document headings do not match navigation plan", "missing or ambiguous navigation block",
+            "duplicate navigation block", "unsupported navigation text elements",
+            "navigation requires plain text runs", "invalid or overlapping navigation span",
+            "missing navigation target", "navigation overlaps an existing link", "no resolvable navigation links",
+        }
+        reason = str(exc) if type(exc) is ValueError and str(exc) in safe_reasons else None
         runtime_log(
             "飞书导出", "warning",
             "文档内跳转链接更新已跳过，正文内容不受影响",
-            error=type(exc).__name__,
+            error=type(exc).__name__, reason=reason,
         )
         return False
 
@@ -1156,6 +1265,8 @@ def _callout_descendants(kind: str, children: list[dict]) -> list[dict]:
 def _background_callout_children(blocks: list[dict], by_id: dict) -> list[dict]:
     children = []
     for block in blocks:
+        if _empty_heading(block):
+            continue
         key = next((key for key in ("text", "bullet", "ordered", "quote") if key in block), None)
         if not key:
             return []
@@ -1192,12 +1303,16 @@ async def _replace_section_with_callout(
     start = matches[occurrence - 1]
     level = _heading_level(blocks[start])
     end = next((i for i in range(start + 1, len(blocks))
-                if 0 < _heading_level(blocks[i]) <= level
+                if (0 < _heading_level(blocks[i]) <= level and not _empty_heading(blocks[i]))
                 or _DETAIL_DIVIDER_RE.fullmatch(_block_text(blocks[i]).strip())), len(blocks))
     index = start + 1
     if kind == "core":
-        while index < end and _is_sample_note(_block_text(blocks[index])):
-            index += 1
+        # A leading sample note stays outside the core card, even after an empty heading.
+        for i in range(index, end):
+            if _is_sample_note(_block_text(blocks[i])):
+                index = i + 1
+            elif not _empty_heading(blocks[i]):
+                break
     originals = blocks[index:end]
     if not originals:
         return False
