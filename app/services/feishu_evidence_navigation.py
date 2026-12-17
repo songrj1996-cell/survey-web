@@ -190,7 +190,8 @@ def navigation_document_identity(url: str) -> tuple[str, str]:
     host = parsed.hostname or ""
     if (parsed.scheme != "https" or parsed.username or parsed.password
             or parsed.port not in (None, 443) or not match
-            or not (host.endswith(".feishu.cn") or host.endswith(".larksuite.com"))):
+            or not (host in {"feishu.cn", "larksuite.com"}
+                    or host.endswith(".feishu.cn") or host.endswith(".larksuite.com"))):
         raise ValueError("expected canonical Feishu docx URL")
     return match[1], urlunsplit(("https", parsed.netloc.lower(), parsed.path, "", ""))
 
@@ -198,7 +199,8 @@ def navigation_document_identity(url: str) -> tuple[str, str]:
 def _rich_block(block: dict) -> tuple[str, list[dict], str]:
     for kind in ("text", "bullet", "ordered", *(f"heading{i}" for i in range(1, 10))):
         if kind in block:
-            elements = block[kind].get("elements", [])
+            # An empty imported heading may have no text payload or elements.
+            elements = (block[kind] or {}).get("elements") or []
             if any(set(element) != {"text_run"} for element in elements):
                 return kind, [], ""
             return kind, elements, "".join(element["text_run"].get("content", "") for element in elements)
