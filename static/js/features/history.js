@@ -99,6 +99,7 @@ async function refreshHistoryEntryAfterGeneration(historyId) {
       && activeVersionNumber(state.historyReport) === selectedVersion
     ) {
       syncReportVersionMeta(state.historyReport, {
+        partial_rerun: detail.partial_rerun,
         report_audit: detail.report_audit || null,
         input_snapshot: detail.input_snapshot || null,
         report_mode: detail.report_mode,
@@ -648,6 +649,7 @@ async function openHistoryEntry(id, version = null, { when = null, quiet = false
     state.historyReport.analystConvId = entry.analyst_conv_id || null;
     state.historyReport.planData = entry.plan || null;
     syncReportVersionMeta(state.historyReport, {
+      partial_rerun: entry.partial_rerun,
       report_charts: entry.report_charts || null,
       report_audit: entry.report_audit || null,
       input_snapshot: entry.input_snapshot || null,

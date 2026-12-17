@@ -32,6 +32,23 @@ const calls = [];
 let reportGate;
 
 function detail(id, version) {
+  const questions = [
+    [2, '体验评价', '操作评价', 'ok'], [2, '体验评价', '操作建议', 'missing'],
+    [3, '组队反馈', '组队建议', 'degraded'], [4, '新手引导', '引导建议' + 'Q'.repeat(100), 'missing'],
+  ].map(([part_index, name, question_name, status], i) => ({
+    part_index, part_title: 'Part ' + part_index + ' ' + name,
+    scope_key: 'q' + (i + 1), question_name, response_count: 42, theme_status: version === 1 ? status : 'ok',
+    theme_status_reason: version === 1 && status === 'missing' ? '逐题分析达到总时间预算' : '',
+  }));
+  const parts = ['样本概况', '体验评价', '组队反馈', '新手引导'].map((name, i) => {
+    const items = questions.filter(q => q.part_index === i + 1);
+    const keys = status => items.filter(q => !status || q.theme_status === status).map(q => q.scope_key);
+    return {
+      part_index: i + 1, part_title: 'Part ' + (i + 1) + ' ' + name, scope_keys: keys(),
+      missing_scope_keys: keys('missing'), degraded_scope_keys: keys('degraded'), ok_scope_keys: keys('ok'),
+      theme_status: !items.length ? 'objective_only' : keys('missing').length ? 'missing' : keys('degraded').length ? 'degraded' : 'ok',
+    };
+  });
   return {
     id, ...reports[id], mode: 'survey', report_mode: 'insight',
     version, selected_version: version, active_report_version: version,
@@ -39,9 +56,10 @@ function detail(id, version) {
     version_count: version, max_versions: 5, can_generate_version: true,
     created_at: '2026-01-01T00:00:00Z', filename: '合成问卷.xlsx',
     report_md: '# ' + reports[id].title + '\n\n## 核心结论\n\n合成正文版本 ' + version,
-    partial_rerun: {available: true, questions: [{
-      scope_key: 'part0:q1', question_name: '体验题', part_title: '体验章节', response_count: 2,
-    }]},
+    partial_rerun: {
+      available: true, parts, questions, missing_part_indexes: version === 1 ? [2, 4] : [],
+      missing_scope_keys: version === 1 ? ['q2', 'q4'] : [], degraded_scope_keys: version === 1 ? ['q3'] : [],
+    },
   };
 }
 
@@ -134,8 +152,10 @@ async function routeFixtures(context, origin) {
       return json(begin(id, id));
     }
     if (endpoint === '/api/report-jobs/partial-rerun') {
-      const {history_id, base_version, target_key} = req.postDataJSON();
-      assert.deepEqual([history_id, base_version, target_key], ['history', 1, 'part0:q1']);
+      const {history_id, base_version, target_type, target_key, target_keys, only_incomplete_scopes} = req.postDataJSON();
+      assert.deepEqual([history_id, base_version, target_type, target_key], ['history', 1, 'question', 'q2']);
+      assert.deepEqual(target_keys, ['q2', 'q4']);
+      assert.equal(only_incomplete_scopes, false);
       return json(begin('partial', history_id, 'partial_rerun'));
     }
     if (endpoint === '/api/report-jobs') return json([...jobs.values()]);
@@ -298,7 +318,33 @@ async function main() {
     await page.locator('#panel-4').waitFor();
     assert.equal(await tab('session-1').getAttribute('aria-pressed'), 'true');
     await openHistory(page);
+    assert.equal(await page.locator('#report-partial-rerun-badge').innerText(), '2 题缺统计');
     await page.locator('#btn-report-partial-rerun').click();
+    await page.locator('#report-partial-rerun-modal').waitFor();
+    const checked = () => page.locator('#report-partial-rerun-target input:checked').evaluateAll(items => items.map(i => i.value));
+    assert.deepEqual(await checked(), ['2', '4']);
+    const protection = page.locator('#report-partial-rerun-skip-ok');
+    assert(await protection.isChecked());
+    await protection.uncheck();
+    assert.match(await page.locator('#report-partial-rerun-impact').innerText(), /待跑 3 道主观题/);
+    await page.locator('#report-partial-rerun-incomplete').click();
+    assert(await protection.isChecked());
+    assert.deepEqual(await checked(), ['2', '3', '4']);
+    await page.locator('[data-partial-type="question"]').click();
+    assert.match(await page.locator('#report-partial-rerun-target').innerText(), /逐题分析达到总时间预算/);
+    await page.locator('[data-partial-select="clear"]').click();
+    assert(await page.locator('#btn-report-partial-rerun-start').isDisabled());
+    await page.locator('#report-partial-rerun-missing').click();
+    for (const width of [640, 480, 320, 1440]) {
+      await page.setViewportSize({width, height: 950});
+      for (const theme of ['dark', 'light']) {
+        await page.evaluate(theme => applyTheme(theme), theme);
+        const overflow = await page.locator('#report-partial-rerun-modal').evaluate(modal =>
+          [...modal.querySelectorAll('.modal-shell__dialog,.modal-shell__body,.modal-shell__footer,.report-partial-rerun-targets')]
+            .some(el => el.scrollWidth > el.clientWidth + 1));
+        assert(!overflow, 'partial rerun dialog overflows at ' + width + ' in ' + theme);
+      }
+    }
     await page.locator('#btn-report-partial-rerun-start').click();
     await page.locator('#panel-4').waitFor();
     await expectCount(page, '后台生成中 (2/2)');
@@ -336,6 +382,7 @@ async function main() {
     assert.match(await tab('partial').innerText(), /局部重做 · 基于 V1/);
     await card('partial').getByRole('button', {name:'立即查看报告'}).click();
     await expectReport(page, 'history', 2);
+    assert(await page.locator('#report-partial-rerun-badge').isHidden());
     assert.equal(await card('partial').count(), 0);
     assert(await bar().isHidden());
     assert(calls.includes('/api/history/history?version=2'));

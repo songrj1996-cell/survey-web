@@ -829,9 +829,18 @@ function updateReportActionAvailability() {
   if (exportDropdown) exportDropdown.disabled = busy;
   const partialRerunBtn = $('btn-report-partial-rerun');
   if (partialRerunBtn) {
-    const postwrite = !!activeReportCtx()?.reportAudit;
-    partialRerunBtn.disabled = !activeReportId() || busy || postwrite;
-    partialRerunBtn.title = postwrite ? '此版本可整份重写或继续未完成核验，暂不支持按章节重做' : '';
+    const ctx = activeReportCtx();
+    const postwrite = !!ctx?.reportAudit;
+    const readOnly = ctx?.canEdit === false || window.PlatformPermissions?.canUse('survey') === false;
+    partialRerunBtn.disabled = !activeReportId() || busy || postwrite || readOnly;
+    partialRerunBtn.title = readOnly ? '当前报告仅可查看'
+      : postwrite ? '此版本可整份重写或继续未完成核验，暂不支持按章节重做' : '';
+    const badge = $('report-partial-rerun-badge');
+    if (badge) {
+      const missing = ctx?.partialRerun?.missing_scope_keys?.length || 0;
+      badge.hidden = !missing || postwrite || state.reportVersionLoading || state.historyLoading;
+      badge.textContent = missing ? `${missing} 题缺统计` : '';
+    }
   }
   const validationBtn = $('btn-comparison-validation');
   if (validationBtn) validationBtn.disabled = !activeReportId() || busy;
@@ -885,6 +894,14 @@ function syncReportVersionMeta(target, meta = {}) {
   }
   target.reportAudit = Object.prototype.hasOwnProperty.call(meta, 'report_audit') ? meta.report_audit : (sameSnapshot ? target.reportAudit : null);
   target.inputSnapshot = Object.prototype.hasOwnProperty.call(meta, 'input_snapshot') ? meta.input_snapshot : (sameSnapshot ? target.inputSnapshot : null);
+  // 后台任务完成时，ReportJobs.watch 打开 partial_rerun_done 对应的历史版本。
+  target.partialRerun = Object.prototype.hasOwnProperty.call(meta, 'partial_rerun') ? meta.partial_rerun : (sameSnapshot ? target.partialRerun : null);
+  if (target === state.sessionReport) {
+    // 从历史整份重生成时，新会话 ID 与归档 ID 不同。
+    const sameSession = target.partialRerunSessionId === state.sessionId;
+    target.partialRerunHistoryId = meta.history_id || (sameSession ? target.partialRerunHistoryId : null);
+    target.partialRerunSessionId = state.sessionId;
+  }
   target.snapshotMetaKey = snapshotMetaKey;
   const hasDuration = Object.prototype.hasOwnProperty.call(meta, 'report_duration_seconds')
     || Object.prototype.hasOwnProperty.call(selectedSummary || {}, 'report_duration_seconds');
@@ -2873,6 +2890,7 @@ document.addEventListener('click', e => {
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
+    if (partialRerunContext) return closePartialRerunModal();
     setReportVersionMenuOpen(false);
     setReportLlmPopoverOpen(false);
     setComparisonValidationModalOpen(false);
@@ -2940,6 +2958,7 @@ $('report-version-manage-list')?.addEventListener('click', async e => {
     syncReportVersionMeta(state.historyReport, {
       ...data,
       versions: data.versions || data.report_versions || [],
+      selected_version: previousSelectedVersion === version ? data.selected_version : previousSelectedVersion,
       active_version: data.active_version || data.active_report_version || data.version,
     });
     const versions = normalizeReportVersions(state.historyReport.versions);
@@ -2972,66 +2991,148 @@ function closePartialRerunModal() {
   if (modal) modal.hidden = true;
   partialRerunContext = null;
   document.body.style.removeProperty('overflow');
+  $('btn-report-partial-rerun')?.focus({preventScroll: true});
 }
 
-function partialRerunTargets(type) {
-  const capability = partialRerunContext?.capability || {};
-  return type === 'part'
-    ? (Array.isArray(capability.parts) ? capability.parts : [])
-    : (Array.isArray(capability.questions) ? capability.questions : []);
+function partialRerunTargetKey(type, item) {
+  return String(type === 'part' ? item.part_index : item.scope_key);
+}
+
+function partialRerunShortcutKeys(type, includeDegraded = false) {
+  const { parts, questions } = partialRerunContext.capability;
+  const targets = type === 'part' ? parts : questions;
+  return targets.filter(item => item.theme_status === 'missing'
+    || (includeDegraded && item.theme_status === 'degraded'))
+    .map(item => partialRerunTargetKey(type, item));
+}
+
+function selectPartialRerunTargets(action) {
+  if (partialRerunRunning || !partialRerunContext) return;
+  const { type, selected } = partialRerunContext;
+  selected[type] = new Set(action === 'clear' ? [] : partialRerunShortcutKeys(type, action === 'incomplete'));
+  // 快捷补跑恢复推荐保护，避免把已经成功的主观题一起重跑。
+  if (type === 'part') $('report-partial-rerun-skip-ok').checked = true;
+  renderPartialRerunTargetOptions();
 }
 
 function renderPartialRerunTargetOptions() {
-  const type = $('report-partial-rerun-type')?.value || 'question';
-  const targetSelect = $('report-partial-rerun-target');
-  if (!targetSelect) return;
-  const targets = partialRerunTargets(type);
-  targetSelect.innerHTML = targets.map(item => {
-    const value = type === 'part' ? item.part_index : item.scope_key;
-    const label = type === 'part'
-      ? item.part_title
-      : `${item.question_name}（${item.part_title}，${item.response_count} 条）`;
-    return `<option value="${esc(value)}">${esc(label)}</option>`;
+  const { type, capability, selected } = partialRerunContext;
+  const { parts, questions } = capability;
+  const partMode = type === 'part';
+  const targets = partMode ? parts : questions;
+  document.querySelectorAll('[data-partial-type]').forEach(button => {
+    button.setAttribute('aria-pressed', String(button.dataset.partialType === type));
+  });
+  const missing = partialRerunShortcutKeys(type).length;
+  const incomplete = partialRerunShortcutKeys(type, true).length;
+  $('report-partial-rerun-missing').textContent = `勾选缺失统计 (${missing})`;
+  $('report-partial-rerun-missing').disabled = !missing;
+  $('report-partial-rerun-incomplete').textContent = `含部分兜底 (${incomplete})`;
+  $('report-partial-rerun-incomplete').hidden = !capability.degraded_scope_keys?.length;
+  const labels = {
+    missing: '缺观点统计', degraded: '部分兜底', ok: partMode ? '统计完整' : '已有统计',
+    skipped: '已跳过', objective_only: '仅客观题',
+  };
+  function choice(item) {
+    const key = partialRerunTargetKey(type, item);
+    const status = item.theme_status;
+    const label = labels[status] || '暂无状态';
+    const summary = partMode
+      ? [`${item.scope_keys.length} 道主观题`,
+        item.missing_scope_keys?.length && `缺 ${item.missing_scope_keys.length} 题`,
+        item.degraded_scope_keys?.length && `${item.degraded_scope_keys.length} 题部分兜底`]
+      : [`${item.response_count} 条回答`, item.theme_status_reason];
+    return `<label class="report-partial-rerun-choice">
+      <input type="checkbox" value="${esc(key)}"${selected[type].has(key) ? ' checked' : ''}>
+      <span>${esc(partMode ? item.part_title : item.question_name)}
+        <small>${esc(summary.filter(Boolean).join(' · '))}</small>
+      </span>
+      <span class="report-partial-rerun-status" data-status="${esc(status)}">${esc(label)}</span>
+    </label>`;
+  }
+  const list = $('report-partial-rerun-target');
+  list.innerHTML = partMode ? parts.map(choice).join('') : parts.map(part => {
+    const group = questions.filter(q => q.part_index === part.part_index);
+    return group.length ? `<div class="report-partial-rerun-group">${esc(part.part_title)}</div>${group.map(choice).join('')}` : '';
   }).join('');
-  targetSelect.disabled = partialRerunRunning || !targets.length;
+  if (!targets.length) list.textContent = '此版本没有可单独重做的主观题，请按 Part 选择。';
+  list.scrollTop = 0;
   renderPartialRerunImpact();
 }
 
-function selectedPartialRerunTarget() {
-  const type = $('report-partial-rerun-type')?.value || 'question';
-  const key = String($('report-partial-rerun-target')?.value || '');
-  const targets = partialRerunTargets(type);
-  const item = targets.find(target => String(
-    type === 'part' ? target.part_index : target.scope_key,
-  ) === key);
-  return { type, key, item };
+function partialRerunSelection() {
+  const { type, selected, capability } = partialRerunContext;
+  const partMode = type === 'part';
+  // 按原方案排序，两个维度分别保留选择，提交时只使用当前维度。
+  const selectedItems = (partMode ? capability.parts : capability.questions)
+    .filter(item => selected[type].has(partialRerunTargetKey(type, item)));
+  const keys = selectedItems.map(item => partialRerunTargetKey(type, item));
+  const indexes = new Set(selectedItems.map(item => item.part_index));
+  const parts = capability.parts.filter(p => indexes.has(p.part_index));
+  const questions = capability.questions.filter(q => indexes.has(q.part_index));
+  const incomplete = questions.filter(q => ['missing', 'degraded'].includes(q.theme_status));
+  const hasOk = questions.some(q => q.theme_status === 'ok');
+  const canProtect = partMode && incomplete.length > 0 && hasOk;
+  const onlyIncomplete = partMode && incomplete.length > 0
+    && (!hasOk || $('report-partial-rerun-skip-ok').checked);
+  const rerun = partMode ? (onlyIncomplete ? incomplete : questions) : selectedItems;
+  const running = new Set(rerun.map(q => q.scope_key));
+  const reused = questions.filter(q => q.theme_status === 'ok' && !running.has(q.scope_key));
+  const onlyMissing = rerun.length > 0 && rerun.every(q => q.theme_status === 'missing')
+    && parts.every(p => p.scope_keys.length > 0);
+  return { type, keys, parts, rerun, reused, canProtect, onlyIncomplete, onlyMissing };
 }
 
 function renderPartialRerunImpact() {
+  const { type, keys, parts, rerun, reused, canProtect, onlyMissing } = partialRerunSelection();
+  $('report-partial-rerun-protect').hidden = !canProtect;
+  $('btn-report-partial-rerun-start').disabled = !keys.length || partialRerunRunning;
+  $('report-partial-rerun-clear').disabled = !keys.length;
+  const unit = type === 'part' ? '个 Part' : '道主观题';
+  $('report-partial-rerun-summary').textContent = keys.length
+    ? `已选 ${keys.length} ${unit} · 待跑 ${rerun.length} 题 · 复用 ${reused.length} 题`
+    : '尚未选择重做范围';
+  $('report-partial-rerun-warning').textContent = (parts.length > 1
+    ? '跨 Part 重做会保留原有客观表，不能合并量表。'
+    : '仅可合并同一 Part 中已有的同量程量表。')
+    + '不能新增交叉分组、更改样本筛选或计算新指标。';
   const impact = $('report-partial-rerun-impact');
-  if (!impact) return;
-  const { type, item } = selectedPartialRerunTarget();
-  if (!item) {
-    impact.textContent = '当前类型没有可重做目标。';
+  if (!keys.length) {
+    impact.textContent = '勾选 Part 或主观题后，可在这里查看待跑题目数和写回章节。';
     return;
   }
-  const scopeCount = type === 'part' ? (item.scope_keys || []).length : 1;
-  const partTitle = item.part_title;
-  impact.textContent = [
-    `实际分析调用：${scopeCount ? `${scopeCount} 个目标 scope` : '无开放题模型分析'}`,
-    `报告写回：${partTitle}、核心结论、行动建议`,
-    '保持不变：一级标题、其他 Part、Bug 模块和无关统计',
-  ].join('；');
+  const scope = rerun.length ? `待跑 ${rerun.length} 道主观题，复用 ${reused.length} 道完整统计` : '仅重写章节，不重跑主观题';
+  const cross = partialRerunContext.report.reportMode === 'statistics'
+    ? '统计解读模式不执行跨题归纳。'
+    : rerun.length ? '观点统计有变化时，统一更新 1 次跨题归纳。' : '沿用原跨题归纳。';
+  const sections = [...parts.map(p => p.part_title), '核心结论', '行动建议'].join('、');
+  impact.innerHTML = `<strong>${scope} · 合并保存为 1 个新版本</strong>
+    <div>${cross}预计写回 ${esc(sections)}。</div>`
+    + (onlyMissing ? '<div>只补跑缺失统计时，全部失败将保留原报告，不占用新版本。未恢复统计的章节可能保持原样。</div>' : '');
+}
+
+function partialRerunHistoryId() {
+  const report = activeReportCtx();
+  if (state.viewMode === 'session' && report.partialRerunSessionId === state.sessionId && report.partialRerunHistoryId) {
+    return String(report.partialRerunHistoryId);
+  }
+  return String(activeReportId() || '');
+}
+
+function partialRerunViewMatches({ report, reportId, historyId, baseVersion }) {
+  return activeReportCtx() === report && activeReportId() === reportId && partialRerunHistoryId() === historyId
+    && activeVersionNumber() === baseVersion;
 }
 
 async function openPartialRerunModal() {
-  if (reportInteractionBusy()) return;
-  const historyId = String(activeReportId() || '');
+  if (reportInteractionBusy() || partialRerunContext) return;
+  const historyId = partialRerunHistoryId();
   const baseVersion = activeVersionNumber();
   if (!historyId || !baseVersion) {
     showToast('当前报告没有可绑定的历史版本', 'error');
     return;
   }
+  const view = { report: activeReportCtx(), reportId: activeReportId(), historyId, baseVersion };
   setComparisonValidationModalOpen(false);
   const button = $('btn-report-partial-rerun');
   if (button) button.disabled = true;
@@ -3041,27 +3142,37 @@ async function openPartialRerunModal() {
       { credentials: 'same-origin', cache: 'no-store' },
     );
     const detail = await resp.json().catch(() => ({}));
+    if (!partialRerunViewMatches(view) || reportInteractionBusy() || partialRerunContext) return;
     if (!resp.ok) throw new Error(detail.detail || '读取局部重做范围失败');
     const capability = detail.partial_rerun || {};
-    if (!capability.available) {
-      showToast(capability.reason || '该版本暂不支持局部重做', 'info', 7000);
+    view.report.partialRerun = capability;
+    if (detail.can_edit === false || !capability.available) {
+      showToast(detail.can_edit === false ? '当前报告仅可查看' : capability.reason || '该版本暂不支持局部重做', 'info', 7000);
       return;
     }
     if (Number(detail.version_count || 0) >= Number(detail.max_versions || 5)) {
       showToast(`报告版本已达上限（${detail.max_versions || 5} 个），请先删除一个旧版本`, 'info', 7000);
       return;
     }
-    partialRerunContext = { historyId, baseVersion, capability, detail };
-    $('report-partial-rerun-base').textContent = `基础版本：V${baseVersion} · ${detail.title || '分析报告'}`;
-    const typeSelect = $('report-partial-rerun-type');
-    typeSelect.value = (capability.questions || []).length ? 'question' : 'part';
-    typeSelect.disabled = false;
+    partialRerunContext = {
+      ...view, capability, type: 'part',
+      selected: {
+        part: new Set((capability.missing_part_indexes || []).map(String)),
+        question: new Set(capability.missing_scope_keys || []),
+      },
+    };
+    const missing = capability.missing_scope_keys?.length || 0;
+    $('report-partial-rerun-base').textContent = `基础版本 V${baseVersion}`;
+    $('report-partial-rerun-alert').hidden = !missing;
+    $('report-partial-rerun-alert-text').textContent = `${missing} 道主观题缺少观点统计，涉及 ${partialRerunContext.selected.part.size} 个 Part`;
+    $('report-partial-rerun-skip-ok').checked = true;
     $('report-partial-rerun-instruction').value = '';
     $('report-partial-rerun-progress').hidden = true;
-    $('btn-report-partial-rerun-start').textContent = '开始局部重做';
     renderPartialRerunTargetOptions();
     $('report-partial-rerun-modal').hidden = false;
     document.body.style.overflow = 'hidden';
+    $('report-partial-rerun-modal').querySelector('.modal-shell__body').scrollTop = 0;
+    $('report-partial-rerun-type').querySelector('[aria-pressed="true"]').focus({preventScroll: true});
   } catch (error) {
     showToast(error.message, 'error', 7000);
   } finally {
@@ -3071,34 +3182,39 @@ async function openPartialRerunModal() {
 
 async function startPartialRerun() {
   if (partialRerunRunning || !partialRerunContext) return;
-  const { type, key, item } = selectedPartialRerunTarget();
-  if (!item || !key) {
-    showToast('请选择要重做的题目或 Part', 'info');
+  if (!partialRerunViewMatches(partialRerunContext) || reportInteractionBusy()) {
+    closePartialRerunModal();
+    showToast('报告状态已变化，请重新打开局部重做。', 'info');
     return;
   }
+  const { type, keys, onlyIncomplete } = partialRerunSelection();
+  if (!keys.length) return;
   const { historyId, baseVersion } = partialRerunContext;
-  const instruction = String($('report-partial-rerun-instruction')?.value || '').trim();
-  const fields = ['btn-report-partial-rerun-start', 'btn-report-partial-rerun-cancel',
-    'btn-report-partial-rerun-close', 'report-partial-rerun-type',
-    'report-partial-rerun-target', 'report-partial-rerun-instruction'];
+  const instruction = $('report-partial-rerun-instruction').value.trim();
+  const fields = $('report-partial-rerun-modal').querySelectorAll('button:enabled, input:enabled, textarea:enabled');
   partialRerunRunning = true;
-  fields.forEach(id => { $(id).disabled = true; });
-  $('report-partial-rerun-progress').hidden = false;
+  fields.forEach(field => { field.disabled = true; });
+  const progress = $('report-partial-rerun-progress');
+  progress.hidden = false;
+  delete progress.dataset.failed;
   $('report-partial-rerun-progress-title').textContent = '正在启动后台任务';
   $('report-partial-rerun-progress-message').textContent = `将基于 V${baseVersion} 处理所选范围`;
+  progress.scrollIntoView({block: 'nearest'});
   updateReportActionAvailability();
   let job;
   try {
     job = await window.ReportJobs.startPartial({
-      history_id: historyId, base_version: baseVersion, target_type: type, target_key: key, instruction,
+      history_id: historyId, base_version: baseVersion, target_type: type,
+      target_key: keys[0], target_keys: keys, only_incomplete_scopes: onlyIncomplete, instruction,
     });
   } catch (error) {
+    progress.dataset.failed = 'true';
     $('report-partial-rerun-progress-title').textContent = '未能启动局部重做';
     $('report-partial-rerun-progress-message').textContent = error.message;
     showToast(error.message, 'error', 8000);
   } finally {
     partialRerunRunning = false;
-    fields.forEach(id => { $(id).disabled = false; });
+    fields.forEach(field => { field.disabled = false; });
     updateReportActionAvailability();
   }
   if (job) {
@@ -3108,8 +3224,25 @@ async function startPartialRerun() {
 }
 
 $('btn-report-partial-rerun')?.addEventListener('click', openPartialRerunModal);
-$('report-partial-rerun-type')?.addEventListener('change', renderPartialRerunTargetOptions);
-$('report-partial-rerun-target')?.addEventListener('change', renderPartialRerunImpact);
+document.querySelectorAll('[data-partial-type]').forEach(button => {
+  button.addEventListener('click', () => {
+    if (!partialRerunContext || partialRerunRunning) return;
+    partialRerunContext.type = button.dataset.partialType;
+    renderPartialRerunTargetOptions();
+  });
+});
+document.querySelectorAll('[data-partial-select]').forEach(button => {
+  button.addEventListener('click', () => selectPartialRerunTargets(button.dataset.partialSelect));
+});
+$('report-partial-rerun-target')?.addEventListener('change', event => {
+  if (!partialRerunContext || partialRerunRunning) return;
+  const { selected, type } = partialRerunContext;
+  const input = event.target;
+  if (input.checked) selected[type].add(input.value);
+  else selected[type].delete(input.value);
+  renderPartialRerunImpact();
+});
+$('report-partial-rerun-skip-ok')?.addEventListener('change', renderPartialRerunImpact);
 $('btn-report-partial-rerun-start')?.addEventListener('click', startPartialRerun);
 $('btn-report-partial-rerun-cancel')?.addEventListener('click', closePartialRerunModal);
 $('btn-report-partial-rerun-close')?.addEventListener('click', closePartialRerunModal);

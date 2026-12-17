@@ -3,7 +3,7 @@
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ReportJobStatus(StrEnum):
@@ -37,8 +37,18 @@ class StartPartialRerunJobRequest(BaseModel):
     history_id: str = Field(min_length=1)
     base_version: int = Field(ge=1)
     target_type: Literal["question", "part"]
-    target_key: str = Field(min_length=1)
+    target_key: str = ""
+    target_keys: list[str] = Field(default_factory=list)
+    only_incomplete_scopes: bool = False
     instruction: str = ""
+
+    @model_validator(mode="after")
+    def validate_targets(self):
+        self.target_key = self.target_key.strip()
+        self.target_keys = list(dict.fromkeys(key.strip() for key in self.target_keys if key.strip()))
+        if not self.target_key and not self.target_keys:
+            raise ValueError("请至少选择一个 Part 或一道主观题")
+        return self
 
 
 class ReportJobSummary(BaseModel):

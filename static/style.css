@@ -11846,44 +11846,188 @@ body {
   color: var(--red);
 }
 
+.partial-rerun-btn-badge,
+.report-partial-rerun-base,
+.report-partial-rerun-status {
+  padding: 3px 8px;
+  border-radius: 999px;
+  color: var(--text-2);
+  background: var(--surface-2);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.partial-rerun-btn-badge,
+.report-partial-rerun-status[data-status="missing"] {
+  color: color-mix(in srgb, var(--red) 56%, var(--text));
+  background: color-mix(in srgb, var(--red) 12%, var(--surface));
+}
+
+.report-partial-rerun-status[data-status="ok"] {
+  color: color-mix(in srgb, var(--green) 42%, var(--text));
+  background: color-mix(in srgb, var(--green) 12%, var(--surface));
+}
+
+.report-partial-rerun-status[data-status="degraded"],
+.report-partial-rerun-alert {
+  color: color-mix(in srgb, var(--amber) 46%, var(--text));
+  background: color-mix(in srgb, var(--amber) 9%, var(--surface));
+}
+
 .report-partial-rerun-dialog {
-  width: min(680px, calc(100vw - 32px));
+  width: min(760px, 100%);
+  max-height: min(92dvh, 930px);
+  overflow-wrap: anywhere;
+}
+
+.report-partial-rerun-dialog [hidden] {
+  display: none;
+}
+
+.report-partial-rerun-dialog .modal-shell__close,
+.report-partial-rerun-body > * {
+  flex: none;
 }
 
 .report-partial-rerun-body {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.report-partial-rerun-base,
-.report-partial-rerun-impact,
-.report-partial-rerun-warning,
-.report-partial-rerun-progress {
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface-2);
-  color: var(--text-2);
-  font-size: 13px;
-  line-height: 1.65;
-}
-
-.report-partial-rerun-grid {
-  display: grid;
-  grid-template-columns: minmax(150px, .7fr) minmax(260px, 1.3fr);
+  min-height: 0;
   gap: 12px;
+  font-size: 13px;
+}
+
+.report-partial-rerun-body .report-version-modal__field textarea {
+  min-height: 68px;
+  padding: 9px 12px;
+}
+
+.report-partial-rerun-alert,
+.report-partial-rerun-controls,
+.report-partial-rerun-shortcuts {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.report-partial-rerun-alert {
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--amber) 36%, var(--border));
+  border-radius: 12px;
+}
+
+.report-partial-rerun-tabs {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.report-partial-rerun-tabs button {
+  flex: auto;
+  padding: 7px 12px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+}
+
+.report-partial-rerun-tabs button[aria-pressed="true"] {
+  color: color-mix(in srgb, var(--accent) 65%, var(--text));
+  background: var(--surface);
+  font-weight: 600;
+  box-shadow: var(--shadow);
+}
+
+.report-partial-rerun-dialog button:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.report-partial-rerun-targets {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  max-height: clamp(160px, 31vh, 310px);
+  overflow: auto;
+}
+
+.report-partial-rerun-group {
+  padding: 5px 2px;
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.report-partial-rerun-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.report-partial-rerun-choice:has(input:checked) {
+  background: var(--accent-soft);
+  border-color: var(--border-act);
+}
+
+.report-partial-rerun-choice:hover,
+.report-partial-rerun-choice:focus-within {
+  border-color: var(--accent);
+}
+
+.report-partial-rerun-protect {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.report-partial-rerun-body input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.report-partial-rerun-choice small {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
 }
 
 .report-partial-rerun-impact {
-  border-color: rgba(59, 130, 246, .28);
-  background: rgba(59, 130, 246, .07);
+  padding: 10px 12px;
+  border: 1px solid var(--border-act);
+  border-radius: 12px;
+  background: var(--accent-soft);
+  line-height: 1.75;
+  color: var(--text-2);
 }
 
+.report-partial-rerun-impact strong {
+  color: var(--text);
+}
+
+#report-partial-rerun-summary,
 .report-partial-rerun-warning {
-  border-style: dashed;
-  border-color: rgba(245, 158, 11, .4);
-  background: rgba(245, 158, 11, .08);
+  margin-right: auto;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 .report-partial-rerun-progress {
@@ -11892,7 +12036,7 @@ body {
   gap: 12px;
 }
 
-.report-partial-rerun-progress[hidden] {
+#report-partial-rerun-progress[data-failed] .spinner {
   display: none;
 }
 
@@ -11901,8 +12045,36 @@ body {
 }
 
 @media (max-width: 640px) {
-  .report-partial-rerun-grid {
-    grid-template-columns: 1fr;
+  .report-partial-rerun-tabs {
+    width: 100%;
+  }
+
+  .report-partial-rerun-dialog .modal-shell__footer {
+    display: grid;
+    grid-template-columns: 1fr 2fr;
+    gap: 8px;
+    padding-block: 10px;
+  }
+
+  #report-partial-rerun-summary {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 480px) {
+  .report-partial-rerun-choice {
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: 9px;
+  }
+
+  .report-partial-rerun-status {
+    grid-column: 2;
+    justify-self: start;
+  }
+
+  .report-partial-rerun-tabs button,
+  .report-partial-rerun-shortcuts .report-version-modal__quick-btn {
+    padding-inline: 6px;
   }
 }
 
