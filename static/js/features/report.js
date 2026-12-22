@@ -946,18 +946,43 @@ function withOptionalVersion(url, version) {
   return numericVersion != null ? `${url}?version=${encodeURIComponent(numericVersion)}` : url;
 }
 
-async function loadSessionReportVersion(version) {
+// 任务结果读取失败返回 null 以便回退归档。用户已切走时返回 false，停止导航。
+async function loadSessionReportVersion(version, {job = null, when = null} = {}) {
   const requestId = ++reportVersionLoadSerial;
   const sessionId = state.sessionId;
-  reportVersionLoadTarget = version;
-  state.reportVersionLoading = true;
-  updateReportVersionUi();
-  applyQAAvailability();
+  const mode = currentMode;
+  const step = state.viewStep;
+  // 手动打开时锁定版本操作。自动打开期间仍可切换任务和查看历史。
+  if (!when) {
+    reportVersionLoadTarget = job ? null : version;
+    state.reportVersionLoading = true;
+    updateReportVersionUi();
+    applyQAAvailability();
+  }
   try {
-    const resp = await fetch(`/api/report/${sessionId}?version=${encodeURIComponent(version)}`);
-    const data = await resp.json().catch(() => ({}));
+    const url = `/api/report/${encodeURIComponent(sessionId)}?version=${encodeURIComponent(version)}`;
+    const resp = await fetch(url, {cache: 'no-store'}).catch(error => {
+      if (!job) throw error;
+      return null;
+    });
+    const data = resp && await resp.json().catch(() => ({}));
     if (requestId !== reportVersionLoadSerial || state.sessionId !== sessionId) return false;
-    if (!resp.ok) throw new Error(data.detail || '加载报告版本失败');
+    if (job) {
+      if (mode !== currentMode || step !== state.viewStep || (when && !when())) return false;
+      if (!resp?.ok || data?.version !== version || typeof data.report_md !== 'string' || !data.report_md.trim()
+          || (data.history_id || sessionId) !== job.result_history_id) return null;
+      if (currentMode !== 'survey') {
+        await switchMode('survey');
+        if (currentMode !== 'survey' || requestId !== reportVersionLoadSerial || state.sessionId !== sessionId) return false;
+      }
+      saveActiveReportUi();
+      closeDrawer('history-drawer');
+      state.sessionReport.id = sessionId;
+      state.sessionReport.reportNo = job.result_report_no || '';
+      state.sessionReport.pendingVersionRequest = null;
+    } else if (!resp.ok) {
+      throw new Error(data.detail || '加载报告版本失败');
+    }
     state.viewMode = 'session';
     state.historyId = null;
     state.sessionReport.reportMd = data.report_md || '';
@@ -975,7 +1000,7 @@ async function loadSessionReportVersion(version) {
     renderReportWorkspace(state.sessionReport.reportMd, { preserveQa: true });
     return true;
   } finally {
-    if (requestId === reportVersionLoadSerial) {
+    if (!when && requestId === reportVersionLoadSerial) {
       reportVersionLoadTarget = null;
       state.reportVersionLoading = false;
       updateReportVersionUi();

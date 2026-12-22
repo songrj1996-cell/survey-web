@@ -25,6 +25,8 @@ const reports = {
   'session-1': {title: '合成任务一', report_no: 'R-102'},
   'session-auto': {title: '合成自动打开报告', report_no: 'R-103'},
   'session-reopen': {title: '合成关页期间完成报告', report_no: 'R-104'},
+  'session-linked': {title: '合成关联重跑', report_no: 'R-101', history_id: 'history'},
+  'session-expired': {title: '合成过期会话', report_no: 'R-105'},
 };
 const jobs = new Map();
 const connections = new Map();
@@ -65,7 +67,8 @@ function detail(id, version) {
 
 function begin(id, sessionId, type = 'report') {
   const job = {
-    job_id: id, type, session_id: sessionId, title: reports[sessionId].title,
+    job_id: id, type, session_id: type === 'report' ? sessionId : '', title: reports[sessionId].title,
+    target_history_id: type === 'partial_rerun' ? sessionId : reports[sessionId].history_id,
     status: 'running', report_mode: 'insight', started_at: now,
     base_version: type === 'partial_rerun' ? 1 : null, revision: 1,
     progress: 42, phase: 'writing', phase_title: '正在撰写', phase_index: 1, phase_total: 5,
@@ -76,9 +79,10 @@ function begin(id, sessionId, type = 'report') {
 
 function finish(id, version) {
   const running = jobs.get(id);
+  const historyId = running.target_history_id || running.session_id;
   const job = {...running, status: 'completed', revision: running.revision + 1, progress: 100,
-    finished_at: now + 8, elapsed_seconds: 8, result_history_id: running.session_id,
-    result_version: version, result_report_no: reports[running.session_id].report_no};
+    finished_at: now + 8, elapsed_seconds: 8, result_history_id: historyId,
+    result_version: version, result_report_no: reports[historyId].report_no};
   jobs.set(id, job);
   for (const res of connections.get(id) || []) writeEvent(res, job);
 }
@@ -148,7 +152,11 @@ async function routeFixtures(context, origin) {
       return route.fulfill({contentType: 'text/event-stream', body: 'data: {"type":"json","approved":true}\n\n'});
     }
     if (endpoint === '/api/report-jobs/start') {
-      const id = req.postDataJSON().session_id;
+      const {session_id: id, generation_kind, base_version, history_id} = req.postDataJSON();
+      if (generation_kind === 'regenerate') {
+        assert.deepEqual([id, base_version, history_id], ['session-auto', 1, undefined]);
+        return json(begin('regenerate', id));
+      }
       return json(begin(id, id));
     }
     if (endpoint === '/api/report-jobs/partial-rerun') {
@@ -195,8 +203,15 @@ async function routeFixtures(context, origin) {
     if (endpoint === '/api/history') return json([detail('history', 1)]);
     const report = endpoint.match(/^\/api\/(?:history|report)\/([^/]+)$/);
     if (report && reports[report[1]]) {
-      if (report[1] === 'session-1' && reportGate) await reportGate;
-      return json(detail(report[1], Number(url.searchParams.get('version')) || 1));
+      if (reportGate && endpoint === reportGate.endpoint) await reportGate.promise;
+      const version = Number(url.searchParams.get('version'));
+      if (endpoint.startsWith('/api/report/')) {
+        assert(version > 0, 'session read must specify a version to avoid starting a generation');
+        if (report[1] === 'session-expired') return route.fulfill({status: 404, json: {detail: '会话已过期'}});
+        return json({...detail(report[1], version), active_version: version,
+          versions: Array.from({length: version}, (_, i) => ({version: i + 1}))});
+      }
+      return json(detail(report[1], version || 1));
     }
     if (endpoint === '/api/group-tasks') return json({tasks: []});
     if (endpoint === '/api/group-tasks/groups') return json({groups: []});
@@ -207,7 +222,11 @@ async function routeFixtures(context, origin) {
 async function trackPage(context, origin) {
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
-  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+  page.on('console', message => {
+    if (message.type() !== 'error') return;
+    if (message.location().url === origin + '/api/report/session-expired?version=2' && message.text().includes('404')) return;
+    errors.push(message.text());
+  });
   const initialJobs = page.waitForResponse(response => response.url() === origin + '/api/report-jobs');
   await page.goto(origin);
   await initialJobs;
@@ -236,6 +255,16 @@ async function expectCount(page, text) {
 async function expectReport(page, id, version) {
   await page.waitForFunction(({id, version}) => state.viewStep === 5 && state.historyId === id
     && Number(state.historyReport.selectedVersion) === version, {id, version});
+  assert.match(await page.locator('#report-content').innerText(), new RegExp('合成正文版本 ' + version));
+}
+
+async function expectCurrentReport(page, id, version) {
+  await page.waitForFunction(v => state.viewStep === 5 && activeVersionNumber() === v, version);
+  assert.deepEqual(await page.evaluate(() => [state.viewMode, state.sessionId, state.historyId,
+    state.currentStep, state.sessionReport.selectedVersion, ReportJobs.watching()]),
+    ['session', id, null, 5, version, false]);
+  assert(await page.locator('#btn-report-session.report-context-switch__btn--active').isVisible());
+  assert.equal(await page.locator('#report-version-value').innerText(), 'V' + version);
   assert.match(await page.locator('#report-content').innerText(), new RegExp('合成正文版本 ' + version));
 }
 
@@ -361,14 +390,14 @@ async function main() {
     await surveyNav();
     await page.locator('#qe-entry-picker').waitFor();
     assert.equal(await page.evaluate(() => state.sessionId), null);
-    const {promise, resolve} = Promise.withResolvers();
-    reportGate = promise;
+    reportGate = {endpoint: '/api/history/session-1', ...Promise.withResolvers()};
     const opening = page.waitForRequest(req => req.url().endsWith('/api/history/session-1?version=1'));
     await tab('session-1').click();
     await opening;
     assert(await tab('session-1').isVisible());
     assert(await card('session-1').isVisible());
-    resolve();
+    reportGate.resolve();
+    reportGate = null;
     await expectReport(page, 'session-1', 1);
     assert.equal(await tab('session-1').count(), 0);
     assert.equal(await card('session-1').count(), 0);
@@ -404,10 +433,89 @@ async function main() {
     await page.locator('#btn-plan-ok').click();
     await page.locator('#panel-4').waitFor();
     finish('session-auto', 1);
-    await expectReport(page, 'session-auto', 1);
+    await expectCurrentReport(page, 'session-auto', 1);
+    assert(calls.includes('/api/report/session-auto?version=1'));
+    assert(!calls.includes('/api/history/session-auto?version=1'));
     assert(await bar().isHidden(), 'a watched completion is marked visited after the automatic jump');
     assert.equal(await card('session-auto').count(), 0);
 
+    await page.locator('#btn-report-partial-rerun').click();
+    await page.locator('#report-partial-rerun-modal').waitFor();
+    assert.equal(await page.locator('#report-partial-rerun-base').innerText(), '基础版本 V1');
+    await page.locator('#btn-report-partial-rerun-cancel').click();
+    await page.locator('#btn-report-regenerate').click();
+    await page.locator('#report-regenerate-dialog').waitFor();
+    assert.match(await page.locator('#report-regenerate-base').innerText(), /沿用 V1/);
+    await page.locator('#report-regenerate-start').click();
+    await page.locator('#panel-4').waitFor();
+    finish('regenerate', 2);
+    await expectCurrentReport(page, 'session-auto', 2);
+    assert(await page.locator('#report-partial-rerun-badge').isHidden());
+    await page.locator('#btn-report-partial-rerun').click();
+    await page.locator('#report-partial-rerun-modal').waitFor();
+    assert.equal(await page.locator('#report-partial-rerun-base').innerText(), '基础版本 V2');
+    await page.locator('#btn-report-partial-rerun-cancel').click();
+
+    await page.locator('#report-version-trigger').click();
+    await page.locator('[data-report-version-option="1"]').click();
+    await expectCurrentReport(page, 'session-auto', 1);
+    assert.equal(await page.locator('#report-partial-rerun-badge').innerText(), '2 题缺统计');
+
+    // A slow automatic load must yield to a history entry the user chooses in the meantime.
+    reportGate = {endpoint: '/api/report/session-auto', ...Promise.withResolvers()};
+    const url = origin + '/api/report/session-auto?version=3';
+    begin('slow', 'session-auto');
+    await page.evaluate(() => ReportJobs.watch('slow'));
+    const loading = page.waitForRequest(url);
+    finish('slow', 3);
+    await loading;
+    await openHistory(page);
+    reportGate.resolve();
+    reportGate = null;
+    await card('slow').waitFor();
+    await expectReport(page, 'history', 1);
+    assert.equal(await page.evaluate(() => state.sessionReport.selectedVersion), 1);
+    await page.locator('#btn-report-session').click();
+    await expectCurrentReport(page, 'session-auto', 1);
+    reportGate = {endpoint: '/api/report/session-auto', ...Promise.withResolvers()};
+    const reopening = page.waitForRequest(url);
+    await tab('slow').click();
+    await reopening;
+    assert(await page.locator('#btn-report-regenerate').isDisabled());
+    assert(await page.locator('#btn-report-partial-rerun').isDisabled());
+    reportGate.resolve();
+    reportGate = null;
+    await expectCurrentReport(page, 'session-auto', 3);
+    assert(await page.locator('#btn-report-regenerate').isEnabled());
+    assert(await page.locator('#btn-report-partial-rerun').isEnabled());
+    assert(await bar().isHidden());
+
+    // An exact rerun has its own session but partial reruns still target the original archive.
+    await page.evaluate(() => resetSurveyAnalysis());
+    await seedDraft(page, 'session-linked', 3);
+    begin('linked', 'session-linked');
+    await page.evaluate(() => ReportJobs.watch('linked'));
+    await annotateNav();
+    finish('linked', 3);
+    await page.evaluate(() => ReportJobs.refresh());
+    await card('linked').getByRole('button', {name: '立即查看报告'}).click();
+    await expectCurrentReport(page, 'session-linked', 3);
+    const partialDetail = page.waitForRequest(origin + '/api/history/history?version=3');
+    await page.locator('#btn-report-partial-rerun').click();
+    await partialDetail;
+    await page.locator('#btn-report-partial-rerun-cancel').click();
+
+    await page.evaluate(() => resetSurveyAnalysis());
+    await seedDraft(page, 'session-expired', 3);
+    begin('expired', 'session-expired');
+    await page.evaluate(() => ReportJobs.watch('expired'));
+    finish('expired', 2);
+    await expectReport(page, 'session-expired', 2);
+    assert(calls.includes('/api/report/session-expired?version=2'));
+    assert(calls.includes('/api/history/session-expired?version=2'));
+    assert(await bar().isHidden());
+
+    await page.evaluate(() => resetSurveyAnalysis());
     await seedDraft(page, 'session-reopen', 3);
     await page.locator('#btn-plan-ok').click();
     await page.locator('#panel-4').waitFor();
@@ -460,7 +568,7 @@ async function main() {
     assert.equal(await page.evaluate(() => state.sessionId), null);
     assert.equal(jobs.has('abandon-case'), false);
     assert.deepEqual(errors, [], 'Chrome console errors or uncaught exceptions');
-    console.log('Chrome passed: report geometry, background navigation, reload recovery, checkpoint reuse, Step 2 restart, and Step 1 abandonment.');
+    console.log('Chrome passed: current analysis, rerun actions, version selection, stale loads, archive fallback, report geometry, background navigation, reload recovery, checkpoint reuse, Step 2 restart, and Step 1 abandonment.');
   } finally {
     await browser.close();
   }
