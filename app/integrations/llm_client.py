@@ -863,6 +863,7 @@ async def collect_chat_completion(
     on_attempt_event: _AttemptEventCallback | None = None,
     api_key: str | None = None,
     max_http_attempts: int | None = None,
+    reserve_fallback_attempts: bool = False,
     candidate_settings: list[dict] | None = None,
     model_config_version: int | None = None,
     model_task_key: str | None = None,
@@ -875,6 +876,7 @@ async def collect_chat_completion(
     和一条 ``completed``/``failed``；同一对事件共享 ``call_id``，``attempt``
     则在本次 collect 调用内按真实请求顺序递增。
     max_http_attempts 若给定，限制包括重试、协议兼容与模型回退在内的真实请求总数。
+    reserve_fallback_attempts 开启时，仅用为后续模型各预留一次后剩余的额度重试或切换协议。
     单模型遭遇限流时可增加重试，所有尝试仍受调用方请求预算约束。
     需要拆分输入的调用方可选择在输出截断或请求超时后立即接管。
     """
@@ -890,6 +892,9 @@ async def collect_chat_completion(
     configured_models = _configured_models(models)
     if not configured_models:
         raise RuntimeError("未配置 LLM_REPORT_MODEL")
+    if reserve_fallback_attempts and max_http_attempts is not None:
+        # A lower manual cap must not queue for an unreachable model's cooldown.
+        configured_models = configured_models[:max_http_attempts]
     request_max_tokens = max(1024, int(max_tokens or LLM_REPORT_MAX_TOKENS))
     candidate_options = {c["model"]: c for c in candidate_settings or []}
 
@@ -905,6 +910,12 @@ async def collect_chat_completion(
     request_id = uuid.uuid4().hex
     previous_attempt: dict[str, Any] = {}
     candidate_capacity = None
+
+    def _can_retry_model(model_index: int) -> bool:
+        if not reserve_fallback_attempts or max_http_attempts is None:
+            return True
+        later_models = len(configured_models) - model_index - 1
+        return max_http_attempts - attempt_number > later_models
 
     def _terminal_event(
         status: str,
@@ -1088,6 +1099,7 @@ async def collect_chat_completion(
                         protocol == "chat"
                         and chat_include_usage
                         and exc.chat_usage_option_incompatible
+                        and _can_retry_model(model_index)
                     ):
                         chat_include_usage = False
                         continue
@@ -1130,7 +1142,7 @@ async def collect_chat_completion(
                             raise
                         last_error = exc
                         if exc.endpoint_incompatible:
-                            switch_protocol = True
+                            switch_protocol = _can_retry_model(model_index)
                             break
                         if not exc.retryable:
                             break
@@ -1143,7 +1155,7 @@ async def collect_chat_completion(
                     if max_http_attempts is not None and attempt_number >= max_http_attempts:
                         raise RuntimeError("LLM actual HTTP attempt budget exhausted") from last_error
                     attempt_limit = LLM_REPORT_MAX_ATTEMPTS + (extra_attempts if rate_limited else 0)
-                    if attempt >= attempt_limit:
+                    if attempt >= attempt_limit or not _can_retry_model(model_index):
                         break
                     if not rate_limited:
                         await asyncio.sleep(min(8, 2 ** (attempt - 1)))

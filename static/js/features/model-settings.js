@@ -24,6 +24,10 @@ window.ModelSettings = (() => {
   const changedTasks = () => saved ? saved.tasks.filter(s => !equal(draft.tasks[s.key], saved.configuration.tasks[s.key])) : [];
   const model = id => draft.models.find(m => m.id === id);
   const current = () => draft.tasks[task];
+  const quickPostwrite = (key = task) => saved.tasks.find(s => s.key === key)?.default_group === 'LLM_POSTWRITE';
+  const defaultAttempts = (cfg, key = task) => quickPostwrite(key) ? `自动 ${cfg.fallbacks.length + 1} 次` : '原规则';
+  const attemptLabel = (cfg, key = task) => cfg.max_http_attempts == null ? defaultAttempts(cfg, key) : `${cfg.max_http_attempts} 次`;
+  const manualAttemptLimits = new WeakMap();
   const button = (label, attrs = '', primary = false, disabled = false) => `<button type="button" class="btn ${primary?'btn--primary':'btn--ghost'}" ${attrs} ${disabled?'disabled':''}>${label}</button>`;
   const syncFrequencies = {12: '每 12 小时', 24: '每天一次', 72: '每 3 天', 168: '每周一次'};
 
@@ -286,8 +290,15 @@ window.ModelSettings = (() => {
     const item = (saved.sync?.last_report?.max_tokens_mismatch || []).find(v => v.id === id);
     return item ? `<p class="ms-warning">接口的 max_tokens 为 ${html(item.max_tokens)}，与最大输出 ${html(item.max_output_tokens)} 不一致，请向接口维护方确认</p>` : '';
   }
+  function pickerDisabledReason(m, index) {
+    if (quickPostwrite()) {
+      const used = candidates(current()).findIndex((c, i) => i !== index + 1 && c.model === m.id);
+      if (used >= 0) return `本环节已用作${used === 0 ? '主模型' : '备用模型 ' + used}，不能重复选择`;
+    }
+    return unavailable(m);
+  }
   function chooseModel(index, id) {
-    const selected=model(id);if(!selected || unavailable(selected))return;
+    const selected=model(id);if(!selected || pickerDisabledReason(selected,index))return;
     startEdit();const c=index<0?current().primary:current().fallbacks[index];c.model=id;
     if(!selected.efforts.includes(c.reasoning)){c.reasoning='default';message='新模型未声明原推理选项，已改为模型默认；输出长度仍保留，请检查能力限制。';}
     picker=null;render();root.querySelector(`[data-ms-picker="${index}"]`)?.focus();
@@ -301,7 +312,10 @@ window.ModelSettings = (() => {
   function pickerResults(query='') {
     const list=root.querySelector('#ms-picker-list');if(!list||!picker)return;
     const q=query.toLowerCase();picker.matches=draft.models.filter(m=>`${m.id}\n${m.name}`.toLowerCase().includes(q));picker.active=-1;
-    list.innerHTML=picker.matches.length?picker.matches.map((m,i)=>`<button type="button" role="option" id="ms-option-${i}" aria-selected="${m.id===picker.selected}" aria-disabled="${!!unavailable(m)}" data-ms-option="${html(m.id)}" ${unavailable(m)?'disabled':''}><strong>${html(m.name)}</strong><small>${html(m.id)} · 上下文 ${capacityLabel(m.context_tokens)} · ${html(priceLabel(m.id))}</small>${tags(m)}${unavailable(m)?`<small>${html(unavailable(m))}</small>`:''}</button>`).join(''):'<p role="status">没有匹配的模型</p>';
+    list.innerHTML=picker.matches.length?picker.matches.map((m,i)=>{
+      const reason = pickerDisabledReason(m, picker.index);
+      return `<button type="button" role="option" id="ms-option-${i}" aria-selected="${m.id===picker.selected}" aria-disabled="${!!reason}" data-ms-option="${html(m.id)}" ${reason?'disabled':''}><strong>${html(m.name)}</strong><small>${html(m.id)} · 上下文 ${capacityLabel(m.context_tokens)} · ${html(priceLabel(m.id))}</small>${tags(m)}${reason?`<small>${html(reason)}</small>`:''}</button>`;
+    }).join(''):'<p role="status">没有匹配的模型</p>';
     root.querySelector('#ms-picker-search')?.removeAttribute('aria-activedescendant');
   }
   function openPicker(index) {
@@ -328,6 +342,27 @@ window.ModelSettings = (() => {
   }
   const taskChanged = key => !equal(draft.tasks[key], saved.configuration.tasks[key]);
   const candidates = route => [route.primary, ...route.fallbacks];
+  function editFallbacks(change) {
+    startEdit();
+    const cfg = current(), count = cfg.fallbacks.length + 1, limit = cfg.max_http_attempts;
+    change(cfg.fallbacks);
+    if (quickPostwrite() && limit != null) {
+      // A saved limit matching the chain length follows it. Preserve larger or manually entered limits.
+      const floor = manualAttemptLimits.get(cfg) ?? (limit === count ? 1 : limit);
+      manualAttemptLimits.set(cfg, floor);
+      const nextCount = cfg.fallbacks.length + 1;
+      cfg.max_http_attempts = nextCount > count ? Math.max(limit, nextCount) : Math.min(limit, Math.max(floor, nextCount));
+    }
+    render();
+  }
+  function fallbackHint(cfg) {
+    if (!quickPostwrite()) return '<p class="model-settings-muted">按顺序尝试，每个模型使用自己的参数，最大输出以 tokens 为单位。</p>';
+    const count = cfg.fallbacks.length + 1, limit = cfg.max_http_attempts ?? count;
+    if (limit < count) {
+      return `<p class="ms-warning" role="alert">当前上限为 ${html(limit)} 次，部分备用模型可能无法尝试。请在「高级设置」中将真实请求上限调至至少 ${count} 次，或留空自动计算。</p>`;
+    }
+    return `<p class="model-settings-muted">添加备用时自动补足请求次数。主模型调用失败后按顺序尝试备用，成功即停止。最多请求 ${html(limit)} 次（含重试）。${cfg.timeout_seconds == null ? '' : '主备模型共用设置的等待时限。'}</p>`;
+  }
   const modelUsage = id => saved.tasks.filter(s => candidates(draft.tasks[s.key]).some(c => c.model === id));
   const hasModelIssue = id => !!(meta(id).missing_since || meta(id).deprecated_at);
   const taskWarning = key => candidates(draft.tasks[key]).some(({model:id}) => id && (!model(id)?.verified || hasModelIssue(id)));
@@ -382,16 +417,16 @@ window.ModelSettings = (() => {
             ${taskChanged(task) ? button('撤销本环节修改', 'data-ms="discard-task"') : ''}</header>
           <div class="ms-primary-grid">${candidateFields(cfg.primary, -1)}</div>
           <details class="ms-adv-details" data-ms-advanced ${advanced ? 'open' : ''}>
-            <summary>高级设置 <span>输出 ${html(capacityLabel(cfg.primary.max_tokens))} tokens · 等待 ${html(cfg.timeout_seconds == null ? '原规则' : `${cfg.timeout_seconds} 秒`)} · 请求 ${html(cfg.max_http_attempts == null ? '原规则' : `${cfg.max_http_attempts} 次`)}</span></summary>
+            <summary>高级设置 <span>输出 ${html(capacityLabel(cfg.primary.max_tokens))} tokens · 等待 ${html(cfg.timeout_seconds == null ? '原规则' : `${cfg.timeout_seconds} 秒`)} · 请求 ${html(attemptLabel(cfg))}</span></summary>
             <div class="ms-adv-grid">
               ${field('主模型最大输出', `<input aria-label="主模型最大输出" type="number" min="1024" step="1" value="${html(cfg.primary.max_tokens)}" data-ms-candidate="-1" data-field="max_tokens">`)}
               ${field('单次最长等待', `<input aria-label="单次最长等待" type="number" min="1" step="1" placeholder="沿用原有规则" value="${html(cfg.timeout_seconds)}" data-ms-route="timeout_seconds">`, '<small>单位：秒</small>')}
-              ${field('真实请求上限', `<input aria-label="真实请求上限" type="number" min="1" max="100" step="1" placeholder="沿用原有规则" value="${html(cfg.max_http_attempts)}" data-ms-route="max_http_attempts">`, '<small>包含重试和备用</small>')}
+              ${field('真实请求上限', `<input aria-label="真实请求上限" type="number" min="1" max="100" step="1" placeholder="${quickPostwrite() ? defaultAttempts(cfg) : '沿用原有规则'}" value="${html(cfg.max_http_attempts)}" data-ms-route="max_http_attempts">`, quickPostwrite() ? '<small>留空按主备模型总数计算</small>' : '<small>包含重试和备用</small>')}
             </div>
           </details>
           <div class="model-settings-section">
             <div class="model-settings-title"><h4>备用模型</h4>${button('＋ 添加备用','data-ms="add-fallback"',false,cfg.fallbacks.length>=16)}</div>
-            <p class="model-settings-muted">按顺序尝试，每个模型使用自己的参数，最大输出以 tokens 为单位。</p>
+            ${fallbackHint(cfg)}
             ${cfg.fallbacks.length ? cfg.fallbacks.map((c,i) => `<div class="model-settings-fallback">
               <div class="model-settings-title"><strong>备用 ${i+1}</strong><div class="model-settings-actions">
                 ${button('上移',`data-ms-move="${i}" data-dir="-1" aria-label="上移备用 ${i+1}"`,false,i===0)}
@@ -595,9 +630,9 @@ window.ModelSettings = (() => {
     return `<h3>配置版本历史</h3><p class="model-settings-muted">恢复先形成草稿，确认发布后生成新版本。</p>
       ${saved.history.length ? saved.history.map((h,i) => renderHistoryCard(h,saved.history[i+1])).join('') : '<p class="ms-empty">尚未保存配置版本，当前展示环境默认值。</p>'}`;
   }
-  function brief(value) {
+  function brief(value, key) {
     const candidates = [value.primary,...value.fallbacks];
-    return candidates.map((c,i)=>`${i?'备用 '+i:'主模型'}：${c.model || '尚未配置'} / ${effortLabel(c.reasoning)} / 输出 ${c.max_tokens.toLocaleString()}`).join(' → ') + `；等待 ${value.timeout_seconds??'原规则'}；请求上限 ${value.max_http_attempts??'原规则'}`;
+    return candidates.map((c,i)=>`${i?'备用 '+i:'主模型'}：${c.model || '尚未配置'} / ${effortLabel(c.reasoning)} / 输出 ${c.max_tokens.toLocaleString()}`).join(' → ') + `；等待 ${value.timeout_seconds??'原规则'}；请求上限 ${value.max_http_attempts ?? defaultAttempts(value, key)}`;
   }
   function computeConfigDiff(beforeCfg, afterCfg, taskOrder) {
     const fields = (before, after, definitions) => definitions.flatMap(([name, read, format]) => {
@@ -610,18 +645,18 @@ window.ModelSettings = (() => {
     const formatCapacity = value => value == null ? '未知' : `${value.toLocaleString()} tokens`;
     const formatFallback = list => list.length ? list.map((c,i) =>
       `${i+1}. ${formatModel(c.model)}（${effortLabel(c.reasoning)} / ${formatCapacity(c.max_tokens)}）`).join(' → ') : '未配置备用';
-    const routeFields = [
+    const routeFields = key => [
       ['主模型', r => r.primary.model, formatModel],
       ['主模型推理', r => r.primary.reasoning, effortLabel],
       ['主模型最大输出', r => r.primary.max_tokens, formatCapacity],
       ['单次最长等待', r => r.timeout_seconds, formatLimit('秒')],
-      ['真实请求上限', r => r.max_http_attempts, formatLimit('次')],
+      ['真实请求上限', r => attemptLabel(r, key), String],
       ['备用顺序', r => r.fallbacks, formatFallback]
     ];
     const tasks = taskOrder.flatMap(s => {
       const before = beforeCfg.tasks[s.key], after = afterCfg.tasks[s.key];
       if (!before || !after) return [];
-      const rows = fields(before,after,routeFields);
+      const rows = fields(before,after,routeFields(s.key));
       return rows.length ? [{title:`${s.business} / ${s.label}`, rows}] : [];
     });
     const modelFields = [
@@ -696,11 +731,11 @@ window.ModelSettings = (() => {
     </div>`;
   }
   function renderConflicts() {
-    const describe = (kind, value) => kind === 'task' ? brief(value) : (value ? JSON.stringify(value) : '已删除模型条目');
+    const describe = (item, value) => item.kind === 'task' ? brief(value, item.key) : (value ? JSON.stringify(value) : '已删除模型条目');
     return `${conflict ? `<div class="model-settings-notice">草稿没有丢失。加载最新配置后，可逐项核对双方修改。${button('加载最新版本并核对','data-ms="reconcile"')}</div>` : ''}
       ${merges.map((m,i) => `<div class="model-settings-conflict"><strong>${html(m.label)}：双方均已修改</strong>
-        <p>我的草稿：${html(describe(m.kind,m.mine))}</p>
-        <p>最新配置：${html(describe(m.kind,m.theirs))}</p>
+        <p>我的草稿：${html(describe(m,m.mine))}</p>
+        <p>最新配置：${html(describe(m,m.theirs))}</p>
         <div class="model-settings-actions">${button('保留我的修改',`data-ms-resolve="${i}" data-choice="mine"`)}${button('采用最新修改',`data-ms-resolve="${i}" data-choice="theirs"`)}</div>
       </div>`).join('')}`;
   }
@@ -819,7 +854,7 @@ window.ModelSettings = (() => {
     if(b.dataset.msHistoryMode){
       historyCompareMode.set(Number(b.dataset.version),b.dataset.msHistoryMode);refreshFocus();return;
     }
-    if(b.hasAttribute('data-ms-remove')){startEdit();current().fallbacks.splice(Number(b.dataset.msRemove),1);render();return;}
+    if(b.hasAttribute('data-ms-remove')){editFallbacks(items => items.splice(Number(b.dataset.msRemove),1));return;}
     if(b.hasAttribute('data-ms-move')){startEdit();const i=Number(b.dataset.msMove),j=i+Number(b.dataset.dir);[current().fallbacks[i],current().fallbacks[j]]=[current().fallbacks[j],current().fallbacks[i]];render();return;}
     if(b.hasAttribute('data-ms-delete-model')){
       if(editor){message='请先保存到草稿或取消正在编辑的模型，再删除。';render();return;}
@@ -871,7 +906,12 @@ window.ModelSettings = (() => {
       case 'open-export': return openExport(b);
       case 'open-import': return openImport(b);
       case 'reload': return load();
-      case 'add-fallback': {const m=draft.models.find(m=>!unavailable(m)&&![current().primary,...current().fallbacks].some(c=>c.model===m.id));if(!m){message='没有可添加的其他已核实且未下线模型，请先维护模型目录。';render();return;}startEdit();current().fallbacks.push({model:m.id,reasoning:'default',max_tokens:Math.min(current().primary.max_tokens,m.max_output_tokens??current().primary.max_tokens)});render();break;}
+      case 'add-fallback': {
+        const m = draft.models.find(m => !unavailable(m) && !candidates(current()).some(c => c.model === m.id));
+        if (!m) {message='没有可添加的其他已核实且未下线模型，请先维护模型目录。';render();return;}
+        editFallbacks(items => items.push({model:m.id,reasoning:'default',max_tokens:Math.min(current().primary.max_tokens,m.max_output_tokens??current().primary.max_tokens)}));
+        break;
+      }
       case 'new-model':
         if(editor)return;
         error='';message='';priceDraft=null;
@@ -926,7 +966,11 @@ window.ModelSettings = (() => {
       if(field==='model' && !model(c.model)?.efforts.includes(c.reasoning)){c.reasoning='default';message='新模型未声明原推理选项，已改为模型默认；输出长度仍保留，请检查能力限制。';}
       render();root.querySelector(`[data-ms-candidate="${i}"][data-field="${field}"]`)?.focus({preventScroll:true});return;
     }
-    if(el.dataset.msRoute){startEdit();current()[el.dataset.msRoute]=el.value===''?null:Number(el.value);render();}
+    if(el.dataset.msRoute){
+      startEdit();current()[el.dataset.msRoute]=el.value===''?null:Number(el.value);
+      if(el.dataset.msRoute==='max_http_attempts' && quickPostwrite()) manualAttemptLimits.set(current(), current().max_http_attempts);
+      render();
+    }
   });
   document.addEventListener('input',e=>{
     if(!root?.contains(e.target)||busy)return;
@@ -972,7 +1016,7 @@ window.ModelSettings = (() => {
     if(picker&&root?.contains(e.target)){
       if(e.key==='Escape'){e.preventDefault();closePicker(true);return;}
       if(e.target.id==='ms-picker-search'&&['ArrowDown','ArrowUp','Enter'].includes(e.key)){
-        e.preventDefault();const enabled=picker.matches.map((m,i)=>!unavailable(m)?i:-1).filter(i=>i>=0);
+        e.preventDefault();const enabled=picker.matches.map((m,i)=>!pickerDisabledReason(m,picker.index)?i:-1).filter(i=>i>=0);
         if(e.key==='Enter'){if(picker.active>=0)chooseModel(picker.index,picker.matches[picker.active].id);return;}
         if(!enabled.length)return;const old=enabled.indexOf(picker.active);picker.active=enabled[(old+(e.key==='ArrowDown'?1:old<0?0:-1)+enabled.length)%enabled.length];
         root.querySelectorAll('[data-ms-option]').forEach((el,i)=>el.classList.toggle('ms-option-active',i===picker.active));

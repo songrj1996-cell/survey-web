@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app.core import config
-from app.core.llm_context import bind_llm_model_snapshot, current_llm_model_budget
+from app.core.llm_context import bind_llm_api_key, bind_llm_model_snapshot, current_llm_model_budget
 from app.core.llm_model_registry import environment_defaults, fingerprint
 from app.integrations import llm_client
 from app.schemas.group_tasks import TaskRules
@@ -324,6 +324,102 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
                 await caller.call(stage, request)
                 self.assertEqual(collect.call_args.args[0], request)
                 self.assertEqual(collect.call_args.kwargs["model_task_key"], key)
+
+    async def test_quick_fallback_reserves_a_request_across_retries_and_compatibility(self):
+        from app.services.report_postwrite_pipeline import BoundedCaller
+        request = [{"role": "user", "content": "synthetic full input"}]
+        for stage, key, limit, failures in (
+            ("writer", "insight.writer", 2, [_FakeResponse(503)]),
+            ("registry", "insight.registry", None, [_FakeResponse(429)]),
+            ("meaning:1", "insight.meaning", 2, [_FakeResponse(404)]),
+            ("quantity:1", "insight.quantity", 3,
+             [_FakeResponse(404), _FakeResponse(400, body=b"unknown parameter stream_options")]),
+            ("writer", "insight.writer", None, [_FakeResponse(stream_error=httpx.ReadTimeout("fixture"))]),
+        ):
+            saved = snapshot()
+            saved["configuration"]["tasks"][key]["max_http_attempts"] = limit
+            saved["configuration_sha256"] = fingerprint(saved["configuration"])
+            client = _FakeClient([*failures, _FakeResponse(lines=[
+                _sse({"type": "response.output_text.delta", "delta": "complete"}),
+                _sse({"type": "response.completed", "response": {"status": "completed"}}),
+            ])])
+            events = []
+            with self.subTest(stage=stage, limit=limit), bind_llm_api_key("fixture"), \
+                 bind_llm_model_snapshot(settings.validate_model_snapshot(saved)), \
+                 patch.object(llm_client.httpx, "AsyncClient", return_value=client), \
+                 patch.multiple(llm_client, LLM_API_BASE="https://synthetic.invalid",
+                                LLM_REPORT_MAX_ATTEMPTS=3, _model_cooldowns={}), \
+                 patch.object(llm_client.asyncio, "sleep", side_effect=AssertionError("unexpected retry wait")):
+                caller = BoundedCaller(on_event=events.append)
+                self.assertEqual(await caller.call(stage, request), "complete")
+                starts = [event for event in events if event["status"] == "started"]
+                self.assertEqual([e["model"] for e in starts], ["test-primary"] * len(failures) + ["test-backup"])
+                self.assertEqual({e["model_task_key"] for e in starts}, {key})
+                self.assertEqual(len({e["request_id"] for e in starts}), 1)
+                self.assertEqual(starts[-1]["attempt_kind"], "model_fallback")
+                self.assertEqual(caller.ledger[0]["actual_model"], "test-backup")
+                self.assertEqual(client.calls[-1]["json"]["input"], request)
+                self.assertEqual(client.calls[-1]["json"]["max_output_tokens"], 2048)
+                self.assertEqual(client.calls[-1]["json"]["reasoning"]["effort"], "low")
+
+    async def test_quick_fallback_order_stops_at_success_or_explicit_limit(self):
+        from app.services.report_postwrite_pipeline import BoundedCaller
+        chain = ["test-primary", "test-backup", "second-backup", "last-backup"]
+        for limit, first_success in ((4, 1), (None, 3), (4, 4), (2, None)):
+            saved = snapshot()
+            cfg = saved["configuration"]
+            task = cfg["tasks"]["insight.writer"]
+            task["max_http_attempts"] = limit
+            for model in chain[2:]:
+                cfg["models"].append({**cfg["models"][1], "id": model, "name": model})
+                task["fallbacks"].append({**task["fallbacks"][0], "model": model})
+            saved["configuration_sha256"] = fingerprint(cfg)
+            expected = first_success or limit
+            responses = [_FakeResponse(503) for _ in range(expected)]
+            cooldowns = {}
+            if first_success:
+                responses[-1] = _FakeResponse(lines=[
+                    _sse({"type": "response.output_text.delta", "delta": "ok"}),
+                    _sse({"type": "response.completed", "response": {"status": "completed"}}),
+                ])
+            else:
+                responses[-1] = _FakeResponse(403)
+                cooldowns[chain[limit]] = float("inf")
+            client = _FakeClient(responses)
+            with self.subTest(limit=limit, first_success=first_success), bind_llm_api_key("fixture"), \
+                 bind_llm_model_snapshot(settings.validate_model_snapshot(saved)), \
+                 patch.object(llm_client.httpx, "AsyncClient", return_value=client), \
+                 patch.multiple(llm_client, LLM_API_BASE="https://synthetic.invalid",
+                                LLM_REPORT_MAX_ATTEMPTS=3, _model_cooldowns=cooldowns), \
+                 patch.object(llm_client.asyncio, "sleep", side_effect=AssertionError("unexpected wait")):
+                caller = BoundedCaller()
+                if first_success:
+                    self.assertEqual(await caller.call("writer", []), "ok")
+                else:
+                    with self.assertRaises(RuntimeError):
+                        await caller.call("writer", [])
+                self.assertEqual([call["json"]["model"] for call in client.calls], chain[:expected])
+                self.assertEqual(caller.reserved, (2048 + 4096) * (limit or len(chain)))
+
+    async def test_quick_failure_reports_last_model_not_previous_truncation(self):
+        from app.services.report_postwrite_pipeline import BoundedCaller
+        client = _FakeClient([_FakeResponse(lines=[
+            _sse({"type": "response.incomplete", "response": {
+                "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}}),
+        ]), _FakeResponse(403, body=b"PRIVATE")])
+        with bind_llm_model_snapshot(snapshot()), bind_llm_api_key("fixture"), \
+             patch.object(llm_client, "LLM_API_BASE", "https://synthetic.invalid"), \
+             patch.object(llm_client.httpx, "AsyncClient", return_value=client):
+            caller = BoundedCaller()
+            with self.assertRaises(RuntimeError):
+                await caller.call("registry", [])
+        failure = caller.ledger[0]["failure"]
+        self.assertEqual(failure["model"], "test-backup")
+        self.assertEqual(failure["output_cap"], 2048)
+        self.assertEqual(failure["error_category"], "authentication_error")
+        self.assertIsNone(failure["finish_reason"])
+        self.assertIn("尝试 2 次", failure["message"])
+        self.assertNotIn("PRIVATE", str(caller.ledger))
 
     async def test_postwrite_backup_success_keeps_unknown_primary_usage_reserved(self):
         from app.services.report_postwrite_pipeline import BoundedCaller
