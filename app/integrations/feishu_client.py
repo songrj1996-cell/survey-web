@@ -406,19 +406,50 @@ def _html_doc_result(response: httpx.Response, action: str) -> dict:
     return result.get("data") or {}
 
 
-def _html_doc_file_blocks(children: list[dict], doc_id: str) -> tuple[str, str | None]:
+def _html_doc_file_blocks(children: list[dict]) -> tuple[str, str | None]:
     """文件块可直接返回，或作为 view 的子块编号（也兼容内联子块）。"""
+    file_id = next((block["block_id"] for block in children
+                    if block.get("block_type") == 23 and block.get("block_id")), None)
     for block in children:
-        if block.get("block_type") == 23 and block.get("block_id"):
-            parent_id = block.get("parent_id")
-            return block["block_id"], parent_id if parent_id != doc_id else None
         if block.get("block_type") == 33:
             for child in block.get("children") or []:
                 if isinstance(child, dict) and child.get("block_type", 23) == 23:
                     child = child.get("block_id")
-                if isinstance(child, str) and child:
+                if isinstance(child, str) and child and (not file_id or child == file_id):
                     return child, block.get("block_id")
+    if file_id:
+        # A parent_id alone does not tell us whether the parent is a view.
+        return file_id, None
     raise HtmlDocumentError("飞书未返回 HTML 文件块编号")
+
+
+async def _find_html_doc_view(client: httpx.AsyncClient, headers: dict, blocks: str, file_id: str) -> str:
+    """绑定后按文件编号查找外层视图，兼容父子块分属不同页的响应。"""
+    params = {"page_size": 500}
+    seen_tokens = set()
+    views = set()
+    parent_id = None
+    while True:
+        response = await client.get(blocks, headers=headers, params=params, timeout=10)
+        page = _html_doc_result(response, "查询 HTML 预览视图")
+        for block in page.get("items") or []:
+            block_id = block.get("block_id")
+            if block.get("block_type") == 23 and block_id == file_id:
+                parent_id = block.get("parent_id")
+            elif block.get("block_type") == 33 and block_id:
+                views.add(block_id)
+                for child in block.get("children") or []:
+                    if (child.get("block_id") if isinstance(child, dict) else child) == file_id:
+                        return block_id
+        if parent_id in views:
+            return parent_id
+        if not page.get("has_more"):
+            raise HtmlDocumentError("未找到包裹 HTML 文件的视图块")
+        token = page.get("page_token")
+        if not token or token in seen_tokens:
+            raise HtmlDocumentError("查询 HTML 预览视图时飞书返回的分页信息无效")
+        seen_tokens.add(token)
+        params = {"page_size": 500, "page_token": token}
 
 
 async def create_html_embedded_doc_via_bot(
@@ -443,7 +474,7 @@ async def create_html_embedded_doc_via_bot(
             json={"children": [{"block_type": 23, "file": {}}]},
         )
         children = _html_doc_result(response, "创建 HTML 文件块").get("children") or []
-        file_id, view_id = _html_doc_file_blocks(children, doc_id)
+        file_id, view_id = _html_doc_file_blocks(children)
 
         response = await client.post(
             f"{FEISHU_BASE}/drive/v1/medias/upload_all", headers=headers,
@@ -459,16 +490,18 @@ async def create_html_embedded_doc_via_bot(
         )
         _html_doc_result(response, "绑定 HTML 文件块")
 
-        if view_id:
-            try:
-                response = await client.patch(
-                    f"{blocks}/{quote(view_id, safe='')}", headers=headers,
-                    json={"update_view": {"view_type": 2}}, timeout=10,
-                )
-                _html_doc_result(response, "切换 HTML 预览视图")
-            except Exception as exc:
-                runtime_log("飞书导出", "warning", "未能切换到预览视图，已保留 HTML 文件块",
-                            error_type=type(exc).__name__)
+        try:
+            if not view_id:
+                view_id = await _find_html_doc_view(client, headers, blocks, file_id)
+            response = await client.patch(
+                f"{blocks}/{quote(view_id, safe='')}", headers=headers,
+                json={"update_view": {"view_type": 2}}, timeout=10,
+            )
+            _html_doc_result(response, "切换 HTML 预览视图")
+        except Exception as exc:
+            # HtmlDocumentError 只含安全的操作说明和错误码，网络异常不记录原文。
+            runtime_log("飞书导出", "warning", "未能切换到预览视图，已保留 HTML 文件块",
+                        error=str(exc) if isinstance(exc, HtmlDocumentError) else type(exc).__name__)
 
         if open_id:
             try:

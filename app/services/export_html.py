@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 from string import Template
+from xml.etree import ElementTree as ET
 
 from fastapi import HTTPException
 import markdown
@@ -28,7 +29,10 @@ from app.services.report_modes import (
     report_player_dossier,
 )
 from app.services.report_postwrite_inputs import is_postwrite
-from app.services.report_render import _prep_export_md
+from app.services.report_render import (
+    _CASE_ANALYSIS, _CASE_EXAMPLE_LEAD, _CASE_FOLLOW_UP, _CASE_LABEL, _CASE_PERSON,
+    _prep_export_md,
+)
 
 
 # Match report-sources.js. A slash is valid *between* references, never in q1/R2.
@@ -38,6 +42,7 @@ _SEQUENCE = re.compile(
 _PLAYER = re.compile(r"R[0-9]+")
 _TRAILING_DENG = re.compile(r"\s*等(?=$|[\s，。、；：！？,.!?:;）)])")
 _CORE = re.compile(r"^(?:[一二三四五六七八九十0-9]+[、.．)）]\s*)?核心结论[:：]?$")
+_CASE_PREFIX = re.compile(r"^\s*典型玩家案例(?:\s*[:：｜|]\s*(?=\S)|\s*\n\s*(?=R\d+)|(?:\s*[:：])?\s*$)")
 _TAGS = frozenset(
     "h1 h2 h3 h4 h5 h6 p strong b em i del s br hr ul ol li blockquote pre code "
     "table thead tbody tr th td sup sub".split()
@@ -76,6 +81,135 @@ class _Citation:
                     f'title="点击查看 {label} 玩家信息与原文">{label}</button>')
 
         return _PLAYER.sub(single, escape(self.original))
+
+
+def _strip_case_prefix(element, length):
+    """Consume only the leading label, even when emphasis spans the player ID."""
+    text = element.text or ""
+    element.text = text[length:]
+    length -= len(text)
+    for child in list(element):
+        if length <= 0:
+            break
+        length = _strip_case_prefix(child, length)
+        if length >= 0:
+            tail = child.tail or ""
+            element.remove(child)
+            element.text = tail[length:]
+            length -= len(tail)
+    # The prefix can end immediately before a button inside <strong>.
+    return -1 if length == 0 and len(element) else length
+
+
+def _case_box(first, prefix):
+    _strip_case_prefix(first, prefix.end())
+    label = ET.Element("span", {"class": "report-player-case__label"})
+    label.text, label.tail, first.text = _CASE_LABEL, first.text, None
+    first.insert(0, label)
+    return ET.Element("section", {"class": "report-player-case", "aria-label": _CASE_LABEL})
+
+
+def _case_list(block, examples):
+    items = ["".join(item.itertext()).strip() for item in block.findall("li")]
+    if items and all(_CASE_PERSON.match(text) for text in items):
+        return True
+    if not examples or not items:
+        return False
+    for item in block.iter("li"):
+        text = "".join(item.itertext()).strip()
+        if not text or _CASE_PERSON.match(text) or text.startswith(_CASE_LABEL):
+            return False
+        if any(_CASE_ANALYSIS.match(line.strip()) for line in text.splitlines()):
+            return False
+    return True
+
+
+def _case_end(parent, end, inline):
+    has_player = bool(_CASE_PERSON.match(inline))
+    examples = has_player and _CASE_EXAMPLE_LEAD.search(inline)
+    while end < len(parent):
+        block = parent[end]
+        if block.tag == "p":
+            text = "".join(block.itertext()).strip()
+            if not (_CASE_PERSON.match(text) or has_player and _CASE_FOLLOW_UP.match(text)):
+                break
+            examples = _CASE_EXAMPLE_LEAD.search(text)
+        elif block.tag in ("ol", "ul") and _case_list(block, examples):
+            examples = False
+        else:
+            break
+        has_player = True
+        end += 1
+    return end
+
+
+def _group_player_cases(parent):
+    i = 0
+    while i < len(parent):
+        first = parent[i]
+        i += 1
+        if first.tag == "blockquote":
+            _group_player_cases(first)
+            if not any(child.get("class") == "report-player-case" for child in first):
+                continue
+            # Preserve runs of ordinary quotations on either side of a marked case.
+            parts = []
+            quote = ET.Element("blockquote")
+            quote.text = first.text
+            for child in first:
+                if child.get("class") == "report-player-case":
+                    if len(quote) or (quote.text or "").strip():
+                        parts.append(quote)
+                    parts.append(child)
+                    quote = ET.Element("blockquote")
+                else:
+                    quote.append(child)
+            if len(quote):
+                parts.append(quote)
+            parts[-1].tail = (parts[-1].tail or "") + (first.tail or "")
+            parent[i - 1:i] = parts
+            i += len(parts) - 1
+        elif first.tag == "section":
+            _group_player_cases(first)
+        elif first.tag in ("p", "h1", "h2", "h3", "h4", "h5", "h6"):
+            text = "".join(first.itertext())
+            if not (prefix := _CASE_PREFIX.match(text)):
+                continue
+            inline = text[prefix.end():].strip()
+            end = _case_end(parent, i, inline)
+            if inline or end > i:
+                box = _case_box(first, prefix)
+                box.extend(parent[i - 1:end])
+                parent[i - 1:end] = [box]
+
+
+def _player_case_html(content):
+    if _CASE_LABEL not in content:
+        return content
+    # Only parse the inert output of _Body, never raw Markdown or user HTML.
+    xhtml = re.sub(r"<br>\n?", "<br/>\n", content).replace("<hr>", "<hr/>")
+    try:
+        root = ET.fromstring(f"<article>{xhtml}</article>")
+    except ET.ParseError:
+        return content
+    _group_player_cases(root)
+    for item in root.findall(".//li"):
+        first = item[0] if len(item) and item[0].tag == "p" else item
+        # A nested list item cannot supply its parent's label.
+        text = first.text or ""
+        for child in first:
+            if child.tag in ("ul", "ol", "p", "blockquote", "table", "pre"):
+                break
+            text += "".join(child.itertext()) + (child.tail or "")
+        if (prefix := _CASE_PREFIX.match(text)) and text[prefix.end():].strip():
+            box = _case_box(first, prefix)
+            box.text, item.text = item.text, None
+            box.extend(item)
+            item[:] = [box]
+            item.set("class", "report-player-case-list-item")
+    if root.find(".//section[@class='report-player-case']") is None:
+        return content
+    return ET.tostring(root, encoding="unicode", method="html").removeprefix("<article>").removesuffix("</article>")
 
 
 class _Body(HTMLParser):
@@ -168,8 +302,8 @@ class _Body(HTMLParser):
         self.parts.append(escape(data[cursor:]))
 
     def render(self, players):
-        return "".join(part if isinstance(part, str) else part.render(players)
-                       for part in self.parts) + ("</section>" if self.core else "")
+        content = "".join(part if isinstance(part, str) else part.render(players) for part in self.parts)
+        return _player_case_html(content + ("</section>" if self.core else ""))
 
 
 def _dossiers(snapshot, refs):
@@ -225,9 +359,11 @@ async def _cache_only(*args, **kwargs):
 
 @model_operation
 async def _translate(answers, *, namespace, task_key, cache_only=False, background=False):
-    size = config.REPORT_SOURCE_TRANSLATION_MAX_ITEMS
-    for start in range(0, len(answers), size):
-        batch = answers[start:start + size]
+    # Leave room for long answers split across multiple model inputs.
+    size = min(config.REPORT_SOURCE_TRANSLATION_MAX_ITEMS,
+               max(1, config.REPORT_SOURCE_TRANSLATION_MAX_BATCHES // 2))
+
+    async def translate_page(batch):
         try:
             sources = [
                 {"question_key": item["question_key"], "question": item["question"],
@@ -235,17 +371,20 @@ async def _translate(answers, *, namespace, task_key, cache_only=False, backgrou
                 for item in batch
             ]
             results = await translation.translate_report_source_items(
-                sources, namespace=namespace, task_key=task_key,
+                sources, namespace=namespace, task_key=task_key, bulk=True,
                 collect=_cache_only if cache_only else None,
             )
         except Exception as exc:
             runtime_log("玩家原文预翻译" if background else "HTML 导出", "warning",
                         "本批译文暂不可用，已保留原文", error_type=type(exc).__name__)
-            continue
+            return
         for answer, result in zip(batch, results):
             if result.get("translation_status") == "complete" and result.get("translation_zh"):
                 answer["text_zh"] = result["translation_zh"]
                 answer["translation_status"] = "complete"
+
+    await asyncio.gather(*(translate_page(answers[start:start + size])
+                           for start in range(0, len(answers), size)))
 
 
 def _foreign_answers(players):

@@ -13,7 +13,7 @@ import httpx
 
 from app.core import config
 from app.core import security
-from app.core.llm_context import current_llm_api_key
+from app.core.llm_context import bind_llm_model_snapshot, current_llm_api_key
 from app.routers import survey as survey_router
 from app.services import history_service, survey_service
 from app.services import report_versions
@@ -158,6 +158,38 @@ class ReportSourceTranslationTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(config, "LLM_QUICK_REPORT_MODEL", "different-synthetic-model"):
             await self.translate([source()])
         self.assertEqual(len(self.calls), 6)
+
+    async def test_cache_uses_only_effective_translation_models_and_reasoning_across_releases(self):
+        task = {
+            "primary": {"model": "translator", "reasoning": "medium", "max_tokens": 4096},
+            "fallbacks": [{"model": "backup", "reasoning": "default", "max_tokens": 2048}],
+            "timeout_seconds": 30, "max_http_attempts": None,
+        }
+
+        async def published(version):
+            configuration = {
+                "models": [{"id": name} for name in ("translator", "backup", "another")],
+                "tasks": {"evidence.translation": task, "insight.writer": {"model": f"writer-{version}"}},
+            }
+            with bind_llm_model_snapshot({"version": version, "configuration": configuration,
+                                          "configuration_sha256": service._digest(configuration)}):
+                return await self.translate([source()])
+
+        first = await published(1)
+        self.assertEqual(first[0]["translation_status"], "complete")
+        self.assertEqual(await published(2), first)
+        task["timeout_seconds"] = 45
+        task["primary"]["max_tokens"] = 8192
+        with patch.object(config, "REPORT_SOURCE_TRANSLATION_PAGE_TIMEOUT_SECONDS", 600):
+            self.assertEqual(await published(3), first)
+        self.assertEqual(len(self.calls), 1)
+        task["fallbacks"][0]["reasoning"] = "high"
+        await published(4)
+        task["primary"]["reasoning"] = "high"
+        await published(5)
+        task["primary"]["model"] = "another"
+        await published(6)
+        self.assertEqual(len(self.calls), 4)
 
     async def test_corrupt_cache_hash_is_not_reused_and_paths_are_only_fingerprints(self):
         await self.translate([source()], namespace="../../owner/report/v1")
