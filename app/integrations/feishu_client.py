@@ -27,6 +27,7 @@ import uuid
 import httpx
 from dotenv import load_dotenv
 
+from app.core.report_rich_text import inline_runs
 from app.core.runtime_logging import runtime_log
 
 # 自包含:确保 .env 已加载后再读取下方环境变量(不依赖被谁先 import)
@@ -191,10 +192,12 @@ async def create_doc_via_bot(
     apply_report_format: bool = False,
     block_navigation: dict | list[dict] | None = None,
     player_case_specs: list[dict] | None = None,
+    preserve_emphasis: bool = False,
 ) -> tuple[str, str, str]:
     """用 tenant_access_token 创建文档，返回 (URL, doc_token, doc_type)。
     若提供 open_id，文档创建后转移所有权给该用户（文档移入用户我的空间）。
     """
+    content, rich_text = _prepare_rich_import(content, preserve_emphasis=preserve_emphasis)
     fname = f"{title}.md"
     md_bytes = content.encode("utf-8")
     app_token = await _app_access_token()
@@ -250,6 +253,10 @@ async def create_doc_via_bot(
                 doc_url = task.get("url") or f"https://feishu.cn/{doc_type}/{doc_token}"
                 break
             raise RuntimeError(f"导入失败: status={status} {task.get('job_error_msg','')}")
+
+    # 在结构调整前恢复行内格式。后续卡片、表格和导航均以已恢复的元素为准。
+    if rich_text:
+        await _restore_rich_import(doc_token, app_token, rich_text)
 
     # 4. 高亮块处理（best-effort，必须在转移所有权前做，确保机器人仍有编辑权限）
     if callout_sections:
@@ -615,11 +622,14 @@ async def _poll_import(user_token: str, ticket: str, timeout_seconds: int = 180)
 
 async def create_doc_as_user(title: str, content: str, user_token: str) -> tuple[str, str]:
     """以登录用户身份导入 markdown → docx，返回 (url, doc_token)。文档归该用户所有。"""
+    content, rich_text = _prepare_rich_import(content)
     fname = f"{title}.md"
     file_token = await _upload_md(user_token, fname, content.encode("utf-8"))
     ticket = await _import_task(user_token, file_token, fname)
     res = await _poll_import(user_token, ticket)
     doc_token = res["token"]
+    if rich_text:
+        await _restore_rich_import(doc_token, user_token, rich_text)
     doc_type = res.get("type") or "docx"
     url = res.get("url") or f"https://feishu.cn/{doc_type}/{doc_token}"
     return url, doc_token
@@ -667,56 +677,170 @@ def _text_element(content: str, **style) -> dict:
     return {"text_run": run}
 
 
-_INLINE_LINK = r"\[([^\]\n]+)\]\((https?://[^\s()]+)\)"
-_INLINE_LINK_RE = re.compile(_INLINE_LINK, re.IGNORECASE)
-_INLINE_MARKUP_RE = re.compile(
-    _INLINE_LINK + r"|<u>.+?</u>|\*\*\*.+?\*\*\*|\*\*.+?\*\*|__.+?__|(?<!\*)\*[^*]+?\*(?!\*)|`[^`]+`",
-    flags=re.IGNORECASE | re.DOTALL,
-)
-
 def _markdown_inline_elements(text: str, base_style: dict | None = None) -> list[dict]:
-    """把核心结论的常用 Markdown/HTML 强调转换成飞书富文本元素。"""
+    """显式行内格式优先于卡片、标题等默认样式。"""
+    base = base_style or {}
+    return [
+        _text_element(content, **{**base, **style})
+        for content, style in inline_runs(str(text or ""))
+    ] or [_text_element("", **base)]
 
-    def parse_fragment(fragment: str, inherited: dict) -> list[dict]:
-        elements: list[dict] = []
+
+_IMPORT_MARKER = re.compile(r"ReportRun[0-9a-f]{32}End")
+_RICH_TAG = re.compile(r"</?(?:span|u|s|del|strike|i|em|b|strong)\b", re.I)
+_BLOCK_PREFIX = re.compile(r"^[ \t]*(?:>[ \t]*)*(?:(?:#{1,6}|[-*+]|\d{1,9}[.)])[ \t]+)?")
+_TABLE_RULE = re.compile(r"\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?")
+
+
+def _prepare_rich_import(content: str, *, preserve_emphasis: bool = False) -> tuple[str, dict[str, list[dict]]]:
+    """飞书原生导入负责块结构。用唯一标记区分内容相同但样式不同的段落和单元格。"""
+    replacements = {}
+
+    def protect(field: str, *, cell: bool = False) -> str:
+        raw = field.strip()
+        tags = _RICH_TAG.search(raw)
+        if not tags and "~~" not in raw and "*" not in raw and "__" not in raw:
+            return field
+        text = re.sub(r"\\([\\|])", r"\1", raw) if cell else raw
+        elements = _markdown_inline_elements(text)
+        # 机器稿普通加粗沿用原生导入。手工版逐段恢复并核对每一种显式格式。
+        if not tags and not any(
+            style.get("italic") or style.get("strikethrough") or (preserve_emphasis and style.get("bold"))
+            for style in (item["text_run"].get("text_element_style", {}) for item in elements)
+        ):
+            return field
+        key = f"ReportRun{uuid.uuid4().hex}End"
+        replacements[key] = elements
+        return field.replace(raw, key, 1)
+
+    def protect_row(body: str) -> str:
+        cells = []
+        start = 0
+        for match in re.finditer(r"\\.|[|]", body):
+            if match[0] == "|":
+                cells.append(protect(body[start:match.start()], cell=True))
+                start = match.end()
+        cells.append(protect(body[start:], cell=True))
+        return "|".join(cells)
+
+    lines = content.splitlines(keepends=True)
+    fence = ""
+    in_table = False
+    for i, line in enumerate(lines):
+        prefix = _BLOCK_PREFIX.match(line)[0]
+        body = line[len(prefix):]
+        marker = re.match(r"(\x60{3,}|~{3,})(.*)", body)
+        if fence or marker:
+            if not fence:
+                fence = marker[1]
+            elif marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            in_table = False
+            continue
+        if not in_table and "|" in body and i + 1 < len(lines):
+            rule = lines[i + 1].lstrip(" \t>").rstrip()
+            in_table = "|" in rule and bool(_TABLE_RULE.fullmatch(rule))
+        if "|" not in body:
+            in_table = False
+        # 原有整段斜体引用（包括自动添加的免责声明）已有原生导入和引用样式保障。
+        if not preserve_emphasis and not in_table and ">" in prefix and re.fullmatch(r"\*[^*<~]+\*", body.strip()):
+            continue
+        lines[i] = prefix + (protect_row(body) if in_table else protect(body))
+    return "".join(lines), replacements
+
+
+def _element_slice(elements: list[dict], start: int, stop: int) -> list[dict]:
+    """按文本偏移截取原元素，保留链接等样式，非文字元素各占一个位置。"""
+    if stop <= start:
+        return []
+    result = []
+    offset = 0
+    for element in elements:
+        run = element.get("text_run")
+        text = run["content"] if run else "\ufffc"
+        end = offset + len(text)
+        if start <= offset and end <= stop:
+            result.append(element)
+        elif run and offset < stop and end > start:
+            result.append({**element, "text_run": {
+                **run, "content": text[max(start - offset, 0):stop - offset],
+            }})
+        offset = end
+    return result
+
+
+def _rich_import_updates(blocks: list[dict], replacements: dict[str, list[dict]]) -> list[dict]:
+    """遍历全部块（含表格和嵌套列表），允许导入器合并行或把同一标记拆成多个元素。"""
+    remaining = dict(replacements)
+    updates = []
+    for block in blocks:
+        key = next((key for key in _TEXT_BLOCK_KEYS if key in block), None)
+        if not key:
+            continue
+        elements = block[key].get("elements", [])
+        text = "".join(e.get("text_run", {}).get("content", "\ufffc") for e in elements)
         cursor = 0
-        for match in _INLINE_MARKUP_RE.finditer(fragment):
-            if match.start() > cursor:
-                elements.append(_text_element(fragment[cursor:match.start()], **inherited))
-            token = match.group(0)
-            style = dict(inherited)
-            lowered = token.casefold()
-            link = _INLINE_LINK_RE.fullmatch(token)
-            if link:
-                content = link[1]
-                style["link"] = {"url": link[2]}
-            elif lowered.startswith("<u>") and lowered.endswith("</u>"):
-                content = token[3:-4]
-                style["underline"] = True
-            elif token.startswith("***"):
-                content = token[3:-3]
-                style["bold"] = True
-                style["italic"] = True
-            elif token.startswith(("**", "__")):
-                content = token[2:-2]
-                style["bold"] = True
-            elif token.startswith("*"):
-                content = token[1:-1]
-                style["italic"] = True
-            else:
-                content = token[1:-1]
-                style["inline_code"] = True
-            if style.get("inline_code"):
-                elements.append(_text_element(content, **style))
-            else:
-                elements.extend(parse_fragment(content, style))
+        restored = []
+        for match in _IMPORT_MARKER.finditer(text):
+            if match[0] not in replacements:
+                continue
+            if match[0] not in remaining:
+                raise RuntimeError("飞书重复导入了带格式的文字，请重新导出。")
+            restored.extend(_element_slice(elements, cursor, match.start()))
+            restored.extend(remaining.pop(match[0]))
             cursor = match.end()
-        if cursor < len(fragment):
-            elements.append(_text_element(fragment[cursor:], **inherited))
-        return elements
+        if cursor:
+            restored.extend(_element_slice(elements, cursor, len(text)))
+            updates.append({"block_id": block["block_id"], "update_text_elements": {"elements": restored}})
+    if remaining:
+        raise RuntimeError("未能在飞书文档中定位全部带格式的文字，请重新导出。")
+    return updates
 
-    base = dict(base_style or {})
-    return parse_fragment(str(text or ""), base) or [_text_element("", **base)]
+
+def _rich_import_confirmed(blocks: list[dict], updates: list[dict]) -> bool:
+    """按块 ID、字符和指定样式回读核对，允许飞书拆分或合并相邻的相同格式。"""
+    by_id = {block["block_id"]: block for block in blocks}
+    keys = ("bold", "italic", "underline", "strikethrough", "text_color", "background_color")
+
+    def characters(elements):
+        for element in elements:
+            run = element.get("text_run", {})
+            style = run.get("text_element_style", {})
+            flags = {key: style[key] for key in keys if style.get(key)}
+            for char in run.get("content", "\ufffc"):
+                yield char, flags
+
+    for update in updates:
+        block = by_id.get(update["block_id"], {})
+        key = next((key for key in _TEXT_BLOCK_KEYS if key in block), None)
+        if not key:
+            return False
+        expected = characters(update["update_text_elements"]["elements"])
+        actual = characters(block[key].get("elements", []))
+        for char, style in expected:
+            original, current = next(actual, (None, {}))
+            if char != original or not style.items() <= current.items():
+                return False
+        if next(actual, None) is not None:
+            return False
+    return True
+
+
+async def _restore_rich_import(doc_token: str, token: str, replacements: dict[str, list[dict]]) -> None:
+    """手工格式必须写入成功后才能继续处理文档和转交所有权。"""
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=utf-8"}
+    runtime_log("飞书导出", "progress", f"正在恢复 {len(replacements)} 处文字格式")
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            blocks = await _list_doc_blocks(client, headers, doc_token)
+            updates = _rich_import_updates(blocks, replacements)
+            await _batch_report_updates(client, headers, doc_token, updates, "文字格式", required=True)
+            if not _rich_import_confirmed(await _list_doc_blocks(client, headers, doc_token), updates):
+                raise RuntimeError("飞书返回的正文或样式与写入内容不一致。")
+    except Exception as exc:
+        runtime_log("飞书导出", "error", "文字格式恢复失败，已停止导出", error_type=type(exc).__name__)
+        raise RuntimeError("飞书文档的文字格式未能完整恢复，请重新导出。") from exc
+    runtime_log("飞书导出", "success", f"已恢复 {len(replacements)} 处文字格式")
 
 
 def _text_block(
@@ -780,7 +904,7 @@ def _core_callout_children(lines: list[str], *, player_cases: bool = False) -> l
         if text == "---" or re.match(r"^##\s+核心结论\s*$", text) or _is_sample_note(text):
             list_stack.clear()
             continue
-        bullet = re.match(r"^(?:[-*•])\s+(.+)$", text)
+        bullet = re.match(r"^[-+*•]\s+(.+)$", text)
         rich_ordered = re.fullmatch(r"\*\*\d+[.)、]\s*(.+?)\*\*(.*)", text)
         ordered = re.match(r"^\d+[.)、]\s*(.+)$", text)
         if bullet or ordered or rich_ordered:
@@ -1550,6 +1674,16 @@ async def apply_callout_sections(doc_token: str, sections: list[dict]) -> bool:
         return False
 
 
+def _report_label(block: dict, label: str, color: int, *, bold: bool = True) -> dict:
+    """重建卡片标签时只去掉外围空白和装饰线，保留文字原有格式。"""
+    start = _block_text(block).index(label)
+    elements = _element_slice(block["text"]["elements"], start, start + len(label))
+    style = {"text_color": color}
+    if bold:
+        style["bold"] = True
+    return {"block_type": _BT_TEXT, "text": {"elements": _style_text_elements(elements, style), "style": {}}}
+
+
 async def _replace_report_divider(client: httpx.AsyncClient, headers: dict, doc_token: str) -> bool:
     blocks = _report_body_roots(await _list_doc_blocks(client, headers, doc_token), doc_token)
     for index, block in enumerate(blocks):
@@ -1560,7 +1694,8 @@ async def _replace_report_divider(client: httpx.AsyncClient, headers: dict, doc_
         ):
             return True
         divider = {"block_type": _BT_DIVIDER, "divider": {}}
-        hint = _text_block(_DETAIL_DIVIDER_TEXT, element_style={"text_color": _FONT_GRAY}, block_style={"align": 2})
+        hint = _report_label(block, _DETAIL_DIVIDER_TEXT, _FONT_GRAY, bold=False)
+        hint["text"]["style"]["align"] = 2
         if not await _replace_report_blocks(client, headers, doc_token, index, [block], children=[divider, hint, divider]):
             runtime_log("飞书导出", "warning", "详情分割线设置失败，文档仍可查看")
             return False
@@ -1617,7 +1752,7 @@ async def _wrap_chapter_summaries_as_callout(client, headers: dict, doc_token: s
         if end == index + 1:
             continue
         try:
-            children = [_text_block(title, element_style={"bold": True, "text_color": _FONT_BLUE})]
+            children = [_report_label(block, title, _FONT_BLUE)]
             children.extend(_summary_list_block(item, by_id) for item in roots[index + 1:end])
             if await _replace_report_blocks(
                 client, headers, doc_token, index, roots[index:end],
@@ -1645,14 +1780,16 @@ def _style_text_elements(
             continue
         content = run["content"]
         existing = run.get("text_element_style", {})
+        # 手工色优先于语义着色，前景与底色彼此独立。零值代表未指定颜色。
+        colors = {key: existing[key] for key in ("text_color", "background_color") if existing.get(key)}
+        after_style = {**existing, **style, **colors}
         cut = min(len(content), remaining)
         if cut:
             updated.append({**element, "text_run": {**run, "content": content[:cut],
-                            "text_element_style": {**existing, **style, **(prefix_style or {})}}})
+                            "text_element_style": {**after_style, **(prefix_style or {}), **colors}}})
             remaining -= cut
             if cut == len(content):
                 continue
-        after_style = {**existing, **style}
         after = {**run, "content": content[cut:]}
         if after_style:
             after["text_element_style"] = after_style
@@ -1666,7 +1803,9 @@ def _text_elements_update(block: dict, elements: list[dict], updated: list[dict]
     return None
 
 
-async def _batch_report_updates(client, headers: dict, doc_token: str, requests: list[dict], label: str) -> bool:
+async def _batch_report_updates(
+    client, headers: dict, doc_token: str, requests: list[dict], label: str, *, required: bool = False,
+) -> bool:
     url = f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/batch_update"
     ok = True
     for offset in range(0, len(requests), 50):
@@ -1674,8 +1813,12 @@ async def _batch_report_updates(client, headers: dict, doc_token: str, requests:
             result = await _doc_edit(client, "PATCH", url, headers, {"requests": requests[offset:offset + 50]})
             if result.get("code") == 0:
                 continue
+            if required:
+                raise RuntimeError(f"飞书未接受{label}请求，错误代码 {result.get('code')}")
             runtime_log("飞书导出", "warning", f"部分{label}设置未完成，文档仍可查看", code=result.get("code"))
         except Exception as exc:
+            if required:
+                raise
             runtime_log("飞书导出", "warning", f"部分{label}设置未完成，文档仍可查看",
                         error_type=type(exc).__name__)
         ok = False
@@ -1866,7 +2009,7 @@ def _player_case_children(originals: list[dict], by_id: dict) -> list[dict]:
     label = originals[0]
     if label.get("children") or any("text_run" not in element for element in label["text"].get("elements", [])):
         return []
-    children = [_text_block(_CASE_LABEL, element_style={"bold": True, "text_color": _FONT_GRAY})]
+    children = [_report_label(label, _CASE_LABEL, _FONT_GRAY)]
     for block in originals[1:]:
         if any(key in block for key in _LIST_KEYS):
             child = deepcopy(_summary_list_block(block, by_id))

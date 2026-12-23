@@ -20,8 +20,9 @@ from urllib.request import urlopen
 
 import markdown as markdown_lib
 from docx import Document
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Inches, Pt
+from docx.shared import Inches, Pt, RGBColor
 
 from app.core.config import (
     COMMENT_DISCLAIMER,
@@ -29,6 +30,9 @@ from app.core.config import (
     CORE_START,
     QUALITATIVE_DISCLAIMER,
     REPORT_DISCLAIMER,
+)
+from app.core.report_rich_text import (
+    BG_HEX, FG_HEX, PALETTE_CSS, ReportInlineExtension, color_attributes, inline_runs, inline_text,
 )
 from app.core.runtime_logging import runtime_log
 from app.services.stats_presentation import fold_categorical_tables
@@ -162,11 +166,12 @@ def _strip_stats_chart_blocks(md: str) -> str:
     )
 
 
-def _prep_export_md(md: str, mode: str = "") -> str:
+def _prep_export_md(md: str, mode: str = "", *, manual: bool = False) -> str:
     """补免责声明，去掉网页标记，并保留章节链接的显示文案。"""
     prepared = _strip_core_markers(_inject_disclaimer(md, mode=mode))
     prepared = _strip_part_jump_links(_strip_stats_chart_blocks(prepared))
-    return prepared if mode in {"comment", "interview", "annotate"} else fold_categorical_tables(prepared)
+    # A second automatic grouping would discard manually formatted low-share rows.
+    return prepared if manual or mode in {"comment", "interview", "annotate"} else fold_categorical_tables(prepared)
 
 
 def _drop_first_h1(md: str) -> str:
@@ -196,7 +201,7 @@ class _CasePlainText(HTMLParser):
 
 def _case_plain_text(md: str) -> str:
     parser = _CasePlainText()
-    parser.feed(markdown_lib.markdown(md))
+    parser.feed(markdown_lib.markdown(md, extensions=[ReportInlineExtension()]))
     return " ".join("".join(parser.parts).split())
 
 
@@ -283,7 +288,7 @@ class _PartLinkText(_CasePlainText):
 
 def _part_link_text(fragment: str) -> tuple[str, list[dict]]:
     parser = _PartLinkText()
-    parser.feed(markdown_lib.markdown(fragment))
+    parser.feed(markdown_lib.markdown(fragment, extensions=[ReportInlineExtension()]))
     plain = "".join(parser.parts)
     leading = len(plain) - len(plain.lstrip())
     return plain.strip(), [
@@ -589,7 +594,10 @@ def _strip_sample_note_markup(line: str) -> str:
 
 
 def _is_sample_note_line(line: str) -> bool:
-    return bool(_FEISHU_SAMPLE_NOTE_RE.match(_strip_sample_note_markup(line)))
+    # The imported block is matched by visible text. Use the same text here
+    # so a colored note isn't also rebuilt inside the core conclusions.
+    text = line.strip().removeprefix(">").strip()
+    return "份" in text and bool(_FEISHU_SAMPLE_NOTE_RE.match(inline_text(text)))
 
 
 def _feishu_section_ranges(lines: list[str]) -> tuple[list[tuple[int, int, str, str]], set[int]]:
@@ -621,7 +629,7 @@ def _feishu_section_ranges(lines: list[str]) -> tuple[list[tuple[int, int, str, 
             if title == "原文附录":
                 literal.update(range(i, len(lines)))
                 break
-            plain_title = re.sub(r"(\*\*|__)(.+?)\1", r"\2", title).strip()
+            plain_title = inline_text(title).strip()
             kind = "chapter"
             if _FEISHU_BACKGROUND_TITLE.fullmatch(plain_title):
                 kind = "background"
@@ -642,13 +650,15 @@ def _feishu_sample_notes(lines: list[str], start: int, end: int, literal: set[in
     }
 
 
-def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool = True) -> str:
+def _prep_feishu_export_md(
+    md: str, mode: str = "", *, include_disclaimer: bool = True, manual: bool = False,
+) -> str:
     """Prepare Feishu headings, opening sections and sample notes for import."""
     if not md:
         return md
 
     prepared = _inject_disclaimer(md, mode=mode) if include_disclaimer else md
-    if mode not in {"comment", "interview", "annotate"}:
+    if not manual and mode not in {"comment", "interview", "annotate"}:
         prepared = fold_categorical_tables(prepared)
     linked_parts = {target for _, _, _, target in _part_jump_links(prepared)}
     lines = prepared.splitlines()
@@ -667,7 +677,14 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
         while background and insert_at > background[0] + 1 and not lines[insert_at - 1].strip():
             insert_at -= 1
     background_notes = _feishu_sample_notes(lines, background[0], background[1], literal) if background else {}
-    new_notes = list(dict.fromkeys(note for note in notes.values() if note not in background_notes.values()))
+
+    def note_markdown(index, note):
+        original = lines[index].strip().removeprefix(">").strip()
+        return original if manual and original.startswith("*") else f"*{note}*"
+
+    new_notes = list(dict.fromkeys(
+        note_markdown(index, note) for index, note in notes.items() if note not in background_notes.values()
+    ))
     section_kinds = {
         i: kind for start, end, _, kind in sections for i in range(start + 1, end)
     }
@@ -693,7 +710,7 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
     for i, line in enumerate(lines):
         if i == insert_at and new_notes:
             for note in new_notes:
-                output.extend(("", f"*{note}*"))
+                output.extend(("", note))
             if line.strip():
                 output.append("")
         if i in literal:
@@ -703,9 +720,14 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
         if stripped in (CORE_START, CORE_END) or i in notes:
             continue
         if re.match(r"^ {0,3}#(?:\s|$)", line):
+            # Feishu's document name is plain text. Keep a formatted H1 in
+            # the body as well so its runs can be restored after import.
+            title = stripped[1:].lstrip()
+            if any(style for _, style in inline_runs(title)):
+                output.append(line)
             continue
         if i in background_notes:
-            output.append(f"*{background_notes[i]}*")
+            output.append(note_markdown(i, background_notes[i]))
             continue
 
         quote_text = stripped.removeprefix(">").strip()
@@ -729,7 +751,7 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
                 if title == "总体判断":
                     continue
                 title = _clean_core_group_title(title)
-                output.append(f"**{title}**")
+                output.append(f"{marker} {title}" if manual else f"**{title}**")
                 continue
 
         part_heading = part_heading_re.match(stripped)
@@ -751,11 +773,11 @@ def _prep_feishu_export_md(md: str, mode: str = "", *, include_disclaimer: bool 
                     or re.match(r"^(?:[（(][一二三四五六七八九十\d]+[)）]|分歧[一二三四五六七八九十\d]+\s*[:：])", title)
                     or _FEISHU_STATS_LINE.match(following)
                 ):
-                    output.append(f"### {title}")
+                    output.append(f"### {stripped if manual else title}")
                     continue
         output.append(line)
     if insert_at == len(lines) and new_notes:
-        output.extend(["", *(f"*{note}*" for note in new_notes)])
+        output.extend(["", *new_notes])
     return "\n".join(output).lstrip("\n")
 
 
@@ -801,31 +823,46 @@ def _extract_feishu_callout_sections(md: str, *, player_cases: bool = False) -> 
     return result
 
 
-def _add_formatted_run(paragraph, text: str):
-    parts = re.split(r'(\*\*.*?\*\*|\*.*?\*|`[^`]+`)', text)
-    for part in parts:
-        if not part:
-            continue
-        if part.startswith("**") and part.endswith("**"):
-            run = paragraph.add_run(part[2:-2])
+def _add_formatted_run(paragraph, text: str, *, header: bool = False):
+    # Keep ordinary Markdown link addresses visible, as in earlier Word exports.
+    for content, style in inline_runs(text, links=False):
+        run = paragraph.add_run(content)
+        if header or style.get("bold"):
             run.bold = True
-        elif part.startswith("`") and part.endswith("`"):
-            run = paragraph.add_run(part[1:-1])
-            run.font.name = "Courier New"
-        elif part.startswith("*") and part.endswith("*"):
-            run = paragraph.add_run(part[1:-1])
+        if style.get("italic"):
             run.italic = True
-        else:
-            paragraph.add_run(part)
+        if style.get("underline"):
+            run.underline = True
+        if style.get("strikethrough"):
+            run.font.strike = True
+        if style.get("inline_code"):
+            run.font.name = "Courier New"
+        if fg := FG_HEX.get(style.get("text_color")):
+            run.font.color.rgb = RGBColor.from_string(fg)
+        if bg := BG_HEX.get(style.get("background_color")):
+            # Word's highlight palette is limited; run shading supports exact RGB.
+            shading = OxmlElement("w:shd")
+            shading.set(qn("w:val"), "clear")
+            shading.set(qn("w:color"), "auto")
+            shading.set(qn("w:fill"), bg)
+            run._r.get_or_add_rPr().append(shading)
 
 
 def _parse_md_table(lines: list[str]) -> list[list[str]]:
     result = []
-    for line in lines:
-        if re.match(r'^\|[\s\-|:]+\|$', line.strip()):
+    for index, line in enumerate(lines):
+        if index == 1 and re.match(r'^\|[\s\-|:]+\|$', line.strip()):
             continue
-        cells = [c.strip() for c in line.strip().strip('|').split('|')]
-        result.append(cells)
+        # Match the editor's escaped pipes and backslashes before parsing styles.
+        cells = [""]
+        for piece in re.split(r"(\\[\\|]|\|)", line.strip().removeprefix("|")):
+            if piece == "|":
+                cells.append("")
+            else:
+                cells[-1] += piece[1:] if piece in ("\\|", "\\\\") else piece
+        if len(cells) > 1 and not cells[-1]:
+            cells.pop()
+        result.append([cell.strip() for cell in cells])
     return result
 
 
@@ -847,18 +884,20 @@ def markdown_to_docx(md_text: str) -> bytes:
 
     lines = md_text.split('\n')
     i = 0
+    fence = ""
     while i < len(lines):
         line = lines[i]
 
-        if line.startswith('# ') and not line.startswith('## '):
-            h = doc.add_heading(level=1); h.clear()
-            _add_formatted_run(h, line[2:].strip())
-        elif line.startswith('## ') and not line.startswith('### '):
-            h = doc.add_heading(level=2); h.clear()
-            _add_formatted_run(h, line[3:].strip())
-        elif line.startswith('### '):
-            h = doc.add_heading(level=3); h.clear()
-            _add_formatted_run(h, line[4:].strip())
+        marker = _CASE_FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            else:
+                doc.add_paragraph().add_run(line).font.name = "Courier New"
+        elif marker:
+            fence = marker[1]
+        elif heading := _CASE_HEADING.match(line):
+            _add_formatted_run(doc.add_heading(level=len(heading[1])), heading[2])
         elif line.startswith('|'):
             table_lines = []
             while i < len(lines) and lines[i].startswith('|'):
@@ -869,11 +908,9 @@ def markdown_to_docx(md_text: str) -> bytes:
                 tbl = doc.add_table(rows=len(table_data), cols=num_cols)
                 tbl.style = 'Table Grid'
                 for ri, row_data in enumerate(table_data):
-                    for ci in range(num_cols):
-                        ct = row_data[ci].replace('\\|', '|') if ci < len(row_data) else ""
-                        cell = tbl.cell(ri, ci); cell.text = ""
-                        run = cell.paragraphs[0].add_run(ct)
-                        if ri == 0: run.bold = True
+                    for ci, content in enumerate(row_data):
+                        paragraph = tbl.cell(ri, ci).paragraphs[0]
+                        _add_formatted_run(paragraph, content, header=ri == 0)
             continue
         elif line.startswith('- ') or line.startswith('* '):
             p = doc.add_paragraph(style='List Bullet'); p.clear()
@@ -900,16 +937,68 @@ def markdown_to_docx(md_text: str) -> bytes:
     return buf.read()
 
 
+class _PdfBody(HTMLParser):
+    """Keep printable Markdown structure, never execute submitted HTML or fetch embeds."""
+
+    _tags = frozenset(
+        "h1 h2 h3 h4 h5 h6 p strong b em i u s del span br hr ol ul li blockquote "
+        "pre code table thead tbody tfoot tr th td sup sub a div dl dt dd abbr".split()
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.skip = ""
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip:
+            return
+        if tag in ("script", "style", "template", "iframe", "noscript"):
+            self.skip = tag
+            return
+        if tag not in self._tags:
+            return
+        safe = color_attributes(attrs) if tag == "span" else ""
+        values = dict(attrs)
+        if tag == "a" and re.fullmatch(r"https?://\S+", values.get("href") or "", re.I):
+            safe = f' href="{html.escape(values["href"])}"'
+        elif tag == "ol" and (values.get("start") or "").isdigit():
+            safe = f' start="{values["start"]}"'
+        elif tag in ("th", "td"):
+            align = re.fullmatch(r"text-align:\s*(left|center|right);?", values.get("style") or "")
+            if align:
+                safe = f' style="text-align: {align[1]}"'
+        self.parts.append(f"<{tag}{safe}>")
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            if self.skip == tag:
+                self.skip = ""
+        elif tag in self._tags and tag not in ("br", "hr"):
+            self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(html.escape(data, quote=False))
+
+    def handle_comment(self, data):
+        if not self.skip and data in ("CORE_START", "CORE_END"):
+            self.parts.append(f"<!--{data}-->")
+
+
 def report_markdown_to_pdf(md_text: str, mode: str = "") -> bytes:
     md_text = _strip_part_jump_links(_inject_disclaimer(md_text or "", mode=mode))
     body = markdown_lib.markdown(
         md_text,
-        extensions=["extra", "sane_lists", "nl2br"],
+        extensions=["extra", "sane_lists", "nl2br", ReportInlineExtension()],
         output_format="html5",
     )
-    body = _wrap_report_highlights(body)
+    safe_body = _PdfBody()
+    safe_body.feed(body)
+    safe_body.close()
+    body = _wrap_report_highlights("".join(safe_body.parts))
     title_m = re.search(r"^#\s+(.+?)$", md_text, re.MULTILINE)
-    title = title_m.group(1).strip() if title_m else "调研报告"
+    title = inline_text(title_m.group(1).strip()) if title_m else "调研报告"
     doc = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1151,8 +1240,8 @@ def html_to_pdf_bytes(doc: str) -> bytes:
 PDF_PAGE_RULE = "@page { size: 10in 14in; margin: 0; }"
 
 
-PDF_CSS = PDF_PAGE_RULE + """
-* { box-sizing: border-box; }
+PDF_CSS = PDF_PAGE_RULE + PALETTE_CSS + """
+* { box-sizing: border-box; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
 html {
   margin: 0;
   background: #fff;

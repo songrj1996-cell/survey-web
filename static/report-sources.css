@@ -356,11 +356,71 @@
   cursor: pointer;
 }
 .report-edit-toolbar select { border: 1px solid var(--border); }
-.report-edit-toolbar [data-format="bold"] { font-weight: 750; font-size: 15px; min-width: 32px; }
+.report-edit-divider { width: 1px; height: 18px; margin: 0 3px; background: var(--border); }
+.report-edit-toolbar :is([data-format="bold"], [data-format="strikeThrough"], [data-format="italic"], [data-format="underline"]) {
+  min-width: 30px;
+  padding-inline: 5px;
+  font-size: 15px;
+}
+.report-edit-toolbar [data-format="bold"] { font-weight: 750; }
+.report-edit-toolbar [data-format="strikeThrough"] { text-decoration: line-through; }
+.report-edit-toolbar [data-format="italic"] { font-style: italic; font-family: Georgia, serif; }
+.report-edit-toolbar [data-format="underline"] { text-decoration: underline; text-underline-offset: 2px; }
 .report-edit-toolbar :is(button, select):hover:not(:disabled),
 .report-edit-toolbar [aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 .report-edit-toolbar :is(button, select):focus-visible { outline: 2px solid var(--accent); }
 .report-edit-toolbar :disabled, .report-edit-toolbar[inert] { opacity: .6; cursor: default; }
+.report-edit-color { position: relative; }
+.report-edit-color [aria-expanded="true"] { background: var(--accent-soft); }
+.report-edit-color [data-color-toggle] span {
+  display: inline-block;
+  min-width: 18px;
+  font-size: 15px;
+  line-height: 18px;
+  font-weight: 600;
+  border-bottom: 3px solid currentColor;
+  border-radius: 2px;
+}
+#report-edit-palette {
+  position: absolute;
+  top: calc(100% + 6px);
+  box-sizing: border-box;
+  width: min(270px, 90vw);
+  padding: 12px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 5px 22px rgb(31 48 75 / 16%);
+}
+#report-edit-palette [data-palette] {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 6px;
+  margin: 8px 0 12px;
+}
+#report-edit-palette [data-color] {
+  padding: 0;
+  height: auto;
+  aspect-ratio: 1;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid rgb(120 130 145 / 22%);
+  border-radius: 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+#report-edit-palette [data-palette="bg"] [data-color=""] {
+  background-image: linear-gradient(to top left, transparent 47%, #e54f49 48% 52%, transparent 53%);
+}
+#report-edit-palette [data-color]:hover { outline: 1px solid var(--text-3); outline-offset: 1px; }
+#report-edit-palette [data-color]:is([aria-pressed="true"], :focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+#report-edit-palette [data-color-reset] { width: 100%; border: 1px solid var(--border); }
 #btn-report-edit-save { padding-inline: 14px; background: #0b8057; color: white; font-weight: 600; }
 #btn-report-edit-save:hover { background: #096f4b; }
 #report-edit-surface {
@@ -372,6 +432,9 @@
 }
 #report-edit-surface :is(h1,h2,h3,p,li,blockquote,td,th) { scroll-margin-top: 108px; }
 #report-edit-surface h1 { background: none; -webkit-text-fill-color: currentColor; }
+/* Keep the block defaults distinct from explicit B/I for queryCommandState. */
+#report-edit-surface :is(h1,h2,h3,h4,h5,h6,th) { font-weight: 500; }
+#report-edit-surface strong { color: inherit; font-weight: 700; }
 #report-edit-surface :is(p,li,td,th) { white-space: pre-wrap; }
 #report-edit-surface [data-report-core] {
   padding: 8px 18px;
@@ -380,6 +443,7 @@
 }
 #report-edit-surface blockquote {
   margin: 10px 0;
+  font-style: normal;
   padding: 4px 14px;
   border-left: 3px solid var(--accent);
   background: var(--surface-2);
@@ -400,3 +464,42 @@
   .report-edit-formats { gap: 1px; }
   .report-edit-toolbar :is(select, button) { padding-inline: 5px; font-size: 12px; }
 }
+
+/* Manual report palette. Explicit colors take precedence over the heading
+   gradient and the automatic emphasis colors in the core conclusion box. */
+:is(#report-content, #report-edit-surface) span[data-fg="gray"] { color: #8f959e; }
+:is(#report-content, #report-edit-surface) span[data-fg="red"] { color: #d83931; }
+:is(#report-content, #report-edit-surface) span[data-fg="orange"] { color: #de7802; }
+:is(#report-content, #report-edit-surface) span[data-fg="yellow"] { color: #dc9b04; }
+:is(#report-content, #report-edit-surface) span[data-fg="green"] { color: #2ea121; }
+:is(#report-content, #report-edit-surface) span[data-fg="blue"] { color: #245bdb; }
+:is(#report-content, #report-edit-surface) span[data-fg="purple"] { color: #6425d0; }
+:is(#report-content, #report-edit-surface) span[data-bg="light-gray"] { background-color: #f2f3f5; }
+:is(#report-content, #report-edit-surface) span[data-bg="light-red"] { background-color: #fbbfbc; }
+:is(#report-content, #report-edit-surface) span[data-bg="light-orange"] { background-color: #fed4a4; }
+:is(#report-content, #report-edit-surface) span[data-bg="light-yellow"] { background-color: #fff67a; }
+:is(#report-content, #report-edit-surface) span[data-bg="light-green"] { background-color: #b7edb1; }
+:is(#report-content, #report-edit-surface) span[data-bg="light-blue"] { background-color: #bacefd; }
+:is(#report-content, #report-edit-surface) span[data-bg="light-purple"] { background-color: #cdb2fa; }
+:is(#report-content, #report-edit-surface) span[data-bg="gray"] { background-color: #dee0e3; }
+:is(#report-content, #report-edit-surface) span[data-bg="dark-gray"] { background-color: #bbbfc4; }
+:is(#report-content, #report-edit-surface) span[data-bg="red"] { background-color: #f54a45; }
+:is(#report-content, #report-edit-surface) span[data-bg="orange"] { background-color: #f8a035; }
+:is(#report-content, #report-edit-surface) span[data-bg="yellow"] { background-color: #f5e427; }
+:is(#report-content, #report-edit-surface) span[data-bg="green"] { background-color: #62cf56; }
+:is(#report-content, #report-edit-surface) span[data-bg="blue"] { background-color: #7ba2fb; }
+:is(#report-content, #report-edit-surface) span[data-bg="purple"] { background-color: #ad82f7; }
+#report-content h1 :is([data-fg], [data-bg]) { -webkit-text-fill-color: currentColor; }
+#report-content [data-fg] :is(strong, em, u, a, code),
+#report-edit-surface :is([data-fg], font[color], span[style*="color"]) :is(strong, em, u) {
+  color: inherit;
+  text-decoration-color: currentColor;
+}
+#report-content [data-fg] .r-player-host::part(ref),
+#report-content [data-fg] .r-cluster-host::part(pill) { color: inherit; }
+#report-content [data-bg] .r-cluster-host::part(pill) { background: transparent; }
+#report-content :is(strong, b) :is(.r-player-host, .r-cluster-host)::part(ref),
+#report-content :is(strong, b) .r-cluster-host::part(pill) { font-weight: inherit; }
+:is(#report-content, #report-edit-surface) :is(del, s, strike) { text-decoration-line: line-through; }
+:is(#report-content, #report-edit-surface) u { text-decoration-line: underline; }
+:is(#report-content, #report-edit-surface) em { font-style: italic; }

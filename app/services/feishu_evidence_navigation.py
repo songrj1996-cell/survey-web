@@ -13,6 +13,8 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import markdown
 
+from app.core.report_rich_text import ReportInlineExtension
+
 
 _HEADING = re.compile(r"^(#{2,6})[ \t]+(.+?)\s*$")
 _PART_HEADING = re.compile(r"^Part\s+([0-9]+)\b")
@@ -32,7 +34,7 @@ class _InlineText(HTMLParser):
 
 def _plain_text(value: str) -> str:
     parser = _InlineText()
-    parser.feed(markdown.markdown(value))
+    parser.feed(markdown.markdown(value, extensions=[ReportInlineExtension()]))
     return "".join(parser.parts).strip()
 
 

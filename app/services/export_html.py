@@ -16,6 +16,7 @@ from fastapi import HTTPException
 import markdown
 
 from app.core import config
+from app.core.report_rich_text import PALETTE_CSS, ReportInlineExtension, color_attributes
 from app.core.runtime_logging import runtime_log
 from app.services import report_source_translation as translation
 from app.services.auth import _current_login
@@ -44,7 +45,7 @@ _TRAILING_DENG = re.compile(r"\s*等(?=$|[\s，。、；：！？,.!?:;）)])")
 _CORE = re.compile(r"^(?:[一二三四五六七八九十0-9]+[、.．)）]\s*)?核心结论[:：]?$")
 _CASE_PREFIX = re.compile(r"^\s*典型玩家案例(?:\s*[:：｜|]\s*(?=\S)|\s*\n\s*(?=R\d+)|(?:\s*[:：])?\s*$)")
 _TAGS = frozenset(
-    "h1 h2 h3 h4 h5 h6 p strong b em i del s br hr ul ol li blockquote pre code "
+    "h1 h2 h3 h4 h5 h6 p strong b em i del s u span br hr ul ol li blockquote pre code "
     "table thead tbody tr th td sup sub".split()
 )
 _SOURCE_ONLY = re.compile(r"<!-- sources -->(.*?)<!-- /sources -->", re.S)
@@ -244,7 +245,8 @@ class _Body(HTMLParser):
             if tag != "h1":
                 self.parts.append(f'<{tag} id="section-{len(self.toc) + 1}">')
                 return
-        self.parts.append(f"<{tag}>")
+        safe_attrs = color_attributes(attrs) if tag == "span" else ""
+        self.parts.append(f"<{tag}{safe_attrs}>")
 
     def handle_endtag(self, tag):
         if self.skip:
@@ -343,9 +345,11 @@ def _dossiers(snapshot, refs):
 
 def _prepare(snapshot):
     mode = snapshot.get("mode") or (snapshot.get("plan") or {}).get("mode", "")
-    md = _prep_export_md(prepare_report_markdown(snapshot, "body"), mode=mode)
+    md = _prep_export_md(prepare_report_markdown(snapshot, "body"), mode=mode, manual=snapshot.get("kind") == "manual")
     body = _Body()
-    body.feed(markdown.markdown(md, extensions=["tables", "sane_lists", "fenced_code", "nl2br"]))
+    body.feed(markdown.markdown(md, extensions=[
+        "tables", "sane_lists", "fenced_code", "nl2br", ReportInlineExtension(),
+    ]))
     body.close()
     players = _dossiers(snapshot, body.refs)
     title = str(snapshot.get("title") or body.title or "调研报告").strip() or "调研报告"
@@ -495,7 +499,7 @@ def _document(title, version, body, players, failed):
     toc = "".join(body.toc) or '<li><a class="exp-toc__link" href="#report">报告正文</a></li>'
     return Template(template).substitute(
         title=escape(title), meta=escape(" · ".join(meta)), toc=toc, body=body.render(players),
-        players=embedded,
+        players=embedded, palette_css=PALETTE_CSS,
     ).encode("utf-8")
 
 

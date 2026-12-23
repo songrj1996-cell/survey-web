@@ -1435,6 +1435,8 @@ for (const [id, action] of [
 function applyCoreHighlight() {
   const content = $('report-content');
   if (!content) return;
+  // Replacing textContent would flatten the manual version's inline markup.
+  const keepFormatting = node => content.dataset?.manual === 'true' && node.children.length;
 
   const detailDividerText = '以下为详细信息，各位可以按需查看';
   const isDetailDivider = el => {
@@ -1446,7 +1448,7 @@ function applyCoreHighlight() {
 
   const detailDivider = Array.from(content.querySelectorAll('p')).find(isDetailDivider) || null;
   if (detailDivider) {
-    detailDivider.textContent = detailDividerText;
+    if (!keepFormatting(detailDivider)) detailDivider.textContent = detailDividerText;
     detailDivider.classList.add('report-detail-divider');
   }
 
@@ -1471,7 +1473,7 @@ function applyCoreHighlight() {
     const match = title.match(/^核心结论\s*(?:（(.+)）|\((.+)\))$/);
     const sampleNote = (match?.[1] || match?.[2] || '').trim();
     // 必须以明确的样本数量开头，避免移动业务限定标题中的普通文字。
-    if (!sampleCountPattern.test(sampleNote)) continue;
+    if (!sampleCountPattern.test(sampleNote) || keepFormatting(h)) continue;
     h.textContent = '核心结论';
     const next = h.nextElementSibling;
     if (!['P', 'BLOCKQUOTE'].includes(next?.tagName) || next.textContent.trim() !== sampleNote) {
@@ -1512,7 +1514,7 @@ function applyCoreHighlight() {
     if (el && el === note) el = el.nextElementSibling;
     while (el && el.tagName !== 'H1' && el.tagName !== 'H2') {
       if (isDetailDivider(el)) break;
-      if (el.tagName === 'H3') {
+      if (el.tagName === 'H3' && !keepFormatting(el)) {
         el.textContent = el.textContent.replace(/\s*[:：]\s*关键发现\s*$/, '').trim();
       }
       toWrap.push(el);
@@ -2727,12 +2729,14 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
 
   const reportContent = $('report-content');
   reportContent.dataset.viewMode = state.viewMode;
+  const manual = ctx.versions?.some(item => item.version === activeVersionNumber(ctx) && item.kind === 'manual');
+  reportContent.dataset.manual = String(!!manual);
   try {
-    const html = renderMarkdown(prepareReportMarkdownForPreview(md));
-    if (ctx.versions?.some(item => item.version === activeVersionNumber(ctx) && item.kind === 'manual')) {
-      renderManualBody(reportContent, html);
+    const preview = prepareReportMarkdownForPreview(md);
+    if (manual) {
+      renderManualBody(reportContent, manualPreviewHtml(preview));
     } else {
-      reportContent.innerHTML = html;
+      reportContent.innerHTML = renderMarkdown(preview);
     }
   } catch (error) {
     console.error('[report] Markdown render failed, falling back to plain text:', error);
@@ -4079,6 +4083,35 @@ document.addEventListener('click', event => {
   }
 }, true);
 
+// Let marked identify blocks (including fenced/indented code), then use the
+// editor's pairs for emphasis adjacent to Chinese punctuation and *** runs.
+function manualPreviewHtml(markdown) {
+  const tokens = marked.lexer(markdown);
+  function formatLine(text) {
+    let source = '', offset = 0;
+    for (const token of window.ReportEditor.inlineTokens(text)) {
+      if (!/^[*~_]/.test(token.raw)) continue;
+      source += text.slice(offset, token.index) + token.markup;
+      offset = token.index + token.raw.length;
+    }
+    return source + text.slice(offset);
+  }
+  function format(fragment) {
+    const text = fragment.text;
+    if (!fragment.tokens || !text || !/[*~_]/.test(text)) return;
+    const source = text.split('\n').map(formatLine).join('\n');
+    if (source !== text) fragment.tokens = marked.Lexer.lexInline(source);
+  }
+  marked.walkTokens(tokens, token => {
+    if (['paragraph', 'heading', 'text'].includes(token.type)) format(token);
+    if (token.type === 'table') {
+      token.header.forEach(format);
+      token.rows.forEach(row => row.forEach(format));
+    }
+  });
+  return marked.parser(tokens);
+}
+
 // Treat Markdown submitted through the save API as untrusted, even when the
 // original edit did not go through the plain-text clipboard handler.
 function renderManualBody(content, html) {
@@ -4092,7 +4125,8 @@ function renderManualBody(content, html) {
     }
     for (const attr of [...node.attributes]) {
       if (node.tagName === 'A' && attr.name === 'href' && /^https?:\/\//i.test(attr.value)) continue;
-      if (attr.name === 'align' && /^(center|left|right)$/.test(attr.value)) continue;
+      if (node.tagName === 'SPAN' && window.ReportEditor.isColor(attr.name, attr.value)) continue;
+      if (['TD', 'TH'].includes(node.tagName) && attr.name === 'align' && /^(center|left|right)$/.test(attr.value)) continue;
       if (node.tagName === 'OL' && attr.name === 'start' && /^\d+$/.test(attr.value)) continue;
       node.removeAttribute(attr.name);
     }

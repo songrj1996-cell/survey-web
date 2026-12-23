@@ -451,7 +451,7 @@ class VersionExportTests(TemporaryHistoryMixin, unittest.IsolatedAsyncioTestCase
 
     async def test_session_word_pdf_markdown_and_feishu_data_select_version(self):
         sess = _versioned_session()
-        identity = lambda report_md, mode: report_md
+        identity = lambda report_md, mode, *, manual: report_md
         with (
             patch.object(export_download, "get_session", return_value=sess),
             patch.object(export_download, "_prep_export_md", side_effect=identity),
@@ -499,7 +499,7 @@ class VersionExportTests(TemporaryHistoryMixin, unittest.IsolatedAsyncioTestCase
     async def test_history_word_pdf_and_markdown_select_version(self):
         sess = _versioned_session()
         report_history.save_to_history(sess["id"], sess)
-        identity = lambda report_md, mode: report_md
+        identity = lambda report_md, mode, *, manual: report_md
         missing_session = HTTPException(status_code=404)
         with (
             patch.object(history_service, "get_session", side_effect=missing_session),
