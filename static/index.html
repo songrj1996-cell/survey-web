@@ -13,7 +13,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/style.css?v=115" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
-  <link rel="stylesheet" href="/static/report-sources.css?v=7" />
+  <link rel="stylesheet" href="/static/report-sources.css?v=8" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
 </head>
 
@@ -611,6 +611,7 @@
                   <div class="report-version-picker__menu" id="report-version-menu" role="listbox"
                     aria-label="选择报告版本" hidden></div>
                 </div>
+                <button class="report-manual-pill" id="report-manual-version" type="button" hidden>手工版</button>
                 <button class="report-version-bar__manage" id="btn-report-version-manage" type="button" hidden>管理版本</button>
               </div>
               <div class="report-toolbar__history-meta" id="report-history-meta" hidden>
@@ -621,6 +622,12 @@
             </div>
           </div>
           <div class="report-toolbar__actions">
+            <button class="btn btn--ghost" id="btn-report-edit" type="button" hidden disabled
+              aria-controls="report-edit-toolbar report-edit-surface">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M14 5l5 5m-16 11 1-5L17 3a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L8 20z"/>
+              </svg>编辑正文
+            </button>
             <button class="btn btn--ghost" id="btn-report-postwrite-review" type="button" hidden
               aria-haspopup="dialog" aria-expanded="false" aria-controls="postwrite-review-drawer" data-review-only="true">结论与统计核验</button>
             <button class="btn btn--ghost" id="btn-report-regenerate" type="button">重新生成整份报告</button>
@@ -740,6 +747,25 @@
                 <ul class="report-toc__list" id="report-toc-list"></ul>
               </nav>
               <div class="report-body">
+                <div class="report-edit-toolbar" id="report-edit-toolbar" role="toolbar" aria-label="编辑报告正文" hidden>
+                  <div class="report-edit-formats">
+                    <select data-style aria-label="段落样式">
+                      <option value="p">正文</option>
+                      <option value="h2">二级标题</option>
+                      <option value="h3">三级标题</option>
+                    </select>
+                    <button type="button" data-format="bold" aria-pressed="false" aria-label="加粗" title="加粗 (Ctrl+B)">B</button>
+                    <button type="button" data-format="ul" aria-pressed="false">• 列表</button>
+                    <button type="button" data-format="ol" aria-pressed="false">1. 编号</button>
+                    <button type="button" data-format="blockquote" aria-pressed="false">❝ 引用</button>
+                  </div>
+                  <div class="report-edit-actions">
+                    <button type="button" id="btn-report-edit-discard">放弃</button>
+                    <button type="button" id="btn-report-edit-save" title="只保留最后一次保存的手工版，机器版不变">保存为手工版</button>
+                  </div>
+                </div>
+                <div class="report-content markdown-body" id="report-edit-surface" hidden role="textbox"
+                  aria-label="报告正文" aria-multiline="true" spellcheck="false"></div>
                 <div class="comparison-validation-alert" id="comparison-validation-alert" data-status="needs_review" hidden>
                   <div class="comparison-validation-alert__copy">
                     <strong id="comparison-validation-alert-title">统计比较校验需要关注</strong>
@@ -2276,17 +2302,18 @@
   <script src="/static/js/core/feature-permissions.js?v=7"></script>
   <script src="/static/js/core/excel-sheet-picker.js?v=1"></script>
   <script src="/static/js/features/report-sources.js?v=6"></script>
-  <script src="/static/js/features/survey.js?v=52"></script>
+  <script src="/static/js/features/survey.js?v=53"></script>
   <script src="/static/js/features/survey-entry.js?v=13"></script>
   <script src="/static/js/features/questionnaire-sources.js?v=6"></script>
   <script src="/static/js/features/report-postwrite-review.js?v=11"></script>
   <script src="/static/js/features/admin-cost.js?v=3"></script>
   <script src="/static/js/features/report-charts.js?v=3"></script>
-  <script src="/static/js/features/report.js?v=88"></script>
+  <script src="/static/js/features/report-editor.js?v=1"></script>
+  <script src="/static/js/features/report.js?v=89"></script>
   <script src="/static/js/features/profile.js?v=5"></script>
   <script src="/static/js/features/model-settings.js?v=9"></script>
   <script src="/static/js/features/settings.js?v=51"></script>
-  <script src="/static/js/features/history.js?v=44"></script>
+  <script src="/static/js/features/history.js?v=45"></script>
   <script src="/static/js/features/interview.js?v=10"></script>
   <script src="/static/js/features/interview-v2.js?v=8"></script>
   <script src="/static/js/features/reward-roster.js?v=5"></script>

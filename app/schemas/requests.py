@@ -44,6 +44,12 @@ class ReportVersionRequest(BaseModel):
     audit_scope: ReportAuditSelectionScope | ReportAuditFullScope | None = Field(default=None, discriminator="mode")
 
 
+class ManualReportEditRequest(BaseModel):
+    model_config = {"strict": True}
+    report_md: str
+    base_version: int | str | None = None
+
+
 class ReportSourceTranslationRequest(BaseModel):
     version: int = Field(ge=1)
     history_id: str | None = Field(default=None, max_length=128)

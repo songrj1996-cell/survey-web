@@ -216,7 +216,7 @@ function groupHistorySurveys(items) {
 }
 
 function historyVersionCount(item) {
-  return Number(item.version_count || item.version_cards?.length || item.report_versions?.length) || 1;
+  return Number(item.version_cards?.length || item.report_versions?.length || item.version_count) || 1;
 }
 
 function historyGroupStats(items) {
@@ -338,19 +338,24 @@ function renderHistoryVersionPanel(item, side) {
         <button class="hist-small-btn" type="button" data-hist-close-versions>收起 ✕</button>
       </div>
       <div class="hist-ver-panel__rows">
-        ${[...item.version_cards].sort((a, b) => b.version - a.version).map(version => renderHistoryVersionRow(item.id, version)).join('')}
+        ${[...item.version_cards].sort((a, b) => b.version - a.version).map(version => renderHistoryVersionRow(item.id, version, item.version_cards)).join('')}
       </div>
     </div>`;
 }
 
-function renderHistoryVersionRow(historyId, version) {
+function renderHistoryVersionRow(historyId, version, cards = []) {
+  const manual = version.kind === 'manual';
+  const label = manual ? '手工版' : 'V' + esc(version.version);
   const duration = formatReportDuration(version.report_duration_seconds);
   const time = [formatTime(version.created_at) || '时间未记录', duration].filter(Boolean).join(' · ');
   const target = version.rerun_details?.target_label;
   const qa = version.qa_count > 0 ? `已追问 ${version.qa_count} 轮` : version.has_qa ? '已追问' : '';
   let revision = '首次生成';
-  if (version.kind !== 'initial') {
-    const base = version.base_version != null ? `基于 V${version.base_version} ` : '';
+  if (manual) {
+    revision = `基于 V${version.base_version} · 最后保存于 ${time}`;
+  } else if (version.kind !== 'initial') {
+    const fromManual = cards.some(v => v.kind === 'manual' && v.version === version.base_version);
+    const base = fromManual ? '基于手工版 ' : version.base_version != null ? `基于 V${version.base_version} ` : '';
     const action = target ? `局部重做（${target}）` : '重新生成';
     revision = [base + action, version.instruction].filter(Boolean).join(' · ');
   }
@@ -358,7 +363,7 @@ function renderHistoryVersionRow(historyId, version) {
     <div class="hist-ver-row${version.is_active ? ' hist-ver-row--current' : ''}">
       <div class="hist-ver-row__main">
         <div class="hist-ver-row__meta">
-          <span class="hist-ver-row__number">V${esc(version.version)}</span>
+          <span class="hist-ver-row__number${manual ? ' report-manual-pill' : ''}" title="${esc(revision)}">${label}</span>
           ${version.is_active ? '<span class="hist-ver-row__current">当前生效</span>' : ''}
           ${renderHistoryModePill(version.display_report_mode, true)}
           ${qa ? `<span class="hist-ver-row__qa">${esc(qa)}</span>` : ''}
@@ -366,7 +371,7 @@ function renderHistoryVersionRow(historyId, version) {
         </div>
         <div class="hist-ellipsis" title="${esc(revision)}">${esc(revision)}</div>
       </div>
-      <button class="hist-small-btn hist-ver-row__open" type="button" data-hist-open-version="${esc(version.version)}" data-hist-entry-id="${esc(historyId)}">打开 V${esc(version.version)}</button>
+      <button class="hist-small-btn hist-ver-row__open" type="button" data-hist-open-version="${esc(version.version)}" data-hist-entry-id="${esc(historyId)}">打开 ${label}</button>
     </div>`;
 }
 
@@ -436,7 +441,8 @@ function historyQaMeta(h) {
   if (h.mode === 'comment') return { key: 'disabled', label: '无追问功能' };
   if (Array.isArray(h.qa_versions)) {
     if (!h.qa_versions.length) return { key: 'pending', label: '未追问' };
-    const versions = [...h.qa_versions].sort((a, b) => a - b).map(version => `V${version}`);
+    const versions = [...h.qa_versions].sort((a, b) => a - b).map(version =>
+      h.version_cards?.some(v => v.kind === 'manual' && v.version === version) ? '手工版' : `V${version}`);
     const label = historyVersionCount(h) > 1 ? `已追问（${versions.join('、')}）` : '已追问';
     return { key: 'done', label };
   }
@@ -572,6 +578,7 @@ $('history-body').addEventListener('click', async e => {
 });
 
 async function openHistoryEntry(id, version = null, { when = null, quiet = false } = {}) {
+  if (state.reportEdit && (when || !discardReportEdit())) return false;
   if (state.qaLoading || state.reportVersionLoading) {
     showToast('当前操作完成后才能切换历史报告', 'info');
     return;
@@ -688,6 +695,7 @@ async function openHistoryEntry(id, version = null, { when = null, quiet = false
 }
 
 function startHistoryTitleEdit(card) {
+  if (state.reportEdit && !discardReportEdit()) return;
   if (state.qaLoading || state.reportVersionLoading || state.historyLoading || state.sessionReport.running) {
     showToast('当前操作完成后才能修改报告名称', 'info');
     return;

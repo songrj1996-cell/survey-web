@@ -11,7 +11,10 @@ from app.services.report_modes import is_retired_quick_report, MODE_SNAPSHOT_FIE
 from app.services.report_postwrite_inputs import version_audit_body_index
 
 
-_VERSION_KINDS = {"initial", "regenerate"}
+_VERSION_KINDS = {"initial", "regenerate", "manual"}
+# Existing source, export and QA endpoints use positive integer version IDs.
+# Reserve a separate ID so inserting the editable slot never renumbers V1…V5.
+_MANUAL_VERSION = 1_000_000_000
 _MIRROR_FIELDS = (
     *MODE_SNAPSHOT_FIELDS,
     "report_md",
@@ -85,6 +88,19 @@ def _optional_version_number(value) -> int | None:
     return _version_number(value)
 
 
+def machine_version_count(versions: list[dict]) -> int:
+    return sum(item.get("kind") != "manual" for item in versions)
+
+
+def _target_number(versions: list[dict], version) -> int:
+    if isinstance(version, str) and version.strip().lower() == "manual":
+        for item in versions:
+            if item["kind"] == "manual":
+                return item["version"]
+        raise ValueError("手工版不存在")
+    return _version_number(version)
+
+
 def _report_title(report_md: str) -> str:
     match = re.search(r"^#\s+(.+?)$", report_md or "", re.MULTILINE)
     return match.group(1).strip() if match else ""
@@ -114,7 +130,7 @@ def _snapshot_from(
     if not resolved_kind:
         resolved_kind = "initial" if result["version"] == 1 else "regenerate"
     if resolved_kind not in _VERSION_KINDS:
-        raise ValueError("报告版本类型必须是 initial 或 regenerate")
+        raise ValueError("报告版本类型必须是 initial、regenerate 或 manual")
     result["kind"] = resolved_kind
 
     raw_base_version = snapshot.get("base_version") if base_version is None else base_version
@@ -225,6 +241,7 @@ def _report_version_entries(source: dict, *, materialize: bool = False) -> list[
                 "base_version": None,
                 "instruction": "",
                 "created_at": source.get("created_at", ""),
+                **{key: source[key] for key in ("report_mode", "mode", "plan") if key in source},
             },
             fallback=source,
             materialize=materialize,
@@ -241,9 +258,14 @@ def _report_version_entries(source: dict, *, materialize: bool = False) -> list[
     entries.sort(key=lambda entry: entry[0]["version"])
 
     previous_version = None
+    have_manual = False
     for item, _ in entries:
         if item["version"] == previous_version:
             raise ValueError("报告版本号不能重复")
+        if item["kind"] == "manual":
+            if have_manual:
+                raise ValueError("每份报告只能有一个手工版")
+            have_manual = True
         if item["kind"] == "regenerate" and item["base_version"] is None:
             item["base_version"] = previous_version
         previous_version = item["version"]
@@ -266,14 +288,15 @@ def _next_version_number(
     *,
     minimum: int | None = None,
 ) -> int:
-    floor = max((item["version"] for item in versions), default=0) + 1
+    floor = max((item["version"] for item in versions if item["kind"] != "manual"), default=0) + 1
     if minimum is not None:
         floor = max(floor, minimum)
     try:
         configured = _optional_version_number(source.get("next_report_version"))
     except ValueError:
         configured = None
-    return max(floor, configured or 1)
+    number = max(floor, configured or 1)
+    return number + 1 if any(item["version"] == number for item in versions) else number
 
 
 def resolve_report_version(source: dict, version=None) -> dict:
@@ -284,7 +307,7 @@ def resolve_report_version(source: dict, version=None) -> dict:
     target = (
         _active_version_number(source, [snapshot for snapshot, _ in entries])
         if version is None
-        else _version_number(version)
+        else _target_number([snapshot for snapshot, _ in entries], version)
     )
     for item, _ in entries:
         if item["version"] == target:
@@ -318,12 +341,13 @@ def _synced_state(
     *,
     active_version: int,
     minimum_next: int | None = None,
+    stored_versions: list[dict] | None = None,
 ) -> tuple[dict, dict]:
     active_snapshot = next(
         item for item in versions if item["version"] == active_version
     )
     state = {
-        "report_versions": deepcopy(versions),
+        "report_versions": deepcopy(versions if stored_versions is None else stored_versions),
         "active_report_version": active_version,
         "next_report_version": _next_version_number(
             source,
@@ -360,6 +384,52 @@ def sync_active_report_version(source: dict) -> dict:
     return active_snapshot
 
 
+def upsert_manual_report_version(
+    source: dict, *, report_md: str, base_version=None, created_at: str | None = None,
+) -> dict:
+    """Replace only the editable snapshot. Its frozen inputs survive deletion of its base."""
+    if not isinstance(report_md, str) or not report_md.strip():
+        raise ValueError("手工版正文不能为空")
+    manual = resolve_report_version(source, base_version)
+    if not manual["report_md"].strip():
+        raise ValueError("来源版本还没有生成正文")
+    entries = _report_version_entries(source)
+    versions = [item for item, _ in entries]
+    existing = next((v for v in versions if v["kind"] == "manual"), None)
+    number = existing["version"] if existing else _MANUAL_VERSION
+    if not existing and any(v["version"] == number for v in versions):
+        number = max(v["version"] for v in versions) + 1
+
+    # resolve_report_version already returned a detached snapshot. Retain the
+    # exact source materials, but never reuse results tied to the previous text.
+    for field in ("report_audit", "report_llm_usage", "report_completed_at",
+                  "report_duration_seconds", "rerun_details"):
+        manual.pop(field, None)
+    for field in ("mode", "plan"):
+        if field not in manual:
+            value = (manual.get("input_snapshot") or {}).get(field, source.get(field))
+            if value is not None:
+                manual[field] = deepcopy(value)
+    if manual["kind"] != "manual":
+        manual.update(base_version=manual["version"], qa_messages=[], analyst_conv_id="")
+    manual.update(
+        version=number, kind="manual", instruction="", report_md=report_md,
+        title=_report_title(report_md) or manual["title"], report_status="complete",
+        created_at=created_at or beijing_now_iso(), comparison_validation={},
+        qa_context_md=report_md, report_writer_provider="", report_writer_model="",
+    )
+    # Preserve even sparsely populated old machine snapshots exactly. Only a
+    # legacy document without a version list needs its projected V1 persisted.
+    updated = [item for item in versions if item["kind"] != "manual"] + [manual]
+    stored = [raw for item, raw in entries if item["kind"] != "manual"] + [manual]
+    state, committed = _synced_state(
+        source, updated, active_version=number,
+        stored_versions=stored if source.get("report_versions") else None,
+    )
+    _commit_state(source, state)
+    return committed
+
+
 def append_report_version(
     source: dict,
     snapshot: dict,
@@ -376,7 +446,7 @@ def append_report_version(
     snapshot = deepcopy(snapshot)
     record_model_snapshot(snapshot)
     versions = normalize_report_versions(source)
-    if len(versions) >= MAX_REPORT_VERSIONS:
+    if machine_version_count(versions) >= MAX_REPORT_VERSIONS:
         raise ValueError(
             f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个），无法继续追加"
         )
@@ -385,7 +455,7 @@ def append_report_version(
     resolved_kind = str(
         kind or snapshot.get("kind") or ("initial" if not versions else "regenerate")
     ).strip().lower()
-    if resolved_kind not in _VERSION_KINDS:
+    if resolved_kind not in {"initial", "regenerate"}:
         raise ValueError("报告版本类型必须是 initial 或 regenerate")
     if resolved_kind == "initial" and versions:
         raise ValueError("已有报告版本时不能追加 initial 版本")
@@ -500,13 +570,13 @@ def complete_postwrite_audit_version(source: dict, snapshot: dict, *, expected_b
 def update_report_version(source: dict, version, **fields) -> dict:
     """Update one snapshot, materializing a legacy V1 only on this write path."""
     _require_source(source)
-    target = _version_number(version)
     immutable_fields = _IMMUTABLE_UPDATE_FIELDS.intersection(fields)
     if immutable_fields:
         names = ", ".join(sorted(immutable_fields))
         raise ValueError(f"报告版本不可修改这些字段：{names}")
 
     versions = normalize_report_versions(source)
+    target = _target_number(versions, version)
     current = next(
         (item for item in versions if item["version"] == target),
         None,
@@ -537,8 +607,8 @@ def update_report_version(source: dict, version, **fields) -> dict:
 def delete_report_version(source: dict, version) -> dict:
     """Delete one snapshot; the last remaining snapshot is protected."""
     _require_source(source)
-    target = _version_number(version)
     versions = normalize_report_versions(source)
+    target = _target_number(versions, version)
     deleted = next(
         (item for item in versions if item["version"] == target),
         None,
@@ -551,11 +621,12 @@ def delete_report_version(source: dict, version) -> dict:
     old_active = _active_version_number(source, versions)
     remaining = [item for item in versions if item["version"] != target]
     active_version = (
-        max(item["version"] for item in remaining)
+        max((item["version"] for item in remaining if item["kind"] != "manual"),
+            default=remaining[0]["version"])
         if old_active == target
         else old_active
     )
-    minimum_next = max(item["version"] for item in versions) + 1
+    minimum_next = _next_version_number(source, versions)
     state, _ = _synced_state(
         source,
         remaining,

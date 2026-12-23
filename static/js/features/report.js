@@ -725,14 +725,14 @@ function normalizeReportVersions(versions) {
         if (!Number.isFinite(version)) return null;
         const kind = item.kind || '';
         const rawInstruction = String(item.instruction || '').trim();
-        const isRerun = kind === 'regenerate' || kind === 'rerun' || item.base_version != null;
+        const isRerun = kind !== 'manual' && (kind === 'regenerate' || kind === 'rerun' || item.base_version != null);
         return {
           version,
-          label: item.label || `V${version}`,
+          label: kind === 'manual' ? '手工版' : item.label || `V${version}`,
           created_at: item.created_at || '',
           instruction: rawInstruction || (isRerun ? EMPTY_RERUN_INSTRUCTION : ''),
           kind,
-          base_version: toFiniteVersion(item.base_version),
+          base_version: item.base_version == null ? null : toFiniteVersion(item.base_version),
           title: item.title || '',
           report_style: 'full',
           report_mode: item.report_mode || 'insight',
@@ -767,7 +767,7 @@ async function ensureQuickRegenerationAllowed() {
   const ctx = activeReportCtx();
   if (ctx.reportMode !== 'quick') return true;
   if (quickRegenerationChecking) return false;
-  const full = () => (ctx.versions || []).length >= Number(ctx.maxVersions || 5);
+  const full = () => (ctx.versions || []).filter(item => item.kind !== 'manual').length >= Number(ctx.maxVersions || 5);
   const notifyFull = () => showToast(`报告版本已达上限（${ctx.maxVersions || 5} 个），请先删除一个旧版本。`, 'info', 7000);
   if (full()) { notifyFull(); return false; }
   const reportId = activeReportId(), mode = state.viewMode, version = activeVersionNumber();
@@ -797,7 +797,7 @@ async function ensureQuickRegenerationAllowed() {
 
 function reportInteractionBusy({allowQuickAuditRead = false} = {}) {
   return !!(
-    quickRegenerationChecking || (!allowQuickAuditRead && activeQuickAudit) || state.sessionReport.running
+    state.reportEdit || quickRegenerationChecking || (!allowQuickAuditRead && activeQuickAudit) || state.sessionReport.running
     || partialRerunRunning
     || state.qaLoading
     || state.reportVersionLoading
@@ -807,7 +807,7 @@ function reportInteractionBusy({allowQuickAuditRead = false} = {}) {
 
 function activeReportInteractionBusy() {
   return !!(
-    quickRegenerationChecking || (activeQuickAudit && quickAuditViewMatches(activeQuickAudit)) || partialRerunRunning
+    state.reportEdit || quickRegenerationChecking || (activeQuickAudit && quickAuditViewMatches(activeQuickAudit)) || partialRerunRunning
     ||
     state.qaLoading
     || state.reportVersionLoading
@@ -818,6 +818,17 @@ function activeReportInteractionBusy() {
 
 function updateReportActionAvailability() {
   const busy = activeReportInteractionBusy();
+  const editBtn = $('btn-report-edit');
+  if (editBtn) {
+    const ctx = activeReportCtx();
+    const writable = ctx?.canEdit !== false && window.PlatformPermissions?.canUse('survey') !== false;
+    const ready = activeReportId() && activeVersionNumber(ctx) && ctx?.reportMd?.trim()
+      && (!ctx.reportStatus || ['complete', 'partial'].includes(ctx.reportStatus));
+    editBtn.hidden = !writable || !!state.reportEdit;
+    editBtn.disabled = !writable || !ready || reportInteractionBusy() || ctx?.reportAudit?.status === 'running'
+      || (state.viewMode === 'session' && window.ReportJobs?.currentSessionJob?.()?.status === 'running');
+    editBtn.title = editBtn.disabled ? '报告生成、核验或其他操作完成后可编辑' : '保留全部机器版，只更新唯一的手工版';
+  }
   const renameBtn = $('btn-report-rename');
   if (renameBtn) renameBtn.disabled = !activeReportId() || busy;
   const regenerateBtn = $('btn-report-regenerate');
@@ -831,7 +842,7 @@ function updateReportActionAvailability() {
   const partialRerunBtn = $('btn-report-partial-rerun');
   if (partialRerunBtn) {
     const ctx = activeReportCtx();
-    const postwrite = !!ctx?.reportAudit;
+    const postwrite = !!ctx?.reportAudit || ctx?.inputSnapshot?.report_engine === 'postwrite-v1';
     const readOnly = ctx?.canEdit === false || window.PlatformPermissions?.canUse('survey') === false;
     partialRerunBtn.disabled = !activeReportId() || busy || postwrite || readOnly;
     partialRerunBtn.title = readOnly ? '当前报告仅可查看'
@@ -853,21 +864,22 @@ function updateReportActionAvailability() {
   const sessionBtn = $('btn-report-session');
   const historyBtn = $('btn-report-history');
   const backBtn = $('btn-report-back-session');
-  if (sessionBtn) sessionBtn.disabled = (state.qaLoading || state.reportVersionLoading || state.historyLoading) || !hasSession;
-  if (historyBtn) historyBtn.disabled = state.qaLoading || state.reportVersionLoading || state.historyLoading;
+  if (sessionBtn) sessionBtn.disabled = !!state.reportEdit?.saving || state.qaLoading || state.reportVersionLoading || state.historyLoading || !hasSession;
+  if (historyBtn) historyBtn.disabled = !!state.reportEdit?.saving || state.qaLoading || state.reportVersionLoading || state.historyLoading;
   if (backBtn) backBtn.disabled = busy;
   if (busy) $('export-dropdown-menu')?.classList.remove('open');
 }
 
 function syncReportVersionMeta(target, meta = {}) {
   if (!target) return;
+  if (typeof meta.can_edit === 'boolean') target.canEdit = meta.can_edit;
   const normalized = normalizeReportVersions(meta.versions ?? target.versions);
   target.versions = normalized;
   target.versionInstructions = target.versionInstructions || {};
   normalized.forEach(item => {
     if (item.instruction) target.versionInstructions[item.version] = item.instruction;
   });
-  const latestVersion = normalized.at(-1);
+  const latestVersion = normalized.filter(item => item.kind !== 'manual').at(-1);
   target.lastVersionInstruction = latestVersion?.kind === 'regenerate'
     ? latestVersion.instruction
     : '';
@@ -931,9 +943,13 @@ function activeVersionNumber(ctx = activeReportCtx()) {
 }
 
 function reportVersionRevisionText(item) {
+  if (item?.kind === 'manual') {
+    const saved = formatBeijingTime(item.created_at, {fallback: '时间未记录'});
+    return `基于 V${item.base_version} · 最后保存于 ${saved}`;
+  }
   const details = item?.rerun_details || {};
   if (details.target_label) {
-    const base = details.base_version ? `基于 V${details.base_version}` : '局部重做';
+    const base = details.base_version ? `基于 ${reportVersionLabel(details.base_version)}` : '局部重做';
     const changed = Array.isArray(details.changed_sections)
       ? details.changed_sections.join('、')
       : '';
@@ -949,6 +965,7 @@ function withOptionalVersion(url, version) {
 
 // 任务结果读取失败返回 null 以便回退归档。用户已切走时返回 false，停止导航。
 async function loadSessionReportVersion(version, {job = null, when = null} = {}) {
+  if (state.reportEdit && (when || !discardReportEdit())) return false;
   const requestId = ++reportVersionLoadSerial;
   const sessionId = state.sessionId;
   const mode = currentMode;
@@ -1011,6 +1028,7 @@ async function loadSessionReportVersion(version, {job = null, when = null} = {})
 }
 
 async function loadHistoryReportVersion(version) {
+  if (state.reportEdit && !discardReportEdit()) return false;
   const requestId = ++reportVersionLoadSerial;
   const historyId = state.historyReport.id;
   reportVersionLoadTarget = version;
@@ -1073,15 +1091,26 @@ function updateReportVersionUi() {
   const displayedVersion = state.reportVersionLoading && reportVersionLoadTarget != null
     ? reportVersionLoadTarget
     : activeVersionNumber(ctx) || versions.at(-1)?.version;
-  const pickerDisabled = !hasVersions
+  const pickerDisabled = !hasVersions || !!state.reportEdit?.saving
     || state.qaLoading
     || state.reportVersionLoading
     || state.historyLoading
     || (state.viewMode === 'session' && state.sessionReport.running);
-  if (value) value.textContent = displayedVersion ? `V${displayedVersion}` : '';
+  const manual = versions.find(item => item.kind === 'manual');
+  const isManual = !!manual && manual.version === displayedVersion;
+  const manualBtn = $('report-manual-version');
+  if (manualBtn) {
+    manualBtn.hidden = !manual || isManual;
+    manualBtn.disabled = pickerDisabled;
+    manualBtn.title = manual ? reportVersionRevisionText(manual) : '';
+    manualBtn.dataset.reportVersionOption = manual?.version || '';
+  }
+  if (value) value.textContent = isManual ? '手工版' : displayedVersion ? `V${displayedVersion}` : '';
   if (trigger) {
     trigger.disabled = pickerDisabled;
-    trigger.title = isVersionRunning ? `正在生成 V${generatingVersion}` : '选择报告版本';
+    trigger.classList.toggle('report-manual-pill', isManual);
+    trigger.title = isManual ? reportVersionRevisionText(manual)
+      : isVersionRunning ? `正在生成 V${generatingVersion}` : '选择报告版本';
   }
   if (menu) {
     menu.innerHTML = versions.map(item => {
@@ -1091,7 +1120,8 @@ function updateReportVersionUi() {
       return `
         <button class="report-version-picker__option${isSelected ? ' report-version-picker__option--selected' : ''}"
           type="button" role="option" aria-selected="${isSelected}" data-report-version-option="${item.version}">
-          <span class="report-version-picker__option-version">V${item.version}${isActive ? ' · 当前生效' : ''}</span>
+          <span class="report-version-picker__option-version${item.kind === 'manual' ? ' report-manual-pill' : ''}"
+            title="${esc(revision)}">${esc(item.label)}${isActive ? ' · 当前生效' : ''}</span>
           <span class="report-version-picker__option-note">${esc(revision)}</span>
         </button>`;
     }).join('');
@@ -1930,7 +1960,7 @@ function buildTOC() {
   const toc = $('report-toc');
   const tocList = $('report-toc-list');
   if (!toc || !tocList) return;
-  const content = $('report-content');
+  const content = state.reportEdit ? $('report-edit-surface') : $('report-content');
   if (!content) return;
   // 选取 h1/h2/h3，跳过第一个 h1（报告大标题）
   const headings = Array.from(content.querySelectorAll('h1, h2, h3'));
@@ -1949,10 +1979,10 @@ function buildTOC() {
   if (!filtered.length) return;
   const links = [];
   filtered.forEach((h, idx) => {
-    if (!h.id) h.id = `toc-h-${idx}`;
+    if (!h.id && !state.reportEdit) h.id = `toc-h-${idx}`;
     const li = document.createElement('li');
     const a = document.createElement('a');
-    a.href = `#${h.id}`;
+    a.href = `#${h.id || 'report-edit-surface'}`;
     const headingTitle = h.textContent;
     a.textContent = headingTitle;
     a.title = headingTitle;
@@ -1962,7 +1992,8 @@ function buildTOC() {
       e.preventDefault();
       revealReportTarget(h);
       if (reportBody) {
-        const top = h.getBoundingClientRect().top - reportBody.getBoundingClientRect().top + reportBody.scrollTop - 24;
+        const inset = state.reportEdit ? $('report-edit-toolbar').offsetHeight : 0;
+        const top = h.getBoundingClientRect().top - reportBody.getBoundingClientRect().top + reportBody.scrollTop - 24 - inset;
         reportBody.scrollTo({ top, behavior: 'smooth' });
       } else {
         h.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -2172,6 +2203,11 @@ function applyQAAvailability() {
   const input = $('qa-input');
   const btn = $('btn-qa-send');
   if (!input || !btn) return;
+  if (state.reportEdit) {
+    input.placeholder = '保存或放弃本次编辑后可继续追问';
+    input.disabled = btn.disabled = true;
+    return;
+  }
   if (window.PlatformPermissions?.canUse('survey') === false || (state.viewMode === 'history' && state.historyReport.canEdit === false)) {
     input.placeholder = '当前报告仅可查看，不能追加追问';
     input.disabled = true; btn.disabled = true; return;
@@ -2656,7 +2692,7 @@ function renderPostwriteAudit(ctx = activeReportCtx()) {
   review.render(panel, {...model, groups}, {
     reviewKey, running: !!activeQuickAudit && quickAuditViewMatches(activeQuickAudit),
     canEdit: ctx.canEdit !== false && window.PlatformPermissions?.canUse('survey') !== false,
-    busy: reportInteractionBusy(), atVersionLimit: ctx.versions?.length >= ctx.maxVersions,
+    busy: reportInteractionBusy(), atVersionLimit: ctx.versions?.filter(item => item.kind !== 'manual').length >= ctx.maxVersions,
     onResume: scope => action(true, scope), onRegenerate: () => action(false),
     onBackToBody: () => {
       setPostwriteReviewOpen(false, {restoreFocus: false});
@@ -2692,7 +2728,12 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   const reportContent = $('report-content');
   reportContent.dataset.viewMode = state.viewMode;
   try {
-    reportContent.innerHTML = renderMarkdown(prepareReportMarkdownForPreview(md));
+    const html = renderMarkdown(prepareReportMarkdownForPreview(md));
+    if (ctx.versions?.some(item => item.version === activeVersionNumber(ctx) && item.kind === 'manual')) {
+      renderManualBody(reportContent, html);
+    } else {
+      reportContent.innerHTML = html;
+    }
   } catch (error) {
     console.error('[report] Markdown render failed, falling back to plain text:', error);
     reportContent.textContent = md || '';
@@ -2748,6 +2789,7 @@ function switchReportContext(mode) {
     return;
   }
   if (mode === state.viewMode) return;
+  if (state.reportEdit && !discardReportEdit()) return;
   saveActiveReportUi();
   if (mode === 'history') {
     if (!state.historyReport.reportMd) return;
@@ -2891,7 +2933,7 @@ $('report-version-trigger')?.addEventListener('click', e => {
   setReportVersionMenuOpen(trigger.getAttribute('aria-expanded') !== 'true');
 });
 
-$('report-version-menu')?.addEventListener('click', async e => {
+$('report-version-bar')?.addEventListener('click', async e => {
   const option = e.target.closest('[data-report-version-option]');
   if (!option) return;
   e.stopPropagation();
@@ -2939,13 +2981,13 @@ function renderReportVersionManageList() {
     const note = reportVersionRevisionText(item) || EMPTY_RERUN_INSTRUCTION;
     return `<div class="report-version-delete-row">
       <div class="report-version-delete-row__content">
-        <div class="report-version-delete-row__title">V${item.version}${isActive ? ' · 当前生效' : ''}</div>
+        <div class="report-version-delete-row__title">${esc(item.label)}${isActive ? ' · 当前生效' : ''}</div>
         <div class="report-version-delete-row__meta">${esc(formatBeijingTime(item.created_at, { fallback: '生成时间未记录' }))}</div>
         <div class="report-version-delete-row__instruction">${esc(note)}</div>
       </div>
       <div class="report-version-delete-row__actions">
         <button class="btn btn--ghost" type="button" data-history-delete-version="${item.version}"
-          ${versions.length <= 1 || reportInteractionBusy() ? 'disabled' : ''}>删除 V${item.version}</button>
+          ${versions.length <= 1 || reportInteractionBusy() ? 'disabled' : ''}>删除 ${esc(item.label)}</button>
       </div>
     </div>`;
   }).join('');
@@ -2969,7 +3011,8 @@ $('report-version-manage-list')?.addEventListener('click', async e => {
   const version = Number(deleteBtn.dataset.historyDeleteVersion);
   const historyId = String(state.historyReport.id || state.historyId || '');
   if (!Number.isFinite(version) || !historyId) return;
-  if (!window.confirm(`确定删除 V${version} 吗？删除后不可恢复。`)) return;
+  const label = reportVersionLabel(version);
+  if (!window.confirm(`确定删除 ${label} 吗？删除后不可恢复。`)) return;
 
   const requestId = ++reportVersionLoadSerial;
   const previousSelectedVersion = activeVersionNumber(state.historyReport);
@@ -2999,7 +3042,7 @@ $('report-version-manage-list')?.addEventListener('click', async e => {
     if (typeof refreshHistoryEntryAfterGeneration === 'function') {
       await refreshHistoryEntryAfterGeneration(historyId);
     }
-    showToast(`已删除 V${version}`, 'success');
+    showToast(`已删除 ${label}`, 'success');
     if (versions.length <= 1) closeReportVersionManageModal();
     else renderReportVersionManageList();
   } catch (error) {
@@ -3189,7 +3232,7 @@ async function openPartialRerunModal() {
       },
     };
     const missing = capability.missing_scope_keys?.length || 0;
-    $('report-partial-rerun-base').textContent = `基础版本 V${baseVersion}`;
+    $('report-partial-rerun-base').textContent = `基础版本 ${detail.kind === 'manual' ? '手工版' : 'V' + baseVersion}`;
     $('report-partial-rerun-alert').hidden = !missing;
     $('report-partial-rerun-alert-text').textContent = `${missing} 道主观题缺少观点统计，涉及 ${partialRerunContext.selected.part.size} 个 Part`;
     $('report-partial-rerun-skip-ok').checked = true;
@@ -3225,7 +3268,7 @@ async function startPartialRerun() {
   progress.hidden = false;
   delete progress.dataset.failed;
   $('report-partial-rerun-progress-title').textContent = '正在启动后台任务';
-  $('report-partial-rerun-progress-message').textContent = `将基于 V${baseVersion} 处理所选范围`;
+  $('report-partial-rerun-progress-message').textContent = `将基于 ${partialRerunContext.report.versions?.find(item => item.version === baseVersion)?.label || 'V' + baseVersion} 处理所选范围`;
   progress.scrollIntoView({block: 'nearest'});
   updateReportActionAvailability();
   let job;
@@ -3423,8 +3466,14 @@ function downloadReportFile(format, scope = 'body') {
 // A pending translation belongs to this report and version, even after navigation.
 const pendingFeishuEvidence = new Set();
 
+function reportVersionLabel(version) {
+  const ctx = state.viewMode === 'history' ? state.historyReport : state.sessionReport;
+  return ctx?.versions?.find(item => item.version === version)?.kind === 'manual' ? '手工版' : 'V' + version;
+}
+
 function feishuExportTarget() {
-  return JSON.stringify([state.viewMode, activeReportId(), activeVersionNumber()]);
+  const ctx = state.viewMode === 'history' ? state.historyReport : state.sessionReport;
+  return JSON.stringify([state.viewMode, activeReportId(), activeVersionNumber(), ctx?.manualSaveSerial]);
 }
 
 function syncFeishuEvidenceControls(busy = activeReportInteractionBusy()) {
@@ -3503,7 +3552,7 @@ function showFeishuConfirmModal(email) {
 }
 
 async function exportFeishu(scope = 'body') {
-  if (state.reportVersionLoading || (state.viewMode === 'session' && state.sessionReport.running)) {
+  if (state.reportEdit || state.reportVersionLoading || (state.viewMode === 'session' && state.sessionReport.running)) {
     showToast('当前报告版本准备完成后再导出', 'info');
     return;
   }
@@ -3528,6 +3577,7 @@ async function exportFeishu(scope = 'body') {
   const exportMode = state.viewMode;
   const exportReportId = activeReportId();
   const exportVersion = activeVersionNumber();
+  const versionText = exportVersion ? reportVersionLabel(exportVersion) : '当前报告';
   const target = feishuExportTarget();
 
   const btn = $('btn-export-feishu');
@@ -3555,7 +3605,6 @@ async function exportFeishu(scope = 'body') {
     if (embedded && !/^https:\/\//i.test(data?.url)) throw new Error('未收到有效的飞书文档链接，请重试');
     const sameTarget = feishuExportTarget() === target;
     if (sameTarget) showFeishuLink(data.url);
-    const versionText = exportVersion ? `V${exportVersion}` : '当前报告';
     if (embedded) {
       showToast(`${versionText} 飞书文档已创建${sameTarget ? '，可在「导出」菜单中打开' : ''}`, 'success');
       return;
@@ -3722,7 +3771,7 @@ $('qa-input').addEventListener('keydown', e => {
 
 async function sendQA() {
   if (
-    state.qaLoading
+    state.reportEdit || state.qaLoading
     || state.reportVersionLoading
     || (state.viewMode === 'session' && state.sessionReport.running)
   ) return;
@@ -3885,7 +3934,7 @@ $('btn-report-regenerate').addEventListener('click',async()=>{
   const ctx=activeReportCtx();
   if(ctx.reportMode==='quick' && !await ensureQuickRegenerationAllowed())return;
   if(state.viewMode==='history' && !ctx.reportAudit){showToast('请重新上传同一份数据，从重复报告入口生成新版本。','info');return;}
-  $('report-regenerate-base').textContent=`沿用 V${activeVersionNumber()} 的题目、背景与报告方式（${reportModeLabel(ctx.reportMode)}），重新生成整份报告。已有版本保留。`;
+  $('report-regenerate-base').textContent=`沿用 ${reportVersionLabel(activeVersionNumber())} 的题目、背景与报告方式（${reportModeLabel(ctx.reportMode)}），重新生成整份报告。已有版本保留。`;
   $('report-regenerate-instruction').value='';$('report-regenerate-dialog').showModal();
 });
 $('report-regenerate-close').addEventListener('click',()=>{$('report-regenerate-dialog').close();});
@@ -3893,3 +3942,160 @@ $('report-regenerate-start').addEventListener('click',()=>{
   const options={regenerate:true,baseVersion:activeVersionNumber(),instruction:$('report-regenerate-instruction').value.trim(),...(state.viewMode==='history'?{historyId:state.historyId}:{})};
   $('report-regenerate-dialog').close();runStats(options);
 });
+
+// In-place editing of the selected saved version.
+function beginReportEdit() {
+  updateReportActionAvailability();
+  const button = $('btn-report-edit');
+  if (button.disabled || button.hidden || state.reportEdit) return;
+  if (document.querySelector('#report-toolbar .report-title-edit')) {
+    showToast('请先完成报告改名', 'info');
+    return;
+  }
+  const ctx = activeReportCtx();
+  const surface = $('report-edit-surface');
+  const toolbar = $('report-edit-toolbar');
+  const scrollTop = surface.parentElement.scrollTop;
+  setPostwriteReviewOpen(false, {restoreFocus: false});
+  setComparisonValidationModalOpen(false);
+  closeReportExportMenu();
+  setReportVersionMenuOpen(false);
+  setReportLlmPopoverOpen(false);
+  window.QuickReportSources?.mount($('report-content'), null);
+  toolbar.hidden = surface.hidden = false;
+  $('report-content').hidden = true;
+  $('report-pane-report').classList.add('is-editing');
+  state.reportEdit = {
+    ctx, id: activeReportId(), view: state.viewMode, version: activeVersionNumber(ctx),
+    editor: window.ReportEditor.mount(surface, toolbar, ctx.reportMd),
+    saving: false,
+  };
+  surface.parentElement.scrollTop = scrollTop;
+  buildTOC();
+  updateReportVersionUi();
+  applyQAAvailability();
+}
+
+function finishReportEdit() {
+  state.reportEdit.editor.destroy();
+  state.reportEdit = null;
+  const surface = $('report-edit-surface');
+  const toolbar = $('report-edit-toolbar');
+  toolbar.inert = surface.inert = false;
+  toolbar.hidden = surface.hidden = true;
+  surface.replaceChildren();
+  $('btn-report-edit-save').textContent = '保存为手工版';
+  $('report-content').hidden = false;
+  $('report-pane-report').classList.remove('is-editing');
+  renderReportWorkspace(activeReportCtx().reportMd);
+}
+
+function discardReportEdit() {
+  const edit = state.reportEdit;
+  if (!edit) return true;
+  if (edit.saving) return false;
+  if (edit.editor.dirty() && !window.confirm('正文有未保存的修改，确定放弃本次编辑吗？')) return false;
+  finishReportEdit();
+  return true;
+}
+
+function applySavedManualReport(ctx, data) {
+  ctx.manualSaveSerial = (ctx.manualSaveSerial || 0) + 1;
+  ctx.reportMd = data.report_md;
+  ctx.title = data.title || reportTitleFromMarkdown(data.report_md);
+  ctx.comparisonValidation = {};
+  ctx.qaMessages = normalizeQAMessages(data.qa_messages);
+  ctx.qaHtml = ctx.feishuLinkHtml = '';
+  syncReportVersionMeta(ctx, {
+    ...data, report_audit: null, report_llm_usage: null,
+    input_snapshot: data.report_engine ? {report_engine: data.report_engine} : null,
+    report_duration_seconds: null, report_completed_at: '',
+  });
+}
+
+async function saveReportEdit() {
+  const edit = state.reportEdit;
+  if (!edit || edit.saving) return;
+  const report_md = edit.editor.markdown();
+  if (!report_md.trim()) return showToast('正文不能为空，请填写后再保存', 'error');
+  const surface = $('report-edit-surface');
+  const toolbar = $('report-edit-toolbar');
+  edit.saving = toolbar.inert = surface.inert = true;
+  $('btn-report-edit-save').textContent = '正在保存…';
+  updateReportVersionUi();
+  const family = edit.view === 'history' ? 'history' : 'report';
+  let data;
+  try {
+    const resp = await fetch(`/api/${family}/${encodeURIComponent(edit.id)}/manual-edit`, {
+      method: 'PUT', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({report_md, base_version: edit.version}),
+    });
+    data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.kind !== 'manual' || !data.version || !data.report_md) {
+      throw new Error(typeof data.detail === 'string' ? data.detail : '未收到保存结果，请重试');
+    }
+  } catch (error) {
+    edit.saving = toolbar.inert = surface.inert = false;
+    $('btn-report-edit-save').textContent = '保存为手工版';
+    updateReportVersionUi();
+    surface.focus({preventScroll: true});
+    showToast(`保存未完成，修改已留在编辑区。${error.message}`, 'error', 8000);
+    return;
+  }
+  if (state.reportEdit !== edit) return;
+  applySavedManualReport(edit.ctx, data);
+  // Keep the other view's explicit selection. Refresh its body only if it
+  // already displayed the same editable slot.
+  const peer = edit.view === 'session' ? state.historyReport : state.sessionReport;
+  const linkedId = edit.view === 'session' ? peer.id : peer.partialRerunHistoryId || state.sessionId;
+  if (data.history_id && linkedId === data.history_id && peer.reportMd) {
+    if (activeVersionNumber(peer) === data.version) applySavedManualReport(peer, data);
+    else {
+      peer.versions = normalizeReportVersions(data.versions);
+      peer.activeVersion = data.version;
+    }
+  }
+  finishReportEdit();
+  showToast('手工版已保存，机器版及其核验记录已保留', 'success');
+}
+
+$('btn-report-edit')?.addEventListener('click', beginReportEdit);
+$('btn-report-edit-discard')?.addEventListener('click', discardReportEdit);
+$('btn-report-edit-save')?.addEventListener('click', saveReportEdit);
+$('report-edit-surface')?.addEventListener('input', buildTOCDebounced);
+window.addEventListener('beforeunload', event => {
+  if (state.reportEdit?.saving || state.reportEdit?.editor.dirty()) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+document.addEventListener('click', event => {
+  if (!state.reportEdit || !event.target.closest(
+    '[data-survey-step], #report-breadcrumb [data-step], [id^="nav-header-"]:not(#nav-header-settings), [data-job-action="watch"], [data-job-action="open"], #btn-report-job-new-analysis'
+  )) return;
+  if (!discardReportEdit()) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}, true);
+
+// Treat Markdown submitted through the save API as untrusted, even when the
+// original edit did not go through the plain-text clipboard handler.
+function renderManualBody(content, html) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const allowed = new Set('P DIV SPAN H1 H2 H3 H4 H5 H6 B STRONG I EM U DEL S BR HR OL UL LI BLOCKQUOTE TABLE THEAD TBODY TR TH TD CODE PRE SUP SUB A'.split(' '));
+  for (const node of template.content.querySelectorAll('*')) {
+    if (!allowed.has(node.tagName)) {
+      node.remove();
+      continue;
+    }
+    for (const attr of [...node.attributes]) {
+      if (node.tagName === 'A' && attr.name === 'href' && /^https?:\/\//i.test(attr.value)) continue;
+      if (attr.name === 'align' && /^(center|left|right)$/.test(attr.value)) continue;
+      if (node.tagName === 'OL' && attr.name === 'start' && /^\d+$/.test(attr.value)) continue;
+      node.removeAttribute(attr.name);
+    }
+  }
+  content.replaceChildren(template.content);
+}

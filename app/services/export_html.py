@@ -348,7 +348,7 @@ def _document(title, version, body, players, failed):
     template = Path(__file__).with_name("export_html_template.html").read_text(encoding="utf-8")
     template = _SOURCE_ONLY.sub(r"\1" if players else "", template)
     embedded = json.dumps(players, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
-    meta = [f"V{version}", "只读交互式中文 HTML"]
+    meta = ["手工版" if version == "manual" else f"V{version}", "只读交互式中文 HTML"]
     if players:
         meta.append(f"引用玩家 {len(players)} 位")
     if failed:
@@ -365,6 +365,8 @@ async def prepare_html_export(snapshot: dict, *, report_id: str, request=None) -
     if is_retired_quick_report(snapshot):
         raise HTTPException(409, "旧版逐题快速报告已停用，请使用原始数据重新生成")
     version = snapshot.get("version") or snapshot.get("selected_version") or 1
+    if snapshot.get("kind") == "manual":
+        version = "manual"
     title, body, players = await asyncio.to_thread(_prepare, snapshot)
     failed = await _fill_translations(players, snapshot, report_id, title, request)
     content = await asyncio.to_thread(_document, title, version, body, players, failed)

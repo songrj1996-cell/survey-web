@@ -158,6 +158,8 @@ from app.services.report_history import (
     delete_history_report_version as _delete_history_report_version,
     find_exact_survey_duplicate_entry,
     find_exact_survey_duplicate_report,
+    require_manual_report_access,
+    save_manual_report,
     save_to_history,
     sync_exact_rerun_qa_to_history,
 )
@@ -176,9 +178,11 @@ from app.services.report_partial_rerun import (
     verify_partial_rerun_source,
 )
 from app.services.report_versions import (
+    _next_version_number,
     append_report_version,
     complete_postwrite_audit_version,
     delete_report_version,
+    machine_version_count,
     normalize_report_versions,
     report_version_summaries,
     resolve_report_version,
@@ -1590,15 +1594,6 @@ def save_qualitative_context(
     return find_exact_survey_duplicate_report(sess, login)
 
 
-def _next_history_version_number(entry: dict, versions: list[dict]) -> int:
-    minimum = max((item["version"] for item in versions), default=0) + 1
-    try:
-        configured = int(entry.get("next_report_version") or minimum)
-    except (TypeError, ValueError):
-        configured = minimum
-    return max(minimum, configured)
-
-
 def prepare_duplicate_report_rerun(
     session_id: str,
     login: dict | None,
@@ -1633,7 +1628,7 @@ def prepare_duplicate_report_rerun(
 
     try:
         versions = normalize_report_versions(entry)
-        if len(versions) >= MAX_REPORT_VERSIONS:
+        if machine_version_count(versions) >= MAX_REPORT_VERSIONS:
             raise HTTPException(
                 status_code=409,
                 detail=f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个），请先删除一个旧版本。",
@@ -1659,7 +1654,7 @@ def prepare_duplicate_report_rerun(
     report_style = _validate_report_style(base_snapshot.get("report_style", "full"))
     supplement = str(instruction or "").strip()
     version_instruction = supplement or DEFAULT_RERUN_VERSION_INSTRUCTION
-    target_version = _next_history_version_number(entry, versions)
+    target_version = _next_version_number(entry, versions)
     sess["plan"] = deepcopy(plan)
     if isinstance(plan, dict) and isinstance(plan.get("branch_rules"), list):
         sess["branch_rules"] = deepcopy(plan["branch_rules"])
@@ -2862,7 +2857,7 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
             await target_lock.acquire()
             owner = postwrite_session_version_source(session_id, sess, history_loader=_load_history)
         versions = normalize_report_versions(owner)
-        if not resume_audit and len(versions) >= MAX_REPORT_VERSIONS:
+        if not resume_audit and machine_version_count(versions) >= MAX_REPORT_VERSIONS:
             raise ValueError(f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个）")
         base = resolve_report_version(owner, base_version or sess.get("rerun_base_version")) if versions else None
         if base and not (generation_kind == "regenerate" or resume_audit or target_id):
@@ -3215,7 +3210,7 @@ async def _full_report_stream(
                 base_snapshot = resolve_report_version(sess, resolved_base_version)
                 requested_report_style = base_snapshot.get("report_style", "full")
 
-        if len(existing_versions) >= MAX_REPORT_VERSIONS:
+        if machine_version_count(existing_versions) >= MAX_REPORT_VERSIONS:
             raise ValueError(
                 f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个），请先删除一个旧版本。"
             )
@@ -4451,7 +4446,7 @@ async def partial_report_rerun_stream(
         entry = _find_history_for_login(history, target_id, login)
         if not entry:
             raise HTTPException(status_code=404, detail="历史报告不存在或无权访问")
-        if len(normalize_report_versions(entry)) >= MAX_REPORT_VERSIONS:
+        if machine_version_count(normalize_report_versions(entry)) >= MAX_REPORT_VERSIONS:
             raise ValueError(
                 f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个），请先删除一个旧版本。"
             )
@@ -5155,12 +5150,7 @@ def _session_report_version_payload(sess: dict, *, selected: dict | None = None)
     versions = normalize_report_versions(sess)
     active = resolve_report_version(sess) if versions else {}
     capability = partial_rerun_capability(sess, selected or active)
-    highest_version = max((item["version"] for item in versions), default=0)
-    try:
-        next_version = int(sess.get("next_report_version") or highest_version + 1)
-    except (TypeError, ValueError):
-        next_version = highest_version + 1
-    next_version = max(next_version, highest_version + 1)
+    version_count = machine_version_count(versions)
     return {
         "report_style": active.get("report_style", "full"),
         **({"history_id": sess["rerun_target_history_id"]} if sess.get("rerun_target_history_id") else {}),
@@ -5171,11 +5161,11 @@ def _session_report_version_payload(sess: dict, *, selected: dict | None = None)
         },
         "versions": report_version_summaries(sess),
         "active_version": active.get("version"),
-        "next_version": next_version,
-        "version_count": len(versions),
+        "next_version": _next_version_number(sess, versions),
+        "version_count": version_count,
         "max_versions": MAX_REPORT_VERSIONS,
         # 新版本只能从重新上传后的数据确认页发起；报告页仅保留查看能力。
-        "can_generate_version": len(versions) < MAX_REPORT_VERSIONS,
+        "can_generate_version": version_count < MAX_REPORT_VERSIONS,
         "report_mode": resolve_report_mode(active or sess),
         "report_status": active.get("report_status", "complete"),
     }
@@ -5184,6 +5174,14 @@ def _session_report_version_payload(sess: dict, *, selected: dict | None = None)
 def _report_session_version_source(session_id: str, sess: dict) -> dict:
     """Read the authoritative archive, including recovery after session save failure."""
     return postwrite_session_version_source(session_id, sess, history_loader=_load_history)
+
+
+def _can_edit_session_report(sess: dict, login: dict | None) -> bool:
+    try:
+        require_manual_report_access(sess, login)
+    except HTTPException:
+        return False
+    return True
 
 
 def get_session_report_versions(session_id: str) -> dict:
@@ -5196,7 +5194,7 @@ def get_session_report_versions(session_id: str) -> dict:
     return _session_report_version_payload(sess)
 
 
-def get_session_report_version(session_id: str, version: int) -> dict:
+def get_session_report_version(session_id: str, version: int | str, login: dict | None = None) -> dict:
     """读取当前 session 的指定报告版本，不改变 active 版本。"""
     sess = _report_session_version_source(session_id, get_session(session_id))
     if not _uses_report_versions(sess):
@@ -5209,6 +5207,7 @@ def get_session_report_version(session_id: str, version: int) -> dict:
         **snapshot,
         "version": snapshot["version"],
         "selected_version": snapshot["version"],
+        "can_edit": _can_edit_session_report(sess, login),
         **_session_report_version_payload(sess, selected=snapshot),
         "report_style": snapshot.get("report_style", "full"),
         "report_mode": resolve_report_mode(snapshot),
@@ -5216,9 +5215,53 @@ def get_session_report_version(session_id: str, version: int) -> dict:
     }
 
 
+def save_manual_report_edit(
+    report_id: str, login: dict | None, *, report_md: str, base_version=None, from_history: bool = False,
+) -> dict:
+    """Pure text save. Never start a writer, audit, or source translation task."""
+    session_id = "" if from_history else report_id
+    session = None
+    history_id = report_id
+    if not from_history:
+        session = require_session_access(session_id, login, loader=get_session)
+        require_manual_report_access(session, login)
+        if not _uses_report_versions(session) or not session.get("report_md"):
+            raise HTTPException(400, "当前报告尚未完成或不支持编辑正文")
+        history_id = session.get("rerun_target_history_id") or session_id
+    for target in {report_id, history_id}:
+        if (target in _REPORT_CANCEL_EVENTS or _report_generation_lock(target).locked()
+                or _report_rerun_target_lock(target).locked()):
+            raise HTTPException(409, "报告正在生成、核验或处理追问，请稍后再保存手工版")
+    try:
+        source, manual, archive_id = save_manual_report(
+            history_id, login, report_md=report_md, base_version=base_version,
+            session_id=session_id, session=session,
+        )
+    except OSError as exc:
+        runtime_log("手工修订", "error", "手工版写入失败，请保留当前编辑并重试", error=type(exc).__name__)
+        raise HTTPException(500, "手工版写入失败，请保留当前编辑并重试") from exc
+    result = _session_report_version_payload(source, selected=manual)
+    if not archive_id:
+        result.pop("history_id", None)
+    return {
+        **result,
+        "ok": True,
+        "can_edit": True,
+        **({"id": archive_id, "history_id": archive_id} if archive_id else {}),
+        "report_versions": result["versions"],
+        "active_report_version": manual["version"],
+        "selected_version": manual["version"],
+        "version_created_at": manual["created_at"],
+        "report_engine": (manual.get("input_snapshot") or {}).get("report_engine", ""),
+        **{key: manual[key] for key in (
+            "version", "kind", "base_version", "created_at", "report_md", "title", "qa_messages", "report_charts",
+        ) if key in manual},
+    }
+
+
 def delete_session_report_version(
     session_id: str,
-    version: int,
+    version: int | str,
     login: dict | None = None,
 ) -> dict:
     """在用户明确选择后删除一个旧版本；最后一版受保护。"""
@@ -5237,13 +5280,26 @@ def delete_session_report_version(
     if not _uses_report_versions(sess):
         raise HTTPException(status_code=400, detail="该报告类型不支持版本管理")
     rerun_history_id = str(sess.get("rerun_target_history_id") or "").strip()
+    has_manual = any(v.get("kind") == "manual" for v in sess.get("report_versions") or [])
+    if has_manual:
+        # Do not replace a newer archive with the session's older machine list
+        # or recreate an expired archive while removing the temporary edit.
+        target = rerun_history_id or session_id
+        archived = next((h for h in _load_history() if h.get("id") == target), None)
+        if archived is None:
+            rerun_history_id = ""
+        elif _history_owner_key(archived) != _history_owner_key(sess):
+            raise HTTPException(404, "历史报告不存在或无权访问")
+        elif target == session_id:
+            return delete_owned_history_report_version(target, version, login)
     if rerun_history_id:
         result = delete_owned_history_report_version(
             rerun_history_id,
             version,
             login,
         )
-        entry = find_exact_survey_duplicate_entry(sess, login, rerun_history_id)
+        entry = (_report_session_version_source(session_id, sess) if has_manual
+                 else find_exact_survey_duplicate_entry(sess, login, rerun_history_id))
         if entry:
             _copy_report_version_state(sess, entry)
             save_session(session_id, sess)
@@ -5255,11 +5311,12 @@ def delete_session_report_version(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         save_session(session_id, sess)
-        save_to_history(
-            session_id,
-            sess,
-            replace_report_versions=True,
-        )
+        if not has_manual:
+            save_to_history(
+                session_id,
+                sess,
+                replace_report_versions=True,
+            )
     except Exception:
         sess.clear()
         sess.update(predelete_session)
@@ -5278,7 +5335,7 @@ def delete_session_report_version(
 
 def delete_owned_history_report_version(
     history_id: str,
-    version: int,
+    version: int | str,
     login: dict | None,
 ) -> dict:
     """Delete from a history card unless it is being regenerated or queried."""
