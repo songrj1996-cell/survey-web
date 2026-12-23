@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import Context
 from dataclasses import dataclass
 from html import escape
 from html.parser import HTMLParser
@@ -15,7 +16,6 @@ import markdown
 
 from app.core import config
 from app.core.runtime_logging import runtime_log
-from app.core.security import _history_owner_key
 from app.services import report_source_translation as translation
 from app.services.auth import _current_login
 from app.services.feature_access import require_permission, require_record
@@ -27,6 +27,7 @@ from app.services.report_modes import (
     prepare_report_markdown,
     report_player_dossier,
 )
+from app.services.report_postwrite_inputs import is_postwrite
 from app.services.report_render import _prep_export_md
 
 
@@ -42,6 +43,7 @@ _TAGS = frozenset(
     "table thead tbody tr th td sup sub".split()
 )
 _SOURCE_ONLY = re.compile(r"<!-- sources -->(.*?)<!-- /sources -->", re.S)
+_PRETRANSLATIONS: set[asyncio.Task] = set()
 
 
 def _key(label: str) -> str:
@@ -222,7 +224,7 @@ async def _cache_only(*args, **kwargs):
 
 
 @model_operation
-async def _translate(answers, *, namespace, task_key, cache_only=False):
+async def _translate(answers, *, namespace, task_key, cache_only=False, background=False):
     size = config.REPORT_SOURCE_TRANSLATION_MAX_ITEMS
     for start in range(0, len(answers), size):
         batch = answers[start:start + size]
@@ -237,7 +239,8 @@ async def _translate(answers, *, namespace, task_key, cache_only=False):
                 collect=_cache_only if cache_only else None,
             )
         except Exception as exc:
-            runtime_log("HTML 导出", "warning", "本批译文暂不可用，已保留原文", error_type=type(exc).__name__)
+            runtime_log("玩家原文预翻译" if background else "HTML 导出", "warning",
+                        "本批译文暂不可用，已保留原文", error_type=type(exc).__name__)
             continue
         for answer, result in zip(batch, results):
             if result.get("translation_status") == "complete" and result.get("translation_zh"):
@@ -245,7 +248,8 @@ async def _translate(answers, *, namespace, task_key, cache_only=False):
                 answer["translation_status"] = "complete"
 
 
-async def _fill_translations(players, snapshot, report_id, version, title, request):
+def _foreign_answers(players):
+    """Only the detached dossier answers are annotated, never frozen report data."""
     foreign = []
     for player in players.values():
         for answer in player["open_answers"]:
@@ -255,37 +259,89 @@ async def _fill_translations(players, snapshot, report_id, version, title, reque
                           translation_status="failed" if is_foreign else "complete")
             if is_foreign:
                 foreign.append(answer)
+    return foreign
+
+
+async def _translation_key(snapshot, request):
+    if config.FEISHU_LOGIN_REQUIRED:
+        login = await _current_login(request)
+        require_record(snapshot, login, write=True)
+        require_permission(login, "survey", write=True)
+    return await require_request_llm_api_key(request)
+
+
+async def _fill_translations(players, snapshot, report_id, title, request, *, background=False):
+    foreign = await asyncio.to_thread(_foreign_answers, players)
     if not foreign:
         return 0
 
     # Identical owner, version, question and task scope to translate_report_sources.
-    namespace = json.dumps({"report": report_id, "version": version,
-                            "owner": _history_owner_key(snapshot)}, sort_keys=True)
-    options = dict(namespace=namespace, task_key=business_model_key("evidence_translation", snapshot))
-    runtime_log("HTML 导出", "progress", f"正在检查译文缓存，补齐 {len(foreign)} 条外语开放题的中文译文")
+    version = snapshot.get("version") or snapshot.get("selected_version") or 1
+    namespace = translation.translation_namespace(snapshot, report_id, version)
+    options = dict(namespace=namespace, task_key=business_model_key("evidence_translation", snapshot),
+                   background=background)
+    if not background:
+        runtime_log("HTML 导出", "progress", f"正在检查译文缓存，补齐 {len(foreign)} 条外语开放题的中文译文")
     try:
         if request is None:
             await _translate(foreign, **options)
         else:
             try:
-                if config.FEISHU_LOGIN_REQUIRED:
-                    login = await _current_login(request)
-                    require_record(snapshot, login, write=True)
-                    require_permission(login, "survey", write=True)
-                api_key = await require_request_llm_api_key(request)
-            except HTTPException:
+                api_key = await _translation_key(snapshot, request)
+            except HTTPException as exc:
+                if background:
+                    if exc.status_code >= 500:
+                        runtime_log("玩家原文预翻译", "warning", "无法取得翻译凭据，已跳过后台翻译",
+                                    http_status=exc.status_code)
+                    return 0
                 await _translate(foreign, cache_only=True, **options)
             else:
                 await run_with_llm_api_key(
                     _translate(foreign, **options), api_key, request=request, category="survey",
-                    action="证据翻译", reference_id=report_id, history_id=report_id, title=title,
+                    action="证据翻译",
+                    reference_id=report_id, history_id=snapshot.get("rerun_target_history_id") or report_id, title=title,
                 )
     except Exception as exc:
+        if background:
+            raise
         runtime_log("HTML 导出", "warning", "无法补齐全部译文，缺失处已保留原文", error_type=type(exc).__name__)
     failed = sum(answer["translation_status"] == "failed" for answer in foreign)
-    if failed:
+    if failed and background:
+        runtime_log("玩家原文预翻译", "warning", f"{failed} 条开放题未能提前翻译，查看或导出时可重试")
+    elif failed:
         runtime_log("HTML 导出", "warning", f"{failed} 条开放题没有可用译文，已在文件中标明并保留原文")
     return failed
+
+
+async def _pretranslate(snapshot, report_id, request):
+    try:
+        title, _, players = await asyncio.to_thread(_prepare, snapshot)
+        await _fill_translations(players, snapshot, report_id, title, request, background=True)
+    except Exception as exc:
+        runtime_log("玩家原文预翻译", "warning", "后台翻译未完成，报告已保存，查看或导出时可重试",
+                    error_type=type(exc).__name__)
+
+
+def schedule_referenced_source_pretranslation(snapshot, *, report_id, request):
+    """Warm the same versioned cache as the reader, independent of the report stream."""
+    try:
+        if (request is None or not report_id or snapshot.get("report_mode") != "quick"
+                or not is_postwrite(snapshot) or not snapshot.get("report_md")):
+            return None
+        work = _pretranslate(snapshot, report_id, request)
+        try:
+            # Don't inherit the writer's credentials, usage observer or model budget.
+            task = asyncio.create_task(work, context=Context())
+        except Exception:
+            work.close()
+            raise
+        _PRETRANSLATIONS.add(task)
+        task.add_done_callback(_PRETRANSLATIONS.discard)
+        return task
+    except Exception as exc:
+        runtime_log("玩家原文预翻译", "warning", "后台翻译未能启动，报告已保存，查看或导出时可重试",
+                    error_type=type(exc).__name__)
+        return None
 
 
 def _document(title, version, body, players, failed):
@@ -310,7 +366,7 @@ async def prepare_html_export(snapshot: dict, *, report_id: str, request=None) -
         raise HTTPException(409, "旧版逐题快速报告已停用，请使用原始数据重新生成")
     version = snapshot.get("version") or snapshot.get("selected_version") or 1
     title, body, players = await asyncio.to_thread(_prepare, snapshot)
-    failed = await _fill_translations(players, snapshot, report_id, version, title, request)
+    failed = await _fill_translations(players, snapshot, report_id, title, request)
     content = await asyncio.to_thread(_document, title, version, body, players, failed)
     safe = re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", title)[:120]
     runtime_log("HTML 导出", "success", f"已生成交互式中文 HTML，内含 {len(players)} 位玩家的档案")

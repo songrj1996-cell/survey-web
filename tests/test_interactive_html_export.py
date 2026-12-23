@@ -1,4 +1,5 @@
 """合成报告、进程内路由与模拟飞书响应。禁止启动 app.main 或访问真实数据。"""
+import asyncio
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -37,6 +38,81 @@ class InteractiveHtmlTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class HtmlDriveTests(InteractiveHtmlTestCase):
+    @staticmethod
+    def response(data=None, code=0):
+        return httpx.Response(200, json={"code": code, "data": data or {}})
+
+    async def test_embedded_doc_binds_the_file_inside_direct_or_wrapped_blocks(self):
+        content = "<p>合成引用 R2</p>".encode()
+        file = {"block_type": 23, "block_id": "file-id"}
+        for child, owner in ((None, None), ("file-id", "synthetic"), (file, "synthetic")):
+            block = file if not child else {"block_type": 33, "block_id": "view-id", "children": [child]}
+            with (
+                self.subTest(child=child),
+                patch.object(self.feishu, "_app_access_token", return_value="mock"),
+                patch.object(httpx.AsyncClient, "post", side_effect=[
+                    self.response({"document": {"document_id": "doc-id"}}),
+                    self.response({"children": [block]}),
+                    self.response({"file_token": "mock-file"}),
+                    self.response(),
+                ]) as post,
+                patch.object(httpx.AsyncClient, "patch", side_effect=[self.response(), self.response(code=1)]) as update,
+                patch.object(self.feishu, "runtime_log") as log,
+            ):
+                url, token, kind = await self.feishu.create_html_embedded_doc_via_bot("版本/一", content, owner)
+                self.assertTrue(url.endswith("/docx/doc-id"))
+                self.assertEqual((token, kind), ("doc-id", "docx"))
+                self.assertEqual(post.await_count, 4 if owner else 3)
+                create, add, upload = post.await_args_list[:3]
+                root = self.feishu.FEISHU_BASE + "/docx/v1/documents"
+                blocks = root + "/doc-id/blocks/"
+                self.assertEqual(create.args[0], root)
+                self.assertEqual(create.kwargs["json"], {"title": "版本/一"})
+                self.assertEqual(add.args[0], blocks + "doc-id/children")
+                self.assertEqual(add.kwargs["json"], {"children": [{"block_type": 23, "file": {}}]})
+                self.assertTrue(upload.args[0].endswith("/drive/v1/medias/upload_all"))
+                self.assertEqual(upload.kwargs["data"], {
+                    "parent_type": "docx_file", "parent_node": "file-id",
+                    "file_name": "版本_一.html", "size": str(len(content)),
+                })
+                self.assertEqual(upload.kwargs["files"]["file"], ("版本_一.html", content, "text/html; charset=utf-8"))
+                bind = update.await_args_list[0]
+                self.assertEqual(bind.args[0], blocks + "file-id")
+                self.assertEqual(bind.kwargs["json"], {"replace_file": {"token": "mock-file"}})
+                self.assertEqual(update.await_count, 2 if child else 1)
+                if child:
+                    preview = update.await_args_list[1]
+                    self.assertEqual(preview.args[0], blocks + "view-id")
+                    self.assertEqual(preview.kwargs["json"], {"update_view": {"view_type": 2}})
+                    self.assertEqual(log.call_args.args[1], "warning")
+                if owner:
+                    transfer = post.await_args_list[-1]
+                    self.assertTrue(transfer.args[0].endswith("/drive/v1/permissions/doc-id/members/transfer_owner"))
+                    self.assertEqual(transfer.kwargs["params"]["type"], "docx")
+                    self.assertEqual(transfer.kwargs["json"], {"member_type": "openid", "member_id": owner})
+
+    async def test_embedded_doc_requires_successful_binding_and_transfer_before_notifying(self):
+        for bind_error in (True, False):
+            with (
+                self.subTest(bind_error=bind_error),
+                patch.object(self.feishu, "_app_access_token", return_value="mock"),
+                patch.object(httpx.AsyncClient, "post", side_effect=[
+                    self.response({"document": {"document_id": "doc-id"}}),
+                    self.response({"children": [{"block_type": 23, "block_id": "file-id"}]}),
+                    self.response({"file_token": "mock-file"}),
+                    self.response(code=2),
+                ]) as post,
+                patch.object(httpx.AsyncClient, "patch", return_value=self.response(code=int(bind_error))),
+                patch.object(self.feishu, "send_message_to_user") as notify,
+                patch.object(self.service, "runtime_log"),
+                self.assertRaises(HTTPException) as caught,
+            ):
+                await self.service._export_html_doc_to_feishu(b"html", "测试", {"open_id": "synthetic"})
+            self.assertEqual(post.await_count, 3 if bind_error else 4)
+            self.assertEqual(caught.exception.status_code, 502)
+            self.assertIn("绑定" if bind_error else "所有权", caught.exception.detail)
+            notify.assert_not_awaited()
+
     async def test_upload_preserves_utf8_bytes_and_transfers_only_with_open_id(self):
         content = "<p>合成数据</p>".encode()
         data = {"file_token": "mock-file", "url": "https://test.invalid/file/mock-file"}
@@ -101,6 +177,65 @@ class HtmlRouteTests(InteractiveHtmlTestCase):
             "report_md": active["report_md"], "report_versions": [initial, active], "active_report_version": 2,
         }))
         self.entry = self.enterContext(patch.object(self.history, "get_history_entry", return_value=initial))
+
+    async def test_feishu_session_and_history_embed_only_for_evidence(self):
+        document = ("https://test.invalid/docx/selected", "selected", "docx")
+        selected = {**frozen_report("R1"), "report_md": "# 所选版本\n\n引用 R1", "version": 1, "kind": "initial"}
+        self.session.return_value["report_versions"][0] = selected
+        self.entry.return_value = selected
+        for suffix, key in (("", "session_id"), ("-history", "history_id")):
+            with (
+                self.subTest(key=key),
+                patch.object(self.feishu, "create_html_embedded_doc_via_bot", return_value=document) as embed,
+                patch.object(self.feishu, "create_doc_via_bot", return_value=document) as plain,
+                patch.object(self.service, "register_exported_navigation"),
+            ):
+                route = f"feishu{suffix}/{key}?version=1"
+                self.notify.reset_mock()
+                self.audit.reset_mock()
+                result = await self.client.post(route + "&scope=evidence")
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(result.json(), {"url": document[0], "title": "所选版本"})
+                embed.assert_awaited_once()
+                title, content, owner = embed.await_args.args
+                self.assertEqual((title, owner), ("所选版本", "synthetic"))
+                self.assertIn("<!doctype html>", content.decode())
+                self.assertIn("所选版本", content.decode())
+                self.assertIn('data-player-ref="R1"', content.decode())
+                self.assertNotIn("fake-2", content.decode())
+                self.assertNotIn("最新版本", content.decode())
+                self.upload.assert_not_awaited()
+                plain.assert_not_awaited()
+                self.notify.assert_awaited_once()
+                self.assertIn(document[0], self.notify.await_args.args[1])
+                self.audit.assert_awaited_once()
+                self.assertEqual(self.audit.await_args.kwargs["metadata"], {key: key, "version": "1"})
+                self.assertIn("HTML", self.audit.await_args.args[2])
+                for scope in ("&scope=body", ""):
+                    result = await self.client.post(route + scope)
+                    self.assertEqual(result.json(), {"url": document[0], "type": "doc"})
+                embed.assert_awaited_once()
+                self.assertEqual(plain.await_count, 2)
+                self.assertEqual(plain.await_args.args[0], "所选版本")
+                self.assertIn("引用 R1", plain.await_args.args[1])
+                self.assertNotIn("fake-1", plain.await_args.args[1])
+                self.assertEqual(self.notify.await_count, 3)
+                self.assertEqual(self.audit.await_count, 3)
+        self.entry.assert_called_with("history_id", self.login, "1")
+
+    async def test_feishu_evidence_access_and_failure_do_not_send_false_success(self):
+        with patch.object(self.feishu, "create_html_embedded_doc_via_bot",
+                          side_effect=self.feishu.HtmlFileTransferError("模拟移交失败")) as embed:
+            self.access.side_effect = HTTPException(403)
+            self.entry.return_value = None
+            self.assertEqual((await self.client.post("feishu/session?scope=evidence")).status_code, 403)
+            self.assertEqual((await self.client.post("feishu-history/missing?scope=evidence")).status_code, 404)
+            embed.assert_not_awaited()
+            self.access.side_effect = None
+            self.assertEqual((await self.client.post("feishu/session?scope=evidence")).status_code, 502)
+            embed.assert_awaited_once()
+            self.notify.assert_not_awaited()
+            self.audit.assert_not_awaited()
 
     async def test_four_routes_export_selected_version_audit_and_notify(self):
         for module, suffix, key in ((self.download, "", "session_id"), (self.history, "-history", "history_id")):
@@ -268,6 +403,172 @@ class HtmlContentTests(InteractiveHtmlTestCase):
         self.assertEqual(answer["text_zh"], answer["text_orig"])
         self.model.assert_not_awaited()
 
+    async def test_pretranslation_warms_the_exact_reader_and_export_cache_without_mutating_the_report(self):
+        from app.services import llm_credentials, survey_service
+
+        snapshot = frozen_report("引用 R01、R2、R3。另有 `R9`、q1/R9、[R9](https://test.invalid)。")
+        before = deepcopy(snapshot)
+        request = object()
+        with (
+            patch.object(self.config, "FEISHU_LOGIN_REQUIRED", False),
+            patch.object(self.html, "require_request_llm_api_key", return_value="synthetic-key"),
+            patch.object(llm_credentials, "_usage_recorder_for_request", return_value=None) as usage,
+            patch.object(survey_service, "_report_source_snapshot", return_value=snapshot),
+        ):
+            for repeat in (False, True):
+                task = self.html.schedule_referenced_source_pretranslation(
+                    snapshot, report_id="synthetic-id", request=request)
+                self.assertIsInstance(task, asyncio.Task)
+                await task
+                if not repeat:
+                    texts = [item["text"] for call in self.model.await_args_list
+                             for item in json.loads(call.args[0][1]["content"])["sources"]]
+                    self.assertCountEqual(texts, ["Too slow", "More rewards", "界面 lag"])
+                    self.assertEqual(len(list(self.config.REPORT_SOURCE_TRANSLATIONS_DIR.glob("*.json"))), 3)
+                    self.assertEqual(usage.await_args.kwargs["history_id"], "synthetic-id")
+                    self.assertEqual(usage.await_args.kwargs["action"], "证据翻译")
+                    self.model.reset_mock()
+            # The reader selects the archived version rather than the temporary rerun session.
+            result = await survey_service.translate_report_sources(
+                "rerun-session", history_id="synthetic-id", version=2, response_ids=["1/r2", "1/r3", "2/r2"])
+            self.assertEqual([item["translation_zh"] for item in result["items"]],
+                             ["译文 1/r2", "译文 1/r3", "译文 2/r2"])
+            _, players = await self.render(snapshot, request=request)
+            self.assertEqual(players["R2"]["open_answers"][1]["text_zh"], "译文 2/r2")
+            self.model.assert_not_awaited()
+        self.assertEqual(snapshot, before)
+
+    async def test_pretranslation_skips_other_engines_chinese_and_missing_credentials(self):
+        schedule = self.html.schedule_referenced_source_pretranslation
+        request = object()
+        other = frozen_report("R2")
+        other["report_mode"] = "insight"
+        legacy = frozen_report("R2")
+        legacy["input_snapshot"].pop("report_engine")
+        for snapshot in (other, legacy):
+            self.assertIsNone(schedule(snapshot, report_id="synthetic-id", request=request))
+        with (
+            patch.object(self.config, "FEISHU_LOGIN_REQUIRED", False),
+            patch.object(self.html, "require_request_llm_api_key", side_effect=HTTPException(428)) as key,
+            patch.object(self.translation, "translate_report_source_items") as translate,
+        ):
+            await schedule(frozen_report("R1"), report_id="synthetic-id", request=request)
+            key.assert_not_awaited()
+            await schedule(frozen_report("R2"), report_id="synthetic-id", request=request)
+            key.assert_awaited_once_with(request)
+            key.side_effect = HTTPException(503, "模拟敏感内容")
+            with patch.object(self.html, "runtime_log") as log:
+                await schedule(frozen_report("R2"), report_id="synthetic-id", request=request)
+                self.assertEqual(log.call_args.args[1], "warning")
+                self.assertNotIn("模拟敏感内容", str(log.call_args))
+            translate.assert_not_awaited()
+        self.model.assert_not_awaited()
+
+    async def test_rerun_session_reader_and_export_reuse_archived_pretranslation(self):
+        from app.services import llm_credentials, survey_service
+
+        snapshot = {**frozen_report("R2"), "kind": "regenerate", "base_version": 1}
+        session = {**snapshot, "rerun_target_history_id": "original", "active_report_version": 2,
+                   "report_versions": [snapshot]}
+        with (
+            patch.object(self.config, "FEISHU_LOGIN_REQUIRED", False),
+            patch.object(self.html, "require_request_llm_api_key", return_value="synthetic-key"),
+            patch.object(llm_credentials, "_usage_recorder_for_request", return_value=None),
+            patch.object(survey_service, "get_session", return_value=session),
+            patch.object(self.download, "get_session", return_value=session),
+        ):
+            await self.html.schedule_referenced_source_pretranslation(
+                snapshot, report_id="original", request=object())
+            self.assertGreater(self.model.await_count, 0)
+            self.model.reset_mock()
+            result = await survey_service.translate_report_sources("temporary", version=2, response_ids=["1/r2"])
+            self.assertEqual(result["items"][0]["translation_zh"], "译文 1/r2")
+            content, _, _ = await self.download.prepare_html_download("temporary", version="2", request=object())
+            self.assertIn("译文 2/r2", content.decode())
+            self.model.assert_not_awaited()
+
+    async def test_pretranslation_failure_is_warning_only_and_does_not_leak_data(self):
+        snapshot = frozen_report("R2")
+        before = deepcopy(snapshot)
+        schedule = self.html.schedule_referenced_source_pretranslation
+        with (
+            patch.object(self.html, "runtime_log") as log,
+            patch.object(self.html, "_prepare", side_effect=ValueError("模拟敏感内容")),
+        ):
+            await schedule(snapshot, report_id="synthetic-id", request=object())
+            self.assertEqual(log.call_args.args[1], "warning")
+            self.assertNotIn("模拟敏感内容", str(log.call_args))
+            with patch.object(asyncio, "create_task", side_effect=RuntimeError("无法启动")):
+                self.assertIsNone(schedule(snapshot, report_id="synthetic-id", request=object()))
+            self.assertEqual(log.call_args.args[1], "warning")
+        self.assertEqual(snapshot, before)
+        self.model.assert_not_awaited()
+
+    async def test_report_done_does_not_wait_for_translation_and_only_archived_reports_start_it(self):
+        from app.services import survey_service as survey
+
+        sample = frozen_report("R2")
+        session = {"report_mode": "quick", "owner_key": sample["owner_key"]}
+        events = []
+        jobs = []
+        gate = asyncio.Event()
+
+        async def writer(*args, **kwargs):
+            await kwargs["on_progress"]({"stage": "writer"})
+            return {"draft": sample["report_md"], "audit": {"status": "complete"}, "usage": {}}
+
+        async def blocked(snapshot, report_id, request):
+            await gate.wait()
+
+        def schedule(snapshot, **options):
+            events.append("scheduled")
+            jobs.append(self.html.schedule_referenced_source_pretranslation(snapshot, **options))
+
+        with (
+            patch.object(survey, "_current_login", return_value=None),
+            patch.object(survey, "current_llm_api_key", return_value="synthetic-key") as bound_key,
+            patch.object(survey, "LLM_API_KEY", ""),
+            patch.object(survey, "require_session_access", return_value=session),
+            patch.object(survey, "_report_checkpoints") as checkpoints,
+            patch.object(survey, "validate_frozen"),
+            patch.object(survey, "_get_prompt_text", return_value="合成"),
+            patch.object(survey, "PostwriteRunStore") as store,
+            patch.object(survey, "run_postwrite_pipeline", side_effect=writer),
+            patch.object(survey, "build_report_charts", return_value={}),
+            patch.object(survey, "postwrite_qa_context", return_value=""),
+            patch.object(survey, "_session_report_version_payload", return_value={}),
+            patch.object(survey, "save_session", side_effect=lambda *args: events.append("session")),
+            patch.object(survey, "save_to_history", side_effect=lambda *args: events.append("history")) as archive,
+            patch.object(survey, "schedule_referenced_source_pretranslation", side_effect=schedule) as start,
+            patch.object(self.html, "_pretranslate", side_effect=blocked),
+        ):
+            checkpoints.return_value.get.return_value = {"input_snapshot": sample["input_snapshot"]}
+            checkpoints.return_value.event.return_value = {"type": "progress"}
+            store.return_value.create.return_value = "mock-run"
+            try:
+                async with asyncio.timeout(5):
+                    frames = [frame async for frame in survey._postwrite_report_stream("test-report", object())]
+                self.assertIn("report_done", frames[-1])
+                self.assertEqual(events[-3:], ["session", "history", "scheduled"])
+                self.assertEqual(start.call_args.kwargs["report_id"], "test-report")
+                self.assertEqual(start.call_args.args[0]["owner_key"], sample["owner_key"])
+                self.assertEqual(start.call_args.args[0]["version"], 1)
+                self.assertFalse(jobs[0].done())
+                bound_key.return_value = ""
+                frames = [frame async for frame in survey._postwrite_report_stream("test-report", object())]
+                self.assertIn("report_done", frames[-1])
+                start.assert_called_once()
+                bound_key.return_value = "synthetic-key"
+                archive.side_effect = OSError("模拟归档失败")
+                with self.assertRaises(OSError):
+                    async for _ in survey._postwrite_report_stream("test-report", object()):
+                        pass
+                start.assert_called_once()
+            finally:
+                gate.set()
+                await asyncio.gather(*jobs)
+        self.model.assert_not_awaited()
+
     async def test_partial_failure_keeps_original_and_reports_status(self):
         async def partial(messages, **kwargs):
             payload, model = await self.collect(messages)
@@ -345,9 +646,10 @@ class HtmlContentTests(InteractiveHtmlTestCase):
         self.assertIn(r"\u003c/script>", page)
         self.assertEqual(page.count("</script>"), 2)
         for forbidden in ("<script>bad()", "<img ", "javascript:", "https://", "fetch(", "innerHTML",
-                          "追问", "观点核验", "XMLHttpRequest", "sessionStorage"):
+                          "追问", "观点核验", "XMLHttpRequest", "sessionStorage", "全部原文",
+                          "openAllSourcesBtn", "tabAll", "paneAll", "allSearch", "renderAll"):
             self.assertNotIn(forbidden, page)
-        for expected in ("中文目录", "全部原文", "查看外语原文", "右侧连看全部", "上一位", "下一位", "复制 ID",
+        for expected in ("中文目录", "玩家档案", "查看外语原文", "右侧连看全部", "上一位", "下一位", "复制 ID",
                          "客观题作答记录", "r-cluster-popover", "togglePicker", "textContent"):
             self.assertIn(expected, page)
 

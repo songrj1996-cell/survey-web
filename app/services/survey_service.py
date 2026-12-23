@@ -78,6 +78,7 @@ from app.services.analysis_preferences import (
 )
 from app.services.auth import _current_login
 from app.services.branch_logic import filter_cached_branch_rules, infer_branch_rules
+from app.services.export_html import schedule_referenced_source_pretranslation
 from app.services.glossary_service import (
     normalize_glossary_terms,
     prepare_glossary_messages,
@@ -2597,6 +2598,8 @@ def _report_source_snapshot(session_id: str, *, version=None, history_id: str = 
         owner_source = sess
         try:
             snapshot = {**resolve_report_version(sess, version), "owner_key": _history_owner_key(sess)}
+            if snapshot.get("report_mode") == "quick" and sess.get("rerun_target_history_id"):
+                snapshot["rerun_target_history_id"] = sess["rerun_target_history_id"]
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     return enrich_source_metadata(snapshot, owner_source)
@@ -2628,7 +2631,7 @@ def get_report_player_dossier(session_id: str, *, player: str, version=None, his
 @model_operation
 async def translate_report_sources(session_id: str, *, version: int, response_ids: list[str],
                                    history_id: str = "", login=None) -> dict:
-    from app.services.report_source_translation import translate_report_source_items
+    from app.services.report_source_translation import translate_report_source_items, translation_namespace
     snapshot = _report_source_snapshot(session_id, version=version, history_id=history_id, login=login)
     questions = frozen_source_questions(snapshot)
     ids = list(dict.fromkeys(response_ids))
@@ -2638,8 +2641,7 @@ async def translate_report_sources(session_id: str, *, version: int, response_id
                if str(item["response_id"]) in requested}
     if not ids or len(ids) > 50 or any(ref not in sources for ref in ids):
         raise HTTPException(status_code=400, detail="所选原文不属于当前报告版本")
-    namespace = json.dumps({"report": history_id or session_id, "version": version,
-                            "owner": _history_owner_key(snapshot)}, sort_keys=True)
+    namespace = translation_namespace(snapshot, history_id or session_id, version)
     items = await translate_report_source_items(
         [sources[ref] for ref in ids], namespace=namespace,
         task_key=business_model_key("evidence_translation", snapshot),
@@ -3069,6 +3071,12 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
             except Exception:
                 save_session(session_id, precommit)
                 raise
+        if quick and not resume_audit and (current_llm_api_key() or LLM_API_KEY):
+            # History reruns belong to the original report, not the temporary rerun session.
+            schedule_referenced_source_pretranslation(
+                {**version, "owner_key": _history_owner_key(committed if target_id else latest)},
+                report_id=target_id or session_id, request=request,
+            )
         yield sse_event({"type": "report_done", **_session_report_version_payload(latest), **version,
                          **({"audit_updated": True} if resume_audit else {}),
                          **({"history_id": target_id} if target_id else {})})

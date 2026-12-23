@@ -10,10 +10,7 @@
 .report-export-submenu[hidden] {display:none!important;}
 .report-export-submenu button {display:block;width:100%;border:0;padding:11px 14px;text-align:left;font:inherit;font-size:13px;color:var(--text);background:transparent;border-radius:6px;cursor:pointer;white-space:nowrap;}
 .report-export-submenu button:hover,.report-export-submenu button:focus-visible {background:var(--accent-soft);color:var(--accent);}
-#report-export-html-badge {margin-left:4px;padding:2px 5px;border-radius:5px;background:var(--accent-soft);color:var(--accent);font-size:11px;}
-#report-export-html-options {top:auto;bottom:0;}
-#report-export-html-options button:disabled {cursor:wait;opacity:.6;background:transparent;color:var(--text-2);}
-.toast.report-html-export-notice {pointer-events:none;max-width:min(340px, calc(100vw - 40px));}
+#btn-export-feishu-evidence:disabled {cursor:wait;opacity:.6;background:transparent;color:var(--text-2);}
 #btn-export-dropdown[aria-busy="true"] {color:var(--accent);}
 #btn-export-dropdown[aria-busy="true"] svg:first-child {display:none;}
 #btn-export-dropdown[aria-busy="true"]::before {
@@ -160,12 +157,6 @@
   border-color: transparent;
   color: white;
 }
-#btn-report-view-sources {
-  color: color-mix(in srgb, var(--accent) 70%, var(--text));
-  border-color: var(--border-act);
-}
-#btn-report-view-sources:hover { background: var(--accent-soft); }
-
 #qa-side.has-source-tabs {
   --source-accent: color-mix(in srgb, var(--accent) 68%, var(--text));
   container: source-side / inline-size;
@@ -256,7 +247,6 @@
   border-radius: 5px;
   border: 1px solid var(--border);
 }
-.source-pane .source-row .source-ref { background: var(--accent-soft); border-color: transparent; }
 .source-pane .source-ref:hover { border-color: var(--border-act); }
 .source-card, .source-pane details {
   margin: 10px 0;
@@ -272,7 +262,7 @@
   font-size: 12px;
   margin: 10px 0 0;
 }
-.source-card dt, #report-source-count { color: var(--text-2); }
+.source-card dt { color: var(--text-2); }
 .source-card dd { margin: 0; white-space: pre-wrap; }
 .source-pane summary { cursor: pointer; font-weight: 600; }
 .source-pane details .source-card {
@@ -290,19 +280,6 @@
   padding-left: 10px;
   margin-top: 10px;
 }
-.source-filters { display: grid; gap: 8px; font-size: 12px; }
-.source-filters :is(input,select), #btn-report-more-sources {
-  width: 100%;
-  min-width: 0;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  color: var(--text);
-  background: var(--input-bg);
-  font: inherit;
-}
-.source-filters :is(input,select):focus { outline: 2px solid var(--border-act); }
-#btn-report-more-sources { color: var(--source-accent); background: var(--accent-soft); }
 @container source-side (max-width: 330px) {
   .source-tabs button { font-size: 11px; }
   .source-pane { padding: 10px; }
@@ -316,7 +293,5 @@
 }
 @container source-side (min-width: 580px) {
   .source-pane { padding: 20px max(24px, (100% - 820px) / 2); }
-  .source-filters { grid-template-columns: 1fr 1fr; align-items: center; }
-  #report-source-count { grid-column: 1 / -1; }
   .source-tabs { max-width: 400px; margin-right: auto; }
 }

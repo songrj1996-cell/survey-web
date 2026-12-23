@@ -15,6 +15,7 @@ import weakref
 
 from app.services.llm_model_settings import call_model, model_operation, task_model_settings, task_model_chain, model_configuration_fingerprint
 from app.core import config
+from app.core.security import _history_owner_key
 from app.integrations.llm_client import collect_chat_completion
 from app.storage.prompts import _get_prompt_text
 from app.storage.report_source_translations import load_source_translation, save_source_translation
@@ -26,6 +27,12 @@ _CONTRACT = """只返回 JSON 对象：
 translation_zh 必须为非空普通文本，完整保留内容和段落；不要输出 HTML、代码围栏、摘要或额外说明。"""
 _REPAIR = "\n部分条目缺失或格式无效。本次仅重发这些条目，请按同一契约完整返回，严格复制四个定位字段。"
 _LOOP_STATES = weakref.WeakKeyDictionary()
+
+
+def translation_namespace(snapshot: dict, report_id: str, version: int) -> str:
+    """Use the same authenticated owner and archive for a rerun and its live session."""
+    return json.dumps({"report": snapshot.get("rerun_target_history_id") or report_id,
+                       "version": version, "owner": _history_owner_key(snapshot)}, sort_keys=True)
 
 
 def _json(value):

@@ -138,26 +138,16 @@ window.QuickReportSources = (() => {
     dispose?.();
     dispose = null;
     const side = $('qa-side');
-    const toolbar = $('btn-report-view-sources');
     const tabs = $('report-source-tabs');
     const playerTab = tabs.querySelector('[data-source-tab="player"]');
     const dossier = $('report-player-dossier');
-    const all = $('report-all-sources');
-    const list = $('report-source-list');
-    const search = $('report-source-search');
-    const question = $('report-source-question');
-    const count = $('report-source-count');
-    const more = $('btn-report-more-sources');
     const enabled = ctx?.reportMode === 'quick' && ctx.inputSnapshot?.report_engine === 'postwrite-v1';
-    toolbar.hidden = tabs.hidden = !enabled;
+    tabs.hidden = !enabled;
     side.classList.toggle('has-source-tabs', enabled);
     side.classList.remove('is-reading-sources');
-    playerTab.hidden = dossier.hidden = all.hidden = more.hidden = true;
+    playerTab.hidden = dossier.hidden = true;
     playerTab.textContent = '玩家档案';
     dossier.replaceChildren();
-    list.replaceChildren();
-    search.value = count.textContent = '';
-    question.replaceChildren(new Option('全部题目', ''));
     if (!enabled) return;
 
     // Each render owns its requests, listeners and translations, even on a return to V1.
@@ -184,14 +174,12 @@ window.QuickReportSources = (() => {
     });
     let recent = [], selected = '', bulkButton, bulkIds = [], draftPrefix = '';
     let group = null, picker = null;
-    let playerRequest, pageRequest, timer, offset = 0, started = false;
+    let playerRequest;
     dispose = () => {
-      clearTimeout(timer);
       closePicker();
       ranges.disconnect();
       lifecycle.abort();
       playerRequest?.abort();
-      pageRequest?.abort();
       removeDraftPrefix();
     };
 
@@ -200,7 +188,6 @@ window.QuickReportSources = (() => {
       if (reveal && side.classList.contains('qa-side--collapsed')) $('btn-qa-collapse').click();
       side.classList.toggle('is-reading-sources', tab !== 'qa');
       dossier.hidden = tab !== 'player';
-      all.hidden = tab !== 'all';
       tabs.querySelectorAll('button').forEach(el => el.setAttribute('aria-pressed', String(el.dataset.sourceTab === tab)));
       refs.forEach(entry => {
         const {ref, host} = entry;
@@ -208,7 +195,6 @@ window.QuickReportSources = (() => {
         ref.classList.toggle('is-active', active);
         host.classList.toggle('is-active', active);
       });
-      if (tab === 'all' && !started) loadPage();
     }
 
     function closePicker(restoreFocus = false) {
@@ -328,12 +314,9 @@ window.QuickReportSources = (() => {
       }
     }
 
-    function answerCard(item, showPlayer = false, allowTranslation = true) {
+    function answerCard(item, allowTranslation = true) {
       const card = element('article', 'source-card');
       const header = element('div', 'source-row');
-      if (showPlayer && item.player_label) {
-        header.append(button(item.player_label, () => openPlayer(item.player_label), 'source-ref'));
-      }
       header.append(element('strong', '', item.question), element('code', '', item.response_id));
       card.append(header, element('p', 'source-text', item.text));
       // As in the translation service, mixed text still needs translation.
@@ -453,7 +436,7 @@ window.QuickReportSources = (() => {
       if (!answers.length) answers.push(element('p', '', '当前版本未记录该玩家的开放题原文'));
       const details = element('details');
       details.append(element('summary', '', '客观题作答记录 · ' + player.objective_answers.length));
-      for (const item of player.objective_answers) details.append(answerCard(item, false, false));
+      for (const item of player.objective_answers) details.append(answerCard(item, false));
       if (!player.objective_answers.length) details.append(element('p', '', '当前版本未记录客观题作答'));
       playerBody.replaceChildren(playerInfo(player), open, ...answers, details);
       refreshTranslations();
@@ -488,54 +471,10 @@ window.QuickReportSources = (() => {
       }
     }
 
-    async function loadPage() {
-      if (!current()) return;
-      started = true;
-      pageRequest?.abort();
-      pageRequest = new AbortController();
-      const {signal} = pageRequest;
-      const params = new URLSearchParams({...scope, q: search.value.trim(), question_key: question.value, offset, limit: 50});
-      count.textContent = '正在读取原文…';
-      more.hidden = true;
-      try {
-        const page = await request(base + '?' + params, {signal});
-        if (signal.aborted || !current()) return;
-        if (question.options.length === 1) {
-          for (const item of page.questions) {
-            question.add(new Option(item.question + '（' + item.count + '）', item.question_key));
-          }
-        }
-        list.append(...page.items.map(item => answerCard(item, true)));
-        refreshTranslations();
-        offset += page.items.length;
-        count.textContent = '本版本 ' + page.player_count + ' 位玩家 · 已显示 ' + offset + ' / ' + page.total + ' 条';
-        if (!page.total) list.append(element('p', '', search.value || question.value ? '没有符合条件的原文' : '当前版本没有冻结原文'));
-        more.hidden = offset >= page.total || !page.items.length;
-        more.textContent = '加载更多';
-      } catch (error) {
-        if (signal.aborted || !current()) return;
-        count.textContent = '原文读取失败，' + error.message;
-        more.textContent = '重试';
-        more.hidden = false;
-      }
-    }
-
-    function filter(delay) {
-      clearTimeout(timer);
-      pageRequest?.abort();
-      offset = 0;
-      list.replaceChildren();
-      all.scrollTop = 0;
-      more.hidden = true;
-      count.textContent = '正在搜索…';
-      timer = setTimeout(loadPage, delay);
-    }
-
     tabs.addEventListener('click', event => {
       const tab = event.target.closest('[data-source-tab]');
       if (tab) selectTab(tab.dataset.sourceTab);
     }, {signal});
-    toolbar.addEventListener('click', () => selectTab('all'), {signal});
     for (const entry of refs) {
       const {host, ref} = entry;
       ranges.observe(host, {childList: true});
@@ -549,9 +488,6 @@ window.QuickReportSources = (() => {
         else openPlayer(ref.dataset.playerRef);
       }, {signal});
     }
-    search.addEventListener('input', () => filter(280), {signal});
-    question.addEventListener('change', () => filter(0), {signal});
-    more.addEventListener('click', loadPage, {signal});
     selectTab('qa', false);
   }
 

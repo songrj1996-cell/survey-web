@@ -25,7 +25,12 @@ from app.services.export_history import (
     prepare_pdf_history_download,
     prepare_word_history_download,
 )
-from app.services.export_service import _export_html_to_feishu, _export_to_feishu, _feishu_export_error
+from app.services.export_service import (
+    _export_html_doc_to_feishu,
+    _export_html_to_feishu,
+    _export_to_feishu,
+    _feishu_export_error,
+)
 from app.services.feishu_auth import require_feishu_configured
 from app.services.session_access import require_session_request_access
 
@@ -225,6 +230,14 @@ async def export_feishu(
     require_feishu_configured()
     if not login:
         raise HTTPException(status_code=401, detail="请先登录飞书")
+    if scope == "evidence":
+        content, _, title = await prepare_html_download(session_id, version, request=request)
+        result = await _export_html_doc_to_feishu(content=content, title=title, login=login)
+        await audit_log(
+            request, "report", "导出内嵌交互式 HTML 的飞书文档", f"报告：{title}",
+            metadata={"session_id": session_id, "version": version},
+        )
+        return result
     payload = get_session_feishu_export_data(session_id, version, scope=scope)
     try:
         url = await _export_to_feishu(login=login, **payload)
@@ -284,6 +297,14 @@ async def export_feishu_history(
     login = await _current_login(request)
     if not login:
         raise HTTPException(status_code=401, detail="请先登录飞书")
+    if scope == "evidence":
+        content, _, title = await prepare_html_history_download(history_id, login, version, request=request)
+        result = await _export_html_doc_to_feishu(content=content, title=title, login=login)
+        await audit_log(
+            request, "report", "导出内嵌交互式 HTML 的历史飞书文档", f"报告：{title}",
+            metadata={"history_id": history_id, "version": version},
+        )
+        return result
     payload = get_history_feishu_export_data(history_id, login, version, scope=scope)
     try:
         url = await _export_to_feishu(login=login, **payload)

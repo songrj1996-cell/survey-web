@@ -389,6 +389,104 @@ async def upload_html_via_bot(
     return file_url, file_token, "file"
 
 
+class HtmlDocumentError(RuntimeError):
+    """创建交互式文档失败，仅携带操作名称和数字错误码。"""
+
+
+def _html_doc_result(response: httpx.Response, action: str) -> dict:
+    """飞书可能用 HTTP 200 返回业务错误，两个状态都需要确认。"""
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise HtmlDocumentError(f"{action}失败，飞书未返回有效结果") from exc
+    code = result.get("code") if isinstance(result, dict) else None
+    if not response.is_success or type(code) is not int or code != 0:
+        reason = f"飞书错误码 {code}" if type(code) is int and code else f"HTTP {response.status_code}，未确认成功"
+        raise HtmlDocumentError(f"{action}失败，{reason}")
+    return result.get("data") or {}
+
+
+def _html_doc_file_blocks(children: list[dict], doc_id: str) -> tuple[str, str | None]:
+    """文件块可直接返回，或作为 view 的子块编号（也兼容内联子块）。"""
+    for block in children:
+        if block.get("block_type") == 23 and block.get("block_id"):
+            parent_id = block.get("parent_id")
+            return block["block_id"], parent_id if parent_id != doc_id else None
+        if block.get("block_type") == 33:
+            for child in block.get("children") or []:
+                if isinstance(child, dict) and child.get("block_type", 23) == 23:
+                    child = child.get("block_id")
+                if isinstance(child, str) and child:
+                    return child, block.get("block_id")
+    raise HtmlDocumentError("飞书未返回 HTML 文件块编号")
+
+
+async def create_html_embedded_doc_via_bot(
+    title: str, html_bytes: bytes, open_id: str | None = None,
+) -> tuple[str, str, str]:
+    """将 HTML 作为新文档的文件块上传、绑定，成功后将文档转给用户。"""
+    safe_title = re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", title.strip())[:120] or "调研报告"
+    filename = f"{safe_title}.html"
+    headers = {"Authorization": f"Bearer {await _app_access_token()}"}
+    documents = f"{FEISHU_BASE}/docx/v1/documents"
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(documents, headers=headers, json={"title": title})
+        data = _html_doc_result(response, "创建飞书文档")
+        document = data.get("document") or data
+        doc_id = document.get("document_id")
+        if not doc_id:
+            raise HtmlDocumentError("飞书未返回文档编号")
+        doc_key = quote(doc_id, safe="")
+        blocks = f"{documents}/{doc_key}/blocks"
+        response = await client.post(
+            f"{blocks}/{doc_key}/children", headers=headers,
+            json={"children": [{"block_type": 23, "file": {}}]},
+        )
+        children = _html_doc_result(response, "创建 HTML 文件块").get("children") or []
+        file_id, view_id = _html_doc_file_blocks(children, doc_id)
+
+        response = await client.post(
+            f"{FEISHU_BASE}/drive/v1/medias/upload_all", headers=headers,
+            data={"file_name": filename, "parent_type": "docx_file", "parent_node": file_id,
+                  "size": str(len(html_bytes))},
+            files={"file": (filename, html_bytes, "text/html; charset=utf-8")}, timeout=120,
+        )
+        token = _html_doc_result(response, "上传 HTML 素材").get("file_token")
+        if not token:
+            raise HtmlDocumentError("飞书未返回 HTML 素材编号")
+        response = await client.patch(
+            f"{blocks}/{quote(file_id, safe='')}", headers=headers, json={"replace_file": {"token": token}},
+        )
+        _html_doc_result(response, "绑定 HTML 文件块")
+
+        if view_id:
+            try:
+                response = await client.patch(
+                    f"{blocks}/{quote(view_id, safe='')}", headers=headers,
+                    json={"update_view": {"view_type": 2}}, timeout=10,
+                )
+                _html_doc_result(response, "切换 HTML 预览视图")
+            except Exception as exc:
+                runtime_log("飞书导出", "warning", "未能切换到预览视图，已保留 HTML 文件块",
+                            error_type=type(exc).__name__)
+
+        if open_id:
+            try:
+                response = await client.post(
+                    f"{FEISHU_BASE}/drive/v1/permissions/{doc_key}/members/transfer_owner",
+                    headers=headers, params={"type": "docx"},
+                    json={"member_type": "openid", "member_id": open_id}, timeout=10,
+                )
+                _html_doc_result(response, "转移飞书文档所有权")
+            except Exception as exc:
+                raise HtmlFileTransferError("已嵌入 HTML，但未能确认飞书文档所有权转移成功") from exc
+
+    base = urlsplit(FEISHU_BASE)
+    doc_url = (document.get("url") or data.get("url")
+               or f"{base.scheme}://{base.netloc.removeprefix('open.')}/docx/{doc_key}")
+    return doc_url, doc_id, "docx"
+
+
 async def send_message_to_user(open_id: str, text: str) -> None:
     """用机器人发送文本消息给指定用户。"""
     import json as _json

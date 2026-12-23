@@ -133,6 +133,42 @@ async def _export_html_to_feishu(content: bytes, title: str, login: dict) -> dic
     return {"url": url, "title": title, "type": file_type}
 
 
+async def _export_html_doc_to_feishu(content: bytes, title: str, login: dict) -> dict:
+    """创建内嵌交互式报告的文档，只有成功交接后才发送文档链接。"""
+    title = _clean_feishu_title(title)
+    open_id = login.get("open_id") or None
+    runtime_log("飞书导出", "progress", "正在创建飞书文档并嵌入交互式 HTML", bytes=len(content))
+    try:
+        url, _, _ = await feishu_export.create_html_embedded_doc_via_bot(title, content, open_id)
+    except feishu_export.HtmlFileTransferError as exc:
+        runtime_log("飞书导出", "error", "HTML 已嵌入，但未能确认文档所有权转移")
+        raise HTTPException(
+            status_code=502,
+            detail="HTML 已嵌入，但未能确认文档已转给你。请联系管理员检查飞书文档的所有权转移权限。",
+        ) from exc
+    except feishu_export.HtmlDocumentError as exc:
+        runtime_log("飞书导出", "error", "创建内嵌 HTML 的飞书文档失败", error=exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        runtime_log("飞书导出", "error", "创建内嵌 HTML 的飞书文档失败", error_type=type(exc).__name__)
+        raise HTTPException(
+            status_code=502,
+            detail="无法创建内嵌 HTML 的飞书文档，请检查网络和飞书应用的文档编辑、素材上传权限。",
+        ) from exc
+
+    if open_id:
+        try:
+            await feishu_export.send_message_to_user(
+                open_id, f"您的调研报告《{title}》已嵌入飞书文档，点击查看：{url}"
+            )
+        except Exception as exc:
+            runtime_log("飞书导出", "warning", "文档已创建，但发送飞书通知失败", error_type=type(exc).__name__)
+    else:
+        runtime_log("飞书导出", "warning", "登录信息缺少飞书用户标识，无法转移文档或发送通知")
+    runtime_log("飞书导出", "success", "已创建内嵌交互式 HTML 的飞书文档")
+    return {"url": url, "title": title}
+
+
 def _feishu_export_error(e: Exception) -> HTTPException:
     msg = str(e)
     if (

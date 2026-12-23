@@ -1,5 +1,7 @@
 """Synthetic frozen answers only. Never start the app or read a session."""
 from copy import deepcopy
+import json
+from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -145,6 +147,40 @@ class QuickModeSourcesTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(caught.exception.status_code, status)
                     if status == 404:
                         self.assertIn("当前版本未找到该玩家的冻结原文", caught.exception.detail)
+
+    async def test_unpublished_player_translation_keeps_environment_fallbacks(self):
+        from app.core import config
+        from app.services import report_source_translation as translation
+
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="quick-translation-")))
+        self.enterContext(patch.multiple(
+            config, LLM_MODEL_SETTINGS_FILE=str(directory / "models.json"),
+            LLM_MODEL_CATALOG_SYNC_FILE=str(directory / "catalog.json"),
+            REPORT_SOURCE_TRANSLATIONS_DIR=directory / "translations",
+            LLM_QUICK_REPORT_MODEL="synthetic-primary",
+            LLM_QUICK_REPORT_FALLBACK_MODELS=["synthetic-backup"],
+            LLM_QUICK_REPORT_REASONING="medium", REPORT_SOURCE_TRANSLATION_MAX_TOKENS=4096,
+        ))
+        response = json.dumps({"schema_version": 1, "translations": [{
+            "response_id": "q2/r14", "question_key": "2", "offset": 0,
+            "end_offset": len("Other: Trail"), "translation_zh": "其他：小径",
+        }]})
+        with (
+            patch.object(self.service, "_report_source_snapshot", return_value=snapshot()),
+            patch.object(translation, "_get_prompt_text", return_value="合成翻译提示"),
+            patch.object(translation, "collect_chat_completion", new=AsyncMock(return_value=response)) as collect,
+            patch.object(translation, "translate_report_source_items",
+                         wraps=translation.translate_report_source_items) as translate,
+        ):
+            result = await self.service.translate_report_sources("session", version=1, response_ids=["q2/r14"])
+        self.assertEqual(result["items"][0]["translation_zh"], "其他：小径")
+        self.assertEqual(translate.await_args.kwargs["task_key"], "quick.evidence_translation")
+        collect.assert_awaited_once()
+        options = collect.await_args.kwargs
+        self.assertEqual(options["models"], ("synthetic-primary", "synthetic-backup"))
+        self.assertEqual(options["reasoning_effort"], "medium")
+        self.assertEqual(options["max_tokens"], 4096)
+        self.assertFalse((directory / "models.json").exists())
 
     def test_non_quick_and_retired_reports_cannot_join_question_local_numbers(self):
         for mode in ("insight", "statistics", "quick"):

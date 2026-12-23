@@ -301,9 +301,10 @@ class ReportSourceTranslationTests(unittest.IsolatedAsyncioTestCase):
         before = deepcopy(report)
         namespaces = []
         translate = service.translate_report_source_items
-        async def capture(items, *, namespace):
+        async def capture(items, *, namespace, task_key):
+            self.assertEqual(task_key, "evidence.translation")
             namespaces.append(json.loads(namespace))
-            return await translate(items, namespace=namespace, collect=self.collect)
+            return await translate(items, namespace=namespace, task_key=task_key, collect=self.collect)
         with patch.object(config, "FEISHU_LOGIN_REQUIRED", True), \
                 patch.object(survey_service, "get_session", return_value=report), \
                 patch.object(service, "translate_report_source_items", side_effect=capture), \
@@ -398,9 +399,10 @@ class ReportSourceTranslationTests(unittest.IsolatedAsyncioTestCase):
         before = deepcopy(report)
         namespaces = []
         translate = service.translate_report_source_items
-        async def capture(items, *, namespace):
+        async def capture(items, *, namespace, task_key):
+            self.assertEqual(task_key, "evidence.translation")
             namespaces.append(json.loads(namespace))
-            return await translate(items, namespace=namespace, collect=self.collect)
+            return await translate(items, namespace=namespace, task_key=task_key, collect=self.collect)
         with patch.object(security, "FEISHU_LOGIN_REQUIRED", True), \
                 patch.object(history_service, "_load_history_with_report_numbers", return_value=[report]), \
                 patch.object(survey_service, "get_session", side_effect=AssertionError("history must use history ownership")), \

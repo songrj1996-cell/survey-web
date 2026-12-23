@@ -823,7 +823,7 @@ function updateReportActionAvailability() {
   const regenerateBtn = $('btn-report-regenerate');
   if (regenerateBtn) regenerateBtn.disabled = !activeReportId() || busy;
   document.querySelectorAll('[data-report-export], [data-export-format-trigger]').forEach(button => { button.disabled = busy; });
-  if ($('btn-export-html')) syncHtmlExportControls(busy);
+  if ($('btn-export-feishu-evidence')) syncFeishuEvidenceControls(busy);
   document.querySelectorAll('[data-postwrite-action]').forEach(button => { button.disabled = busy || activeReportCtx()?.canEdit === false || window.PlatformPermissions?.canUse('survey') === false; });
   document.querySelectorAll('[data-postwrite-locate]').forEach(button => { button.disabled = reportInteractionBusy(); });
   const exportDropdown = $('btn-export-dropdown');
@@ -3420,98 +3420,18 @@ function downloadReportFile(format, scope = 'body') {
   window.location.href = reportExportUrl(`/api/export/${type}${history}/${encodeURIComponent(id)}`, activeVersionNumber(), scope);
 }
 
-// A slow translation belongs to the selected report and version, even after navigation.
-const pendingHtmlExports = new Map();
+// A pending translation belongs to this report and version, even after navigation.
+const pendingFeishuEvidence = new Set();
 
-function htmlExportTarget() {
+function feishuExportTarget() {
   return JSON.stringify([state.viewMode, activeReportId(), activeVersionNumber()]);
 }
 
-function syncHtmlExportControls(busy = activeReportInteractionBusy()) {
-  const pending = pendingHtmlExports.get(htmlExportTarget());
-  const ctx = activeReportCtx();
-  const frozen = ctx?.inputSnapshot;
-  $('report-export-html-badge').hidden = !(ctx?.reportMode === 'quick' && (frozen?.report_engine === 'postwrite-v1' || frozen?.source_questions?.length));
-  $('report-export-label').textContent = pending || '导出';
-  $('btn-export-dropdown').setAttribute('aria-busy', String(!!pending));
-  $('report-export-html-options').querySelectorAll('button').forEach(button => {
-    button.disabled = busy || !!pending;
-  });
-}
-
-async function downloadHtmlAttachment(response) {
-  const disposition = response.headers.get('Content-Disposition') || '';
-  const name = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-  if (!/^attachment\b/i.test(disposition)) throw new Error('未收到 HTML 附件，请刷新页面后重试');
-  const link = document.createElement('a');
-  link.download = name ? decodeURIComponent(name) : '交互式调研报告.html';
-  link.href = URL.createObjectURL(await response.blob());
-  document.body.append(link);
-  try {
-    link.click();
-  } finally {
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-  }
-}
-
-// The progress notice can be dismissed on completion and never blocks the menu on small screens.
-function htmlExportToast(message, type = 'info', duration = 4000) {
-  const notice = document.createElement('div');
-  notice.className = `toast toast--${type} report-html-export-notice`;
-  notice.textContent = message;
-  $('toast-container').append(notice);
-  setTimeout(() => notice.remove(), duration);
-  return notice;
-}
-
-async function exportInteractiveHtml(toDrive) {
-  const target = htmlExportTarget();
-  if (pendingHtmlExports.has(target)) return;
-  if (activeReportInteractionBusy()) return htmlExportToast('当前报告版本准备完成后再导出');
-  const id = activeReportId();
-  if (!id) return htmlExportToast('还没有可导出的报告');
-  if (toDrive && !state.feishu.configured) return htmlExportToast('服务端未配置飞书应用', 'error');
-  if (toDrive && !state.feishu.logged_in) return htmlExportToast('请先在左下角登录飞书，再导出到云盘');
-  if (!confirmComparisonValidationExport()) return;
-
-  const version = activeVersionNumber();
-  const label = version ? `V${version} ` : '';
-  const type = toDrive ? 'feishu-html' : 'html';
-  const history = state.viewMode === 'history' ? '-history' : '';
-  const url = reportExportUrl(`/api/export/${type}${history}/${encodeURIComponent(id)}`, version, null);
-  pendingHtmlExports.set(target, toDrive ? '导出到云盘…' : '生成 HTML…');
-  syncHtmlExportControls();
-  const notice = htmlExportToast($('report-export-html-badge').hidden
-    ? '正在生成交互式 HTML…' : '正在补齐引用原文的中文译文并生成交互式 HTML…');
-  try {
-    const response = await fetch(url, { method: toDrive ? 'POST' : 'GET', cache: 'no-store' });
-    if (!response.ok) {
-      const data = await response.json().catch(() => ({}));
-      if (response.status === 401) {
-        await refreshFeishuStatus();
-        throw new Error('登录已过期，请重新登录后重试');
-      }
-      throw new Error(typeof data?.detail === 'string' ? data.detail : '服务暂时不可用，请稍后重试');
-    }
-    if (!toDrive) {
-      await downloadHtmlAttachment(response);
-      htmlExportToast(`${label}交互式 HTML 已开始下载`, 'success');
-      return;
-    }
-    const data = await response.json().catch(() => ({}));
-    if (!/^https:\/\//i.test(data?.url)) throw new Error('未收到有效的预览链接，请在飞书云盘中确认');
-    const sameTarget = htmlExportTarget() === target;
-    if (sameTarget) showFeishuLink(data.url, '飞书云盘预览');
-    htmlExportToast(`${label}交互式 HTML 已导出到飞书云盘${sameTarget ? '，可在「导出」菜单中打开预览' : ''}`, 'success');
-  } catch (error) {
-    const reason = error instanceof TypeError ? '网络连接中断，请检查网络后重试' : error.message;
-    htmlExportToast(`${label}${toDrive ? '导出到飞书云盘' : '下载 HTML'}失败：${reason}`, 'error', 8000);
-  } finally {
-    notice.remove();
-    pendingHtmlExports.delete(target);
-    syncHtmlExportControls();
-  }
+function syncFeishuEvidenceControls(busy = activeReportInteractionBusy()) {
+  const pending = pendingFeishuEvidence.has(feishuExportTarget());
+  $('report-export-label').textContent = pending ? '生成飞书文档…' : '导出';
+  $('btn-export-dropdown').ariaBusy = String(pending);
+  $('btn-export-feishu-evidence').disabled = busy || pending;
 }
 
 // ── 飞书登录状态 + 权限门控 ──
@@ -3598,23 +3518,29 @@ async function exportFeishu(scope = 'body') {
     return;
   }
 
-  const email = state.feishu.email || state.feishu.name || '当前账号';
-  const confirmed = await showFeishuConfirmModal(email);
-  if (!confirmed) return;
+  const embedded = scope === 'evidence';
+  if (!embedded) {
+    const email = state.feishu.email || state.feishu.name || '当前账号';
+    const confirmed = await showFeishuConfirmModal(email);
+    if (!confirmed) return;
+  }
 
   const exportMode = state.viewMode;
   const exportReportId = activeReportId();
   const exportVersion = activeVersionNumber();
-  const isSameExportTarget = () => (
-    state.viewMode === exportMode
-    && activeReportId() === exportReportId
-    && activeVersionNumber() === exportVersion
-  );
+  const target = feishuExportTarget();
 
   const btn = $('btn-export-feishu');
   const original = btn.innerHTML;
-  btn.disabled = true;
-  btn.textContent = '导出中…';
+  if (embedded) {
+    if (!exportReportId) return showToast('还没有可导出的报告', 'info');
+    if (pendingFeishuEvidence.has(target)) return;
+    pendingFeishuEvidence.add(target);
+    syncFeishuEvidenceControls();
+  } else {
+    btn.disabled = true;
+    btn.textContent = '导出中…';
+  }
 
   const url = exportMode === 'history'
     ? reportExportUrl(`/api/export/feishu-history/${exportReportId}`, exportVersion, scope)
@@ -3626,15 +3552,26 @@ async function exportFeishu(scope = 'body') {
       if (resp.status === 401) { showToast('飞书登录已过期，请重新登录', 'error'); await refreshFeishuStatus(); }
       throw new Error(data.detail || '生成失败');
     }
-    if (isSameExportTarget()) showFeishuLink(data.url);
+    if (embedded && !/^https:\/\//i.test(data?.url)) throw new Error('未收到有效的飞书文档链接，请重试');
+    const sameTarget = feishuExportTarget() === target;
+    if (sameTarget) showFeishuLink(data.url);
     const versionText = exportVersion ? `V${exportVersion}` : '当前报告';
+    if (embedded) {
+      showToast(`${versionText} 飞书文档已创建${sameTarget ? '，可在「导出」菜单中打开' : ''}`, 'success');
+      return;
+    }
     try { await navigator.clipboard.writeText(data.url); showToast(`${versionText} 飞书文档已创建，链接已复制，机器人消息已发送`, 'success'); }
     catch { showToast(`${versionText} 飞书文档已创建，机器人消息已发送`, 'success'); }
   } catch (e) {
     showToast(`导出飞书文档失败：${e.message}`, 'error', 10000);
   } finally {
-    btn.disabled = false;
-    btn.innerHTML = original;
+    if (embedded) {
+      pendingFeishuEvidence.delete(target);
+      syncFeishuEvidenceControls();
+    } else {
+      btn.disabled = false;
+      btn.innerHTML = original;
+    }
   }
 }
 
@@ -3747,8 +3684,7 @@ $('export-dropdown-menu').addEventListener('click', event => {
   if (!choice || choice.disabled) return;
   const format = choice.dataset.reportExport, scope = choice.dataset.exportScope;
   closeReportExportMenu();
-  if (format === 'html' || format === 'feishu-html') exportInteractiveHtml(format === 'feishu-html');
-  else if (format === 'feishu') exportFeishu(scope);
+  if (format === 'feishu') exportFeishu(scope);
   else downloadReportFile(format, scope);
 });
 document.querySelectorAll('[data-export-format]').forEach(group => group.addEventListener('pointerenter', event => {
