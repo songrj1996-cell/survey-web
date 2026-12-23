@@ -1,9 +1,10 @@
-"""services/export_download:会话报告下载内容准备（Word / Markdown / PDF）。"""
+"""services/export_download:会话报告下载内容准备（Word / Markdown / PDF / HTML）。"""
 import asyncio
 import re
 
 from fastapi import HTTPException
 
+from app.services.export_html import prepare_html_export
 from app.services.report_history import _supports_report_versions, postwrite_session_version_source
 from app.services.report_render import _prep_export_md, markdown_to_docx, report_markdown_to_pdf
 from app.services.report_modes import MODE_SNAPSHOT_FIELDS, is_retired_quick_report, prepare_report_markdown
@@ -85,6 +86,13 @@ async def prepare_pdf_download(
         None, report_markdown_to_pdf, report_md, sess.get("mode") or ""
     )
     return pdf_bytes, safe, title
+
+
+async def prepare_html_download(session_id: str, version=None, *, request=None) -> tuple[bytes, str, str]:
+    snapshot = _get_session_report_source(session_id, version)
+    if not snapshot.get("report_md"):
+        raise HTTPException(status_code=400, detail="还没有生成报告")
+    return await prepare_html_export(snapshot, report_id=session_id, request=request)
 
 
 def get_session_export_data(session_id: str, version=None, scope="body") -> tuple[str, str]:

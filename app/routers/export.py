@@ -13,17 +13,19 @@ from app.services.audit import audit_log
 from app.services.auth import _current_login
 from app.services.export_download import (
     get_session_feishu_export_data,
+    prepare_html_download,
     prepare_markdown_download,
     prepare_pdf_download,
     prepare_word_download,
 )
 from app.services.export_history import (
     get_history_feishu_export_data,
+    prepare_html_history_download,
     prepare_markdown_history_download,
     prepare_pdf_history_download,
     prepare_word_history_download,
 )
-from app.services.export_service import _export_to_feishu, _feishu_export_error
+from app.services.export_service import _export_html_to_feishu, _export_to_feishu, _feishu_export_error
 from app.services.feishu_auth import require_feishu_configured
 from app.services.session_access import require_session_request_access
 
@@ -97,6 +99,35 @@ async def export_pdf(
         metadata={"session_id": session_id, "version": version},
     )
     return _make_download_response(pdf_bytes, "application/pdf", f"{safe_title}.pdf")
+
+
+def _html_attachment(content: bytes, safe_title: str):
+    response = _make_download_response(content, "text/html; charset=utf-8", f"{safe_title}.html")
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@router.get("/api/export/html/{session_id}")
+async def export_html(session_id: str, request: Request, version: str | None = None):
+    await require_session_request_access(request, session_id, login_resolver=_current_login)
+    content, safe_title, title = await prepare_html_download(session_id, version, request=request)
+    await audit_log(
+        request, "report", "下载交互式 HTML", f"报告：{title}",
+        metadata={"session_id": session_id, "version": version},
+    )
+    return _html_attachment(content, safe_title)
+
+
+@router.get("/api/export/html-history/{history_id}")
+async def export_html_history(history_id: str, request: Request, version: str | None = None):
+    login = await _current_login(request)
+    content, safe_title, title = await prepare_html_history_download(history_id, login, version, request=request)
+    await audit_log(
+        request, "report", "下载历史交互式 HTML", f"报告：{title}",
+        metadata={"history_id": history_id, "version": version},
+    )
+    return _html_attachment(content, safe_title)
 
 
 @router.get("/api/export/word-history/{history_id}")
@@ -208,6 +239,38 @@ async def export_feishu(
         metadata={"session_id": session_id, "version": version},
     )
     return {"url": url, "type": "doc"}
+
+
+@router.post("/api/export/feishu-html/{session_id}")
+async def export_feishu_html(session_id: str, request: Request, version: str | None = None):
+    login = await require_session_request_access(request, session_id, login_resolver=_current_login)
+    if login is None:
+        login = await _current_login(request)
+    require_feishu_configured()
+    if not login:
+        raise HTTPException(status_code=401, detail="请先登录飞书")
+    content, _, title = await prepare_html_download(session_id, version, request=request)
+    result = await _export_html_to_feishu(content=content, title=title, login=login)
+    await audit_log(
+        request, "report", "导出交互式 HTML 到飞书云盘", f"报告：{title}",
+        metadata={"session_id": session_id, "version": version},
+    )
+    return result
+
+
+@router.post("/api/export/feishu-html-history/{history_id}")
+async def export_feishu_html_history(history_id: str, request: Request, version: str | None = None):
+    require_feishu_configured()
+    login = await _current_login(request)
+    if not login:
+        raise HTTPException(status_code=401, detail="请先登录飞书")
+    content, _, title = await prepare_html_history_download(history_id, login, version, request=request)
+    result = await _export_html_to_feishu(content=content, title=title, login=login)
+    await audit_log(
+        request, "report", "导出历史交互式 HTML 到飞书云盘", f"报告：{title}",
+        metadata={"history_id": history_id, "version": version},
+    )
+    return result
 
 
 @router.post("/api/export/feishu-history/{history_id}")

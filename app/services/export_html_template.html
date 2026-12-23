@@ -1,0 +1,846 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>$title</title>
+<style>
+:root {
+  --bg: #f6f7fb;
+  --surface: #ffffff;
+  --surface-2: #f4f5f8;
+  --input-bg: #ffffff;
+  --border: #e5e7eb;
+  --border-act: #c4b5fd;
+  --text: #1f2329;
+  --text-2: #646a73;
+  --text-3: #8f959e;
+  --accent: #6d28d9;
+  --accent-soft: #f3f0ff;
+  --accent-glow: #e9e3ff;
+  --shadow-lg: 0 12px 30px rgba(15, 23, 42, 0.12);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.7;
+}
+.btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  padding: 8px 14px;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.btn:hover { background: var(--surface-2); }
+.btn--accent {
+  color: var(--accent);
+  border-color: var(--border-act);
+  background: var(--accent-soft);
+}
+.exp-header {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 12px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-shrink: 0;
+}
+.exp-header__left { min-width: 0; }
+.exp-header__title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.exp-header__meta {
+  font-size: 12px;
+  color: var(--text-2);
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.exp-header__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.exp-toc {
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 16px 12px;
+  overflow-y: auto;
+}
+.exp-toc__label {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--text-3);
+  letter-spacing: 0.04em;
+  padding: 0 8px 8px;
+}
+.exp-toc__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.exp-toc__link {
+  display: block;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--text-2);
+  text-decoration: none;
+  font-size: 13px;
+}
+.exp-toc__link:hover { background: var(--surface-2); color: var(--text); }
+.exp-toc__link.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.exp-toc__link.sub {
+  padding-left: 22px;
+  font-size: 12px;
+}
+.exp-body {
+  overflow-y: auto;
+  padding: 24px 32px 60px;
+}
+.exp-paper {
+  max-width: 780px;
+  margin: 0 auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 28px 34px;
+}
+[hidden] { display: none !important; }
+body { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+.exp-shell { position: relative; min-height: 0; flex: 1; display: flex; }
+.exp-toc { width: min(220px, 80vw); flex-shrink: 0; overflow-wrap: anywhere; }
+.exp-body { flex: 1; min-width: 0; scroll-padding-top: 24px; }
+.exp-paper { overflow-wrap: anywhere; }
+.exp-paper > :first-child { margin-top: 0; }
+.exp-paper h1 { font-size: 22px; line-height: 1.45; }
+.exp-paper h2 { font-size: 18px; margin: 24px 0 10px; border-top: 1px solid var(--border); padding-top: 18px; }
+.exp-paper h3 { font-size: 15px; margin: 14px 0 6px; }
+.exp-paper p { margin: 8px 0; }
+.exp-paper blockquote {
+  color: var(--text-2); border-left: 3px solid var(--border); padding-left: 12px;
+  margin: 10px 0 20px; font-size: 13px;
+}
+.exp-paper > blockquote:first-of-type { font-size: 12px; }
+.exp-paper table { font-size: 13px; display: block; overflow-x: auto; border-collapse: collapse; margin: 14px 0; }
+.exp-paper :is(th,td) { border: 1px solid var(--border); text-align: left; padding: 7px 10px; min-width: 5em; }
+.exp-paper th { background: var(--surface-2); }
+.exp-paper :is(ol,ul) { padding-left: 1.6em; }
+.exp-paper hr { border: none; border-top: 1px solid var(--border); }
+.exp-paper pre { overflow: auto; padding: 12px; background: var(--surface-2); }
+.exp-callout {
+  background: var(--accent-soft); border-left: 4px solid var(--accent); border-radius: 8px;
+  padding: 14px 16px; margin: 20px 0 22px;
+}
+.exp-callout h2 { color: var(--accent); margin-top: 0; padding: 0; border: 0; font-size: 16px; }
+.exp-callout + h2 { border: 0; padding-top: 0; }
+.exp-callout > :last-child { margin-bottom: 0; }
+button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+body:not(.ready) .exp-header__actions { display: none; }
+@media (max-width: 1100px) {
+  .ready .exp-toc { position: absolute; inset: 0 auto 0 0; z-index: 3; box-shadow: var(--shadow-lg); }
+  .exp-body { padding: 18px; }
+  .exp-paper { padding: 22px; }
+}
+@media (max-width: 650px) {
+  .exp-header { flex-direction: column; align-items: stretch; padding: 10px 14px; gap: 6px; }
+  .exp-header__actions .btn { padding: 5px 9px; }
+  .exp-body { padding: 0; }
+  .exp-paper { border: 0; border-radius: 0; padding: 18px 16px; }
+  .exp-paper h1 { font-size: 19px; }
+  body:not(.ready) .exp-shell { flex-direction: column; }
+  body:not(.ready) .exp-toc { width: auto; max-height: 25vh; }
+}
+<!-- sources -->
+.r-player-ref,
+.r-cluster-pill {
+  appearance: none;
+  display: inline-block;
+  margin: 0 .1em;
+  font: inherit;
+  font-weight: 400;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.r-player-ref {
+  padding: 0 1px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px dashed var(--text-3);
+  border-bottom-color: color-mix(in srgb, currentColor 55%, transparent);
+  border-radius: 2px;
+}
+.r-cluster-pill {
+  padding: 0 7px;
+  font-size: .82em;
+  line-height: 1.55;
+  font-weight: 500;
+  vertical-align: .05em;
+  white-space: nowrap;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+.r-player-ref:hover,
+.r-player-ref:focus-visible,
+.r-player-ref.is-active,
+.r-cluster-pill:hover,
+.r-cluster-pill:focus-visible,
+.r-cluster-pill.is-open,
+.r-cluster-pill.is-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: currentColor;
+  border-bottom-style: solid;
+}
+.r-cluster-popover {
+  position: fixed;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(296px, calc(100vw - 16px));
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.r-cluster-head, .r-cluster-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.r-cluster-head { justify-content: space-between; }
+.r-cluster-head button {
+  border: 0;
+  background: transparent;
+  padding: 3px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+}
+.r-cluster-head button:hover { text-decoration: underline; }
+.r-cluster-chips .source-ref {
+  padding: 2px 7px;
+  font: 600 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+}
+.r-cluster-chips .source-ref:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: currentColor;
+}
+.source-group {
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.source-group .source-switcher {
+  max-height: 112px;
+  overflow-y: auto;
+}
+.exp-side {
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  --source-accent: var(--accent);
+  --source-accent: color-mix(in srgb, var(--accent) 68%, var(--text));
+}
+.exp-side__header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.side-collapse-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.side-collapse-btn:hover { background: var(--surface-2); }
+.exp-shell.side-collapsed .source-tabs,
+.exp-shell.side-collapsed .source-pane { display: none; }
+.source-tabs {
+  display: flex;
+  align-items: stretch;
+  flex: 1;
+  min-width: 0;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--surface-2);
+}
+.source-tabs button, .source-pane button {
+  cursor: pointer;
+  color: var(--source-accent);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.source-tabs button {
+  flex: 1 0 auto;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.source-tabs button[aria-pressed="true"] {
+  color: var(--source-accent);
+  font-weight: 650;
+  background: var(--surface);
+  box-shadow: 0 1px 4px var(--border);
+}
+.source-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.source-pane[hidden] { display: none; }
+.source-row, .source-switcher {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.source-row > :is(strong, span) { flex: 1 1 90px; }
+.source-row strong { font-size: 13px; font-weight: 600; color: var(--text); }
+.source-row code { font-size: 11px; color: var(--text-3); }
+.source-row button { border: 1px solid var(--border); }
+.source-switcher { margin: 10px 0; }
+.source-badge, .source-pane .source-ref {
+  padding: 2px 7px;
+  font: 600 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+}
+.source-badge,
+.source-pane .source-ref[aria-pressed="true"] {
+  background: var(--accent);
+  background: color-mix(in srgb, var(--accent) 83%, #221247);
+  border-color: transparent;
+  color: #fff;
+}
+.source-pane .source-row .source-ref {
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+.source-card, .source-pane details.obj-details {
+  margin: 10px 0;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.source-card dl {
+  display: grid;
+  grid-template-columns: minmax(0, 38%) minmax(0, 1fr);
+  gap: 6px 10px;
+  font-size: 12px;
+  margin: 10px 0 0;
+}
+.source-card dt { color: var(--text-2); }
+.source-card dd { margin: 0; }
+.source-text-zh {
+  margin: 8px 0 0;
+  color: var(--text);
+  white-space: pre-wrap;
+}
+.orig-toggle {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.orig-toggle summary {
+  cursor: pointer;
+  color: var(--text-3);
+  font-weight: 500;
+  user-select: none;
+}
+.orig-toggle summary:hover { color: var(--source-accent); }
+.orig-text {
+  margin: 6px 0 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.source-pane details.obj-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.source-pane details.obj-details .source-card {
+  background: none;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  margin: 10px 0 0;
+  padding: 10px 0 0;
+}
+.source-filters { display: grid; gap: 8px; font-size: 12px; margin-bottom: 10px; }
+.source-filters :is(input, select) {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--input-bg);
+  font: inherit;
+}
+.source-count { font-size: 12px; color: var(--text-2); margin: 4px 0 8px; }
+.toast {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #1f2329;
+  color: #fff;
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-size: 12px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+  z-index: 100;
+}
+.toast.show { opacity: 1; }
+.exp-side { width: clamp(340px, 29vw, 390px); flex-shrink: 0; }
+.side-collapsed .exp-side { width: 44px; }
+.side-collapsed .exp-side__header { padding-inline: 7px; }
+.source-pane { overflow-wrap: anywhere; overscroll-behavior: contain; }
+.source-row button:disabled { color: var(--text-3); cursor: default; }
+.source-pane button:hover:not(:disabled,[aria-pressed="true"]),
+.source-tabs button:hover:not([aria-pressed="true"]) { background: var(--accent-soft); }
+.source-filters :is(input,select), .source-tabs button { min-width: 0; }
+.source-tabs button { flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; }
+.source-group .source-switcher { position: relative; }
+.source-card dd { white-space: pre-wrap; }
+.manual-copy { width: 100%; margin-top: 6px; font: inherit; }
+.source-error { color: #a04312; font-size: 12px; margin: 6px 0 0; }
+.r-cluster-chips { overflow-y: auto; max-height: 35vh; overscroll-behavior: contain; }
+.r-player-ref { user-select: text; }
+body:not(.ready) .exp-paper button { border: 0; background: none; color: inherit; pointer-events: none; }
+body:not(.ready) .r-cluster-pill { font-size: 0; padding: 0; white-space: normal; }
+body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-size: 14px; }
+.fallback { font-size: 12px; color: var(--text-2); padding: 6px 14px; }
+.ready .fallback, body:not(.ready) .exp-side { display: none; }
+@media (max-width: 820px) {
+  .exp-side { position: absolute; inset: 0 0 0 auto; z-index: 2; width: min(390px,100%); box-shadow: var(--shadow-lg); }
+  .side-collapsed .exp-side { display: none; }
+}
+<!-- /sources -->
+</style>
+</head>
+<body>
+<header class="exp-header">
+  <div class="exp-header__left">
+    <div class="exp-header__title" title="$title">$title</div>
+    <div class="exp-header__meta">$meta</div>
+  </div>
+  <div class="exp-header__actions">
+    <button type="button" class="btn" id="toggleTocBtn" aria-controls="expToc">隐藏目录</button>
+    <!-- sources -->
+    <button type="button" class="btn btn--accent" id="openAllSourcesBtn" aria-controls="expSide">全部原文</button>
+    <!-- /sources -->
+  </div>
+</header>
+<!-- sources -->
+<div class="fallback">当前预览仅显示报告正文和目录。下载后用浏览器打开，可查看引用玩家的档案和原文。</div>
+<!-- /sources -->
+<div class="exp-shell" id="expShell">
+  <nav class="exp-toc" id="expToc" aria-label="中文目录">
+    <div class="exp-toc__label">中文目录</div>
+    <ul class="exp-toc__list">$toc</ul>
+  </nav>
+  <main class="exp-body" id="reading">
+    <article class="exp-paper" id="report">$body</article>
+  </main>
+  <!-- sources -->
+  <aside class="exp-side" id="expSide" aria-label="引用玩家原文">
+    <div class="exp-side__header">
+      <button type="button" class="side-collapse-btn" id="sideCollapseBtn" aria-controls="panePlayer paneAll">»</button>
+      <div class="source-tabs">
+        <button type="button" id="tabPlayer" aria-controls="panePlayer" aria-pressed="true">玩家档案</button>
+        <button type="button" id="tabAll" aria-controls="paneAll" aria-pressed="false">全部原文</button>
+      </div>
+    </div>
+    <div class="source-pane" id="panePlayer"></div>
+    <div class="source-pane" id="paneAll" hidden>
+      <div class="source-filters">
+        <input type="search" id="allSearch" aria-label="搜索玩家编号或关键词" placeholder="搜索玩家编号（如 R14）或关键词…">
+        <select id="allQuestion" aria-label="筛选题目"><option value="">全部题目</option></select>
+      </div>
+      <div class="source-count" id="allCount" role="status"></div>
+      <div id="allList"></div>
+    </div>
+  </aside>
+  <div class="toast" id="toast" role="status"></div>
+  <script id="player-data" type="application/json">$players</script>
+  <!-- /sources -->
+</div>
+<script>
+(() => {
+  'use strict';
+  const byId = id => document.getElementById(id);
+  const toc = byId('expToc'), toggleToc = byId('toggleTocBtn'), reading = byId('reading');
+  const compact = matchMedia('(max-width: 1100px)');
+  const links = Array.from(toc.querySelectorAll('a'));
+  const headings = links.map(link => byId(link.hash.slice(1)));
+  function showToc(show) {
+    toc.hidden = !show;
+    toggleToc.textContent = show ? '隐藏目录' : '显示目录';
+    toggleToc.setAttribute('aria-expanded', String(show));
+  }
+  function highlight(index) {
+    links.forEach((link, i) => {
+      link.classList.toggle('active', i === index);
+      if (i === index) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
+    });
+  }
+  links.forEach((link, i) => link.addEventListener('click', event => {
+    event.preventDefault();
+    if (compact.matches) showToc(false);
+    headings[i].scrollIntoView({block: 'start'});
+    highlight(i);
+  }));
+  let ticking = false;
+  reading.addEventListener('scroll', () => {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(() => {
+      const top = reading.getBoundingClientRect().top + 32;
+      let index = 0;
+      while (index + 1 < headings.length && headings[index + 1].getBoundingClientRect().top <= top) index++;
+      highlight(index);
+      ticking = false;
+    });
+  });
+  toggleToc.addEventListener('click', () => showToc(toc.hidden));
+  document.addEventListener('click', event => {
+    if (compact.matches && !toc.contains(event.target) && event.target !== toggleToc) showToc(false);
+  });
+  compact.addEventListener('change', () => showToc(!compact.matches));
+  showToc(!compact.matches);
+  highlight(0);
+  document.body.classList.add('ready');
+
+  <!-- sources -->
+  const players = JSON.parse(byId('player-data').textContent);
+  const keys = Object.keys(players);
+  const keyOf = label => label.toUpperCase().replace(/^R0+(?=\d)/, 'R');
+  const refs = Array.from(reading.querySelectorAll('[data-player-ref], [data-cluster]'));
+  const shell = byId('expShell'), collapse = byId('sideCollapseBtn');
+  const playerTab = byId('tabPlayer'), allTab = byId('tabAll');
+  const dossier = byId('panePlayer'), all = byId('paneAll');
+  const search = byId('allSearch'), question = byId('allQuestion'), list = byId('allList');
+  const narrow = matchMedia('(max-width: 820px)');
+  let selected, group, picker, toastTimer;
+  let recent = keys.slice(0, 6);
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+  function button(text, action, cls) {
+    const node = el('button', cls, text);
+    node.type = 'button';
+    node.addEventListener('click', action);
+    return node;
+  }
+  function toast(text) {
+    const box = byId('toast');
+    box.textContent = text;
+    box.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => box.classList.remove('show'), 2300);
+  }
+  function setSide(open) {
+    shell.classList.toggle('side-collapsed', !open);
+    collapse.textContent = open ? '»' : '«';
+    collapse.setAttribute('aria-expanded', String(open));
+    collapse.title = open ? '收起原文栏' : '展开原文栏';
+    collapse.setAttribute('aria-label', collapse.title);
+    if (open && compact.matches) showToc(false);
+    for (const ref of refs) {
+      const active = open && !dossier.hidden && (ref === group?.ref ||
+        (ref.dataset.playerRef && keyOf(ref.dataset.playerRef) === selected));
+      ref.classList.toggle('is-active', !!active);
+    }
+  }
+  function selectTab(player) {
+    playerTab.setAttribute('aria-pressed', String(player));
+    allTab.setAttribute('aria-pressed', String(!player));
+    dossier.hidden = !player;
+    all.hidden = player;
+    if (!player && !list.childElementCount) renderAll();
+    setSide(true);
+  }
+  collapse.addEventListener('click', () => setSide(shell.classList.contains('side-collapsed')));
+  toggleToc.addEventListener('click', () => {
+    if (narrow.matches && !toc.hidden) setSide(false);
+  });
+  narrow.addEventListener('change', () => setSide(!narrow.matches));
+  playerTab.addEventListener('click', () => selectTab(true));
+  allTab.addEventListener('click', () => selectTab(false));
+  byId('openAllSourcesBtn').addEventListener('click', () => selectTab(false));
+
+  function answerCard(answer, key) {
+    const card = el('article', 'source-card');
+    const row = el('div', 'source-row');
+    if (key) row.append(button(players[key].player_label, () => openPlayer(key), 'source-ref'));
+    row.append(el('strong', '', answer.question), el('code', '', answer.response_id));
+    card.append(row);
+    if (answer.translation_status === 'failed') card.append(el('p', 'source-error', '未能翻译，以下为原文'));
+    card.append(el('p', 'source-text-zh', answer.text_zh ?? answer.text));
+    if (answer.is_foreign) {
+      const details = el('details', 'orig-toggle');
+      details.append(el('summary', '', '查看外语原文'), el('p', 'orig-text', answer.text_orig));
+      card.append(details);
+    }
+    return card;
+  }
+
+  function playerInfo(player) {
+    const card = el('section', 'source-card');
+    const row = el('div', 'source-row');
+    row.append(el('strong', '', '玩家信息与账号 ID'));
+    const ids = Object.entries(player.ids);
+    const fields = el('dl');
+    for (const [label, value] of [...ids, ...Object.entries(player.profile)]) {
+      fields.append(el('dt', '', label), el('dd', '', value));
+    }
+    if (ids.length) {
+      const text = ids.map(([label, value]) => label + '：' + value).join('\n');
+      row.append(button('复制 ID', async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          toast('账号 ID 已复制');
+        } catch {
+          const input = el('textarea', 'manual-copy');
+          input.readOnly = true;
+          input.value = text;
+          input.setAttribute('aria-label', '手动复制账号 ID');
+          card.querySelector('.manual-copy')?.remove();
+          card.append(input);
+          input.select();
+          toast('浏览器未允许自动复制，请手动复制选中的 ID');
+        }
+      }));
+    }
+    card.append(row, fields.childElementCount ? fields : el('p', '', '当前版本未记录额外账号或画像字段'));
+    return card;
+  }
+
+  function switcher(labels, entry) {
+    const bar = el('div', 'source-switcher', entry ? '' : '快速切换');
+    for (const label of labels) {
+      const key = keyOf(label);
+      const chip = button(label, () => openPlayer(key, entry), 'source-ref');
+      chip.setAttribute('aria-pressed', String(key === selected));
+      bar.append(chip);
+    }
+    return bar;
+  }
+  function showGroup() {
+    const labels = group.labels;
+    const index = labels.findIndex(label => keyOf(label) === selected);
+    const bar = el('div', 'source-group');
+    const row = el('div', 'source-row');
+    const prev = button('上一位', () => openPlayer(keyOf(labels[index - 1]), group));
+    const next = button('下一位', () => openPlayer(keyOf(labels[index + 1]), group));
+    prev.disabled = index === 0;
+    next.disabled = index === labels.length - 1;
+    row.append(el('strong', '', '本处引用组（' + (index + 1) + ' / ' + labels.length + '）'), prev, next);
+    const choices = switcher(labels, group);
+    bar.append(row, choices);
+    dossier.append(bar);
+    const active = choices.children[index];
+    if (active.offsetTop + active.offsetHeight > choices.clientHeight) choices.scrollTop = active.offsetTop;
+  }
+  function openPlayer(key, entry = null) {
+    selected = key;
+    group = entry;
+    const player = players[key];
+    recent = [key, ...recent.filter(other => other !== key)].slice(0, 6);
+    playerTab.textContent = '玩家档案 ' + player.player_label;
+    selectTab(true);
+    dossier.replaceChildren();
+    if (group) showGroup();
+    const row = el('div', 'source-row');
+    row.append(el('b', 'source-badge', player.player_label),
+      el('span', '', '对应 ' + player.source_id + ' · 原始数据第 ' + player.source_row + ' 行'));
+    dossier.append(row);
+    if (!group) dossier.append(switcher(recent.map(id => players[id].player_label)));
+    dossier.append(playerInfo(player), el('strong', '', '开放题原文 · ' + player.open_answers.length));
+    for (const answer of player.open_answers) dossier.append(answerCard(answer));
+    if (!player.open_answers.length) dossier.append(el('p', '', '当前版本未记录该玩家的开放题原文'));
+    const objective = el('details', 'obj-details');
+    objective.append(el('summary', '', '客观题作答记录 · ' + player.objective_answers.length));
+    for (const answer of player.objective_answers) objective.append(answerCard(answer));
+    if (!player.objective_answers.length) objective.append(el('p', '', '当前版本未记录客观题作答'));
+    dossier.append(objective);
+    dossier.scrollTop = 0;
+  }
+
+  const answers = [];
+  const questions = new Map();
+  for (const key of keys) {
+    for (const answer of players[key].open_answers) {
+      answers.push({key, answer});
+      const q = answer.question_key;
+      if (!questions.has(q)) questions.set(q, {text: answer.question, count: 0});
+      questions.get(q).count++;
+    }
+  }
+  for (const [q, {text, count}] of questions) question.add(new Option(text + '（' + count + '）', q));
+  function renderAll() {
+    const term = search.value.trim().toLowerCase();
+    const player = /^r\d+$$/.test(term) ? keyOf(term) : '';
+    const matches = answers.filter(({key, answer}) => {
+      if (question.value && answer.question_key !== question.value) return false;
+      if (player) return key === player;
+      return !term || [answer.question, answer.text_zh, answer.text_orig].some(text => text.toLowerCase().includes(term));
+    });
+    const count = new Set(matches.map(item => item.key)).size;
+    byId('allCount').textContent = '正文共引用 ' + keys.length + ' 位玩家 · 当前匹配 ' + count + ' 位玩家 / ' + matches.length + ' 条原文';
+    list.replaceChildren();
+    if (!matches.length) list.append(el('p', '', '没有符合条件的引用原文'));
+    let offset = 0;
+    function more() {
+      const end = Math.min(matches.length, offset + 80);
+      for (; offset < end; offset++) list.append(answerCard(matches[offset].answer, matches[offset].key));
+      if (offset < matches.length) {
+        const load = button('显示更多原文', () => { load.remove(); more(); });
+        list.append(load);
+      }
+    }
+    more();
+  }
+  search.addEventListener('input', renderAll);
+  question.addEventListener('change', renderAll);
+
+  function closePicker(restore = false) {
+    if (!picker) return;
+    const {panel, ref} = picker;
+    picker = null;
+    panel.remove();
+    ref.classList.remove('is-open');
+    ref.setAttribute('aria-expanded', 'false');
+    if (restore) ref.focus({preventScroll: true});
+  }
+  function placePicker() {
+    if (!picker) return;
+    const {panel, ref} = picker;
+    const rect = ref.getBoundingClientRect();
+    const {clientHeight: height, clientWidth: width} = document.documentElement;
+    if (rect.bottom < reading.getBoundingClientRect().top || rect.top > height) return closePicker();
+    const below = height - rect.bottom - 14;
+    panel.style.maxHeight = Math.max(below, rect.top - 14) + 'px';
+    const top = below >= panel.offsetHeight ? rect.bottom + 6 : rect.top - 6 - panel.offsetHeight;
+    panel.style.top = Math.max(8, top) + 'px';
+    panel.style.left = Math.max(8, Math.min(rect.left, width - panel.offsetWidth - 8)) + 'px';
+  }
+  function togglePicker(ref) {
+    if (picker?.ref === ref) return closePicker();
+    closePicker();
+    const labels = ref.dataset.cluster.split(',');
+    const panel = el('div', 'r-cluster-popover');
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', '本处引用玩家');
+    function choose(label) {
+      closePicker(true);
+      openPlayer(keyOf(label), {labels, ref});
+    }
+    const head = el('div', 'r-cluster-head');
+    const readAll = button('右侧连看全部 →', () => choose(labels[0]));
+    head.append(el('span', '', '本处共 ' + labels.length + ' 位玩家'), readAll);
+    const chips = el('div', 'r-cluster-chips');
+    for (const label of labels) chips.append(button(label, () => choose(label), 'source-ref'));
+    panel.append(head, chips);
+    picker = {panel, ref};
+    ref.classList.add('is-open');
+    ref.setAttribute('aria-expanded', 'true');
+    document.body.append(panel);
+    placePicker();
+    readAll.focus({preventScroll: true});
+  }
+  for (const ref of refs) {
+    ref.addEventListener('click', () => ref.dataset.cluster ? togglePicker(ref) : openPlayer(keyOf(ref.dataset.playerRef)));
+  }
+  document.addEventListener('click', event => {
+    if (picker && !picker.panel.contains(event.target) && event.target !== picker.ref) closePicker();
+  }, true);
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if (picker) closePicker(true);
+    else if (compact.matches && !toc.hidden) showToc(false);
+    else if (narrow.matches) setSide(false);
+  });
+  window.addEventListener('resize', placePicker);
+  document.addEventListener('scroll', event => {
+    if (picker && !picker.panel.contains(event.target)) placePicker();
+  }, true);
+  openPlayer(keys[0]);
+  if (narrow.matches) setSide(false);
+  <!-- /sources -->
+})();
+</script>
+</body>
+</html>

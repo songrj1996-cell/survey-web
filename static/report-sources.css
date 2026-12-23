@@ -10,7 +10,19 @@
 .report-export-submenu[hidden] {display:none!important;}
 .report-export-submenu button {display:block;width:100%;border:0;padding:11px 14px;text-align:left;font:inherit;font-size:13px;color:var(--text);background:transparent;border-radius:6px;cursor:pointer;white-space:nowrap;}
 .report-export-submenu button:hover,.report-export-submenu button:focus-visible {background:var(--accent-soft);color:var(--accent);}
+#report-export-html-badge {margin-left:4px;padding:2px 5px;border-radius:5px;background:var(--accent-soft);color:var(--accent);font-size:11px;}
+#report-export-html-options {top:auto;bottom:0;}
+#report-export-html-options button:disabled {cursor:wait;opacity:.6;background:transparent;color:var(--text-2);}
+.toast.report-html-export-notice {pointer-events:none;max-width:min(340px, calc(100vw - 40px));}
+#btn-export-dropdown[aria-busy="true"] {color:var(--accent);}
+#btn-export-dropdown[aria-busy="true"] svg:first-child {display:none;}
+#btn-export-dropdown[aria-busy="true"]::before {
+  content:"";width:11px;height:11px;border:2px solid currentColor;border-right-color:transparent;
+  border-radius:50%;animation:spin .8s linear infinite;
+}
+#export-dropdown-menu.export-dropdown__menu--submenu-inline {max-height:var(--report-export-height);overflow-y:auto;}
 @media(max-width:640px){
+  #export-dropdown-menu {max-height:var(--report-export-height);overflow-y:auto;}
   /* Stack toolbar sections before allowing their controls to wrap. */
   #report-toolbar {flex-direction:column;align-items:stretch;gap:10px;min-height:0;}
   #report-toolbar .report-toolbar__left {flex:0 0 auto;width:100%;min-width:0;gap:8px;}

@@ -100,6 +100,39 @@ async def _export_to_feishu(
     return url
 
 
+async def _export_html_to_feishu(content: bytes, title: str, login: dict) -> dict:
+    """上传已生成的 HTML，成功后通知当前用户，不创建或改写飞书文档。"""
+    title = _clean_feishu_title(title)
+    open_id = login.get("open_id") or None
+    runtime_log("飞书导出", "progress", "正在上传交互式 HTML 到飞书云盘", bytes=len(content))
+    try:
+        url, _, file_type = await feishu_export.upload_html_via_bot(title, content, open_id)
+    except feishu_export.HtmlFileTransferError as exc:
+        runtime_log("飞书导出", "error", "HTML 已上传，但未能确认文件所有权转移", error=exc)
+        raise HTTPException(
+            status_code=502,
+            detail="HTML 已上传，但未能确认文件已转给你。请联系管理员检查飞书云盘的所有权转移权限。",
+        ) from exc
+    except Exception as exc:
+        runtime_log("飞书导出", "error", "交互式 HTML 上传失败", error_type=type(exc).__name__)
+        raise HTTPException(
+            status_code=502,
+            detail="无法上传 HTML 到飞书云盘，请检查网络和飞书应用的文件上传权限。",
+        ) from exc
+
+    if open_id:
+        try:
+            await feishu_export.send_message_to_user(
+                open_id, f"您的调研报告《{title}》已导出为交互式 HTML，点击查看：{url}"
+            )
+        except Exception as exc:
+            runtime_log("飞书导出", "warning", "HTML 已上传，但发送飞书通知失败", error_type=type(exc).__name__)
+    else:
+        runtime_log("飞书导出", "warning", "登录信息缺少飞书用户标识，无法转移文件或发送通知")
+    runtime_log("飞书导出", "success", "交互式 HTML 已上传到飞书云盘")
+    return {"url": url, "title": title, "type": file_type}
+
+
 def _feishu_export_error(e: Exception) -> HTTPException:
     msg = str(e)
     if (

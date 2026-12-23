@@ -339,6 +339,56 @@ async def upload_pdf_via_bot(
     return file_url, file_token, "file"
 
 
+class HtmlFileTransferError(RuntimeError):
+    """飞书已保存文件，但未能确认所有权转移。"""
+
+
+async def upload_html_via_bot(
+    title: str,
+    content: bytes,
+    open_id: str | None = None,
+) -> tuple[str, str, str]:
+    """保留单文件网页的原始字节，直接上传云盘，不走文档导入。"""
+    safe_title = re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", (title or "").strip())[:120] or "调研报告"
+    filename = f"{safe_title}.html"
+    headers = {"Authorization": f"Bearer {await _app_access_token()}"}
+    async with httpx.AsyncClient(timeout=120) as client:
+        response = await client.post(
+            f"{FEISHU_BASE}/drive/v1/files/upload_all",
+            headers=headers,
+            files={"file": (filename, content, "text/html; charset=utf-8")},
+            data={"file_name": filename, "parent_type": "explorer", "parent_node": "", "size": str(len(content))},
+        )
+        result = response.json()
+        data = result.get("data") or {}
+        file_token = data.get("file_token")
+        if result.get("code") != 0 or not file_token:
+            runtime_log("飞书导出", "error", "上传 HTML 未取得云盘文件编号", code=result.get("code"))
+            raise RuntimeError(f"上传 HTML 失败 code={result.get('code')}")
+
+        if open_id:
+            try:
+                transfer = await client.post(
+                    f"{FEISHU_BASE}/drive/v1/permissions/{quote(file_token, safe='')}/members/transfer_owner",
+                    headers=headers,
+                    params={"type": "file"},
+                    json={"member_type": "openid", "member_id": open_id},
+                    timeout=10,
+                )
+                transfer_result = transfer.json()
+                code = transfer_result.get("code") if isinstance(transfer_result, dict) else None
+            except (httpx.HTTPError, ValueError) as exc:
+                raise HtmlFileTransferError("未收到有效的所有权转移结果") from exc
+            if code != 0:
+                raise HtmlFileTransferError(f"转移 HTML 文件所有权失败 code={code}")
+
+    file_url = data.get("url") or data.get("file_url")
+    if not file_url:
+        base = urlsplit(FEISHU_BASE)
+        file_url = f"{base.scheme}://{base.netloc.removeprefix('open.')}/file/{quote(file_token, safe='')}"
+    return file_url, file_token, "file"
+
+
 async def send_message_to_user(open_id: str, text: str) -> None:
     """用机器人发送文本消息给指定用户。"""
     import json as _json
