@@ -25,36 +25,82 @@ window.QuickReportSources = (() => {
     return el;
   }
 
+  function playerRef(original, labels, wrapped) {
+    const cluster = labels.length > 1;
+    // Review walks the light DOM, ignoring button descendants. Keep the exact
+    // source there and project it through the button, including any locate marks.
+    const host = element('span', cluster ? 'r-cluster-host' : 'r-player-host', original);
+    const ref = element('button', cluster ? 'r-cluster-pill' : 'r-player-ref');
+    ref.type = 'button';
+    const slot = element('slot');
+    if (cluster) {
+      const label = element('span', '', wrapped ? labels.length + '位玩家 ▾' : labels[0] + ' 等' + labels.length + '人 ▾');
+      ref.title = '包含：' + labels.join('、') + '（点击选择玩家或右侧连看全部）';
+      ref.setAttribute('aria-label', label.textContent);
+      ref.setAttribute('aria-haspopup', 'dialog');
+      ref.setAttribute('aria-expanded', 'false');
+      ref.part.add('pill');
+      label.part.add('label');
+      slot.part.add('original');
+      ref.append(label, slot);
+    } else {
+      ref.dataset.playerRef = original;
+      ref.title = '点击查看 ' + original + ' 玩家信息与原文';
+      ref.part.add('ref');
+      slot.textContent = original;
+      ref.append(slot);
+    }
+    host.attachShadow({mode: 'open'}).append(ref);
+    return {host, ref, labels};
+  }
+
+  function distinctPlayers(labels) {
+    // The dossier treats R01 and R1 as the same player. Keep the first spelling.
+    const players = new Map();
+    for (const label of labels) {
+      const key = label.replace(/^R0+(?=\d)/, 'R');
+      if (!players.has(key)) players.set(key, label);
+    }
+    return [...players.values()];
+  }
+
   function enhancePlayerRefs(content) {
     const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
     const nodes = [];
     let node;
     while ((node = walker.nextNode())) {
-      if (node.data.includes('R') && !node.parentElement.closest('code,pre,a,button,script,style,.r-player-ref,.r-player-host,[data-review-only]')) {
+      if (node.data.includes('R') && !node.parentElement.closest('code,pre,a,button,script,style,.r-player-ref,.r-player-host,.r-cluster-host,[data-review-only]')) {
         nodes.push(node);
       }
     }
     const refs = [];
+    // Slash can join player labels, but a standalone path like q1/R2 isn't a reference.
+    const sequence = /(?<![A-Za-z0-9_/])R\d+(?![A-Za-z0-9_])(?:\s*[、，,/和与及]\s*R\d+(?![A-Za-z0-9_]))*/g;
     for (const text of nodes) {
       const fragment = document.createDocumentFragment();
       let start = 0;
-      for (const match of text.data.matchAll(/(?<![A-Za-z0-9_/])R(\d+)(?![A-Za-z0-9_])/g)) {
-        const label = match[0];
-        // Review's text walkers skip button descendants. Project the original
-        // light-DOM text into a native button so ranges stay in the report.
-        const host = element('span', 'r-player-host', label);
-        const ref = element('button', 'r-player-ref');
-        ref.type = 'button';
-        ref.dataset.playerRef = label;
-        ref.title = '点击查看 ' + label + ' 玩家信息与原文';
-        ref.part.add('ref');
-        // Fallback keeps button.textContent identical. Only the assigned text is rendered.
-        ref.append(element('slot', '', label));
-        host.attachShadow({mode: 'open'}).append(ref);
-        if (match.index > start) fragment.append(text.data.slice(start, match.index));
-        fragment.append(host);
-        start = match.index + label.length;
-        refs.push(ref);
+      function append(from, to, labels, wrapped = false) {
+        if (from > start) fragment.append(text.data.slice(start, from));
+        const entry = playerRef(text.data.slice(from, to), labels, wrapped);
+        fragment.append(entry.host);
+        refs.push(entry);
+        start = to;
+      }
+      for (const match of text.data.matchAll(sequence)) {
+        const tokens = [...match[0].matchAll(/R\d+/g)];
+        const labels = distinctPlayers(tokens.map(token => token[0]));
+        if (labels.length < 3) {
+          for (const token of tokens) {
+            const from = match.index + token.index;
+            append(from, from + token[0].length, [token[0]]);
+          }
+          continue;
+        }
+        const end = match.index + match[0].length;
+        const left = text.data.slice(start, match.index).match(/[（(]\s*$/);
+        const right = left && text.data.slice(end).match(/^\s*(?:等\s*)?[）)]/);
+        if (right) append(match.index - left[0].length, end + right[0].length, labels, true);
+        else append(match.index, end, labels);
       }
       if (start) {
         if (start < text.length) fragment.append(text.data.slice(start));
@@ -126,7 +172,7 @@ window.QuickReportSources = (() => {
       && activeReportCtx() === ctx && activeVersionNumber() === version;
     const translations = new Map();
     const refs = enhancePlayerRefs(content);
-    const players = [...new Set(refs.map(ref => ref.dataset.playerRef))].slice(0, 6);
+    const players = distinctPlayers(refs.flatMap(entry => entry.labels)).slice(0, 6);
     // Locate wraps text in <mark> and later unwraps it. Rebind the selection
     // ranges when that replaces a reference's text node at a sentence boundary.
     const ranges = new MutationObserver(() => {
@@ -136,9 +182,11 @@ window.QuickReportSources = (() => {
       }
     });
     let recent = [], selected = '', bulkButton, bulkIds = [], draftPrefix = '';
+    let group = null, picker = null;
     let playerRequest, pageRequest, timer, offset = 0, started = false;
     dispose = () => {
       clearTimeout(timer);
+      closePicker();
       ranges.disconnect();
       lifecycle.abort();
       playerRequest?.abort();
@@ -153,13 +201,79 @@ window.QuickReportSources = (() => {
       dossier.hidden = tab !== 'player';
       all.hidden = tab !== 'all';
       tabs.querySelectorAll('button').forEach(el => el.setAttribute('aria-pressed', String(el.dataset.sourceTab === tab)));
-      refs.forEach(ref => {
-        const active = tab === 'player' && ref.dataset.playerRef === selected;
+      refs.forEach(entry => {
+        const {ref, host} = entry;
+        const active = tab === 'player' && (entry === group || ref.dataset.playerRef === selected);
         ref.classList.toggle('is-active', active);
-        ref.getRootNode().host.classList.toggle('is-active', active);
+        host.classList.toggle('is-active', active);
       });
       if (tab === 'all' && !started) loadPage();
     }
+
+    function closePicker(restoreFocus = false) {
+      if (!picker) return;
+      const {entry, panel} = picker;
+      picker = null;
+      panel.remove();
+      entry.ref.setAttribute('aria-expanded', 'false');
+      entry.host.classList.remove('is-open');
+      if (restoreFocus) entry.ref.focus({preventScroll: true});
+    }
+
+    function placePicker() {
+      if (!picker) return;
+      const {entry, panel} = picker;
+      const rect = entry.ref.getBoundingClientRect();
+      const {clientWidth: width, clientHeight: height} = document.documentElement;
+      if (!current() || !rect.width || rect.bottom < 0 || rect.top > height) return closePicker();
+      const above = rect.top - 14, below = height - rect.bottom - 14;
+      panel.style.maxHeight = Math.max(above, below) + 'px';
+      const top = below >= panel.offsetHeight ? rect.bottom + 6 : rect.top - 6 - panel.offsetHeight;
+      panel.style.top = Math.max(8, top) + 'px';
+      panel.style.left = Math.max(8, Math.min(rect.left, width - panel.offsetWidth - 8)) + 'px';
+    }
+
+    function togglePicker(entry) {
+      const same = picker?.entry === entry;
+      closePicker();
+      if (same || !current()) return;
+      const {labels, host, ref} = entry;
+      const choose = label => {
+        closePicker(true);
+        openPlayer(label, entry);
+      };
+      const panel = element('div', 'r-cluster-popover');
+      const title = '本处引用 ' + labels.length + ' 位玩家';
+      panel.setAttribute('role', 'dialog');
+      panel.setAttribute('aria-label', title);
+      const head = element('div', 'r-cluster-head');
+      const allPlayers = button('右侧连看全部', () => choose(labels[0]));
+      head.append(element('span', '', title), allPlayers);
+      const chips = element('div', 'r-cluster-chips');
+      for (const label of labels) chips.append(button(label, () => choose(label), 'source-ref'));
+      panel.append(head, chips);
+      picker = {entry, panel};
+      host.classList.add('is-open');
+      ref.setAttribute('aria-expanded', 'true');
+      document.body.append(panel);
+      placePicker();
+      allPlayers.focus({preventScroll: true});
+    }
+
+    document.addEventListener('click', event => {
+      if (picker && !picker.panel.contains(event.target) && !event.composedPath().includes(picker.entry.host)) closePicker();
+    }, {capture: true, signal});
+    document.addEventListener('keydown', event => {
+      if (picker && event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closePicker(true);
+      }
+    }, {capture: true, signal});
+    window.addEventListener('resize', placePicker, {signal});
+    document.addEventListener('scroll', event => {
+      if (picker && !picker.panel.contains(event.target)) placePicker();
+    }, {capture: true, signal});
 
     function refreshTranslations() {
       side.querySelectorAll('[data-source-translation]').forEach(row => {
@@ -276,20 +390,57 @@ window.QuickReportSources = (() => {
       return card;
     }
 
+    // Keep the whole group navigable even while an individual dossier loads or fails.
+    const groupBar = element('div', 'source-group');
+    const position = element('span');
+    const step = delta => openPlayer(group.labels[group.labels.indexOf(selected) + delta], group);
+    const previous = button('上一位', () => step(-1));
+    const next = button('下一位', () => step(1));
+    const pager = element('div', 'source-row');
+    pager.append(position, previous, next);
+    const switcher = element('div', 'source-switcher');
+    const playerHeader = element('div', 'source-row');
+    const playerBody = element('div');
+    groupBar.append(pager);
+    dossier.append(playerHeader, playerBody);
+
+    function updateSwitcher(groupChanged) {
+      if (groupChanged || !group) {
+        switcher.replaceChildren(group ? '' : '快速切换');
+        const labels = group ? group.labels : distinctPlayers([...recent, ...players]).slice(0, 6);
+        for (const label of labels) {
+          switcher.append(button(label, () => openPlayer(label, group), 'source-ref'));
+        }
+        if (group) {
+          groupBar.append(switcher);
+          dossier.prepend(groupBar);
+        } else {
+          groupBar.remove();
+          playerHeader.after(switcher);
+        }
+      }
+      for (const choice of switcher.children) {
+        choice.setAttribute('aria-pressed', String(choice.textContent === selected));
+      }
+      if (group) {
+        const index = group.labels.indexOf(selected);
+        position.textContent = '本组 ' + (index + 1) + ' / ' + group.labels.length + ' 位';
+        previous.disabled = index === 0;
+        next.disabled = index === group.labels.length - 1;
+        const chip = switcher.children[index];
+        if (chip.offsetTop < switcher.scrollTop || chip.offsetTop + chip.offsetHeight > switcher.scrollTop + switcher.clientHeight) {
+          switcher.scrollTop = chip.offsetTop;
+        }
+      }
+    }
+
     function renderPlayer(player) {
-      const header = element('div', 'source-row');
       const identity = [player.source_id && '对应 ' + player.source_id,
         player.source_row && '原始数据第 ' + player.source_row + ' 行'].filter(Boolean).join(' · ');
       const ask = button('带入追问', () => askAbout(player));
       ask.disabled = !canEdit();
       if (ask.disabled) ask.title = $('qa-input').placeholder;
-      header.append(element('b', 'source-badge', player.player_label), element('span', '', identity), ask);
-      const switcher = element('div', 'source-switcher', '快速切换');
-      for (const ref of [...new Set([...recent, ...players])].slice(0, 6)) {
-        const choice = button(ref, () => openPlayer(ref), 'source-ref');
-        choice.setAttribute('aria-pressed', String(ref === selected));
-        switcher.append(choice);
-      }
+      playerHeader.replaceChildren(element('b', 'source-badge', player.player_label), element('span', '', identity), ask);
       const open = element('div', 'source-row');
       open.append(element('strong', '', '开放题原文 · ' + player.open_answers.length));
       const answers = player.open_answers.map(item => answerCard(item));
@@ -303,21 +454,26 @@ window.QuickReportSources = (() => {
       details.append(element('summary', '', '客观题作答记录 · ' + player.objective_answers.length));
       for (const item of player.objective_answers) details.append(answerCard(item, false, false));
       if (!player.objective_answers.length) details.append(element('p', '', '当前版本未记录客观题作答'));
-      dossier.replaceChildren(header, switcher, playerInfo(player), open, ...answers, details);
+      playerBody.replaceChildren(playerInfo(player), open, ...answers, details);
       refreshTranslations();
     }
 
-    async function openPlayer(ref) {
+    async function openPlayer(ref, nextGroup = null) {
       if (!current()) return;
-      if (ref === selected) return selectTab('player');
+      const samePlayer = ref === selected;
+      const groupChanged = group !== nextGroup;
+      group = nextGroup;
       selected = ref;
-      recent = [ref, ...recent.filter(item => item !== ref)].slice(0, 6);
+      recent = distinctPlayers([ref, ...recent]).slice(0, 6);
       playerTab.hidden = false;
       playerTab.textContent = '玩家档案 ' + ref;
       selectTab('player');
-      bulkButton = null;
-      dossier.replaceChildren(element('p', '', '正在读取 ' + ref + ' 的冻结原文…'));
+      updateSwitcher(groupChanged);
       dossier.scrollTop = 0;
+      if (samePlayer) return;
+      bulkButton = null;
+      playerHeader.replaceChildren();
+      playerBody.replaceChildren(element('p', '', '正在读取 ' + ref + ' 的冻结原文…'));
       playerRequest?.abort();
       playerRequest = new AbortController();
       const {signal} = playerRequest;
@@ -326,8 +482,8 @@ window.QuickReportSources = (() => {
         if (!signal.aborted && current()) renderPlayer(player);
       } catch (error) {
         if (signal.aborted || !current()) return;
-        dossier.replaceChildren(element('p', 'source-error', error.message),
-          button('重新读取', () => { selected = ''; openPlayer(ref); }));
+        playerBody.replaceChildren(element('p', 'source-error', error.message),
+          button('重新读取', () => { selected = ''; openPlayer(ref, group); }));
       }
     }
 
@@ -379,13 +535,17 @@ window.QuickReportSources = (() => {
       if (tab) selectTab(tab.dataset.sourceTab);
     }, {signal});
     toolbar.addEventListener('click', () => selectTab('all'), {signal});
-    for (const ref of refs) {
-      const host = ref.getRootNode().host;
+    for (const entry of refs) {
+      const {host, ref} = entry;
       ranges.observe(host, {childList: true});
+      let press;
+      ref.addEventListener('pointerdown', event => { press = event; }, {signal});
       ref.addEventListener('click', event => {
         const selection = window.getSelection();
+        if (event.detail && press && Math.hypot(event.clientX - press.clientX, event.clientY - press.clientY) > 5) return;
         if (event.detail && selection && !selection.isCollapsed && selection.containsNode(host, true)) return;
-        openPlayer(ref.dataset.playerRef);
+        if (entry.labels.length > 1) togglePicker(entry);
+        else openPlayer(ref.dataset.playerRef);
       }, {signal});
     }
     search.addEventListener('input', () => filter(280), {signal});
