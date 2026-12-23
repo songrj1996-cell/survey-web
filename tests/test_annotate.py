@@ -578,6 +578,22 @@ class AnnotateRuleTests(unittest.TestCase):
         self.assertEqual(results[0]["ai_prob"], 12)
         self.assertEqual(results[0]["polish_prob"], 91)
 
+    def test_malformed_optional_translations_do_not_discard_judgments(self):
+        for translations in (["unexpected"], {"col_1": {"bad": "value"}}):
+            with self.subTest(translations=translations):
+                payload = json.dumps([{
+                    "id": "P1", "ai_prob": 12, "polish_prob": 20, "reason": "有具体经历",
+                    "overall": "有效反馈", "translations": translations,
+                }])
+                ai, error = annotate.parse_ai_detect_result(payload)
+                self.assertEqual(error, "")
+                self.assertEqual(ai[0]["ai_prob"], 12)
+                self.assertEqual(ai[0]["translations"], {})
+                quality, error = annotate.parse_quality_result(payload)
+                self.assertEqual(error, "")
+                self.assertEqual(quality[0]["overall"], "有效反馈")
+                self.assertEqual(quality[0]["translations"], {})
+
     def test_all_na_is_overall_invalid_with_no_assessable_answers(self):
         overall, reason = annotate.calculate_overall_quality(
             {"col_1": "N/A", "col_2": "N/A"}, [1, 2]
@@ -980,13 +996,36 @@ class AnnotateRuleTests(unittest.TestCase):
         self.assertEqual(values[headers.index("整体反馈质量")], "有效反馈")
         self.assertEqual(values[headers.index("[Feedback]质量标注")], "有效反馈")
 
-    def test_incomplete_detail_tracks_translations_separately(self):
-        detail = annotate_workflow._annotate_incomplete_detail({
-            "missing_translation_ids": ["P1", "P2"],
-        })
+    def test_missing_translation_keeps_completed_judgments_and_original_in_excel(self):
+        answer = "Overall, I think the game mode is fun."
+        session = {
+            "rows": [["ID", "Feedback"], ["P1", answer]], "id_col": 0, "open_text_cols": [1],
+            "tasks": {"ai_detect": True, "quality": True}, "ai_status": "complete",
+            "ai_confirmation_complete": True, "ai_results": [{"id": "P1", "ai_prob": 12}],
+            "quality_status": "complete", "quality_results": [{
+                "id": "P1", "q_labels": {"col_1": "有效反馈"}, "q_reasons": {"col_1": "表达了个人感受"},
+                "overall": "有效反馈", "overall_reason": "对模式给出了评价", "translations": {},
+            }],
+            "missing_translation_ids": ["P1"],
+        }
+        self.assertEqual(annotate_workflow._annotate_incomplete_detail(session), "")
+        completion = annotate_workflow._annotate_completion(session)
+        self.assertFalse(completion["partial"])
+        self.assertEqual(completion["complete"], 1)
+        self.assertEqual(completion["gaps"], {})
+        self.assertEqual(completion["missing_ids"], [])
+        self.assertEqual(completion["missing_translation_ids"], ["P1"])
 
-        self.assertIn("中文翻译缺失 2 行", detail)
-        self.assertNotIn("AI 检测漏返", detail)
+        data, _ = annotate_workflow._build_annotate_excel_from_session(session)
+        workbook = openpyxl.load_workbook(io.BytesIO(data))
+        self.assertEqual(workbook["完成情况"].cell(2, 2).value, "已完成")
+        headers, row = list(workbook["标注结果"].values)
+        self.assertEqual(row[headers.index("Feedback")], answer)
+        self.assertEqual(row[headers.index("[Feedback]中文翻译")], "待补齐")
+        self.assertEqual(row[headers.index("[Feedback]质量标注")], "有效反馈")
+
+        session["ai_confirmation_complete"] = False
+        self.assertTrue(annotate_workflow._annotate_completion(session)["partial"])
 
     def test_incomplete_detail_describes_empty_or_partial_task_results(self):
         session = {
@@ -1740,6 +1779,9 @@ class AnnotateReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done["type"], "quality_done")
         self.assertEqual(done["missing_ids"], [])
         self.assertEqual(done["missing_translation_ids"], ["P1"])
+        self.assertFalse(done["completion"]["partial"])
+        self.assertEqual(done["completion"]["missing_ids"], [])
+        self.assertEqual(done["completion"]["missing_translation_ids"], ["P1"])
         self.assertEqual(done["quality_duration_seconds"], 66)
         self.assertEqual(
             annotate_workflow.annotate_sessions[sid]["quality_completed_at"],
@@ -1820,6 +1862,20 @@ class AnnotateReviewTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    def test_translation_accepts_only_preserved_short_name_lists(self):
+        usable = annotate_workflow._translation_is_usable
+        for separator in (", ", "、", "，", " / ", "&", "; ", "；", " "):
+            with self.subTest(separator=separator):
+                self.assertTrue(usable("Free Fire, PUBG", f"Free Fire{separator}PUBG"))
+                self.assertTrue(usable(f"Free Fire{separator}PUBG", "Free Fire、PUBG"))
+        self.assertTrue(usable("Free Fire / PUBG & Dota 2", "Free Fire、PUBG、Dota 2"))
+        for changed in ("PUBG", "PUBG, Free Fire", "Free Fire, Fortnite", "FreeFire、PUBG", "Free、Fire PUBG"):
+            with self.subTest(changed=changed):
+                self.assertFalse(usable("Free Fire, PUBG", changed))
+        sentence = "Overall, I think the game mode is fun."
+        self.assertFalse(usable(sentence, sentence))
+        self.assertFalse(usable(sentence, sentence.replace(", ", "、")))
+
     async def test_ai_batch_keeps_valid_label_when_translation_is_missing(self):
         direct_result = [{
             "id": "P1",
@@ -1843,7 +1899,7 @@ class AnnotateReviewTests(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=({"P1"}, "中文翻译缺失")),
             ),
         ):
-            _, results, missing, missing_translations, _ = (
+            _, results, missing, missing_translations, error = (
                 await annotate_workflow._run_ai_batch_checked(
                     "sid", 1,
                     [["P1", "I played three ranked matches last night."]],
@@ -1854,6 +1910,7 @@ class AnnotateReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([result["id"] for result in results], ["P1"])
         self.assertEqual(missing, set())
         self.assertEqual(missing_translations, {"P1"})
+        self.assertEqual(error, "")
 
     async def test_ai_missing_row_retry_prioritizes_fallback_model(self):
         first = [{
@@ -2755,6 +2812,7 @@ class HolisticQualityTests(unittest.IsolatedAsyncioTestCase):
         session["quality_status"] = "complete"
         session["missing_translation_ids"] = ["P1"]
         sid = self.store_session(session)
+        self.assertEqual(annotate_workflow.validate_annotate_retry_ids(sid, ["P1"]), {"P1"})
         annotate_workflow.validate_annotate_session_for_quality(sid)
         with (
             patch.object(annotate_workflow, "_call_quality_model", new=AsyncMock()) as model,
@@ -3837,6 +3895,76 @@ class PartialDeliveryTests(unittest.IsolatedAsyncioTestCase):
     make_result = HolisticQualityTests.make_result
     make_model_result = HolisticQualityTests.make_model_result
     store_session = HolisticQualityTests.store_session
+
+    async def test_translation_exception_never_discards_ai_or_quality_and_retry_keeps_confirmation(self):
+        answer = "The controls freeze after the match."
+        session = {
+            "rows": [["ID", "Feedback"], ["P1", answer]], "headers": ["ID", "Feedback"],
+            "id_col": 0, "open_text_cols": [1], "tasks": {"ai_detect": True, "quality": True},
+        }
+        sid = self.store_session(session)
+        ai = {"id": "P1", "ai_prob": 100, "polish_prob": 0, "reason": "模拟高风险", "evidence": answer}
+        quality = {
+            "id": "P1", "q_labels": {"col_1": "有效反馈"}, "q_reasons": {"col_1": "描述了比赛后卡顿"},
+            "q_evidence": {"col_1": answer}, "q_checks": {
+                "col_1": {"requirement": "specific_description", "support": "substantive"},
+            },
+            "overall": "有效反馈", "overall_reason": "说明了故障出现的场景",
+        }
+        with (
+            patch.object(annotate_workflow, "_run_ai_direct_batch", AsyncMock(return_value=([ai], ""))) as detect,
+            patch.object(annotate_workflow, "_call_quality_model", AsyncMock(return_value=([quality], ""))) as label,
+            patch.object(annotate_workflow, "_repair_missing_translations",
+                         AsyncMock(side_effect=RuntimeError("synthetic translation failure"))) as repair,
+            patch.object(annotate_workflow, "_save_annotate_result_history", AsyncMock()),
+            patch.object(annotate_workflow, "audit_log", AsyncMock()),
+            patch.object(annotate_workflow, "runtime_log"),
+        ):
+            events = [
+                json.loads(raw.removeprefix("data: "))
+                async for raw in annotate_workflow.ai_detect_stream(sid, object())
+            ]
+            self.assertEqual(events[-1]["type"], "ai_detect_done")
+            self.assertEqual(events[-1]["missing_translation_ids"], ["P1"])
+            self.assertFalse(events[-1]["confirmation_complete"])
+            self.assertEqual(session["ai_status"], "complete")
+            repair.assert_awaited_once()
+            await annotate_workflow.annotate_set_confirmed_ai(sid, [], object())
+            for selected in (None, {"P1"}):
+                annotate_workflow.validate_annotate_session_for_quality(sid)
+                done = [
+                    json.loads(raw.removeprefix("data: "))
+                    async for raw in annotate_workflow.quality_stream(sid, object(), retry_ids=selected)
+                ][-1]
+                self.assertEqual(done["type"], "quality_done")
+                self.assertEqual(done["missing_translation_ids"], ["P1"])
+                self.assertFalse(done["completion"]["partial"])
+                self.assertEqual(session["quality_status"], "complete")
+                self.assertTrue(session["ai_confirmation_complete"])
+                self.assertEqual(session["quality_results"][0]["q_evidence"]["col_1"], answer)
+            detect.assert_awaited_once()
+            label.assert_awaited_once()
+
+    async def test_closing_optional_translation_retry_keeps_completed_stages(self):
+        session = self.make_session([self.make_result()])
+        session.update(
+            tasks={"ai_detect": True, "quality": True}, ai_status="complete", quality_status="complete",
+            ai_results=[{"id": "P1", "ai_prob": 10}], ai_confirmation_complete=True,
+            missing_translation_ids=["P1"],
+        )
+        sid = self.store_session(session)
+        with patch.object(annotate_workflow, "runtime_log"):
+            for validate, stream in (
+                (annotate_workflow.validate_annotate_session_for_ai, annotate_workflow.ai_detect_stream),
+                (annotate_workflow.validate_annotate_session_for_quality, annotate_workflow.quality_stream),
+            ):
+                validate(sid)
+                self.assertFalse(annotate_workflow._annotate_completion(session)["partial"])
+                retry = stream(sid, object(), retry_ids={"P1"})
+                await anext(retry)
+                await retry.aclose()
+                self.assertFalse(annotate_workflow._annotate_completion(session)["partial"])
+                self.assertEqual(session["missing_translation_ids"], ["P1"])
 
     def test_all_failed_export_preserves_rows_and_never_invents_ai_or_quality(self):
         session = self.make_session()

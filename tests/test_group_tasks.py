@@ -13,7 +13,7 @@ import annotate
 from app.core import config
 from app.schemas.group_tasks import (TaskRules, FeedbackMapping, DuplicateDecision, QualityOverride,
                                      FeedbackCorrection, TaskSettingsUpdate)
-from app.services import group_tasks as tasks
+from app.services import annotate_workflow, group_tasks as tasks
 from app.storage import group_workflow as store
 
 LOGIN = {"email": "owner@example.test", "name": "研究员甲"}
@@ -58,6 +58,98 @@ class WorkflowCase(unittest.TestCase):
             tasks._refresh_checks(task)
         store.mutate("tasks",created["id"],seed)
         return store.read("tasks",created["id"])
+
+
+class GroupTranslationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.answer = "Free Fire, PUBG"
+        self.row = {"id": "response_2", "cells": ["P1", self.answer], "gate": {"status": "pass"}}
+        self.task = {
+            "id": "synthetic", "headers": ["ID", "Games"], "mapping": {"open_text_cols": [1]},
+            "rules": {"ai_detect": True}, "run": {"stage": "ai"}, "feedback": [self.row],
+        }
+        self.ai = {
+            "id": self.row["id"], "ai_prob": 100, "polish_prob": 5, "reason": "模拟需人工复核的判断",
+            "evidence": self.answer, "counter_evidence": "", "translations": {},
+        }
+
+    async def test_normalized_game_list_is_saved_without_translation_retry(self):
+        translated = [{"id": self.row["id"], "key": "col_1", "translation": "Free Fire、PUBG"}]
+        with (
+            patch.object(annotate_workflow, "_run_ai_direct_batch", AsyncMock(return_value=([self.ai], ""))),
+            patch.object(annotate_workflow, "_call_translation_model", AsyncMock(return_value=(translated, ""))) as translate,
+        ):
+            await annotate_workflow.annotate_group_feedback(self.task, self.row, self.row.update)
+        translate.assert_awaited_once()
+        self.assertTrue(self.row["ai_complete"])
+        self.assertEqual(self.row["ai"]["translations"]["col_1"], "Free Fire、PUBG")
+        self.assertNotIn("translation_warning", self.row["ai"])
+        self.assertEqual(self.row["model_error"], "")
+
+    async def test_empty_translation_allows_review_and_quality_without_rejudging_ai(self):
+        quality = {
+            "id": self.row["id"], "q_labels": {"col_1": "有效反馈"},
+            "q_reasons": {"col_1": "列出了两款游戏"}, "q_evidence": {"col_1": self.answer},
+            "q_checks": {"col_1": {"requirement": "direct_answer", "support": "answer"}},
+            "overall": "有效反馈", "overall_reason": "回答了常玩的游戏名称", "translations": {},
+        }
+        with (
+            patch.object(annotate_workflow, "_run_ai_direct_batch", AsyncMock(return_value=([self.ai], ""))) as detect,
+            patch.object(annotate_workflow, "_call_translation_model", AsyncMock(return_value=([], ""))) as translate,
+            patch.object(annotate_workflow, "_call_quality_model", AsyncMock(return_value=([quality], ""))) as label,
+        ):
+            await annotate_workflow.annotate_group_feedback(self.task, self.row, self.row.update)
+            self.assertTrue(self.row["ai_complete"])
+            self.assertEqual(self.row["model_error"], "")
+            self.assertIn("原文", self.row["ai"]["translation_warning"])
+            self.assertEqual(self.row["ai"]["originals"]["col_1"], self.answer)
+            self.assertEqual(tasks.annotation_status(self.task, issues=[])["phase"], "ai_review")
+            # Some older saved judgments have a null translation map.
+            self.row["ai"]["translations"] = None
+            saved = deepcopy(self.row["ai"])
+            await annotate_workflow.annotate_group_feedback(self.task, self.row, self.row.update)
+            self.task["run"]["stage"] = "quality"
+            with self.assertRaises(HTTPException):
+                await annotate_workflow.annotate_group_feedback(self.task, self.row, self.row.update)
+            self.task["ai_confirmation_complete"] = True
+            self.assertEqual(tasks.annotation_status(self.task, issues=[])["phase"], "quality_progress")
+            await annotate_workflow.annotate_group_feedback(self.task, self.row, self.row.update)
+            self.assertTrue(self.row["quality_complete"])
+            self.assertEqual(self.row["model_error"], "")
+            self.assertEqual(self.row["ai"], saved)
+            self.assertEqual(tasks.annotation_status(self.task, issues=[])["phase"], "results")
+            self.assertTrue(tasks.stage_complete(self.task, self.row, "quality"))
+            detect.assert_awaited_once()
+            label.assert_awaited_once()
+            self.assertEqual(translate.await_count, 2)
+
+    async def test_translation_timeout_recovers_old_checkpoint_without_replacing_ai(self):
+        self.row.update(ai=deepcopy(self.ai), ai_complete=False, model_error="中文翻译缺失")
+        self.row["ai"]["translations"] = ["bad schema"]
+        with (
+            patch.object(annotate_workflow, "_run_ai_batch_checked", AsyncMock()) as detect,
+            patch.object(annotate_workflow, "_call_translation_model", AsyncMock(side_effect=TimeoutError())) as translate,
+            patch.object(annotate_workflow, "runtime_log"),
+        ):
+            await annotate_workflow.annotate_group_feedback(self.task, self.row, self.row.update)
+        detect.assert_not_awaited()
+        translate.assert_awaited()
+        self.assertTrue(self.row["ai_complete"])
+        self.assertEqual(self.row["model_error"], "")
+        self.assertTrue(tasks.stage_complete(self.task, self.row, "ai"))
+        for key, value in self.ai.items():
+            self.assertEqual(self.row["ai"][key], value)
+
+    async def test_missing_ai_judgment_still_blocks_review(self):
+        with (
+            patch.object(annotate_workflow, "_run_ai_direct_batch", AsyncMock(return_value=([], "LLM"))),
+            patch.object(annotate_workflow, "_call_translation_model", AsyncMock()) as translate,
+        ):
+            await annotate_workflow.annotate_group_feedback(self.task, self.row, self.row.update)
+        self.assertFalse(self.row["ai_complete"])
+        self.assertTrue(self.row["model_error"])
+        self.assertEqual(tasks.annotation_status(self.task, issues=[])["phase"], "ai_progress")
+        translate.assert_not_awaited()
 
 
 class GroupTaskTests(WorkflowCase):

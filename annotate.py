@@ -601,6 +601,14 @@ def _extract_json_array(text: str) -> Optional[list]:
     return None
 
 
+def optional_translations(item: dict) -> dict[str, str]:
+    """Malformed optional translations must not invalidate a judgment or its export."""
+    values = item.get("translations")
+    if not isinstance(values, dict):
+        return {}
+    return {key: text for key, text in values.items() if isinstance(text, str) and text.strip()}
+
+
 def parse_ai_detect_result(llm_output: str) -> tuple[list[dict], str]:
     """解析 AI 检测结果。
     Returns: (results, error_msg) — results 为空列表表示解析失败。
@@ -617,10 +625,7 @@ def parse_ai_detect_result(llm_output: str) -> tuple[list[dict], str]:
         ai_prob = _strict_probability(item.get("ai_prob"))
         polish_prob = _strict_probability(item.get("polish_prob"))
         reason = str(item.get("reason", "")).strip()
-        translations = item.get("translations") or {}
         if not row_id or ai_prob is None or polish_prob is None or not reason:
-            continue
-        if not isinstance(translations, dict):
             continue
         results.append({
             "id": row_id,
@@ -629,7 +634,7 @@ def parse_ai_detect_result(llm_output: str) -> tuple[list[dict], str]:
             "reason": reason,
             "evidence": str(item.get("evidence", "")).strip(),
             "counter_evidence": str(item.get("counter_evidence", "")).strip(),
-            "translations": dict(translations),
+            "translations": optional_translations(item),
         })
     return (results, "") if results else ([], "JSON 数组内没有符合 AI schema 的结果")
 
@@ -652,8 +657,9 @@ def parse_quality_result(llm_output: str) -> tuple[list[dict], str]:
         # 各部分独立成功；错误的单个字典不能抹掉已返回的整体或其它题。
         maps = {
             key: dict(item[key]) if isinstance(item.get(key), dict) else {}
-            for key in ("q_labels", "q_reasons", "q_evidence", "q_checks", "translations")
+            for key in ("q_labels", "q_reasons", "q_evidence", "q_checks")
         }
+        maps["translations"] = optional_translations(item)
         maps["q_reasons"] = {
             key: value.strip() for key, value in maps["q_reasons"].items()
             if isinstance(value, str)
@@ -1035,9 +1041,7 @@ def generate_annotated_excel(
         ai_info = id_to_ai.get(row_id, {})
         quality_info = id_to_quality.get(row_id, {})
         is_ai = row_id in confirmed_ai_ids
-        translations: dict[str, str] = {}
-        translations.update(ai_info.get("translations") or {})
-        translations.update(quality_info.get("translations") or {})
+        translations = {**optional_translations(ai_info), **optional_translations(quality_info)}
 
         output_row: list = []
         if do_ai:

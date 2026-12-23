@@ -96,6 +96,7 @@ function environment() {
   context.location = {href: 'http://test/task'};
   vm.createContext(context);
   vm.runInContext(sseGetSource, context);
+  vm.runInContext(fs.readFileSync(path.join(root, 'static/js/core/excel-sheet-picker.js'), 'utf8'), context);
   vm.runInContext(source('annotate.js'), context);
   vm.runInContext(source('annotate_review.js'), context);
   const run = code => vm.runInContext(code, context);
@@ -178,6 +179,63 @@ async function check() {
   assert.match(detail, /本题结果不完整，请先补齐/);
   assert.match(detail, /data-ar-label="优秀反馈"[^>]* disabled/,
     'the technical question itself stays read-only');
+
+  // Translation is optional. A missing translation must not lock review, export or prompt a failed-row retry.
+  env = environment(); ({context, run, $} = env);
+  const translationGap = {...completion([], 1), missing_translation_ids:['P1']};
+  const requests = [];
+  context.consumeSSEGet = async (url, onEvent) => {
+    requests.push(url);
+    onEvent({type:'quality_done', count:1, complete_count:1, history_saved:true,
+      missing_ids:[], missing_overall_ids:[], missing_translation_ids:['P1'], completion:translationGap,
+      results:[{id:'P1', originals:{col_1:'Free Fire, PUBG'}, translations:{},
+        q_labels:{col_1:'有效反馈'}, q_reasons:{col_1:'列出了两款游戏'}, overall:'有效反馈'}]});
+  };
+  await run('annRunQuality()');
+  assert.equal(requests.length, 1);
+  assert.equal(run('annHasIncompleteResults()'), false);
+  assert.match($('ann-done-text').innerHTML, /1 行.*原文/);
+  assert.doesNotMatch($('ann-done-text').innerHTML, /部分完成/);
+  assert.equal($('ann-partial-retry').hidden, true);
+  assert.equal($('ann-btn-download').disabled, false);
+  const review = $('ann-quality-review-enhanced');
+  review.events.click({target:{closest:() => ({dataset:{arStatus:'all'}})}});
+  detail = review.querySelector('#ar-detail').innerHTML;
+  assert.match(detail, /Free Fire, PUBG/);
+  assert.doesNotMatch(detail, /data-ar-label="优秀反馈"[^>]* disabled|重试技术缺项/);
+  review.events.click({target:{closest:() => ({dataset:{arView:'export'}})}});
+  assert.doesNotMatch(review.querySelector('#ar-export-view').innerHTML, /部分完成/);
+  assert.match(review.querySelector('#ar-export-view').innerHTML, /可直接下载.*保留原文/);
+  assert.match($('ann-btn-quality-complete').textContent, /仅补译/);
+  await $('ann-btn-quality-complete').events.click();
+  assert.equal(requests.length, 2, 'translation retry is opt-in');
+  assert.match(requests[1], /run-quality\?retry_ids=P1/);
+
+  // Old sessions stored translation failures inside the blocking gaps.
+  context.fetch = async () => jsonResponse(200, {annotate_completion:completion(['P1'], 1, ['第2列中文翻译'])});
+  await run('annRefreshPartialRetry()');
+  assert.equal(run('annHasIncompleteResults()'), false);
+  assert.deepEqual([...run('annState.missingTranslationIds')], ['P1']);
+  assert.equal($('ann-partial-retry').hidden, true);
+  context.fetch = async () => jsonResponse(200, {annotate_completion:completion(['P1'], 1, ['第2列中文翻译','整体质量判断'])});
+  await run('annRefreshPartialRetry()');
+  assert.equal(run('annHasIncompleteResults()'), true);
+  assert.deepEqual([...run("annState.completion.gaps.P1")], ['整体质量判断']);
+
+  // An AI-only retry can fail without losing the user's confirmation or the download action.
+  env = environment(); ({context, run, $, messages} = env);
+  context.fetch = async () => jsonResponse(200, {annotate_completion:{...translationGap, ai_confirmation_complete:true}});
+  run(`Object.assign(annState, {tasks:{quality:false, ai_detect:true}, aiResults:[{id:'P1'}],
+    aiConfirmationComplete:true, confirmedAiIds:new Set(['P1'])})`);
+  await run('annRefreshPartialRetry()');
+  assert.deepEqual([...run('annState.missingTranslationIds')], ['P1']);
+  context.consumeSSEGet = async url => { requests.push(url); throw new Error('模拟补译失败'); };
+  await $('ann-btn-quality-complete').events.click();
+  assert.match(requests.at(-1), /run-ai-detect\?retry_ids=P1/);
+  assert.equal(run('annState.currentStep'), 6);
+  assert.deepEqual([...run('annState.confirmedAiIds')], ['P1']);
+  assert.equal($('ann-btn-download').disabled, false);
+  assert.match(messages.at(-1).message, /已有 AI 结果仍可下载/);
 
   // AI-stage stale completion and stale missing arrays are replaced by the archived one-row truth.
   env = environment(); ({context, run, $, messages} = env);
@@ -311,7 +369,7 @@ async function check() {
   assert.equal(fallbackUrls.length, 1);
   assert.ok(messages.some(item => /未能校正最新缺项/.test(item.message)));
 
-  console.log('PASS: incremental quality preview, disconnect retention, hidden/button styling, translation progress, safe history recovery, review editability, retry sync, and GET SSE framing');
+  console.log('PASS: incremental quality preview, disconnect retention, hidden/button styling, translation progress and optional retries, safe history recovery, review editability, retry sync, and GET SSE framing');
 }
 
 function serveFixture() {
