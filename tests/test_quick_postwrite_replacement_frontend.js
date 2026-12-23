@@ -862,8 +862,10 @@ async function main() {
     for (const format of ['pdf', 'word', 'md', 'feishu']) {
       await page.locator('[data-export-format-trigger="' + format + '"]').hover();
       const submenu = page.locator('#report-export-' + format + '-options');
-      await submenu.getByRole('menuitem', {name:'正文', exact:true}).waitFor();
-      await submenu.getByRole('menuitem', {name:'正文 + 证据', exact:true}).waitFor();
+      const labels = format === 'feishu' ? ['正文文档', '飞书可交互报告'] : ['正文', '正文 + 证据'];
+      for (const name of labels) {
+        await submenu.getByRole('menuitem', {name, exact:true}).waitFor();
+      }
     }
     await page.locator('#btn-export-dropdown').click();
     steps.push('Model name in usage popover and two export scopes for all formats');
