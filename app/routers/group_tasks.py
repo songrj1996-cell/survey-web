@@ -3,7 +3,8 @@ from fastapi import APIRouter, File, Form, Request, UploadFile, HTTPException, R
 from urllib.parse import quote
 
 from app.schemas.group_tasks import (AIReviewDecision, AnnouncementRequest, ConfirmAI, DuplicateDecision, FeedbackCorrection, MappingUpdate,
-                                    PlayerADVDecision, QualityOverride, RunControlRequest, RunTask, TaskCreate, TaskRulesUpdate, TaskSettingsUpdate, VersionRequest)
+                                    PlayerADVDecision, QualityOverride, RunControlRequest, RunTask, SkipFeedbackRequest,
+                                    TaskCreate, TaskRulesUpdate, TaskSettingsUpdate, VersionRequest)
 from app.services.auth import _current_login
 from app.services import group_tasks as service
 from app.services.group_task_runner import pause_run, prepare_run, resume_run
@@ -105,6 +106,16 @@ async def duplicates(task_id: str, body: DuplicateDecision, request: Request):
 @router.post("/{task_id}/run")
 async def run(task_id: str, body: RunTask, request: Request):
     return await prepare_run(task_id, body, await _current_login(request))
+
+
+@router.post("/{task_id}/skip-stuck")
+async def skip_stuck(task_id: str, body: SkipFeedbackRequest, request: Request):
+    return service.skip_stuck_feedback(task_id, body, await _current_login(request))
+
+
+@router.post("/{task_id}/feedback/{response_id}/unskip")
+async def unskip(task_id: str, response_id: str, body: VersionRequest, request: Request):
+    return service.unskip_feedback(task_id, response_id, body.expected_version, await _current_login(request))
 
 
 @router.post("/{task_id}/pause")

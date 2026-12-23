@@ -16,7 +16,7 @@ from app.core.llm_limits import AttemptGate, bind_attempt_gate
 from app.core.time_utils import BEIJING_TZ, beijing_now, parse_to_beijing
 from app.core.runtime_logging import bind_runtime_operator, reset_runtime_operator, runtime_operator_from_login, runtime_log
 from app.services import group_tasks as tasks
-from app.services.annotate_workflow import annotate_group_feedback, bind_annotate_log_area
+from app.services.annotate_workflow import annotate_group_feedback, bind_annotate_log_area, group_error_detail
 from app.services.feature_access import require_permission
 from app.services.group_access import continue_authorized_run, require_record
 from app.services.llm_credentials import require_background_llm_api_key
@@ -51,7 +51,7 @@ def start_run(task_id, request, login):
             raise HTTPException(409, "本任务未启用 AI 作答识别，请进行质量打标")
         if stage == "quality" and not tasks.annotation_settings(task)["quality"]:
             raise HTTPException(409, "本任务未选择回答质量打标")
-        eligible = [row for row in task["feedback"] if not row.get("excluded") and row.get("gate", {}).get("status") in ("pass", "not_applicable")]
+        eligible = tasks.annotation_candidates(task)
         if stage == "quality" and task["rules"]["ai_detect"] and eligible and (not task.get("ai_confirmation_complete") or any(not row.get("ai_complete") for row in eligible)):
             raise HTTPException(409, "请先完成 AI 作答识别并人工确认，再开始质量打标")
         targets = [row["id"] for row in eligible if not tasks.stage_complete(task, row, stage)]
@@ -75,6 +75,13 @@ def start_run(task_id, request, login):
                        "completed_slices": 0, "timing_partial": False,
                        "owner_login": {key: (login or {}).get(key, "") for key in ("open_id", "email", "name")}}
         record_model_snapshot(task["run"])
+        # Reopening a skipped AI row can cross an intervening quality run. Continue
+        # with the original stage's settings, just as for a same-stage retry.
+        if previous_run and previous_run.get("stage") != stage:
+            target_ids = set(targets)
+            if any(review.get("kind") == "annotation_unskip"
+                   for row in eligible if row["id"] in target_ids for review in row.get("reviews", [])):
+                previous_run = next((item for item in reversed(task["runs"]) if item.get("stage") == stage), {})
         if previous_run.get("stage") == stage:
             try:
                 saved_models = resume_model_snapshot(previous_run)
@@ -216,9 +223,11 @@ def recover_interrupted_runs(task_ids=None):
                 run.update(status="incomplete", ended_at=tasks.now(),
                            timing_partial=True,
                            error="服务中断，已保存的结果可继续使用；未确认完成的远端请求需人工重试，可能产生重复模型费用")
+                stage = run.get("stage", "quality")
                 for row in current["feedback"]:
-                    if row["id"] in run.get("inflight_ids", []) and not tasks.effective_result(current, row)["complete"]:
+                    if row["id"] in run.get("inflight_ids", []) and not tasks.stage_complete(current, row, stage):
                         row["model_error"] = run["error"]
+                        row["model_error_detail"] = group_error_detail(current, row, stage, run["error"], row_error=True)
                 run["inflight_ids"] = []
                 if run.get("pause_requested"):
                     _mark_paused(current, run.get("owner_login") or None)
@@ -316,15 +325,22 @@ async def _run_slice_impl(task_id, slots):
 
         async def one(row):
             nonlocal slice_failed
-            def checkpoint(update):
+            def checkpoint(update, *, row_error=False):
                 def save(current):
                     active = _fenced(current, run_id, version)
                     saved = tasks._row(current, row["id"])
                     for field in ("quality", "quality_complete", "ai", "ai_complete", "model_error"):
                         if field in update:
                             saved[field] = deepcopy(update[field])
-                    if tasks.stage_complete(current, saved, active.get("stage", "quality")) and row["id"] not in active["completed_ids"]:
-                        active["completed_ids"].append(row["id"])
+                    stage = active.get("stage", "quality")
+                    if tasks.stage_complete(current, saved, stage):
+                        saved["model_error"] = ""
+                        saved.pop("model_error_detail", None)
+                        if row["id"] not in active["completed_ids"]:
+                            active["completed_ids"].append(row["id"])
+                    elif update.get("model_error"):
+                        saved["model_error_detail"] = deepcopy(update.get("model_error_detail")) or group_error_detail(
+                            current, saved, stage, saved["model_error"], row_error=row_error)
                     current["updated_at"] = tasks.now()
                 measured_mutate("tasks", task_id, save)
             try:
@@ -332,16 +348,26 @@ async def _run_slice_impl(task_id, slots):
                 async with asyncio.timeout(max(0, remaining_time)):
                     await annotate_group_feedback(task, row, checkpoint)
             except asyncio.CancelledError:
+                checkpoint({"model_error": "服务中断，未确认完成的请求需人工重试，可能产生重复模型费用"}, row_error=True)
                 raise
-            except Exception:
-                slice_failed = True
-                checkpoint({"model_error": "本份标注未完成（上游失败、超时或结果校验未通过），已保存成功部分；可重试此份或全部待补齐反馈"})
+            except Exception as exc:
+                reason = "本份标注超时" if isinstance(exc, TimeoutError) else "本份标注执行失败"
+                checkpoint({"model_error": reason + "，已保存成功部分，可重试此份或全部待补齐反馈"}, row_error=True)
             finally:
                 def finish_row(current):
                     active = _fenced(current, run_id, version)
+                    incomplete = row["id"] not in active["completed_ids"]
+                    if incomplete:
+                        saved = tasks._row(current, row["id"])
+                        stage = active.get("stage", "quality")
+                        if not saved.get("model_error") or (saved.get("model_error_detail") or {}).get("stage") != stage:
+                            saved["model_error"] = "AI 识别结果不完整" if stage == "ai" else "质量打标结果不完整"
+                            saved["model_error_detail"] = group_error_detail(current, saved, stage, saved["model_error"])
                     if row["id"] not in active["attempted_ids"]:
                         active["attempted_ids"].append(row["id"])
-                measured_mutate("tasks", task_id, finish_row)
+                    return incomplete
+                if measured_mutate("tasks", task_id, finish_row):
+                    slice_failed = True
         with (
             bind_llm_model_snapshot(snapshot),
             bind_llm_api_key(key),

@@ -121,7 +121,8 @@ def _invalidate_model(row: dict) -> None:
             "at": now(), "ai": deepcopy(row.get("ai")), "quality": deepcopy(row.get("quality")),
             "manual_quality": deepcopy(row.get("manual_quality")),
         })
-    for key in ("ai", "quality", "manual_quality", "model_error", "quality_complete", "ai_complete", "confirmed_ai", "ai_reviewed", "ai_decision"):
+    for key in ("ai", "quality", "manual_quality", "model_error", "model_error_detail", "annotation_skipped",
+                "quality_complete", "ai_complete", "confirmed_ai", "ai_reviewed", "ai_decision"):
         row.pop(key, None)
 
 
@@ -169,7 +170,8 @@ def rules_locked(task):
 
 
 def annotation_inputs_locked(task):
-    return bool(task.get("run") or task.get("runs") or any(row.get("ai") or row.get("quality") for row in task.get("feedback", [])))
+    return bool(task.get("run") or task.get("runs") or any(
+        row.get("ai") or row.get("quality") or row.get("annotation_skipped") for row in task.get("feedback", [])))
 
 
 def _update_id_column(task: dict, id_col: int | None) -> dict:
@@ -381,7 +383,7 @@ def _refresh_checks(task: dict) -> None:
         candidates = by_player.matches(row["player_id"])
         active = [item for item in candidates if item.get("eligible") is True]
         chosen = [item for item in active if item["key"] == edits.get("candidate_key")]
-        row["reward_excluded"] = row["player_id"] in task.get("reward_exclusions", {})
+        row["reward_excluded"] = bool(row.get("skip_reward_excluded") or row["player_id"] in task.get("reward_exclusions", {}))
         row["reward_exclusion_available"] = bool(
             snapshot and not task.get("roster_error") and row["player_id"]
             and not any(issue["kind"] == "identity" for issue in row["issues"])
@@ -493,6 +495,20 @@ def correct_feedback(task_id, response_id, request, login):
                 raise HTTPException(422, "排除或恢复奖励不能同时修改名单身份")
             if not annotation_complete(task):
                 raise HTTPException(409, "请先完成质量标注，再核对玩家奖励")
+            # A skip decision belongs to a response. Keep the existing roster-based
+            # whole-player exclusion independent, including its restore action.
+            per_response = row.get("annotation_skipped") or row.get("skip_reward_excluded")
+            if per_response and row["player_id"] not in task.get("reward_exclusions", {}):
+                if row.get("excluded"):
+                    raise HTTPException(409, "只能处理本次质量标注保留的反馈")
+                before = bool(row.get("skip_reward_excluded"))
+                row["skip_reward_excluded"] = excluded
+                row.setdefault("reviews", []).append({
+                    "kind": "skip_reward", "at": now(), **owner_identity(login),
+                    "before": before, "after": excluded, "note": request.note.strip(),
+                })
+                return {"response_id": response_id, "player_id": row["player_id"], "reward_excluded": excluded,
+                        "处理结果": "仅排除此条反馈的奖励" if excluded else "已恢复此条反馈的奖励资格"}
             if excluded and (not row["reward_exclusion_available"] or task.get("roster_error")):
                 raise HTTPException(409, "请成功读取最新名单；仅当名单中找不到 playerid 或匹配身份均不在群内时可排除奖励")
             decisions = task.setdefault("reward_exclusions", {})
@@ -529,6 +545,12 @@ def resolve_duplicate(task_id, request, login):
         group = next((item for item in task["duplicate_groups"] if item["id"] == request.group_id), None)
         if not group or request.keep_response_id not in group["response_ids"]:
             raise HTTPException(409, "重复组已变化，请重新核对")
+        # Batch matching re-reads the roster, so a roster-only duplicate decision
+        # must not hide an unresolved skip that would reappear at payout time.
+        if group["roster_only"]:
+            removed = set(group["response_ids"]) - {request.keep_response_id}
+            if any(row["id"] in removed and _skip_needs_decision(row) for row in task["feedback"]):
+                raise HTTPException(409, "被舍弃的反馈中有已跳过未校验条目，请先人工补标整体质量或排除该条奖励")
         task["duplicate_decisions"][request.group_id] = request.keep_response_id
         return {"group_id": request.group_id, "keep_response_id": request.keep_response_id}
     return _change(task_id, login, request.expected_version, "处理重复反馈", mutate)
@@ -553,6 +575,12 @@ def effective_result(task: dict, row: dict) -> dict:
     label, reason, source = None, "", "pending"
     if gate.get("status") == "fail":
         label, reason, source = "无效反馈", gate["reason"], "rule"
+    elif skipped := row.get("annotation_skipped"):
+        manual = row.get("manual_quality") or {}
+        if manual.get("label") not in LABELS:
+            return {"complete": True, "source": "skipped", "label": None,
+                    "reason": skipped["reason"], "base": None, "excellent": None}
+        label, reason, source = manual["label"], manual.get("note", ""), "human"
     elif row.get("confirmed_ai"):
         label, reason, source = "无效反馈", "操作者已确认 AI 作答，按无效反馈处理", "human_ai"
     elif not any(issue["kind"] not in ("roster_identity", "adv") for issue in row.get("issues", [])) and gate.get("status") in ("pass", "not_applicable"):
@@ -576,7 +604,10 @@ def override_quality(task_id, response_id, request, login):
         row = _row(task, response_id)
         if row.get("excluded") or row.get("confirmed_ai") or (row.get("gate") or {}).get("status") == "fail":
             raise HTTPException(409, "请先处理排除、AI 作答确认或数据门槛；不能用质量标签绕过规则")
-        if not quality_result_complete(task, row):
+        if row.get("annotation_skipped"):
+            if request.column_index is not None:
+                raise HTTPException(409, "已跳过的反馈只能人工补标整体质量")
+        elif not quality_result_complete(task, row):
             raise HTTPException(409, "质量结果尚未完整，请先补齐")
         if request.column_index is not None:
             return _review_question(task, row, request, login)
@@ -646,7 +677,7 @@ def confirm_ai(task_id, request, login):
     def mutate(task):
         if readiness_issues(task) or not task["rules"]["ai_detect"]:
             raise HTTPException(409, "请先完成输入检查，并开启 AI 作答识别")
-        eligible = [row for row in task["feedback"] if not row.get("excluded") and row.get("gate", {}).get("status") in ("pass", "not_applicable")]
+        eligible = annotation_candidates(task)
         ids = {row["id"] for row in eligible}
         selected = set(request.response_ids)
         if not selected <= ids or any(not row.get("ai_complete") for row in eligible):
@@ -688,9 +719,16 @@ def rule_issues(task: dict) -> list[dict]:
     return issues
 
 
+def annotation_candidates(task: dict) -> list[dict]:
+    return [row for row in task["feedback"] if not row.get("excluded") and not row.get("annotation_skipped")
+            and row.get("gate", {}).get("status") in ("pass", "not_applicable")]
+
+
 def annotation_complete(task: dict) -> bool:
+    if not annotation_settings(task)["quality"]:
+        return False
     retained = [row for row in task["feedback"] if not row.get("excluded")]
-    needs_ai = task["rules"]["ai_detect"] and any(row.get("gate", {}).get("status") in ("pass", "not_applicable") for row in retained)
+    needs_ai = task["rules"]["ai_detect"] and bool(annotation_candidates(task))
     return bool(retained) and all(effective_result(task, row)["complete"] for row in retained) and (not needs_ai or task.get("ai_confirmation_complete", False))
 
 
@@ -714,17 +752,109 @@ def reward_ready(task):
     return _reward_ready_from_checks(current, readiness_issues(current))
 
 
+def _skip_needs_decision(row):
+    return bool(row.get("annotation_skipped") and not row.get("reward_excluded")
+                and (row.get("manual_quality") or {}).get("label") not in LABELS)
+
+
+def skipped_reward_block(task: dict) -> str:
+    count = sum(_skip_needs_decision(row) for row in task["feedback"] if not row.get("excluded"))
+    return (f"仍有 {count} 条已跳过未校验的反馈，请先在标注结果页人工补标整体质量或排除奖励后再确认结算"
+            if count else "")
+
+
 def _reward_ready_from_checks(current, issues, complete=None):
     return (not current.get("deleted_at") and (current.get("run") or {}).get("status") not in ACTIVE_RUNS
-            and annotation_settings(current)["quality"] and not issues
+            and annotation_settings(current)["quality"] and not issues and not skipped_reward_block(current)
             and (annotation_complete(current) if complete is None else complete))
+
+
+def _stuck_ids(task, eligible, phase):
+    stage = {"ai_progress": "ai", "quality_progress": "quality"}.get(phase)
+    if not stage:
+        return []
+    run = task.get("run") or {}
+    attempted = set(run.get("attempted_ids", [])) if run.get("stage") == stage else set()
+    stuck = []
+    for row in eligible:
+        if stage_complete(task, row, stage):
+            continue
+        detail = row.get("model_error_detail") or {}
+        if detail.get("stage", stage) != stage:
+            continue
+        # Older runs stored only a message, an attempted ID, or an invalid cached
+        # completion flag. Untouched rows awaiting their first run cannot be skipped.
+        legacy_error = row.get("model_error") and (not run.get("stage") or run["stage"] == stage)
+        if (legacy_error or detail.get("reason") or row["id"] in attempted
+                or stage == "quality" and row.get("quality_complete")):
+            stuck.append(row["id"])
+    return stuck
+
+
+def _failure_detail(task, row, stage):
+    detail = row.get("model_error_detail")
+    if detail:
+        return detail
+    from app.services.annotate_workflow import group_error_detail
+    reason = row.get("model_error") or ("AI 识别未返回完整结果" if stage == "ai" else "质量判断缺失或标签非法")
+    return group_error_detail(task, row, stage, reason)
+
+
+def skip_stuck_feedback(task_id, request, login):
+    def mutate(task):
+        _refresh_checks(task)
+        state = annotation_status(task)
+        requested = set(request.response_ids)
+        if not requested or not requested.issubset(state["stuck_ids"]):
+            raise HTTPException(409, "只能跳过当前阶段已失败的反馈，请刷新后核对卡住条目")
+        stage = "ai" if state["phase"] == "ai_progress" else "quality"
+        stamp = {"at": now(), **owner_identity(login), "note": request.note.strip()}
+        for row in task["feedback"]:
+            if row["id"] not in requested:
+                continue
+            detail = _failure_detail(task, row, stage)
+            skipped = {"stage": stage, "reason": detail["reason"], "detail": detail, **stamp}
+            row["annotation_skipped"] = skipped
+            row.setdefault("reviews", []).append({
+                "kind": "annotation_skip", "stage": stage, "reason": skipped["reason"], **stamp,
+            })
+            row.pop("model_error", None)
+            row.pop("model_error_detail", None)
+        if stage == "ai" and task.get("annotation_options"):
+            remaining = annotation_status(task)
+            if remaining["ai_complete"] and not remaining["review_ids"]:
+                task["ai_confirmation_complete"] = True
+        return {"stage": stage, "response_ids": sorted(requested), "note": stamp["note"]}
+    return _change(task_id, login, request.expected_version, "跳过卡住的反馈及后续自动校验", mutate)
+
+
+def unskip_feedback(task_id, response_id, version, login):
+    def mutate(task):
+        _refresh_checks(task)
+        row = _row(task, response_id)
+        skipped = row.get("annotation_skipped")
+        if not skipped or row.get("excluded"):
+            raise HTTPException(409, "当前反馈不在已跳过的条目中，请刷新后核对")
+        if row.get("manual_quality"):
+            raise HTTPException(409, "请先撤销此条人工补标，再解除跳过并重新检测")
+        row.pop("annotation_skipped")
+        stage = skipped["stage"]
+        row["model_error"] = skipped["reason"]
+        row["model_error_detail"] = skipped["detail"]
+        if stage == "ai":
+            task["ai_confirmation_complete"] = False
+        row.setdefault("reviews", []).append({
+            "kind": "annotation_unskip", "stage": stage, "at": now(), **owner_identity(login),
+        })
+        return {"response_id": response_id, "stage": stage}
+    return _change(task_id, login, version, "解除跳过，恢复待检测反馈", mutate)
 
 
 def annotation_status(task, *, issues=None):
     options = annotation_settings(task)
     if issues is None:
         issues = readiness_issues(task)
-    eligible = [row for row in task["feedback"] if not row.get("excluded") and row.get("gate", {}).get("status") in ("pass", "not_applicable")]
+    eligible = annotation_candidates(task)
     ai_complete = all(row.get("ai_complete") for row in eligible)
     review_ids = [row["id"] for row in eligible if row.get("ai_complete") and float((row.get("ai") or {}).get("ai_prob", 0)) >= config.ANNOTATE_AI_REVIEW_THRESHOLD]
     review_id_set = set(review_ids)
@@ -745,6 +875,9 @@ def annotation_status(task, *, issues=None):
         else:
             phase = "results"
     return {"options": options, "phase": phase, "complete": bool(complete), "ai_complete": ai_complete,
+            "stuck_ids": _stuck_ids(task, eligible, phase),
+            "skipped_count": sum(1 for row in task["feedback"] if not row.get("excluded")
+                                 and row.get("annotation_skipped") and not row.get("manual_quality")),
             "quality_complete": quality_complete, "review_ids": review_ids, "reviewed_ids": reviewed_ids,
             "review_threshold": config.ANNOTATE_AI_REVIEW_THRESHOLD, "high_threshold": config.ANNOTATE_AI_HIGH_THRESHOLD,
             "total": len(eligible), "ai_done": sum(bool(row.get("ai_complete")) for row in eligible),
@@ -756,7 +889,7 @@ def _pending_quality_review(task: dict, annotation: dict) -> dict | None:
         return None
     recommended = {}
     for row in task["feedback"]:
-        if row.get("excluded") or row.get("confirmed_ai") or row.get("gate", {}).get("status") == "fail":
+        if row.get("excluded") or row.get("annotation_skipped") or row.get("confirmed_ai") or row.get("gate", {}).get("status") == "fail":
             continue
         signals = (row.get("quality") or {}).get("q_review_signals") or {}
         columns = [
@@ -796,6 +929,43 @@ def complete_quality_review(task_id: str, version: int, review_key: str, login) 
     return store.mutate("tasks", task_id, complete)
 
 
+def _mark_skipped_export(sheet, index, row, task, options):
+    from openpyxl.styles import Font, PatternFill
+    manual = row.get("manual_quality")
+    marker = "已跳过（整体已人工补标）" if manual else "已跳过（未做任何校验）"
+    reason = "原失败原因：" + row["annotation_skipped"]["reason"]
+    if manual and not options["quality"]:
+        reason = f"人工补标整体质量为{manual['label']}，{manual['note']}。{reason}"
+
+    def mark(column):
+        cell = sheet.cell(index, column)
+        cell.value = marker
+        cell.font = Font(bold=True, color="9C3900")
+        cell.fill = PatternFill("solid", fgColor="FFE0A6")
+
+    # Follow the exporter's column order, since original question names may repeat
+    # or even match the generated headings. Never overwrite an original cell.
+    column = 1
+    if options["ai_detect"]:
+        mark(column)
+        sheet.cell(index, column + 3).value = reason
+        column += 6
+    if options["quality"]:
+        if not manual:
+            mark(column)
+            sheet.cell(index, column + 1).value = reason
+        column += 2
+    open_cols = set(task["mapping"]["open_text_cols"])
+    for col in range(len(task["headers"])):
+        if col in open_cols and options["quality"]:
+            sheet.cell(index, column).value = None
+            column += 3
+        column += 1  # original
+        if col in open_cols:
+            sheet.cell(index, column).value = None
+            column += 1
+
+
 def annotation_download(task_id, login):
     """Reuse the annotation exporter with stable response IDs (including repeated players)."""
     import annotate
@@ -814,9 +984,10 @@ def annotation_download(task_id, login):
         cells = list(row["cells"][:len(headers)])
         cells.extend([""] * (len(headers) - len(cells)))
         rows.append([*cells, row["id"]])
-        if row.get("ai"):
+        if row.get("ai") and not row.get("annotation_skipped"):
             ai.append({**deepcopy(row["ai"]), "id": row["id"]})
-        result = deepcopy(row.get("quality") or {})
+        # Partial checkpoints are retained for retry only, never as validated judgments.
+        result = {} if row.get("annotation_skipped") else deepcopy(row.get("quality") or {})
         if row.get("gate", {}).get("status") == "fail":
             result.update(overall="无效反馈", overall_reason=row["gate"]["reason"], q_labels={f"col_{c}": "无效反馈" if _cell(row,c) else "N/A" for c in task["mapping"]["open_text_cols"]})
         elif manual_quality := row.get("manual_quality"):
@@ -829,7 +1000,7 @@ def annotation_download(task_id, login):
             confirmed.add(row["id"])
     content = annotate.generate_annotated_excel(rows, headers, ai, confirmed, quality, task["mapping"]["open_text_cols"], len(headers), status["options"])
     skipped = {index: row for index, row in enumerate((r for r in task["feedback"] if not r.get("excluded")), 2)
-               if row.get("gate", {}).get("status") == "fail"}
+               if row.get("gate", {}).get("status") == "fail" or row.get("annotation_skipped")}
     if skipped:
         # The legacy exporter has no count-gate concept. Keep originals and explicitly
         # distinguish rule-skipped cells from missing model output; never invent scores.
@@ -839,6 +1010,9 @@ def annotation_download(task_id, login):
         sheet = book.active
         columns = {cell.value: cell.column for cell in sheet[1]}
         for index, row in skipped.items():
+            if row.get("annotation_skipped"):
+                _mark_skipped_export(sheet, index, row, task, status["options"])
+                continue
             reason = row["gate"]["reason"]
             if status["options"]["ai_detect"]:
                 sheet.cell(index, columns["AI作答标签"], "未执行（数据校验未通过）")
@@ -861,7 +1035,7 @@ def annotation_download(task_id, login):
 
 
 def stage_complete(task: dict, row: dict, stage: str) -> bool:
-    if row.get("excluded") or row.get("gate", {}).get("status") == "fail":
+    if row.get("excluded") or row.get("annotation_skipped") or row.get("gate", {}).get("status") == "fail":
         return True
     return bool(row.get("ai_complete")) if stage == "ai" else effective_result(task, row)["complete"]
 
@@ -876,7 +1050,7 @@ def workflow_state(task: dict, *, issues=None, complete=None, confirmation_issue
         maximum = 2
         if not issues:
             maximum = 3
-            eligible = [row for row in task["feedback"] if not row.get("excluded") and row.get("gate", {}).get("status") in ("pass", "not_applicable")]
+            eligible = annotation_candidates(task)
             ai_reviewed = task.get("ai_confirmation_complete") and all(row.get("ai_complete") for row in eligible)
             if not task["rules"]["ai_detect"] or not eligible or ai_reviewed:
                 maximum = 4
@@ -898,9 +1072,13 @@ def readiness_issues(task: dict, *, settlement=False) -> list[dict]:
         issues.append({"kind": "upload", "message": "请上传反馈并确认完整列映射"})
     if settlement:
         retained = [row for row in task["feedback"] if not row.get("excluded")]
+        if not annotation_settings(task)["quality"]:
+            issues.append({"kind": "quality_disabled", "message": "本任务未选择质量打标，不能确认结算"})
+        elif reason := skipped_reward_block(task):
+            issues.insert(0, {"kind": "annotation_skipped", "message": reason})
         if any(not effective_result(task, row)["complete"] for row in retained):
             issues.append({"kind": "incomplete", "message": "仍有未完成的反馈，不能确认结算"})
-        if rules["ai_detect"] and any(row.get("gate", {}).get("status") in ("pass", "not_applicable") for row in retained) and not task["ai_confirmation_complete"]:
+        if rules["ai_detect"] and annotation_candidates(task) and not task["ai_confirmation_complete"]:
             issues.append({"kind": "ai_review", "message": "请核对 AI 作答识别结果，可确认没有 AI 作答"})
         from app.services.task_records import aggregate_players
         for player in aggregate_players(task):
@@ -919,7 +1097,8 @@ def confirm_task(task_id, version, login):
         _refresh_checks(task)
         issues = readiness_issues(task, settlement=True)
         if issues:
-            raise HTTPException(409, {"message": "任务尚不能确认", "issues": issues})
+            message = issues[0]["message"] if issues[0]["kind"] == "annotation_skipped" else "任务尚不能确认"
+            raise HTTPException(409, {"message": message, "issues": issues})
         task["confirmed_version"] = task["version"]
         task["confirmed_at"] = now()
         _event(task, login, "确认任务结果")
@@ -994,6 +1173,7 @@ def _task_view_fields(task, *, summary):
     complete = annotation_complete(task)
     result["rules_locked"] = rules_locked(task)
     result["annotation_inputs_locked"] = annotation_inputs_locked(task)
+    result["reward_block_reason"] = skipped_reward_block(task) if annotation["options"]["quality"] else ""
     if task.get("roster_snapshot") or task.get("roster_error"):
         result["reward_ready"] = reward_ready(task)
     else:
@@ -1018,7 +1198,7 @@ def _task_view_fields(task, *, summary):
         status = "input_issues"
     elif not annotation["options"]["quality"] and annotation["complete"]:
         status = "annotation_done"
-    elif task["rules"]["ai_detect"] and not task.get("ai_confirmation_complete") and all(stage_complete(task, row, "ai") for row in retained) and any(row.get("gate", {}).get("status") in ("pass", "not_applicable") for row in retained):
+    elif annotation["phase"] == "ai_review":
         status = "awaiting_ai_confirmation"
     elif result["summary"]["pending_count"]:
         status = "incomplete" if (run and run.get("stage") != "ai") or any(row.get("quality") for row in retained) else "ready"
@@ -1095,7 +1275,12 @@ def task_view(task: dict, login, *, summary=False, access=None, settlements=None
         result["roster_snapshot"] = result["roster_snapshot"].copy()
         result["roster_snapshot"].pop("entries", None)
     result.pop("feedback_versions", None)
+    stuck_ids = set(result["annotation"]["stuck_ids"])
     for row in result["feedback"]:
+        if row["id"] in stuck_ids and not row.get("model_error_detail"):
+            stage = "ai" if result["annotation"]["phase"] == "ai_progress" else "quality"
+            row["model_error_detail"] = _failure_detail(task, row, stage)
+            row["model_error"] = row["model_error_detail"]["reason"]
         row["outcome"] = effective_result(task, row)
         row["answers"] = [{"column": index, "question": task["headers"][index], "question_zh": (task.get("headers_zh") or task["headers"])[index], "answer": _cell(row, index)}
                           for index in (task.get("mapping") or {}).get("open_text_cols", [])]

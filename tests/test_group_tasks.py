@@ -7,12 +7,13 @@ import unittest
 from unittest.mock import patch, AsyncMock
 
 from fastapi import HTTPException
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 import annotate
 from app.core import config
 from app.schemas.group_tasks import (TaskRules, FeedbackMapping, DuplicateDecision, QualityOverride,
-                                     FeedbackCorrection, TaskSettingsUpdate)
+                                     FeedbackCorrection, TaskSettingsUpdate, AIReviewDecision, ConfirmAI,
+                                     RunTask, SkipFeedbackRequest)
 from app.services import annotate_workflow, group_tasks as tasks
 from app.storage import group_workflow as store
 
@@ -150,6 +151,262 @@ class GroupTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.row["model_error"])
         self.assertEqual(tasks.annotation_status(self.task, issues=[])["phase"], "ai_progress")
         translate.assert_not_awaited()
+
+
+class AnnotationSkipTests(WorkflowCase):
+    def skip(self, task, *ids):
+        return tasks.skip_stuck_feedback(task["id"], SkipFeedbackRequest(
+            expected_version=task["version"], response_ids=list(ids), note="人工核对后跳过"), LOGIN)
+
+    def run_stage(self, task, stage):
+        from app.services import group_task_runner as runner
+        with (patch.object(runner, "require_background_llm_api_key", return_value="synthetic"),
+              patch("app.services.annotate_workflow.collect_chat_completion", side_effect=AssertionError("offline only")) as upstream,
+              patch.object(runner, "start_llm_usage_task", return_value=None)):
+            runner.start_run(task["id"], RunTask(expected_version=task["version"], stage=stage), LOGIN)
+            asyncio.run(runner._run_slice(task["id"], asyncio.Semaphore(1)))
+            upstream.assert_not_called()
+        return store.read("tasks", task["id"])
+
+    def export_rows(self, task):
+        content, _ = tasks.annotation_download(task["id"], LOGIN)
+        book = load_workbook(BytesIO(content))
+        try:
+            rows = list(book.active.values)
+            return [dict(zip(rows[0], row)) for row in rows[1:]]
+        finally:
+            book.close()
+
+    def test_ai_error_detail_persists_and_successful_retry_clears_it(self):
+        from app.services import annotate_workflow as workflow
+        task = self.make_task(labels=(None,))
+        rid = task["feedback"][0]["id"]
+        original = "A long synthetic answer " * 12
+
+        def seed(current):
+            current["rules"]["ai_detect"] = True
+            current["mapping"].update(open_text_cols=[3, 1], adv_col=None)
+            current["headers"][3] = "补充建议"
+            row = current["feedback"][0]
+            row["cells"] = [*row["cells"][:3], original]
+
+        store.mutate("tasks", task["id"], seed)
+        with patch.object(workflow, "_run_ai_batch_checked", AsyncMock(return_value=(
+                1, [], {rid}, set(), "AI 原文证据无效"))):
+            saved = self.run_stage(task, "ai")
+        row = saved["feedback"][0]
+        self.assertEqual(row["model_error_detail"], {
+            "stage": "ai", "reason": "AI 原文证据无效", "details": [
+                {"col_index": 3, "col_name": "补充建议", "content": original[:160], "issue": "整行异常，以下为首个非空主观题预览"}]})
+        self.assertEqual(tasks.annotation_status(saved)["stuck_ids"], [rid])
+
+        ai = {"id": rid, "ai_prob": 5, "translations": {"col_1": "完整回答0", "col_3": "合成译文"}}
+        with patch.object(workflow, "_run_ai_batch_checked", AsyncMock(return_value=(
+                1, [ai], set(), set(), ""))):
+            retried = self.run_stage(saved, "ai")["feedback"][0]
+        self.assertTrue(retried["ai_complete"])
+        self.assertFalse(retried.get("model_error_detail"))
+        self.assertFalse(retried.get("model_error"))
+
+    def test_single_then_bulk_skip_keeps_real_ai_review_and_only_runs_remaining_quality(self):
+        from app.services import annotate_workflow as workflow
+        task = self.make_task(labels=(None,) * 4)
+        first, second, third, candidate = [row["id"] for row in task["feedback"]]
+
+        def seed(current):
+            current["rules"]["ai_detect"] = True
+            current["annotation_options"] = {"ai_detect": True, "quality": True, "background": ""}
+            for row in current["feedback"]:
+                row.update(ai={"ai_prob": 99, "polish_prob": 67, "evidence": "合成证据"})
+                if row["id"] == candidate:
+                    row["ai_complete"] = True
+                else:
+                    row["model_error"] = "模型调用失败"  # legacy task without structured details
+
+        store.mutate("tasks", task["id"], seed)
+        partial = self.skip(task, first)
+        self.assertFalse(partial["annotation"]["ai_complete"])
+        self.assertEqual(partial["annotation"]["stuck_ids"], [second, third])
+        self.assertEqual(partial["feedback"][0]["reviews"][-1]["kind"], "annotation_skip")
+        self.assertEqual(partial["feedback"][0]["annotation_skipped"]["detail"]["details"][0]["col_name"], "回答")
+        with self.assertRaises(HTTPException):
+            self.skip(partial, second, candidate)
+        skipped = self.skip(partial, second, third)
+        self.assertEqual(skipped["annotation"]["phase"], "ai_review")
+        self.assertEqual(skipped["annotation"]["review_ids"], [candidate])
+        self.assertEqual(skipped["annotation"]["skipped_count"], 3)
+        reviewed = tasks.review_ai(task["id"], candidate, AIReviewDecision(
+            expected_version=skipped["version"], is_ai=False), LOGIN)
+        with self.assertRaises(HTTPException):
+            tasks.confirm_ai(task["id"], ConfirmAI(expected_version=reviewed["version"], response_ids=[first]), LOGIN)
+        confirmed = tasks.confirm_ai(task["id"], ConfirmAI(expected_version=reviewed["version"], response_ids=[]), LOGIN)
+        self.assertEqual(confirmed["annotation"]["quality_total"], 1)
+        quality = {"id": candidate, "overall": "有效反馈", "q_labels": {"col_1": "有效反馈"}}
+        with patch.object(workflow, "_run_one_quality_batch_strict", AsyncMock(
+                return_value=(1, [quality], set(), ""))) as model:
+            saved = self.run_stage(confirmed, "quality")
+        model.assert_awaited_once()
+        self.assertEqual(saved["run"]["target_ids"], [candidate])
+        view = tasks.task_view(saved, LOGIN)
+        self.assertEqual(view["annotation"]["phase"], "results")
+        self.assertTrue(view["annotation"]["complete"])
+        self.assertTrue(view["workflow"]["annotation_complete"])
+        self.assertEqual(view["workflow"]["max_step"], 5)
+        exported = self.export_rows(task)
+        self.assertEqual(exported[3]["整体反馈质量"], "有效反馈")
+        for row in exported[:3]:
+            self.assertEqual(row["AI作答标签"], "已跳过（未做任何校验）")
+            self.assertIn("模型调用失败", row["整体质量原因"])
+            self.assertIsNone(row["AI内容生成概率"])
+            self.assertIsNone(row["AI原文证据"])
+            self.assertIsNone(row["[回答]质量标注"])
+            self.assertTrue(row["回答"].startswith("完整回答"))
+
+    def test_quality_skip_blocks_both_reward_paths_until_manual_or_excluded(self):
+        from app.services import annotate_workflow as workflow, reward_batches, task_records
+        task = self.make_task(labels=(None, "优秀反馈"))
+        rid = task["feedback"][0]["id"]
+        bad = {"id": rid, "overall": "优秀反馈", "q_labels": {"col_1": "未知等级"}}
+        # Exercise real validation and normalization, including rejection of a
+        # label before it can disappear from the retained checkpoint.
+        with patch.object(workflow, "_call_quality_model", AsyncMock(return_value=([bad], ""))):
+            failed = self.run_stage(task, "quality")
+        detail = failed["feedback"][0]["model_error_detail"]
+        self.assertEqual((detail["stage"], detail["details"][0]["issue"]), ("quality", "标签非法"))
+        skipped = self.skip(failed, rid)
+        self.assertTrue(skipped["annotation"]["quality_complete"])
+        self.assertEqual(skipped["feedback"][0]["outcome"]["source"], "skipped")
+        self.assertIsNone(skipped["feedback"][0]["outcome"]["label"])
+        self.assertEqual(self.export_rows(task)[0]["整体反馈质量"], "已跳过（未做任何校验）")
+        self.assertFalse(skipped["reward_ready"])
+        self.assertFalse(tasks.reward_ready(skipped))
+        self.assertFalse(tasks.task_view(tasks.reward_source_task(skipped), LOGIN, summary=True)["reward_ready"])
+        with self.assertRaises(HTTPException) as caught:
+            tasks.confirm_task(task["id"], skipped["version"], LOGIN)
+        self.assertIn("1 条已跳过未校验", caught.exception.detail["message"])
+        with self.assertRaises(HTTPException):
+            tasks.override_quality(task["id"], rid, QualityOverride(
+                expected_version=skipped["version"], column_index=1, label="有效反馈", note="不能逐题绕过"), LOGIN)
+        updated = tasks.override_quality(task["id"], rid, QualityOverride(
+            expected_version=skipped["version"], label="有效反馈", note="人工已核对原文"), LOGIN)
+        self.assertTrue(updated["reward_ready"])
+        self.assertEqual(updated["annotation"]["skipped_count"], 0)
+        self.assertEqual(updated["players"][0]["total"], 300)
+        self.assertEqual(updated["feedback"][0]["outcome"]["source"], "human")
+        exported = self.export_rows(updated)[0]
+        self.assertEqual(exported["整体反馈质量"], "有效反馈")
+        self.assertIn("人工判定", exported["整体质量原因"])
+        self.assertIsNone(exported["[回答]质量标注"])
+        self.assertEqual(tasks.confirm_task(task["id"], updated["version"], LOGIN)["workflow"]["max_step"], 6)
+        with self.assertRaises(HTTPException):
+            tasks.unskip_feedback(task["id"], rid, updated["version"], LOGIN)
+        restored = tasks.override_quality(task["id"], rid, QualityOverride(
+            expected_version=updated["version"], restore=True, note="撤销人工补标"), LOGIN)
+        self.assertFalse(restored["reward_ready"])
+        excluded = tasks.correct_feedback(task["id"], rid, FeedbackCorrection(
+            expected_version=restored["version"], reward_excluded=True), LOGIN)
+        self.assertTrue(excluded["reward_ready"])
+        self.assertTrue(excluded["feedback"][0]["reward_excluded"])
+        self.assertFalse(excluded["feedback"][1]["reward_excluded"])
+        self.assertEqual(excluded["annotation"]["skipped_count"], 1)
+        self.assertEqual(tasks.confirm_task(task["id"], excluded["version"], LOGIN)["workflow"]["max_step"], 6)
+        players = task_records.aggregate_players(tasks.reward_source_task(excluded))
+        self.assertFalse(players[0]["reward_excluded"])
+        self.assertEqual(players[0]["total"], 200)
+        selection = {"dates": [task["rules"]["payout_date"]], "task_versions": {task["id"]: excluded["version"]},
+                     "other_reward_ids": [], "imported_session_ids": []}
+        rows, _, _ = reward_batches._collect_sources(selection, LOGIN)
+        self.assertEqual(rows[0]["total_reward"], 200)
+        restored = tasks.correct_feedback(task["id"], rid, FeedbackCorrection(
+            expected_version=excluded["version"], reward_excluded=False), LOGIN)
+        self.assertFalse(restored["reward_ready"])
+        self.assertIsNone(restored["confirmed_version"])
+
+    def test_skip_http_guards_all_skipped_and_reopen(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.routers import group_tasks as router
+        from app.services import group_task_runner as runner
+        task = self.make_task(labels=(None,))
+        rid = task["feedback"][0]["id"]
+        app = FastAPI()
+        app.include_router(router.router)
+        url = f"/api/group-tasks/{task['id']}"
+        payload = {"expected_version": task["version"], "response_ids": [rid]}
+        with patch.object(router, "_current_login", AsyncMock(return_value=LOGIN)), TestClient(app) as client:
+            self.assertEqual(client.post(url + "/skip-stuck", json=payload).status_code, 409)
+            self.assertEqual(client.post(url + "/skip-stuck", json={**payload, "response_ids": []}).status_code, 422)
+            store.mutate("tasks", task["id"], lambda current: current["rules"].update(ai_detect=True))
+            with patch.object(runner, "annotate_group_feedback", AsyncMock(side_effect=TimeoutError("private"))):
+                failed = self.run_stage(task, "ai")
+            detail = failed["feedback"][0]["model_error_detail"]
+            self.assertIn("超时", detail["reason"])
+            self.assertNotIn("private", str(detail))
+            self.assertEqual(detail["details"][0]["content"], "完整回答0")
+            with patch.object(tasks, "_require_task_outside_reward_batch", side_effect=HTTPException(409, "锁定")):
+                self.assertEqual(client.post(url + "/skip-stuck", json=payload).status_code, 409)
+            result = client.post(url + "/skip-stuck", json=payload)
+            self.assertEqual(result.status_code, 200, result.text)
+            skipped = result.json()
+            self.assertEqual(skipped["annotation"]["phase"], "results")
+            self.assertEqual(skipped["annotation"]["quality_total"], 0)
+            self.assertEqual(client.post(url + "/skip-stuck", json=payload).status_code, 409)
+            excluded = tasks.correct_feedback(task["id"], rid, FeedbackCorrection(
+                expected_version=skipped["version"], reward_excluded=True), LOGIN)
+            self.assertTrue(excluded["players"][0]["reward_excluded"])
+            self.assertTrue(tasks.reward_ready(excluded))
+            response = client.post(url + f"/feedback/{rid}/unskip", json={"expected_version": excluded["version"]})
+            self.assertEqual(response.status_code, 200, response.text)
+            reopened = response.json()
+            self.assertEqual(reopened["annotation"]["phase"], "ai_progress")
+            self.assertFalse(reopened["reward_ready"])
+            self.assertTrue(reopened["feedback"][0]["reward_excluded"])
+            self.assertNotIn("annotation_skipped", reopened["feedback"][0])
+            self.assertEqual(reopened["feedback"][0]["reviews"][-1]["kind"], "annotation_unskip")
+            self.assertEqual(reopened["feedback"][0]["model_error_detail"], detail)
+
+    def test_ai_only_skip_and_manual_label_cannot_enable_settlement(self):
+        task = self.make_task(labels=(None,))
+        rid = task["feedback"][0]["id"]
+
+        def seed(current):
+            current["rules"]["ai_detect"] = True
+            current["annotation_options"] = {"ai_detect": True, "quality": False, "background": ""}
+            current["feedback"][0]["model_error"] = "模型调用失败"
+
+        store.mutate("tasks", task["id"], seed)
+        skipped = self.skip(task, rid)
+        self.assertTrue(skipped["annotation"]["complete"])
+        self.assertTrue(skipped["ai_confirmation_complete"])
+        self.assertEqual(self.export_rows(task)[0]["AI作答标签"], "已跳过（未做任何校验）")
+        labeled = tasks.override_quality(task["id"], rid, QualityOverride(
+            expected_version=skipped["version"], label="有效反馈", note="人工核对"), LOGIN)
+        self.assertFalse(labeled["workflow"]["annotation_complete"])
+        self.assertFalse(labeled["reward_ready"])
+        with self.assertRaises(HTTPException):
+            tasks.confirm_task(task["id"], labeled["version"], LOGIN)
+
+    def test_roster_only_duplicate_cannot_hide_unresolved_skip_from_rewards(self):
+        task = self.make_task(labels=(None, "有效反馈"))
+        first, other = task["feedback"]
+
+        def seed(current):
+            current["rules"]["allow_repeat"] = False
+            current["feedback"][0]["model_error"] = "质量判断缺失"
+            current["feedback"][1]["cells"][0] = "another-id"
+            current["roster_snapshot"] = snapshot([entry(), entry(player="another-id", source="group_b")])
+
+        store.mutate("tasks", task["id"], seed)
+        skipped = self.skip(task, first["id"])
+        group = skipped["duplicate_groups"][0]
+        self.assertTrue(group["roster_only"])
+        with self.assertRaises(HTTPException):
+            tasks.resolve_duplicate(task["id"], DuplicateDecision(expected_version=skipped["version"],
+                                    group_id=group["id"], keep_response_id=other["id"]), LOGIN)
+        excluded = tasks.correct_feedback(task["id"], first["id"], FeedbackCorrection(
+            expected_version=skipped["version"], reward_excluded=True), LOGIN)
+        self.assertFalse(excluded["duplicate_groups"])
+        self.assertTrue(excluded["reward_ready"])
 
 
 class GroupTaskTests(WorkflowCase):

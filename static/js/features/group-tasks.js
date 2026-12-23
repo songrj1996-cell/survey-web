@@ -50,6 +50,7 @@ window.GroupTasks = (() => {
     'override', 'restore', 'confirm-ai', 'confirm-current-ai', 'confirm', 'adv',
     'record-roster', 'record-confirm', 'record-identity', 'record-duplicate',
     'record-adv', 'record-exclude', 'record-restore-reward', 'complete-quality-review', 'quick-quality-review',
+    'skip-stuck', 'unskip', 'skip-reward', 'retry', 'annotation-run', 'confirm-no-ai',
   ]);
   const batchDraftControls = [
     ...Array.from(batchEditActions, name => `[data-gw="${name}"]`),
@@ -80,8 +81,12 @@ window.GroupTasks = (() => {
   window.addEventListener('beforeunload', event => { if (dirty || ruleSave) { event.preventDefault(); event.returnValue = ''; } });
   function progress(t) {
     const run = t.run;
+    const skipped = t.annotation?.skipped_count;
+    if (t.annotation?.complete && (skipped || run?.status==='incomplete')) {
+      return `已处理 ${t.summary.feedback_count} 份${skipped?` · 已跳过未校验 ${skipped} 份`:''}`;
+    }
     if (!run) return `${t.summary.complete_count} / ${t.summary.feedback_count} 份结果完整`;
-    return `本轮${run.stage==='ai'?'AI 识别':'质量打标'} ${run.completed_ids.length} / ${run.target_ids.length} 份 · 已处理 ${run.attempted_ids.length} 份${t.queue_position ? ` · 排队第 ${t.queue_position} 位` : ''}`;
+    return `本轮${run.stage==='ai'?'AI 识别':'质量打标'} ${run.completed_ids.length} / ${run.target_ids.length} 份 · 已处理 ${run.attempted_ids.length} 份${skipped?` · 全任务已跳过 ${skipped} 份`:''}${t.queue_position ? ` · 排队第 ${t.queue_position} 位` : ''}`;
   }
   function timing(t) {
     if(!t.run)return '';
@@ -90,7 +95,7 @@ window.GroupTasks = (() => {
   }
   function progressBar(t) {
     const total=t.run?.target_ids?.length||t.summary.feedback_count, done=t.run?.completed_ids?.length??t.summary.complete_count;
-    return `<progress class="workflow-progress" max="${Math.max(1,total)}" value="${done}" aria-label="${h(t.rules?.name||'任务')}完成进度"></progress>`;
+    return `<progress class="workflow-progress" max="${Math.max(1,total)}" value="${t.annotation?.complete?total:done}" aria-label="${h(t.rules?.name||'任务')}完成进度"></progress>`;
   }
   function listState(t) {
     const a=t.annotation||{},run=t.run||{};
@@ -110,9 +115,11 @@ window.GroupTasks = (() => {
       if(t.settlement)return state('已结算','settled','查看结果',settlementNote(t));
       if(t.status==='confirmed')return state('可结算','neutral','查看结果','可进入任务记录核对并复制结果。');
       if(t.status==='annotation_done')return state('标注完成','neutral','查看结果','本任务所选标注已完成。');
+      if(t.reward_block_reason)return state('待确认','warning','查看结果',t.reward_block_reason,true);
       return state('待确认','warning','查看结果','请进入任务记录处理待办事项。',true);
     }
     const stage=a.phase==='ai_progress'?'ai':a.phase==='quality_progress'?'quality':null;
+    if(stage&&a.stuck_ids?.length)return state(stage==='ai'?'AI 识别未完成':'质量打标未完成','error','查看并处理',`${a.stuck_ids.length} 条反馈卡住，可查看具体原因、重试或跳过。`,true);
     if(t.annotation_auto_error&&stage==='quality')return state('后续标注未启动','error','查看并处理','质量打标未能自动启动；请进入查看失败提示，处理后启动质量打标。',true);
     const stopped=stage&&run.stage===stage&&(run.status==='incomplete'||Boolean(run.error)||run.status==='completed'&&t.status==='incomplete');
     if(stopped){
@@ -710,14 +717,22 @@ window.GroupTasks = (() => {
   }
   function recordIssues() {
     const confirmed=recordsConfirmed();
+    const skipRows=task.feedback.filter(row=>!row.excluded&&(row.annotation_skipped||row.skip_reward_excluded));
+    const excludedByRow=new Set(skipRows.filter(row=>row.skip_reward_excluded&&!task.reward_exclusions?.[row.player_id]).map(row=>row.player_id));
     const rows=confirmed?[]:task.feedback.filter(row=>!row.excluded&&!row.reward_excluded&&(row.issues||[]).some(issue=>['roster_identity','adv'].includes(issue.kind)));
     const duplicates=confirmed?[]:(task.duplicate_groups||[]).filter(group=>group.roster_only&&!group.keep_response_id);
-    const players=(task.players||[]).filter(p=>p.reward_excluded||!confirmed&&(p.issues||[]).length&&(p.adv_choices?.length>1||!rows.some(row=>row.player_id===p.player_id)));
+    const players=(task.players||[]).filter(p=>p.reward_excluded?!excludedByRow.has(p.player_id):!confirmed&&(p.issues||[]).length&&(p.adv_choices?.length>1||!rows.some(row=>row.player_id===p.player_id)));
     const notices=new Map();
     if(!confirmed)(task.confirmation_issues||[]).filter(issue=>!issue.response_id).forEach(issue=>notices.set(issue.message,(notices.get(issue.message)||0)+1));
-    if(!rows.length&&!duplicates.length&&!players.length&&!notices.size)return '';
+    if(!skipRows.length&&!rows.length&&!duplicates.length&&!players.length&&!notices.size)return '';
     return `<div class="gw-record-issues">${[...notices].map(([message,count])=>`<p class="workflow-error gw-record-issue-notice">${h(message)}${count>1?`（${count} 项）`:''}</p>`).join('')}
-      ${rows.map(row=>`<article class="workflow-feedback gw-record-issue"><h3 class="gw-record-issue-title">第 ${row.source_row} 行 · ${h(row.player_id)}</h3><div class="gw-record-issue-body">${row.issues.map(issue=>`<p class="workflow-error">${h(issue.message)}</p>`).join('')}${row.identity_choices?.length>1?`<label class="workflow-field">选择名单身份<select data-fix="candidate_key" ${disabled()}><option value="">请选择</option>${row.identity_choices.map(c=>`<option value="${h(c.key)}" ${row.identity?.key===c.key?'selected':''}>${h(c.group_name)} · ${h(c.ori)} · ${h(c.status)}</option>`).join('')}</select></label>`:`<p class="workflow-muted">${row.reward_exclusion_available?'可维护名单后重新读取，或排除该玩家在本任务中的全部奖励；反馈和标注结果保留。':'请维护名单后重新读取；原始反馈中的 ID 不在此修改。'}</p>`}</div><div class="gw-record-issue-actions">${row.identity_choices?.length>1?btn('record-identity','保存身份选择',false,!editable()||recordBusy,`data-id="${h(row.id)}"`):''}${row.reward_exclusion_available?btn('record-exclude','排除该玩家奖励',false,!editable()||recordBusy,`data-id="${h(row.id)}"`):''}</div></article>`).join('')}
+      ${skipRows.map(row=>`<article class="workflow-feedback gw-record-issue">
+        <h3 class="gw-record-issue-title">第 ${h(row.source_row)} 行 · ${h(row.player_id)}</h3>
+        <div class="gw-record-issue-body">${row.annotation_skipped?row.manual_quality?`人工补标 · ${h(row.manual_quality.label)}`:'<strong class="gw-skip-badge">已跳过 · 未校验</strong>':'已重新检测'}
+          ${row.skip_reward_excluded?'本条已排除奖励':''}</div>
+        <div class="gw-record-issue-actions">${row.annotation_skipped?btn('record-response','查看标注详情',false,recordBusy,`data-id="${h(row.id)}"`):''}${annSkipRewardButton(row)}</div>
+      </article>`).join('')}
+      ${rows.map(row=>`<article class="workflow-feedback gw-record-issue"><h3 class="gw-record-issue-title">第 ${row.source_row} 行 · ${h(row.player_id)}</h3><div class="gw-record-issue-body">${row.issues.map(issue=>`<p class="workflow-error">${h(issue.message)}</p>`).join('')}${row.identity_choices?.length>1?`<label class="workflow-field">选择名单身份<select data-fix="candidate_key" ${disabled()}><option value="">请选择</option>${row.identity_choices.map(c=>`<option value="${h(c.key)}" ${row.identity?.key===c.key?'selected':''}>${h(c.group_name)} · ${h(c.ori)} · ${h(c.status)}</option>`).join('')}</select></label>`:`<p class="workflow-muted">${row.annotation_skipped?'可在上方排除本条奖励，或维护名单后重新读取。':row.reward_exclusion_available?'可维护名单后重新读取，或排除该玩家在本任务中的全部奖励；反馈和标注结果保留。':'请维护名单后重新读取；原始反馈中的 ID 不在此修改。'}</p>`}</div><div class="gw-record-issue-actions">${row.identity_choices?.length>1?btn('record-identity','保存身份选择',false,!editable()||recordBusy,`data-id="${h(row.id)}"`):''}${!row.annotation_skipped&&row.reward_exclusion_available?btn('record-exclude','排除该玩家奖励',false,!editable()||recordBusy,`data-id="${h(row.id)}"`):''}</div></article>`).join('')}
       ${duplicates.map(group=>`<article class="workflow-feedback gw-record-issue"><h3 class="gw-record-issue-title">重复账号待核对 · ${group.response_ids.length} 份反馈</h3><div class="gw-record-issue-body">${group.response_ids.map(id=>{const row=task.feedback.find(item=>item.id===id);return `<div class="gw-record-duplicate-choice"><span>第 ${row.source_row} 行 · ${h(row.player_id)}</span>${btn('record-duplicate','保留此份',false,!editable()||recordBusy,`data-group="${h(group.id)}" data-id="${h(id)}"`)}</div>`;}).join('')}</div></article>`).join('')}
       ${players.map(p=>`<article class="workflow-feedback gw-record-issue"><h3 class="gw-record-issue-title">玩家 ${h(p.player_id)}</h3><div class="gw-record-issue-body">${p.reward_excluded?'<p class="workflow-muted">已排除该玩家在本任务中的全部奖励；反馈与质量标注结果保留，不纳入复制和发奖名单。</p>':(p.issues||[]).map(issue=>`<p class="workflow-error">${h(issue)}</p>`).join('')}${!p.reward_excluded&&p.adv_choices?.length>1?`<div class="gw-record-adv-fields"><label class="workflow-field">确认任务记录中的 ADV<input data-player-adv value="${h(p.adv)}" ${disabled()}></label><label class="workflow-field">处理说明<input data-player-note ${disabled()}></label></div>`:''}</div><div class="gw-record-issue-actions">${p.reward_excluded?btn('record-restore-reward','恢复该玩家奖励',false,!editable()||recordBusy,`data-id="${h(p.response_ids[0])}"`):p.adv_choices?.length>1?btn('record-adv','保存 ADV 决定',false,!editable()||recordBusy,`data-player="${h(p.player_id)}"`):''}</div></article>`).join('')}</div>`;
   }
@@ -1038,12 +1053,52 @@ function annGoToAiPlayer(index) {
   annRenderAiCandidateList();
   annRenderAiProfile();
 }
+function annErrorDetails(row) {
+  const detail = row.annotation_skipped?.detail || row.model_error_detail;
+  const items = detail?.details || [];
+  const sample = !items.length && row.answers?.find(answer => String(answer.answer ?? '').trim());
+  const fields = items.length ? items : sample ? [{
+    col_index:sample.column, col_name:sample.question, content:Array.from(String(sample.answer)).slice(0,160).join(''),
+    issue:'整行异常，以下为主观题预览',
+  }] : [];
+  return `<div class="gw-stuck-details">
+    <div><span>${row.annotation_skipped?'原失败原因':'卡住原因'}</span>
+      <strong>${h(row.annotation_skipped?.reason || detail?.reason || row.model_error || '结果校验未通过')}</strong></div>
+    ${fields.length?`<div><span>问题字段与原文内容</span>${fields.map(item=>`<section>
+      <strong>${h(item.issue)}</strong>
+      <div>${Number.isInteger(item.col_index)?`第 ${item.col_index+1} 列 · `:''}${h(item.col_name || task.headers?.[item.col_index] || '整行')}</div>
+      ${item.content?`<p>${h(item.content)}</p>`:''}</section>`).join('')}</div>`:''}
+  </div>`;
+}
+function annSkipRewardButton(row) {
+  if (!recordsAvailable(task)) return '';
+  if (task.reward_exclusions?.[row.player_id]) return '<span class="workflow-muted">玩家奖励已整体排除，可在任务记录中恢复</span>';
+  return btn('skip-reward',row.skip_reward_excluded?'恢复本条奖励':'排除本条奖励',false,
+    !qualityEditable()||recordBusy||annState.qualityReviewSaving,`data-id="${h(row.id)}"`);
+}
+const annUnverified = row => row.annotation_skipped && !row.manual_quality;
+function annRenderSkipNotice() {
+  const notice = annElement('ann-skip-notice');
+  if(!notice)return;
+  const skipped = annState.qualityResults.filter(annUnverified);
+  const filter = annElement('ann-quality-overall-filter');
+  if (!skipped.length && filter.value==='skipped') filter.value='all';
+  const option = filter.querySelector('option[value="skipped"]');
+  if (option) option.textContent = `已跳过未校验 (${skipped.length})`;
+  notice.hidden = !skipped.length;
+  const pending = skipped.filter(row=>!row.reward_excluded).length;
+  notice.innerHTML = !skipped.length ? '' : `<div class="gw-skip-banner">
+    <div><strong>本任务有 ${skipped.length} 条反馈已跳过，未经过 AI 识别与质量校验</strong>
+      <p>${skipped.map(row=>`第 ${h(row.source_row)} 行 · 玩家 ID ${h(row.player_id)}${row.reward_excluded?'（已排除奖励）':''}`).join('、')}</p>
+      <span>${!recordsAvailable(task)?'可查看原文、人工补标或重新检测。':pending?`结算前仍需为 ${pending} 条反馈人工补标整体质量或排除奖励。`:'未校验条目均已排除奖励。'}</span></div>
+    ${btn('show-skipped','只看未校验条目')}
+  </div>`;
+}
 function annBuildDoneSummary() {
-  const totalCount = annState.tasks.ai_detect
-    ? annState.aiResults.length
-    : annState.qualityCount;
+  const skipped = annState.qualityResults.filter(annUnverified).length;
+  const totalCount = task.feedback.filter(row=>!row.excluded).length;
   const lines = [
-    `<div class="ann-summary-title">完成共 ${totalCount} 条反馈的标注</div>`,
+    `<div class="ann-summary-title">${skipped?`共 ${totalCount} 条反馈，已跳过未校验 ${skipped} 条`:`完成共 ${totalCount} 条反馈的标注`}</div>`,
   ];
   if (annState.tasks.ai_detect) {
     lines.push(
@@ -1076,11 +1131,13 @@ function annCanonicalQualityLabel(label, overall = false) {
   return normalized;
 }
 function annQualityQuestionLabel(result, key) {
+  if (result?.annotation_skipped) return '未校验';
   if (annIsEffectivelyEmptyAnswer((result?.originals || {})[key])) return 'N/A';
   const label = annCanonicalQualityLabel((result?.q_labels || {})[key]);
   return ANN_EDITABLE_QUALITY_LABELS.includes(label) ? label : '待补齐';
 }
 function annQualityOverallLabel(result) {
+  if (annUnverified(result)) return '已跳过 · 未校验';
   return annCanonicalQualityLabel(result.manual_quality?.label || result.overall, true) || '待补齐';
 }
 function annQualityLabelClass(label) {
@@ -1089,6 +1146,7 @@ function annQualityLabelClass(label) {
     '有效反馈': 'ann-quality-badge--valid',
     '优秀反馈': 'ann-quality-badge--excellent',
     'N/A': 'ann-quality-badge--na',
+    '已跳过 · 未校验': 'gw-skip-badge',
   }[label] || 'ann-quality-badge--na';
 }
 function annQualityHumanReviews(result) {
@@ -1122,7 +1180,7 @@ function annFilteredQualityResults() {
   const questionFilter = annElement('ann-quality-question-filter').value;
   const adjustmentFilter = annElement('ann-quality-adjustment-filter').value;
   return annState.qualityResults.filter(result => (
-    (overallFilter === 'all' || annQualityOverallLabel(result) === overallFilter)
+    (overallFilter === 'skipped' ? annUnverified(result) : overallFilter === 'all' || annQualityOverallLabel(result) === overallFilter)
     && annQualityMatchesQuestionFilters(result, questionFilter, adjustmentFilter)
   ));
 }
@@ -1187,10 +1245,11 @@ function annRenderQualityPlayerList(results) {
       type="button" data-ann-quality-player-id="${esc(result.id)}">
       <span class="gw-m3-player-line"><span class="ann-ai-candidate-id">${esc(result.player_id || result.id)}</span>
       <span class="ann-quality-badge ${annQualityLabelClass(overall)}">${esc(overall)}</span></span>
-      ${result.source_row ? `<span class="gw-m3-source-row">第 ${esc(result.source_row)} 行</span>` : ''}
+      ${result.source_row ? `<span class="gw-m3-source-row">第 ${esc(result.source_row)} 行${result.annotation_skipped ? (result.annotation_skipped.stage==='ai'?' · 跳过 AI 作答识别':' · 跳过质量打标') : ''}</span>` : ''}
       <span class="ann-ai-candidate-reason">${esc(
-        result.manual_quality?.note || (adjustedCount ? `已人工调整 ${adjustedCount} 道题` : (result.overall_reason || '暂无整体判断依据'))
+        result.manual_quality?.note || result.annotation_skipped?.reason || (adjustedCount ? `已人工调整 ${adjustedCount} 道题` : (result.overall_reason || '暂无整体判断依据'))
       )}</span>
+      ${result.reward_excluded ? '<em class="gw-m3-source-row">已排除奖励</em>' : ''}
       ${result.manual_quality ? '<em class="ann-quality-review-status ann-quality-review-status--adjusted">人工判定整体标签</em>' : ''}
       ${adjustedCount ? `<em class="ann-quality-review-status ann-quality-review-status--adjusted">已人工调整 ${adjustedCount} 道题</em>` : ''}
     </button>`;
@@ -1222,7 +1281,8 @@ function annRenderQualityProfile(results) {
   const disabled = emptyAnswer || incomplete || !canReview;
   const overall = annQualityOverallLabel(result);
   const manual = result.manual_quality;
-  const reward = result.outcome?.complete ? (result.outcome.base ?? 0) + (result.outcome.excellent ?? 0) : null;
+  const skip = result.annotation_skipped;
+  const reward = result.outcome?.complete && !annUnverified(result) ? (result.outcome.base ?? 0) + (result.outcome.excellent ?? 0) : null;
   const previousNote = pane.querySelector('[data-ann-quality-overall-note]');
   const noteDraft = previousNote?.dataset.annQualityOverallNote === String(result.id) ? previousNote.value : '';
   const overallButtons = ANN_EDITABLE_QUALITY_LABELS.map(option => `
@@ -1244,12 +1304,12 @@ function annRenderQualityProfile(results) {
     <div class="ann-quality-profile-header">
       <div class="gw-m3-profile-identity">
         <h2>${esc(result.player_id || result.id)}</h2>
-        <span class="gw-m3-source-badge${manual?' gw-m3-source-badge--manual':''}">${manual?'人工判定':'模型原判'}</span>
+        ${annUnverified(result)?'<span class="gw-skip-badge">已跳过 · 未校验</span>':`<span class="gw-m3-source-badge${manual?' gw-m3-source-badge--manual':''}">${manual?'人工判定':'模型原判'}</span>`}
         ${result.source_row ? `<span class="gw-m3-source-row">第 ${esc(result.source_row)} 行</span>` : ''}
         ${adjustedCount ? `<em class="ann-quality-review-status ann-quality-review-status--adjusted">已人工调整 ${adjustedCount} 道题</em>` : ''}
       </div>
       <div class="gw-m3-profile-navigation">
-        <span>待结算奖励：<strong>${reward===null?'待补齐':esc(reward)+' 钻石'}</strong></span>
+        ${annState.tasks.quality?`<span>待结算奖励：<strong>${result.reward_excluded?'已排除奖励':reward===null?'待补齐':esc(reward)+' 钻石'}</strong></span>`:''}
         <div class="ann-ai-player-nav" aria-label="玩家翻页">
           <button type="button" data-ann-quality-player-nav="prev" aria-label="上一位玩家"${playerIndex === 0 ? ' disabled' : ''}>‹</button>
           <span>玩家 ${playerIndex + 1} / ${results.length}</span>
@@ -1257,15 +1317,23 @@ function annRenderQualityProfile(results) {
         </div>
       </div>
     </div>
+    ${skip?`<div class="gw-skip-detail">
+      <div class="gw-skip-heading"><strong>跳过阶段 · ${skip.stage==='ai'?'AI 作答识别':'质量打标'}</strong>
+        <div class="gw-skip-actions">${annSkipRewardButton(result)}
+          ${btn('unskip','解除跳过并重新检测',false,!canReview||!!manual,`data-id="${h(result.id)}"`)}
+        </div>
+      </div>${manual?'<span>如需重新检测，请先撤销人工补标。</span>':''}
+      ${annErrorDetails(result)}
+    </div>`:result.skip_reward_excluded?annSkipRewardButton(result):''}
     <div class="ann-quality-overall-card">
       <div class="gw-m3-overall-heading">
         <span><strong>当前整体质量</strong> <strong class="ann-quality-badge ${annQualityLabelClass(overall)}">${esc(overall)}</strong></span>
-        <p>原判 ${esc(annCanonicalQualityLabel(result.overall, true))} · ${esc(result.overall_reason || '未提供判断依据')}</p>
+        ${skip?'':`<p>原判 ${esc(annCanonicalQualityLabel(result.overall, true))} · ${esc(result.overall_reason || '未提供判断依据')}</p>`}
       </div>
       ${manual ? `<p class="gw-m3-overall-note">人工说明：${esc(manual.note)}</p>` : ''}
       <div class="ann-quality-label-actions" role="group" aria-label="修改玩家整体标签">
-        <span>修改整体标签：</span>${overallButtons}
-        <button type="button" class="btn btn--ghost" data-ann-quality-overall-restore${canReview && manual ? '' : ' disabled'}>恢复原判</button>
+        <span>${skip?'人工补标整体质量':'修改整体标签'}：</span>${overallButtons}
+        <button type="button" class="btn btn--ghost" data-ann-quality-overall-restore${canReview && manual ? '' : ' disabled'}>${skip?'撤销人工补标':'恢复原判'}</button>
       </div>
       <input id="ga-quality-overall-note" type="text" maxlength="2000" aria-label="整体调整说明（选填）"
         placeholder="可选：输入整体判定说明（留空将自动填入默认说明）" data-ann-quality-overall-note="${esc(result.id)}" value="${esc(noteDraft)}"${canReview ? '' : ' disabled'}>
@@ -1280,7 +1348,7 @@ function annRenderQualityProfile(results) {
         </div>
       </div>
       <div class="ann-ai-question-dots ann-quality-question-dots">${questionDots}</div>
-      <div class="ann-quality-answer-grid">
+      ${skip?`<div class="ann-ai-answer-block"><span>主观题原文 · 第 ${col+1} 列</span><p>${h(original || '（未作答）')}</p></div>`:`<div class="ann-quality-answer-grid">
         <div class="ann-ai-answer-block"><span>玩家原文</span><p>${esc(original || '（未作答）')}</p></div>
         <div class="ann-ai-answer-block ann-ai-answer-block--translation"><span>中文翻译</span><p>${esc(translated || '（无内容）')}</p></div>
       </div>
@@ -1311,12 +1379,12 @@ function annRenderQualityProfile(results) {
                 ? '当前标签固定为 N/A；不参与整体质量计算'
                 : '当前采用 AI 标签；如有异议，可按需调整'}
         </div>
-      </div>
+      </div>`}
     </div>`;
 }
 function annRenderQualityPreview() {
   const block = annElement('ann-quality-preview-block');
-  if (!annState.tasks.quality || annState.qualityResults.length === 0) {
+  if (annState.qualityResults.length === 0) {
     block.hidden = true;
     return;
   }
@@ -1343,16 +1411,17 @@ function syncAnnotation() {
   annState.openTextCols=task.mapping?.open_text_cols||[];annState.idCol=task.mapping?.id_col??task.detected_id_col??0;
   annState.tasks=task.mapping||task.annotation_options?a.options:{ai_detect:false,quality:false};annState.aiReviewThreshold=a.review_threshold;annState.aiHighThreshold=a.high_threshold;
   const adapt=(row,value)=>({...value,id:row.id,player_id:row.player_id,originals:Object.fromEntries((row.answers||[]).map(v=>['col_'+v.column,v.answer]))});
-  annState.aiResults=task.feedback.filter(r=>!r.excluded&&r.ai_complete).map(r=>adapt(r,r.ai));
+  annState.aiResults=task.feedback.filter(r=>!r.excluded&&!r.annotation_skipped&&r.ai_complete).map(r=>adapt(r,r.ai));
   annState.reviewAiResults=annState.aiResults.filter(r=>a.review_ids.includes(r.id)).sort((x,y)=>y.ai_prob-x.ai_prob);
   annState.aiReviewedIds=new Set(a.reviewed_ids);
-  annState.confirmedAiIds=new Set(task.feedback.filter(r=>a.review_ids.includes(r.id)&&(r.ai_reviewed?r.ai_decision:task.ai_confirmation_complete?r.confirmed_ai:Number(r.ai?.ai_prob)>=a.high_threshold)).map(r=>r.id));
-  const qualityRows=task.feedback.filter(r=>!r.excluded&&!r.confirmed_ai&&r.quality_complete);
+  annState.confirmedAiIds=new Set(task.feedback.filter(r=>!r.excluded&&!r.annotation_skipped&&a.review_ids.includes(r.id)&&(r.ai_reviewed?r.ai_decision:task.ai_confirmation_complete?r.confirmed_ai:Number(r.ai?.ai_prob)>=a.high_threshold)).map(r=>r.id));
+  const qualityRows=task.feedback.filter(r=>!r.excluded&&!r.confirmed_ai&&(r.annotation_skipped||a.options.quality&&r.quality_complete));
   const responseCounts=new Map();
   for(const row of qualityRows)responseCounts.set(row.player_id,(responseCounts.get(row.player_id)||0)+1);
   annState.qualityResults=qualityRows.map(r=>adapt(r,{
-    ...r.quality, manual_quality:r.manual_quality, outcome:r.outcome,
-    source_row:responseCounts.get(r.player_id)>1?r.source_row:null,
+    ...(r.annotation_skipped?{}:r.quality), manual_quality:r.manual_quality, outcome:r.outcome,
+    annotation_skipped:r.annotation_skipped, reward_excluded:r.reward_excluded, skip_reward_excluded:r.skip_reward_excluded,
+    source_row:r.annotation_skipped||responseCounts.get(r.player_id)>1?r.source_row:null,
   }));
   annState.qualityCount=annState.qualityResults.length;
   annState.qualityDurationSeconds=[...(task.runs||[]),task.run].filter(r=>r?.stage==='quality').reduce((sum,r)=>sum+(r.execution_seconds||0),0);
@@ -1409,11 +1478,71 @@ async function startAnnotation() {
   step=options.ai_detect?3:4;render();
   await startAnnotationStage();
 }
-async function startAnnotationStage() {
+async function startAnnotationStage(responseId) {
   const phase=task.annotation.phase;
   if(!['ai_progress','quality_progress'].includes(phase)){render();return;}
   const stage=phase==='ai_progress'?'ai':'quality';
-  await mutate('run',{stage});
+  requestedStage='';
+  await mutate('run',{stage,...(responseId?{response_ids:[responseId]}:{})});
+}
+function annStuckRows(stage) {
+  if(task.annotation.phase!==stage+'_progress')return [];
+  const ids=task.annotation.stuck_ids && new Set(task.annotation.stuck_ids);
+  return task.feedback.filter(row=>!row.excluded&&!row.annotation_skipped&&(ids?ids.has(row.id)
+    :(row.model_error || row.model_error_detail?.reason)&&!(stage==='ai'?row.ai_complete:row.quality_complete||row.confirmed_ai)));
+}
+async function annSkipAction(name,id) {
+  const current=task, epoch=scopeEpoch;
+  if(!editable()||requestBusy>1||recordBusy||annState.qualityReviewSaving||!await mayLeave())return;
+  if(task!==current)return;
+  const row=id&&task.feedback.find(item=>item.id===id);
+  const stage=task.annotation.phase==='ai_progress'?'ai':'quality';
+  const endpoint=`/api/group-tasks/${encodeURIComponent(task.id)}/`;
+  const path=`feedback/${encodeURIComponent(id)}`;
+  const body={expected_version:task.version};
+  let operation, message;
+  if(name==='skip-stuck'){
+    const ids=annStuckRows(stage).map(item=>item.id);
+    if(!ids.length||id&&!ids.includes(id))return;
+    operation='skip-stuck';
+    body.response_ids=id?[id]:ids;
+    body.note='';
+    message=`已跳过 ${body.response_ids.length} 条反馈及其后续自动校验`;
+  }else{
+    if(!qualityEditable()||!row||row.excluded)return;
+    if(name==='unskip'){
+      if(!annUnverified(row))return;
+      operation=path+'/unskip';
+      message=`已解除第 ${row.source_row} 行的跳过状态${row.reward_excluded?'，仍保留排除奖励的决定':''}`;
+    }else{
+      if(!recordsAvailable(task)||(!row.annotation_skipped&&!row.skip_reward_excluded)||task.reward_exclusions?.[row.player_id])return;
+      operation=path;
+      body.reward_excluded=!row.skip_reward_excluded;
+      message=`已${body.reward_excluded?'排除':'恢复'}第 ${row.source_row} 行的奖励资格`;
+    }
+  }
+  let saved;
+  annState.qualityReviewSaving=true;
+  try{
+    saved=await api(endpoint+operation,{method:name==='skip-reward'?'PUT':'POST',body});
+  }finally{
+    if(epoch===scopeEpoch)annState.qualityReviewSaving=false;
+  }
+  if(task!==current)return;
+  task=saved;
+  recordNotice='';
+  requestedStage=name==='skip-reward'?'results':'';
+  showToast(message,'success');
+  if(name==='skip-reward'&&resultTab==='quality'){
+    syncAnnotation();
+    annRenderSkipNotice();
+    annRenderQualityPreview();
+    $('gw-task-meta').innerHTML=taskMeta(task);
+    return;
+  }
+  render();
+  if(name==='unskip')await startAnnotationStage(id);
+  if(name==='skip-stuck'&&stage==='ai'&&task.annotation.phase==='quality_progress')await startAnnotationStage();
 }
 function renderAnnotationProgress(stage, readOnly=false) {
   const ai=stage==='ai',a=task.annotation,run=task.run,active=run?.stage===stage&&['running','queued'].includes(run.status);
@@ -1421,12 +1550,17 @@ function renderAnnotationProgress(stage, readOnly=false) {
   annPage(ai?3:5);
   const prefix=ai?'ai':'quality',done=ai?a.ai_done:a.quality_done,total=ai?a.total:a.quality_total;
   annElement(`ann-${prefix}-progress-bar`).style.width=`${total?done/total*100:100}%`;
-  annElement(`ann-${prefix}-progress-msg`).textContent=readOnly?`已完成 ${done} / ${total} 份反馈`
+  const panel=annElement(`ann-panel-${ai?3:5}`);
+  const titleText=ai?'AI 作答识别':'质量打标';
+  const inflight=new Set(active?run.inflight_ids:[]);
+  const stuck=readOnly?[]:annStuckRows(stage).filter(row=>!inflight.has(row.id));
+  const msg=annElement(`ann-${prefix}-progress-msg`);
+  msg.textContent=readOnly?`已完成 ${done} / ${total} 份反馈`
     :suspended?`${statusNames[task.status]}：已完成 ${done} / ${total} 份反馈`
     :active?`${run.status==='queued'?'排队等待中':'正在分批分析'}：已完成 ${done} / ${total} 份反馈`
     :`${ai?'AI 识别':'质量打标'}未完成：${done} 条有效结果，仍有 ${total-done} 行未回填`;
+  if(a.skipped_count)msg.textContent+=` · 已跳过未校验 ${a.skipped_count} 条`;
   if(suspended){
-    const panel=annElement(`ann-panel-${ai?3:5}`);
     const title=`${ai?'AI 作答识别':'回答质量打标'} · ${statusNames[task.status]}`;
     const description=task.status==='paused'?'当前结果已保存，点击“继续任务”后恢复处理。':'当前已开始的反馈保存后暂停；期间仍可能调用模型。';
     panel.querySelector('.panel__title').textContent=title;
@@ -1437,12 +1571,32 @@ function renderAnnotationProgress(stage, readOnly=false) {
       heading.innerHTML=`<div class="gw-stage-progress-copy"><h1 class="panel__title">${h(title)}</h1><p class="panel__desc">${h(description)}</p></div>${runControls(task)}`;
     }
   }
-  const errors=task.feedback.filter(r=>!r.excluded&&r.model_error&&!(ai?r.ai_complete:r.quality_complete||r.confirmed_ai)).map(r=>`第 ${r.source_row} 行：${r.model_error}`);
-  if(run?.stage===stage&&run.error)errors.push(run.error);
-  if(task.annotation_auto_error)errors.push(task.annotation_auto_error);
-  annElement(`ann-${prefix}-warn-log`).innerHTML=errors.map(message=>`<div class="ann-warn-item">${h(message)}</div>`).join('')+(!active&&!suspended&&errors.length?`<div class="ann-warn-item ann-warn-item--error">仍有 ${total-done} 行没有得到完整结果，已停止后续${ai?'质量打标':'结果预览'}。请重试${ai?' AI 识别':'质量打标'}。</div>`:'');
-  if(!active&&!suspended&&!readOnly){
-    $('gw-content').insertAdjacentHTML('beforeend',`<div class="workflow-toolbar">${btn('annotation-run',run?.stage===stage?ai?'重试 AI 识别':'重试质量打标':ai?'开始 AI 作答识别':'开始质量打标',true,!editableBeforeBatchLock())}</div>`);
+  if(readOnly||!active&&!suspended){
+    const title=panel.querySelector('.panel__title');
+    if(title)title.textContent=titleText+(readOnly?'已结束':'未完成');
+    panel.querySelector('.panel__desc').textContent=readOnly?'已保存本阶段结果。':stuck.length
+      ?'请核对卡住的反馈。跳过后，该条不再做后续自动校验，可在标注结果页补标或重新检测。'
+      :'点击下方按钮，继续处理未完成的反馈。';
+  }
+  if(readOnly){
+    if(ai&&a.phase==='ai_review'&&!a.review_ids.length){
+      $('gw-content').insertAdjacentHTML('beforeend',btn('confirm-no-ai','确认没有 AI 作答并继续',true,!editable()));
+    }
+    return;
+  }
+  const errors=[run?.stage===stage&&run.error,!ai&&task.annotation_auto_error].filter(Boolean);
+  annElement(`ann-${prefix}-warn-log`).innerHTML=errors.map(message=>`<div class="ann-warn-item">${h(message)}</div>`).join('')+
+    stuck.map(row=>{
+      const attr=`data-id="${h(row.id)}"`;
+      return `<article class="gw-stuck-card">
+        <div class="gw-skip-heading"><strong><span class="gw-skip-badge">第 ${h(row.source_row)} 行</span> 玩家 ID：${h(row.player_id)}</strong>
+          ${active||suspended?'':`<div class="gw-skip-actions">${btn('retry','重试此条',false,!editable(),attr)}${btn('skip-stuck','跳过此条并继续',false,!editable(),attr)}</div>`}
+        </div>${annErrorDetails(row)}</article>`;
+    }).join('');
+  if(!active&&!suspended){
+    $('gw-content').insertAdjacentHTML('beforeend',`<div class="workflow-toolbar gw-skip-actions">
+      ${stuck.length?btn('skip-stuck','跳过全部卡住条目并继续',false,!editable()):''}
+      ${btn('annotation-run',run?.stage===stage?ai?'重试 AI 识别':'重试质量打标':ai?'开始 AI 作答识别':'开始质量打标',true,!editable())}</div>`);
   }
 }
 function renderAI() {
@@ -1499,7 +1653,13 @@ function renderJudgments() {
   if(resultTab==='records'&&recordsAvailable(task)){renderRecords();return;}
   annElement('ann-done-text').innerHTML=annBuildDoneSummary();
   annElement('ann-done-text').classList.toggle('gw-m3-summary--assistive',annState.tasks.quality);
-  annElement('ann-quality-filters').hidden=!annState.tasks.quality;
+  const hasSkips=annState.qualityResults.some(row=>row.annotation_skipped);
+  annElement('ann-quality-filters').hidden=!annState.tasks.quality&&!hasSkips;
+  if(hasSkips){
+    panel.querySelector('.panel__header').insertAdjacentHTML('afterend','<div id="ga-skip-notice" role="status"></div>');
+    annElement('ann-quality-overall-filter').insertAdjacentHTML('beforeend',`<option value="skipped">已跳过未校验 (${annState.qualityResults.filter(annUnverified).length})</option>`);
+    annRenderSkipNotice();
+  }
   annRenderQualityPreview();bindQualityReview();
   bindAnn('ann-btn-download',()=>{window.location.href=`/api/group-tasks/${task.id}/annotation-download`;});
   annElement('ann-btn-download').disabled=!task.annotation.complete||annState.qualityReviewSaving;
@@ -1512,9 +1672,10 @@ async function annApplyQualityLabel(label) {
 async function annApplyOverallQuality(result, label, restore) {
   if (restore ? !result.manual_quality : !ANN_EDITABLE_QUALITY_LABELS.includes(label)) return;
   const input = annElement('ann-quality-profile-pane').querySelector('[data-ann-quality-overall-note]');
-  const note = input?.value.trim() || (restore ? '恢复整体质量原判' : '人工调整整体质量');
+  const fallback = result.annotation_skipped ? (restore?'撤销人工补标':'人工补标整体质量') : (restore?'恢复整体质量原判':'人工调整整体质量');
+  const note = input?.value.trim() || fallback;
   await annSaveQualityReview(result, restore ? {restore:true,note} : {label,note},
-    restore ? '已恢复整体质量原判' : '人工整体标签已保存');
+    restore ? (result.annotation_skipped?'已撤销补标，恢复为已跳过未校验':'已恢复整体质量原判') : '人工整体标签已保存');
 }
 async function annSaveQualityReview(result, review, message) {
   if (!qualityEditable() || annState.qualityReviewSaving) return;
@@ -1535,7 +1696,7 @@ async function annSaveQualityReview(result, review, message) {
   } catch (e) {
     if (isCurrent()) error(e);
   } finally {
-    if (isCurrent()) annState.qualityReviewSaving = false;
+    if (scopeEpoch === epoch) annState.qualityReviewSaving = false;
   }
   if (!isCurrent()) return;
   if (saved) {
@@ -1547,6 +1708,11 @@ async function annSaveQualityReview(result, review, message) {
     dirty = false;
     syncAnnotation();
     if(!inQueue)annElement('ann-done-text').innerHTML = annBuildDoneSummary();
+    if(!inQueue && result.annotation_skipped){
+      annRenderSkipNotice();
+      $('gw-progress').textContent=progress(task);
+      $('gw-task-meta').innerHTML=taskMeta(task);
+    }
     showToast(message, 'success');
   }
   if(inQueue){render();return;}
@@ -1739,7 +1905,21 @@ for (const filterId of [
       if(!await window.workflowConfirm(`确认删除“${task.rules.name||'未命名任务'}”及其全部标注记录？删除后将不能再用于新的发奖批次；已生成的历史批次保留。`,'删除任务'))return;
       await api(`/api/group-tasks/${task.id}`,{method:'DELETE',body:{expected_version:task.version}});dirty=false;await list();showToast('任务已删除','success');return;
     }
-    if(name==='annotation-run'){await startAnnotationStage();return;}
+    if(['skip-stuck','unskip','skip-reward'].includes(name)){await annSkipAction(name,button.dataset.id);return;}
+    if(name==='show-skipped'){
+      annElement('ann-quality-overall-filter').value='skipped';
+      annElement('ann-quality-question-filter').value='all';
+      annElement('ann-quality-adjustment-filter').value='all';
+      annRenderQualityPreview();
+      return;
+    }
+    if(name==='confirm-no-ai'&&task.annotation.phase==='ai_review'&&!task.annotation.review_ids.length){
+      syncAnnotation();await finishAIReview();return;
+    }
+    if(['annotation-run','run','retry'].includes(name)){
+      if(editable()&&requestBusy<=1&&!annState.qualityReviewSaving)await startAnnotationStage(name==='retry'?button.dataset.id:null);
+      return;
+    }
     if(name==='pipeline-stage'){
       const stage=button.dataset.stage;
       if(stage===activePipelineStage()||!await mayLeave())return;
@@ -1790,7 +1970,7 @@ for (const filterId of [
       if(!await mayLeave())return;
       const row=task.feedback.find(item=>item.id===button.dataset.id);
       if(!row)return;
-      if(row.confirmed_ai||!row.quality_complete){
+      if(row.confirmed_ai||!row.quality_complete&&!row.annotation_skipped){
         const line=button.closest('.gw-record-response');
         if(!line.nextElementSibling?.classList.contains('gw-record-evidence'))line.insertAdjacentHTML('afterend','<div class="gw-record-evidence">'+feedbackText(row)+'<p>'+h(row.outcome?.reason||'未进入质量打标，请结合原文和任务规则核对')+'</p></div>');
         return;
@@ -1848,7 +2028,6 @@ for (const filterId of [
     if(name==='roster') {await mutate('roster',{});return;}
     if(name==='correct'){const panel=button.closest('details'),body={};panel.querySelectorAll('[data-fix]').forEach(el=>{body[el.dataset.fix]=el.dataset.fix==='count'?(el.value===''?null:Number(el.value)):el.value;});await mutate(`feedback/${button.dataset.id}`,body,'PUT');return;}
     if(name==='duplicate'){await mutate('duplicates',{group_id:button.dataset.group,keep_response_id:button.dataset.id});return;}
-    if(name==='run'||name==='retry'){const stage=task.annotation.phase==='ai_progress'?'ai':'quality';await mutate('run',{stage,...(name==='retry'?{response_ids:[button.dataset.id]}:{})});render();return;}
     if(name==='override'||name==='restore'){const panel=button.closest('details');await mutate(`feedback/${button.dataset.id}/quality`,{label:panel.querySelector('[data-review="label"]').value,note:panel.querySelector('[data-review="note"]').value,restore:name==='restore'},'PUT');return;}
     if(name==='confirm-ai'||name==='confirm-current-ai'){const ids=aiChoices||new Set(task.feedback.filter(row=>!row.excluded&&row.confirmed_ai).map(row=>row.id));if(name==='confirm-current-ai'){root.querySelector('[data-ai-current]').checked?ids.add(button.dataset.id):ids.delete(button.dataset.id);}await mutate('confirm-ai',{response_ids:[...ids]});step=Math.min(4,maxStep());render();return;}
     if(name==='confirm'){await mutate('confirm',{});step=6;render();showToast('当前任务版本已确认，可到奖励整理选择','success');return;}

@@ -1113,6 +1113,9 @@ def _public_llm_error(error: str) -> str:
     return ""
 
 
+_GROUP_CALL_FAILURES = ("模型服务响应超时", "模型服务暂时不可用", "模型调用失败")
+
+
 def _validation_error_summary(errors: list[str]) -> str:
     categories: list[str] = []
     joined = " ".join(str(error) for error in errors)
@@ -1123,7 +1126,8 @@ def _validation_error_summary(errors: list[str]) -> str:
         ("整体判断或原因待补", "整体质量判断待补"),
         ("原文证据", "AI 原文证据无效"),
         ("LLM", "模型调用失败"),
-        ("模型服务", "模型服务暂时不可用"),
+        ("模型服务", "模型服务响应超时" if "模型服务响应超时" in joined else "模型服务暂时不可用"),
+        ("模型调用失败", "模型调用失败"),
     ):
         if token in joined and label not in categories:
             categories.append(label)
@@ -2456,6 +2460,7 @@ async def _run_one_quality_batch_strict(
     existing_results: list[dict] | None = None,
     background: str = "",
     on_progress=None,
+    question_issues: dict[tuple[str, int], str] | None = None,
 ) -> tuple[int, list[dict], set[str], str]:
     """Retain trusted fields and fill gaps using complete, untruncated player text."""
     rows_by_id = {_row_id(row, id_col): row for row in batch}
@@ -2537,6 +2542,9 @@ async def _run_one_quality_batch_strict(
                     if not annotate.quality_reason_is_valid(
                         (incoming.get("q_reasons") or {}).get(key), original_answer=original_answer,
                     ) or not _quality_check_is_usable(incoming, key, original_answer, strict=True):
+                        # Keep the cause before normalization discards the rejected model fields.
+                        if question_issues is not None:
+                            question_issues[row_id, col] = _quality_issue(incoming, key, original_answer)
                         continue
                     incoming_confidence = incoming.get("q_validity_confidence")
                     confidence = annotate.normalize_validity_confidence(
@@ -2600,6 +2608,12 @@ async def _run_one_quality_batch_strict(
     )
     if missing:
         errors.extend(call_errors)
+        if question_issues is not None and not question_issues:
+            # A failed group request can leave every field empty. Report its
+            # actual cause instead of presenting those fields as rejected labels.
+            for cause in _GROUP_CALL_FAILURES:
+                if any(cause in error for error in call_errors):
+                    return batch_num, retained, missing, cause
     budget_errors = [error for error in errors if "超过输入预算" in error]
     return batch_num, retained, missing, (
         budget_errors[0] if budget_errors else _validation_error_summary(errors)
@@ -2621,6 +2635,57 @@ def group_column_metadata(rows: list) -> dict:
             "detected_id_col": id_col, "detected_open_text_cols": [i for i in questions if i != id_col and i not in empty]}
 
 
+def _quality_issue(result: dict, key: str, original: str) -> str:
+    label = annotate.canonical_quality_label((result.get("q_labels") or {}).get(key))
+    if not label:
+        return "质量判断缺失"
+    if label not in annotate.QUALITY_LABELS:
+        return "标签非法"
+    if label == "N/A":
+        return "有回答时不能标为 N/A"
+    if not annotate.quality_reason_is_valid((result.get("q_reasons") or {}).get(key), original_answer=original):
+        return "质量判断原因缺失或无效"
+    evidence = (result.get("q_evidence") or {}).get(key)
+    if not isinstance(evidence, str) or not evidence.strip() or evidence.strip() not in str(original):
+        return "证据缺失或不是同题连续原文"
+    return "必答要求检查缺失或与标签矛盾"
+
+
+def group_error_detail(task: dict, row: dict, stage: str, reason: str, *, question_issues=None, row_error=False) -> dict:
+    """Describe only unresolved fields, always previewing the original workbook cells."""
+    headers, cells = task.get("headers") or [], row.get("cells") or []
+    columns = [col for col in (task.get("mapping") or {}).get("open_text_cols", [])
+               if col < len(cells) and not _is_effectively_empty_answer(cells[col])]
+    result = row.get(stage) or {}
+    details = []
+
+    def add(col, issue):
+        details.append({"col_index": col, "col_name": str(headers[col]) if col < len(headers) else "",
+                        "content": str(cells[col])[:160], "issue": issue})
+
+    if result and not row_error and reason not in _GROUP_CALL_FAILURES and "超过输入预算" not in reason:
+        if stage == "ai":
+            translations = result.get("translations") or {}
+            for col in columns:
+                if not _translation_is_usable(cells[col], translations.get(f"col_{col}")):
+                    add(col, "中文翻译缺失")
+        else:
+            # Rejected checks are removed during normalization. For legacy rows
+            # keep the group workflow's label-based completeness rules.
+            labels = result.get("q_labels") or {}
+            for col in columns:
+                key = f"col_{col}"
+                label = annotate.canonical_quality_label(labels.get(key))
+                if _pending_invalid_quality_review(result, key):
+                    add(col, "无效初判尚待复核")
+                elif label not in annotate.QUALITY_LABELS or label == "N/A":
+                    issue = (question_issues or {}).get((row.get("id"), col))
+                    add(col, issue or _quality_issue(result, key, cells[col]))
+    if not details and columns:
+        add(columns[0], "整行异常，以下为首个非空主观题预览")
+    return {"stage": stage, "reason": reason, "details": details}
+
+
 @model_operation
 async def annotate_group_feedback(task: dict, feedback: dict, checkpoint) -> None:
     """Use the existing strict evidence/holistic engine without a browser/SSE session.
@@ -2628,6 +2693,8 @@ async def annotate_group_feedback(task: dict, feedback: dict, checkpoint) -> Non
     Internal response IDs distinguish legal repeated submissions. Individual successful
     stages are checkpointed before another upstream call; retries retain trusted fields.
     """
+    if feedback.get("annotation_skipped"):
+        return
     columns = task["mapping"]["open_text_cols"]
     headers = list(task["headers"]) + ["内部反馈编号"]
     id_col = len(headers) - 1
@@ -2668,16 +2735,16 @@ async def annotate_group_feedback(task: dict, feedback: dict, checkpoint) -> Non
                 result["translation_warning"] = "部分回答暂无中文翻译，请查看原文。"
             else:
                 result.pop("translation_warning", None)
-        update = {"ai": result, "ai_complete": ai_complete,
-                  "model_error": "" if ai_complete else (error or "AI 识别待补齐")}
+        reason = "" if ai_complete else (error or "AI 识别结果缺失")
+        update = {"ai": result, "ai_complete": ai_complete, "model_error": reason,
+                  "model_error_detail": group_error_detail(task, {**current, "ai": result}, "ai", reason) if reason else None}
         checkpoint(update)
         current.update(update)
-    if stage == "ai" or current.get("confirmed_ai"):
-        return
-    if task["rules"]["ai_detect"] and not current.get("ai_complete"):
+    if stage == "ai" or current.get("confirmed_ai") or (task["rules"]["ai_detect"] and not current.get("ai_complete")):
         return
     from app.services.group_tasks import quality_result_complete
     if not quality_result_complete(task, current):
+        question_issues = {}
         if not _has_open_text(row, columns):
             result, missing, error = _empty_quality_result(row, id_col, columns), set(), ""
         else:
@@ -2690,12 +2757,21 @@ async def annotate_group_feedback(task: dict, feedback: dict, checkpoint) -> Non
             _, retained, missing, error = await _run_one_quality_batch_strict(
                 sid, 1, [row], headers, columns, id_col, not task["rules"]["ai_detect"],
                 existing_results=[seed], background=quality_background,
+                question_issues=question_issues,
                 on_progress=lambda results: checkpoint({"quality": deepcopy(results[0]), "quality_complete": False}),
             )
             result = retained[0] if retained else seed
-        quality_complete = bool(result) and not missing
-        checkpoint({"quality": result, "quality_complete": quality_complete,
-                    "model_error": "" if quality_complete else (error or "质量打标待补齐")})
+        current.update(quality=result, quality_complete=bool(result) and not missing)
+        complete = quality_result_complete(task, current)
+        detail = None
+        if not complete:
+            detail = group_error_detail(task, current, "quality", error or "质量判断缺失", question_issues=question_issues)
+            # The shared validator removes invalid fields. Missing labels would otherwise
+            # make every rejected check look like a label-format error.
+            if "标签格式错误" in detail["reason"] and detail["details"]:
+                detail["reason"] = detail["reason"].replace("标签格式错误", detail["details"][0]["issue"])
+        checkpoint({"quality": result, "quality_complete": complete,
+                    "model_error": detail["reason"] if detail else "", "model_error_detail": detail})
 
 
 @model_operation

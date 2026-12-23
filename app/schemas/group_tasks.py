@@ -101,6 +101,13 @@ class ConfirmAI(BaseModel):
     response_ids: list[str]
 
 
+class SkipFeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_version: StrictInt = Field(ge=1)
+    response_ids: list[str] = Field(min_length=1)
+    note: str = Field(default="", max_length=2000)
+
+
 class RunTask(BaseModel):
     expected_version: StrictInt = Field(ge=1)
     response_ids: list[str] | None = None
