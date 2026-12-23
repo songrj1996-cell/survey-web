@@ -2610,6 +2610,8 @@ def get_report_sources(session_id: str, *, version=None, history_id: str = "", l
 
 
 def get_report_player_dossier(session_id: str, *, player: str, version=None, history_id: str = "", login=None) -> dict:
+    from app.services.report_source_translation import lookup_cached_source_translations, translation_namespace
+
     snapshot = _report_source_snapshot(session_id, version=version, history_id=history_id, login=login)
     # Older analysis modes number responses within each question, not per player.
     if snapshot.get("report_mode") not in (None, "", "quick") or is_retired_quick_report(snapshot):
@@ -2620,6 +2622,15 @@ def get_report_player_dossier(session_id: str, *, player: str, version=None, his
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not dossier["found"]:
         raise HTTPException(status_code=404, detail="当前版本未找到该玩家的冻结原文")
+    resolved_version = snapshot.get("version") or snapshot.get("selected_version") or version or 1
+    cached = lookup_cached_source_translations(
+        dossier["open_answers"],
+        namespace=translation_namespace(snapshot, history_id or session_id, resolved_version),
+        task_key=business_model_key("evidence_translation", snapshot),
+    )
+    for answer in dossier["open_answers"]:
+        if answer["response_id"] in cached:
+            answer["translation_zh"] = cached[answer["response_id"]]
     return dossier
 
 

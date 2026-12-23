@@ -45,12 +45,115 @@ class QuickModeSourcesTest(unittest.IsolatedAsyncioTestCase):
         # config creates DATA_DIR on first import, even for pure services.
         directory = tempfile.TemporaryDirectory(prefix="quick-sources-")
         cls.addClassCleanup(directory.cleanup)
-        with patch.dict("os.environ", DATA_DIR=directory.name):
+        with patch.dict("os.environ", DATA_DIR=directory.name), patch("dotenv.load_dotenv"):
+            from app.core import config
             from app.routers import survey
             from app.services import report_modes, survey_service
+            from app.storage import prompts
+        root = Path(directory.name)
+        cls.enterClassContext(patch.multiple(
+            config, REPORT_SOURCE_TRANSLATIONS_DIR=root / "translations",
+            LLM_MODEL_SETTINGS_FILE=str(root / "models.json"), LLM_MODEL_CATALOG_SYNC_FILE=str(root / "catalog.json"),
+        ))
+        cls.enterClassContext(patch.object(prompts, "PROMPTS_FILE", str(root / "prompts.json")))
         cls.router = survey
         cls.modes = report_modes
         cls.service = survey_service
+
+    async def test_read_only_history_dossier_reuses_html_translations_for_the_same_owner_and_version(self):
+        from app.core import config, security
+        from app.core.llm_model_registry import environment_defaults
+        from app.services import export_html, feature_access, history_service
+        from app.services import report_source_translation as translation
+        from app.storage import prompts
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="quick-history-")))
+        cache, models, prompt_file = root / "translations", root / "models.json", root / "prompts.json"
+        self.enterContext(patch.dict("os.environ", DATA_DIR=str(root)))
+        self.enterContext(patch.multiple(
+            config, REPORT_SOURCE_TRANSLATIONS_DIR=cache, LLM_MODEL_SETTINGS_FILE=str(models),
+            LLM_MODEL_CATALOG_SYNC_FILE=str(root / "catalog.json"), FEISHU_LOGIN_REQUIRED=True,
+        ))
+        self.enterContext(patch.object(prompts, "PROMPTS_FILE", str(prompt_file)))
+        # A published quick-translation model must also be selected on a plain dossier GET.
+        configuration = environment_defaults()
+        configuration["models"].append({"id": "synthetic-translator", "name": "合成模型", "efforts": ["default"]})
+        configuration["tasks"]["quick.evidence_translation"].update(
+            primary={"model": "synthetic-translator", "reasoning": "default", "max_tokens": 4096}, fallbacks=[])
+        models.write_text(json.dumps({"schema_version": 1, "history": [], "current": {
+            "version": 3, "configuration": configuration, "created_at": "2026-12-01", "actor_name": "合成管理员",
+            "note": "", "restored_from": None,
+        }}), encoding="utf-8")
+        prompt_file.write_text(json.dumps({"report_source_translation_system": {"current": "合成翻译提示"}}),
+                               encoding="utf-8")
+        report = dict(snapshot(), owner_key="email:owner@example.test", version=2, report_md="# 反馈 R14")
+        history = {"id": "archive", "mode": "standard", "owner_key": report["owner_key"],
+                   "report_md": report["report_md"], "active_report_version": 2,
+                   "report_versions": [dict(report, version=1, kind="initial"), dict(report, kind="regenerate")]}
+        before = deepcopy(history)
+        login = {"email": "reader@example.test"}
+        self.enterContext(patch.multiple(security, FEISHU_LOGIN_REQUIRED=True, FEISHU_ADMIN_EMAILS={login["email"]}))
+        for module in (feature_access, history_service):
+            self.enterContext(patch.object(module, "_get_user_permission_levels", return_value={"survey": "view"}))
+        self.enterContext(patch.object(history_service, "_load_history_with_report_numbers", return_value=[history]))
+
+        def read(version=None):
+            return self.service.get_report_player_dossier(
+                "unrelated-session", history_id="archive", player="R14", version=version, login=login)
+
+        with patch.object(translation, "collect_chat_completion", new_callable=AsyncMock) as collect:
+            original = read()
+            self.assertFalse(cache.exists())
+            collect.assert_not_called()
+            collect.return_value = json.dumps({"schema_version": 1, "translations": [{
+                "response_id": "q2/r14", "question_key": "2", "offset": 0, "end_offset": len("Other: Trail"),
+                "translation_zh": "其他：小径",
+            }]})
+            with patch.object(export_html, "runtime_log"):
+                players = export_html._dossiers(report, {"R14": "R14"})
+                failed = await export_html._fill_translations(players, report, "archive", "合成报告", None)
+                self.assertEqual(failed, 0)
+            collect.assert_awaited_once()
+            self.assertEqual(collect.await_args.kwargs["models"], ("synthetic-translator",))
+            collect.reset_mock()
+            with patch.object(translation, "save_source_translation") as save:
+                player = read()
+                expected = deepcopy(original)
+                expected["open_answers"][1]["translation_zh"] = "其他：小径"
+                self.assertEqual(player, expected)
+                self.assertEqual(player["open_answers"][1]["text"], "Other: Trail")
+                self.assertEqual(read(1), original)
+                self.assertEqual(history, before)
+                history["owner_key"] = "email:other@example.test"
+                self.assertEqual(read(), original)
+                save.assert_not_called()
+                collect.assert_not_called()
+
+    def test_dossier_default_chinese_and_read_only_frontend_contract(self):
+        static = Path(__file__).resolve().parents[1] / "static"
+        js = (static / "js/features/report-sources.js").read_text(encoding="utf-8")
+        css = (static / "report-sources.css").read_text(encoding="utf-8")
+        card = js.split("function answerCard(", 1)[1].split("return card;", 1)[0]
+        refresh = js.split("function refreshTranslations()", 1)[1].split("if (bulkButton)", 1)[0]
+        # Readers receive the same text and disclosure, independently of the optional action button.
+        self.assertIn("allowTranslation && item.response_id", card)
+        self.assertLess(card.index("rememberTranslation(item)"), card.index("if (canEdit())"))
+        self.assertIn("translations.set(item.response_id, {text: item.translation_zh})", js)
+        self.assertIn("element('details', 'orig-toggle')", card)
+        self.assertIn("element('summary', '', '查看外语原文')", card)
+        self.assertIn("element('p', 'orig-text', item.text)", card)
+        self.assertIn("const body = card.querySelector('.source-text')", refresh)
+        self.assertIn("result?.text || card.querySelector('.orig-text').textContent", refresh)
+        self.assertLess(refresh.index("body.textContent = displayed"), refresh.index("if (!action) return"))
+        self.assertIn("card.querySelector('.orig-toggle').hidden = !result?.text", refresh)
+        self.assertNotIn("译文 · ", js)
+        self.assertIn("if (canEdit() && bulkIds.length)", js)
+        self.assertIn("answerCard(item, false)", js)
+        toggle = css.split(".source-pane details.orig-toggle {", 1)[1].split("}", 1)[0]
+        for rule in ("padding: 0", "border: 0", "background: none"):
+            self.assertIn(rule, toggle)
+        self.assertIn(".orig-toggle summary", css)
+        self.assertIn(".source-pane .orig-text", css)
 
     def test_dossier_merges_only_matching_player_and_splits_other_from_normal_choices(self):
         report = snapshot()
@@ -173,6 +276,11 @@ class QuickModeSourcesTest(unittest.IsolatedAsyncioTestCase):
                          wraps=translation.translate_report_source_items) as translate,
         ):
             result = await self.service.translate_report_sources("session", version=1, response_ids=["q2/r14"])
+            player = self.service.get_report_player_dossier("session", player="R14")
+            self.assertEqual(player["open_answers"][1]["translation_zh"], "其他：小径")
+            self.assertEqual(player["open_answers"][1]["text"], "Other: Trail")
+            other = self.service.get_report_player_dossier("session", player="R14", version=2)
+            self.assertNotIn("translation_zh", other["open_answers"][1])
         self.assertEqual(result["items"][0]["translation_zh"], "其他：小径")
         self.assertEqual(translate.await_args.kwargs["task_key"], "quick.evidence_translation")
         collect.assert_awaited_once()

@@ -273,6 +273,26 @@
   margin: 10px 0 0;
   padding: 10px 0 0;
 }
+.source-pane details.orig-toggle {
+  margin: 8px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.source-pane .orig-toggle summary {
+  color: var(--text-3);
+  font-weight: 500;
+  user-select: none;
+}
+.source-pane .orig-toggle summary:hover { color: var(--source-accent); }
+.source-pane .orig-text {
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+  white-space: pre-wrap;
+}
 .source-translation button { margin: 6px 0 0 -6px; }
 .source-translation p {
   white-space: pre-wrap;

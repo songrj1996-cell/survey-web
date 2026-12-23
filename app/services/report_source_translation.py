@@ -11,15 +11,20 @@ from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import json
+from pathlib import Path
 import re
 import unicodedata
 import weakref
 
-from app.services.llm_model_settings import call_model, model_operation, task_model_settings, task_model_chain
 from app.core import config
+from app.core.llm_context import bind_llm_model_snapshot, current_llm_model_snapshot
 from app.core.security import _history_owner_key
 from app.integrations.llm_client import collect_chat_completion
-from app.storage.prompts import _get_prompt_text
+from app.services.llm_model_settings import (
+    _validated_document, call_model, model_operation, task_model_settings, task_model_chain,
+)
+from app.storage import llm_model_settings as model_storage, prompts
+from app.storage.report_jobs import _read as _read_json
 from app.storage.report_source_translations import load_source_translation, save_source_translation
 
 
@@ -54,6 +59,89 @@ def _han(char):
 def _already_chinese(text):
     # Mixed foreign-language text is not skipped merely because it has Han text.
     return all(not unicodedata.category(char).startswith("L") or _han(char) for char in text)
+
+
+def _valid_source(item):
+    return (isinstance(item, dict) and isinstance(item.get("response_id"), str) and bool(item["response_id"])
+            and isinstance(item.get("question_key"), str) and isinstance(item.get("text"), str)
+            and isinstance(item.get("question", ""), str))
+
+
+def _get_prompt_text(key, *, read_only=False):
+    if not read_only:
+        return prompts._get_prompt_text(key)
+    # The normal prompt loader initializes and migrates the catalog on disk.
+    # Apply the same defaults to the detached entry only when viewing a dossier.
+    with prompts._PROMPTS_LOCK:
+        catalog = _read_json(Path(prompts.PROMPTS_FILE))
+    if catalog is not None and not isinstance(catalog, dict):
+        raise ValueError("提示词存储格式无效")
+    default = prompts.DEFAULT_PROMPTS[key]
+    entry = (catalog or {}).get(key)
+    if entry is None:
+        return default["current"]
+    if not isinstance(entry, dict):
+        raise ValueError("提示词条目格式无效")
+    prompts._sync_entry(entry, default)
+    return entry["current"]
+
+
+def _translation_configuration(system, task_key, *, bulk=False):
+    settings = {"input_chars": config.REPORT_SOURCE_TRANSLATION_INPUT_CHARS,
+                "max_tokens": config.REPORT_SOURCE_TRANSLATION_MAX_TOKENS,
+                "max_batches": config.REPORT_SOURCE_TRANSLATION_MAX_BATCHES,
+                "call_seconds": config.REPORT_SOURCE_TRANSLATION_CALL_TIMEOUT_SECONDS,
+                "page_seconds": None if bulk else config.REPORT_SOURCE_TRANSLATION_PAGE_TIMEOUT_SECONDS,
+                "reasoning": config.LLM_QUICK_REPORT_REASONING,
+                "http_attempt_cap": config.LLM_QUICK_REPORT_HTTP_ATTEMPT_CAP}
+    models = tuple(dict.fromkeys(model for model in (config.LLM_QUICK_REPORT_MODEL,
+                                                     *config.LLM_QUICK_REPORT_FALLBACK_MODELS) if model))
+    models = task_model_chain(task_key, models)
+    managed = task_model_settings(task_key)
+    reasoning = [settings["reasoning"]] * max(1, len(models))
+    if managed:
+        settings["max_tokens"] = managed["primary"]["max_tokens"]
+        reasoning = [None if candidate["reasoning"] == "default" else candidate["reasoning"]
+                     for candidate in (managed["primary"], *managed["fallbacks"]) if candidate["model"]]
+        settings["reasoning"] = reasoning[0] if reasoning else None
+        settings["call_seconds"] = managed["timeout_seconds"] or settings["call_seconds"]
+    configuration = _digest({"schema": 1, "system": system, "contract": _CONTRACT,
+                             "models": models, "reasoning": reasoning})
+    return configuration, settings, models
+
+
+def _source_fingerprint(item, namespace, configuration):
+    return _digest({"namespace": namespace, "question_key": item["question_key"],
+                    "response_id": item["response_id"], "text": item["text"],
+                    "question": item.get("question", ""), "configuration": configuration})
+
+
+def lookup_cached_source_translations(items, *, namespace: str,
+                                      task_key: str = "evidence.translation") -> dict[str, str]:
+    """Read verified translations only, without starting translation or modifying the sources."""
+    if not isinstance(namespace, str) or not namespace.strip():
+        raise ValueError("translation namespace is required")
+    foreign = [item for item in items if _valid_source(item) and not _already_chinese(item["text"])]
+    if not foreign:
+        return {}
+    try:
+        system = _get_prompt_text("report_source_translation_system", read_only=True)
+        # Unlike translation/export, the synchronous dossier GET has no @model_operation.
+        # Use the current publication unless the caller already has a frozen configuration.
+        document = None
+        if current_llm_model_snapshot() is None:
+            document = _validated_document(model_storage.read_document())
+        context = bind_llm_model_snapshot(document["current"]) if document else nullcontext()
+        with context:
+            configuration, _, _ = _translation_configuration(system, task_key)
+    except (OSError, ValueError, model_storage.ModelSettingsStorageError):
+        return {}  # An unavailable configuration must not prevent viewing the originals.
+    translations = {}
+    for item in foreign:
+        cached = load_source_translation(_source_fingerprint(item, namespace, configuration))
+        if cached and cached.strip():
+            translations[item["response_id"]] = cached
+    return translations
 
 
 def _outcome(text="", error=None):
@@ -277,9 +365,7 @@ async def translate_report_source_items(items, *, namespace: str, collect=None,
         raise ValueError("translation page exceeds source limit")
     originals, identifiers = [], set()
     for item in items:
-        if (not isinstance(item, dict) or not isinstance(item.get("response_id"), str) or not item["response_id"]
-                or not isinstance(item.get("question_key"), str) or not isinstance(item.get("text"), str)
-                or not isinstance(item.get("question", ""), str)):
+        if not _valid_source(item):
             raise ValueError("invalid authoritative translation source")
         identifier = (item["question_key"], item["response_id"])
         if identifier in identifiers:
@@ -290,29 +376,8 @@ async def translate_report_source_items(items, *, namespace: str, collect=None,
     if not originals:
         return []
     system = await asyncio.to_thread(_get_prompt_text, "report_source_translation_system")
-    settings = {"input_chars": config.REPORT_SOURCE_TRANSLATION_INPUT_CHARS,
-                "max_tokens": config.REPORT_SOURCE_TRANSLATION_MAX_TOKENS,
-                "max_batches": config.REPORT_SOURCE_TRANSLATION_MAX_BATCHES,
-                "call_seconds": config.REPORT_SOURCE_TRANSLATION_CALL_TIMEOUT_SECONDS,
-                "page_seconds": None if bulk else config.REPORT_SOURCE_TRANSLATION_PAGE_TIMEOUT_SECONDS,
-                "reasoning": config.LLM_QUICK_REPORT_REASONING,
-                "http_attempt_cap": config.LLM_QUICK_REPORT_HTTP_ATTEMPT_CAP}
-    models = tuple(dict.fromkeys(model for model in (config.LLM_QUICK_REPORT_MODEL,
-                                                     *config.LLM_QUICK_REPORT_FALLBACK_MODELS) if model))
-    models = task_model_chain(task_key, models)
-    managed = task_model_settings(task_key)
-    reasoning = [settings["reasoning"]] * max(1, len(models))
-    if managed:
-        settings["max_tokens"] = managed["primary"]["max_tokens"]
-        reasoning = [None if candidate["reasoning"] == "default" else candidate["reasoning"]
-                     for candidate in (managed["primary"], *managed["fallbacks"]) if candidate["model"]]
-        settings["reasoning"] = reasoning[0] if reasoning else None
-        settings["call_seconds"] = managed["timeout_seconds"] or settings["call_seconds"]
-    configuration = _digest({"schema": 1, "system": system, "contract": _CONTRACT,
-                             "models": models, "reasoning": reasoning})
-    fingerprints = [_digest({"namespace": namespace, "question_key": item["question_key"],
-                             "response_id": item["response_id"], "text": item["text"],
-                             "question": item.get("question", ""), "configuration": configuration}) for item in originals]
+    configuration, settings, models = _translation_configuration(system, task_key, bulk=bulk)
+    fingerprints = [_source_fingerprint(item, namespace, configuration) for item in originals]
     loop = asyncio.get_running_loop()
     state = _LOOP_STATES.setdefault(loop, {"pending": {}, "jobs": Counter(), "model_slots": {},
                                          "slots": asyncio.Semaphore(config.REPORT_SOURCE_TRANSLATION_CONCURRENCY)})

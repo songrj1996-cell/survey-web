@@ -11,8 +11,12 @@ from unittest.mock import AsyncMock, patch
 from fastapi import FastAPI, HTTPException
 import httpx
 
-from app.core import config
-from app.core import security
+# Config creates its data directory at import time, before test setup runs.
+_import_directory = tempfile.TemporaryDirectory(prefix="source-translation-import-")
+unittest.addModuleCleanup(_import_directory.cleanup)
+with patch.dict("os.environ", DATA_DIR=_import_directory.name), patch("dotenv.load_dotenv"):
+    from app.core import config, security
+
 from app.core.llm_context import bind_llm_model_snapshot, current_llm_api_key
 from app.routers import survey as survey_router
 from app.services import history_service, survey_service
@@ -24,6 +28,53 @@ from app.storage import report_source_translations as storage
 def source(number=1, text="The reward did not arrive.", question_key="5"):
     return {"response_id": f"{question_key}/r{number}", "question_key": question_key,
             "question": "奖励体验", "text": text}
+
+
+class ReadOnlySourceTranslationTests(unittest.TestCase):
+    def test_read_only_lookup_recognizes_existing_fingerprints_without_creating_files(self):
+        from app.storage import prompts
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="source-lookup-")))
+        prompt_file = root / "prompts.json"
+        self.enterContext(patch.multiple(
+            config, REPORT_SOURCE_TRANSLATIONS_DIR=root / "cache",
+            LLM_MODEL_SETTINGS_FILE=str(root / "models.json"),
+            LLM_MODEL_CATALOG_SYNC_FILE=str(root / "catalog.json"),
+            LLM_QUICK_REPORT_MODEL="synthetic-model", LLM_QUICK_REPORT_FALLBACK_MODELS=["backup"],
+            LLM_QUICK_REPORT_REASONING="medium",
+        ))
+        self.enterContext(patch.object(prompts, "PROMPTS_FILE", str(prompt_file)))
+        namespace = "owner/report/v2"
+        items = [source(), source(2, "中文回答"), source(3), None, {}, dict(source(4), question=None)]
+        items[2]["translation_zh"] = "忽略输入中的译文"
+        before = deepcopy(items)
+
+        # Seed the old on-disk format independently of the newly shared helpers.
+        configuration = service._digest({"schema": 1, "system": config.DEFAULT_REPORT_SOURCE_TRANSLATION_SYSTEM,
+                                         "contract": service._CONTRACT, "models": ["synthetic-model", "backup"],
+                                         "reasoning": ["medium", "medium"]})
+        fingerprint = service._digest({**source(), "namespace": namespace, "configuration": configuration})
+        storage.save_source_translation(fingerprint, "奖励没有到账。")
+        with (
+            patch.object(service, "load_source_translation", wraps=storage.load_source_translation) as load,
+            patch.object(service, "save_source_translation") as save,
+            patch.object(service, "call_model") as model,
+            patch.object(prompts, "_atomic_write_json") as write,
+        ):
+            self.assertEqual(service.lookup_cached_source_translations(items, namespace=namespace),
+                             {"5/r1": "奖励没有到账。"})
+            self.assertEqual(load.call_count, 2)
+            self.assertFalse(prompt_file.exists())
+            self.assertEqual(items, before)
+            for field in ("text", "question", "question_key", "response_id"):
+                changed = {**source(), field: "different"}
+                self.assertEqual(service.lookup_cached_source_translations([changed], namespace=namespace), {})
+            prompt_file.write_text(json.dumps({"report_source_translation_system": {"current": "已更新"}}),
+                                   encoding="utf-8")
+            self.assertEqual(service.lookup_cached_source_translations(items, namespace=namespace), {})
+            save.assert_not_called()
+            model.assert_not_called()
+            write.assert_not_called()
 
 
 def answer(messages):
@@ -53,9 +104,11 @@ class ReportSourceTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="source-translation-")
         self.addCleanup(self.temp.cleanup)
         self.cache = Path(self.temp.name) / "cache"
-        directory = patch.object(config, "REPORT_SOURCE_TRANSLATIONS_DIR", self.cache)
-        directory.start()
-        self.addCleanup(directory.stop)
+        self.enterContext(patch.multiple(
+            config, REPORT_SOURCE_TRANSLATIONS_DIR=self.cache,
+            LLM_MODEL_SETTINGS_FILE=str(self.cache.parent / "models.json"),
+            LLM_MODEL_CATALOG_SYNC_FILE=str(self.cache.parent / "catalog.json"),
+        ))
         prompt = patch.object(service, "_get_prompt_text", return_value=config.DEFAULT_REPORT_SOURCE_TRANSLATION_SYSTEM)
         self.prompt = prompt.start()
         self.addCleanup(prompt.stop)

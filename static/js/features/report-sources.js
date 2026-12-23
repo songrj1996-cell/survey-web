@@ -262,17 +262,33 @@ window.QuickReportSources = (() => {
       if (picker && !picker.panel.contains(event.target)) placePicker();
     }, {capture: true, signal});
 
+    function rememberTranslation(item) {
+      if (typeof item.translation_zh !== 'string' || !item.translation_zh.trim()) return false;
+      translations.set(item.response_id, {text: item.translation_zh});
+      return true;
+    }
+
+    function needsTranslation(id) {
+      const result = translations.get(id);
+      return !result?.text && !result?.pending;
+    }
+
     function refreshTranslations() {
-      side.querySelectorAll('[data-source-translation]').forEach(row => {
-        const result = translations.get(row.dataset.sourceTranslation);
-        const action = row.querySelector('button');
-        const output = row.querySelector('p');
+      playerBody.querySelectorAll('[data-source-translation]').forEach(card => {
+        const result = translations.get(card.dataset.sourceTranslation);
+        const body = card.querySelector('.source-text');
+        const displayed = result?.text || card.querySelector('.orig-text').textContent;
+        if (body.textContent !== displayed) body.textContent = displayed;
+        card.querySelector('.orig-toggle').hidden = !result?.text;
+
+        const action = card.querySelector('button');
+        if (!action) return;
         action.hidden = !!result?.text;
         action.disabled = !!result?.pending;
         action.textContent = result?.pending ? '翻译中…' : result?.error ? '重新翻译' : '翻译此条';
-        output.hidden = !result?.text && !result?.error;
-        output.classList.toggle('source-error', !!result?.error);
-        output.textContent = result?.error || (result?.text ? '译文 · ' + result.text : '');
+        const output = card.querySelector('.source-error');
+        output.hidden = !result?.error;
+        output.textContent = result?.error || '';
       });
       if (bulkButton) {
         const pending = bulkIds.some(id => translations.get(id)?.pending);
@@ -284,12 +300,14 @@ window.QuickReportSources = (() => {
 
     async function translate(ids) {
       if (!current() || !canEdit()) return;
-      const todo = ids.filter(id => !translations.get(id)?.text && !translations.get(id)?.pending);
+      const todo = ids.filter(needsTranslation);
       todo.forEach(id => translations.set(id, {pending: true}));
       refreshTranslations();
       // The existing endpoint accepts at most 50 answers in one request.
       for (let i = 0; i < todo.length && current(); i += 50) {
-        const batch = todo.slice(i, i + 50);
+        // Reopening a dossier can supply cached translations while a batch is in flight.
+        const batch = todo.slice(i, i + 50).filter(id => translations.get(id)?.pending);
+        if (!batch.length) continue;
         try {
           const data = await request(base + '/translate', {
             method: 'POST', headers: {'Content-Type': 'application/json'}, signal,
@@ -299,16 +317,16 @@ window.QuickReportSources = (() => {
           if (data.version !== version) throw new Error('译文版本不匹配，请重试');
           const results = new Map(data.items.map(item => [item.response_id, item]));
           for (const id of batch) {
+            if (!translations.get(id)?.pending) continue;
             const item = results.get(id);
-            if (item?.translation_status === 'complete' && item.translation_zh) {
-              translations.set(id, {text: item.translation_zh});
-            } else {
-              translations.set(id, {error: translationErrors[item?.translation_error] || '未能获得完整译文，请重试'});
-            }
+            if (item?.translation_status === 'complete' && rememberTranslation(item)) continue;
+            translations.set(id, {error: translationErrors[item?.translation_error] || '未能获得完整译文，请重试'});
           }
         } catch (error) {
           if (!current()) return;
-          batch.forEach(id => translations.set(id, {error: '翻译失败，' + error.message}));
+          for (const id of batch) {
+            if (translations.get(id)?.pending) translations.set(id, {error: '翻译失败，' + error.message});
+          }
         }
         refreshTranslations();
       }
@@ -320,13 +338,19 @@ window.QuickReportSources = (() => {
       header.append(element('strong', '', item.question), element('code', '', item.response_id));
       card.append(header, element('p', 'source-text', item.text));
       // As in the translation service, mixed text still needs translation.
-      if (allowTranslation && canEdit() && item.response_id && /[^\P{L}\p{Script=Han}]/u.test(item.text)) {
-        const row = element('div', 'source-translation');
-        row.dataset.sourceTranslation = item.response_id;
-        const output = element('p');
-        output.setAttribute('role', 'status');
-        row.append(button('翻译此条', () => translate([item.response_id])), output);
-        card.append(row);
+      if (allowTranslation && item.response_id && /[^\P{L}\p{Script=Han}]/u.test(item.text)) {
+        rememberTranslation(item);
+        card.dataset.sourceTranslation = item.response_id;
+        const details = element('details', 'orig-toggle');
+        details.append(element('summary', '', '查看外语原文'), element('p', 'orig-text', item.text));
+        card.append(details);
+        if (canEdit()) {
+          const row = element('div', 'source-translation');
+          const output = element('p', 'source-error');
+          output.setAttribute('role', 'status');
+          row.append(button('翻译此条', () => translate([item.response_id])), output);
+          card.append(row);
+        }
       }
       return card;
     }
@@ -428,8 +452,8 @@ window.QuickReportSources = (() => {
       const open = element('div', 'source-row');
       open.append(element('strong', '', '开放题原文 · ' + player.open_answers.length));
       const answers = player.open_answers.map(item => answerCard(item));
-      bulkIds = answers.map(card => card.querySelector('[data-source-translation]')?.dataset.sourceTranslation).filter(Boolean);
-      if (bulkIds.length) {
+      bulkIds = answers.map(card => card.dataset.sourceTranslation).filter(Boolean);
+      if (canEdit() && bulkIds.length) {
         bulkButton = button('一键翻译外语原文', () => translate(bulkIds));
         open.append(bulkButton);
       }
@@ -453,27 +477,41 @@ window.QuickReportSources = (() => {
       playerTab.textContent = '玩家档案 ' + ref;
       selectTab('player');
       updateSwitcher(groupChanged);
-      dossier.scrollTop = 0;
-      if (samePlayer) return;
-      bulkButton = null;
-      playerHeader.replaceChildren();
-      playerBody.replaceChildren(element('p', '', '正在读取 ' + ref + ' 的冻结原文…'));
+      if (samePlayer) {
+        // HTML export may have populated the cache since the last visit.
+        if (playerRequest || !bulkIds.some(needsTranslation)) return;
+      } else {
+        dossier.scrollTop = 0;
+        bulkButton = null;
+        bulkIds = [];
+        playerHeader.replaceChildren();
+        playerBody.replaceChildren(element('p', '', '正在读取 ' + ref + ' 的冻结原文…'));
+      }
       playerRequest?.abort();
       playerRequest = new AbortController();
       const {signal} = playerRequest;
       try {
         const player = await request(base + '/player/' + encodeURIComponent(ref) + '?' + new URLSearchParams(scope), {signal});
-        if (!signal.aborted && current()) renderPlayer(player);
-      } catch (error) {
         if (signal.aborted || !current()) return;
+        if (!samePlayer) return renderPlayer(player);
+        const missing = new Set(bulkIds.filter(needsTranslation));
+        for (const item of player.open_answers) {
+          if (missing.has(item.response_id)) rememberTranslation(item);
+        }
+        refreshTranslations();
+      } catch (error) {
+        if (signal.aborted || !current() || samePlayer) return;
         playerBody.replaceChildren(element('p', 'source-error', error.message),
           button('重新读取', () => { selected = ''; openPlayer(ref, group); }));
+      } finally {
+        if (!signal.aborted) playerRequest = null;
       }
     }
 
     tabs.addEventListener('click', event => {
       const tab = event.target.closest('[data-source-tab]');
-      if (tab) selectTab(tab.dataset.sourceTab);
+      if (tab === playerTab && dossier.hidden && selected) openPlayer(selected, group);
+      else if (tab) selectTab(tab.dataset.sourceTab);
     }, {signal});
     for (const entry of refs) {
       const {host, ref} = entry;
