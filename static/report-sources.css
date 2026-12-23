@@ -31,3 +31,187 @@
   #report-toolbar .report-toolbar__actions .btn {white-space:nowrap;}
   .report-export-submenu {position:static;box-shadow:none;min-width:0;margin:0 6px 6px;border-color:var(--border);background:var(--surface-2);}
 }
+
+/* Quick report references are part of the selectable, auditable body text. */
+#report-content .r-player-host::part(ref) {
+  appearance: none;
+  display: inline-block;
+  padding: 0;
+  margin: 0 .1em;
+  font: inherit;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--accent) 68%, var(--text));
+  background: var(--accent-soft);
+  border: 0;
+  border-bottom: 1.5px dashed currentColor;
+  border-radius: 4px 4px 2px 2px;
+  cursor: pointer;
+  -webkit-user-select: text;
+  user-select: text;
+}
+#report-content .r-player-host::part(ref):hover,
+#report-content .r-player-host::part(ref):focus-visible {
+  border-bottom-style: solid;
+  background: var(--accent-glow);
+  color: color-mix(in srgb, var(--accent) 50%, var(--text));
+}
+#report-content .r-player-host.is-active::part(ref),
+#qa-side .source-badge,
+#qa-side .source-ref[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 83%, #221247);
+  border-color: transparent;
+  color: white;
+}
+#btn-report-view-sources {
+  color: color-mix(in srgb, var(--accent) 70%, var(--text));
+  border-color: var(--border-act);
+}
+#btn-report-view-sources:hover { background: var(--accent-soft); }
+
+#qa-side.has-source-tabs {
+  --source-accent: color-mix(in srgb, var(--accent) 68%, var(--text));
+  container: source-side / inline-size;
+}
+#qa-side.has-source-tabs:not(.qa-side--collapsed) .qa-side__header { gap: 3px; padding: 7px 8px; }
+#qa-side.has-source-tabs:not(.qa-side--collapsed) .qa-side__label,
+#qa-side.qa-side--collapsed :is(.source-tabs,.source-pane),
+#qa-side.is-reading-sources :is(.qa-messages,.qa-input-row),
+#qa-side :is(.source-tabs,.source-pane)[hidden],
+#qa-side :is(.source-tabs,.source-pane) [hidden] { display: none !important; }
+.source-tabs {
+  display: flex;
+  align-items: stretch;
+  flex: 1;
+  min-width: 0;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--surface-2);
+}
+.source-tabs button, .source-pane button {
+  cursor: pointer;
+  color: var(--source-accent);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.source-tabs button {
+  flex: 1 0 auto;
+  padding: 4px 2px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.source-tabs [data-source-tab="player"] {
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.source-tabs button[aria-pressed="true"] {
+  color: var(--source-accent);
+  font-weight: 650;
+  background: var(--surface);
+  box-shadow: 0 1px 4px var(--border);
+}
+.source-tabs button:hover, .source-pane button:hover:not(:disabled) { background: var(--accent-soft); }
+.source-pane button:disabled { cursor: default; color: var(--text-2); }
+.source-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.source-pane p { margin: 6px 0 0; color: var(--text-2); }
+.source-pane .source-text { color: var(--text); white-space: pre-wrap; }
+.source-pane .source-error { color: var(--red); }
+.source-row, .source-switcher {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.source-row > :is(strong,span) { flex: 1 1 90px; }
+.source-row strong { font-size: 13px; font-weight: 600; color: var(--text); }
+.source-row code { font-size: 11px; }
+.source-row button { border: 1px solid var(--border); }
+.source-switcher { margin: 10px 0; }
+.source-badge, .source-pane .source-ref {
+  padding: 2px 7px;
+  font: 600 12px/1.5 "Roboto Mono", monospace;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+}
+.source-pane .source-row .source-ref { background: var(--accent-soft); border-color: transparent; }
+.source-pane .source-ref:hover { border-color: var(--border-act); }
+.source-card, .source-pane details {
+  margin: 10px 0;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.source-card dl {
+  display: grid;
+  grid-template-columns: minmax(0, 38%) minmax(0, 1fr);
+  gap: 6px 10px;
+  font-size: 12px;
+  margin: 10px 0 0;
+}
+.source-card dt, #report-source-count { color: var(--text-2); }
+.source-card dd { margin: 0; white-space: pre-wrap; }
+.source-pane summary { cursor: pointer; font-weight: 600; }
+.source-pane details .source-card {
+  background: none;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  margin: 10px 0 0;
+  padding: 10px 0 0;
+}
+.source-translation button { margin: 6px 0 0 -6px; }
+.source-translation p {
+  white-space: pre-wrap;
+  border-left: 2px solid var(--border-act);
+  padding-left: 10px;
+  margin-top: 10px;
+}
+.source-filters { display: grid; gap: 8px; font-size: 12px; }
+.source-filters :is(input,select), #btn-report-more-sources {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--input-bg);
+  font: inherit;
+}
+.source-filters :is(input,select):focus { outline: 2px solid var(--border-act); }
+#btn-report-more-sources { color: var(--source-accent); background: var(--accent-soft); }
+@container source-side (max-width: 330px) {
+  .source-tabs button { font-size: 11px; }
+  .source-pane { padding: 10px; }
+  .source-card { padding: 10px; }
+}
+@container source-side (max-width: 304px) {
+  #qa-side.has-source-tabs:not(.qa-side--collapsed) .qa-side__header { padding-inline: 4px; gap: 1px; }
+  .source-tabs { gap: 0; padding-inline: 2px; }
+  .source-tabs button { padding-inline: 1px; }
+  .source-tabs [data-source-tab="player"] { white-space: normal; }
+}
+@container source-side (min-width: 580px) {
+  .source-pane { padding: 20px max(24px, (100% - 820px) / 2); }
+  .source-filters { grid-template-columns: 1fr 1fr; align-items: center; }
+  #report-source-count { grid-column: 1 / -1; }
+  .source-tabs { max-width: 400px; margin-right: auto; }
+}

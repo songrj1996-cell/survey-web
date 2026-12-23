@@ -1,0 +1,182 @@
+"""Synthetic frozen answers only. Never start the app or read a session."""
+from copy import deepcopy
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from fastapi import FastAPI, HTTPException
+import httpx
+
+
+def snapshot():
+    return {"report_mode": "quick", "input_snapshot": {
+        "report_engine": "postwrite-v1",
+        "postwrite_packet": {"questions": [
+            {"key": "1", "type": "open_text"},
+            {"key": "2", "type": "single_choice", "definition": {
+                "role": "single_choice", "column_indexes": [2], "options": ["A", "Other"],
+                "other_text": {"enabled": True}}},
+        ]},
+        "confirmed_columns": [{"column_indexes": [3], "role": "scale"}],
+        "source_questions": [
+            {"question_key": "1", "question": "活动体验", "sources": [
+                {"response_id": "q1/r14", "source_id": "P00014", "text": "奖励到账慢",
+                 "ids": {"账号": "00014", "空白": " "}, "profile": {"段位": "金"}},
+                {"response_id": "q1/r27", "source_id": "P00027", "text": "还不错",
+                 "ids": {"账号": "00027"}, "profile": {"段位": "银"}},
+            ]},
+            {"question_key": "2", "question": "偏好", "sources": [
+                {"response_id": "q2/r14", "source_id": "P00014", "text": "Other: Trail",
+                 "ids": {"账号": "", "区服": "S1"}, "profile": {"地区": "甲", "空白": None}},
+                {"response_id": "q2/r27", "source_id": "P00027", "text": "A"},
+            ]},
+            {"question_key": "3", "question": "评分", "sources": [
+                {"response_id": "q3/r14", "text": "5"},
+            ]},
+        ],
+    }}
+
+
+class QuickModeSourcesTest(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        # config creates DATA_DIR on first import, even for pure services.
+        directory = tempfile.TemporaryDirectory(prefix="quick-sources-")
+        cls.addClassCleanup(directory.cleanup)
+        with patch.dict("os.environ", DATA_DIR=directory.name):
+            from app.routers import survey
+            from app.services import report_modes, survey_service
+        cls.router = survey
+        cls.modes = report_modes
+        cls.service = survey_service
+
+    def test_dossier_merges_only_matching_player_and_splits_other_from_normal_choices(self):
+        report = snapshot()
+        original = deepcopy(report)
+        for ref in ("R14", "r14", "P00014", "14"):
+            with self.subTest(ref=ref):
+                player = self.modes.report_player_dossier(report, ref)
+                self.assertTrue(player["found"])
+                self.assertEqual((player["player_label"], player["source_id"], player["source_row"]),
+                                 ("R14", "P00014", 14))
+                self.assertEqual(player["ids"], {"账号": "00014", "区服": "S1"})
+                self.assertEqual(player["profile"], {"段位": "金", "地区": "甲"})
+                self.assertEqual(player["open_answers"], [
+                    {"response_id": "q1/r14", "question_key": "1", "question": "活动体验",
+                     "question_type": "open_text", "text": "奖励到账慢"},
+                    {"response_id": "q2/r14", "question_key": "2", "question": "偏好",
+                     "question_type": "single_choice", "text": "Other: Trail"},
+                ])
+                self.assertEqual(player["objective_answers"], [
+                    {"response_id": "q3/r14", "question_key": "3", "question": "评分",
+                     "question_type": "scale", "text": "5"},
+                ])
+        other = self.modes.report_player_dossier(report, "R27")
+        self.assertEqual([a["text"] for a in other["objective_answers"]], ["A"])
+        self.assertEqual(report, original)
+
+    def test_missing_player_never_reads_other_versions_or_packet_answers(self):
+        report = snapshot()
+        report["report_versions"] = [snapshot()]
+        frozen = report["input_snapshot"]
+        frozen["source_questions"] = []
+        frozen["postwrite_packet"]["source_units"] = [{"player": "P00014", "original": "unused"}]
+        self.assertFalse(self.modes.report_player_dossier(report, "R14")["found"])
+        for ref in ("", "R", "-14", "q1/r14", "R14x"):
+            with self.subTest(ref=ref), self.assertRaises(ValueError):
+                self.modes.report_player_dossier(report, ref)
+
+    def test_page_search_by_player_text_and_question_with_version_wide_count(self):
+        report = snapshot()
+        for ref in ("R14", "r14", "P00014", "14"):
+            with self.subTest(ref=ref):
+                page = self.modes.report_source_page(report, player=ref)
+                self.assertEqual((page["total"], page["player_count"]), (3, 2))
+                self.assertEqual({i["player_label"] for i in page["items"]}, {"R14"})
+                self.assertEqual([i["question_type"] for i in page["items"]],
+                                 ["open_text", "single_choice", "scale"])
+        for query, total in (("R14", 3), ("P00014", 3), ("到账", 1), ("偏好", 2), ("trail", 1)):
+            with self.subTest(query=query):
+                page = self.modes.report_source_page(report, q=query, limit=1)
+                self.assertEqual((page["total"], page["player_count"], len(page["items"])), (total, 2, 1))
+        page = self.modes.report_source_page(report, player="14", question_key="2", q="偏好")
+        self.assertEqual([i["response_id"] for i in page["items"]], ["q2/r14"])
+        page = self.modes.report_source_page(report, q="R14", offset=2, limit=1)
+        self.assertEqual([i["response_id"] for i in page["items"]], ["q3/r14"])
+
+    def test_legacy_source_without_player_or_question_type_does_not_invent_them(self):
+        report = {"input_snapshot": {"source_questions": [
+            {"question_key": "old", "question": "旧题目", "sources": [
+                {"response_id": "legacy", "text": "历史原文"},
+            ]},
+        ]}}
+        item = self.modes.report_source_page(report)["items"][0]
+        self.assertEqual((item["player_label"], item["question_type"]), ("", ""))
+
+    def test_numeric_keyword_is_text_and_player_filter_is_exact(self):
+        report = snapshot()
+        rows = report["input_snapshot"]["source_questions"][0]["sources"]
+        rows.append({"response_id": "q1/r5", "source_id": "P00005", "text": "好玩"})
+        rows.append({"response_id": "q1/r140", "source_id": "P00140", "text": "好玩"})
+        self.assertEqual(self.modes.report_source_page(report, q="5")["total"], 1)
+        self.assertEqual(self.modes.report_source_page(report, q="R14")["total"], 3)
+        self.assertEqual(self.modes.report_source_page(report, player="5")["items"][0]["text"], "好玩")
+        self.assertEqual(self.modes.report_source_page(report, player="14")["total"], 3)
+
+    def test_services_forward_selected_version_and_access_context(self):
+        context = {"version": 3, "history_id": "history", "login": {"name": "synthetic"}}
+        with patch.object(self.service, "_report_source_snapshot", return_value=snapshot()) as resolve:
+            result = self.service.get_report_player_dossier("session", player="14", **context)
+            resolve.assert_called_once_with("session", **context)
+            self.assertEqual(result["player_label"], "R14")
+            page = self.service.get_report_sources("session", player="R27", **context)
+            self.assertEqual(page["total"], 2)
+        with patch.object(self.service, "_report_source_snapshot", side_effect=HTTPException(403)):
+            with self.assertRaises(HTTPException) as caught:
+                self.service.get_report_player_dossier("session", player="14", **context)
+            self.assertEqual(caught.exception.status_code, 403)
+
+    def test_service_rejects_invalid_and_missing_references(self):
+        with patch.object(self.service, "_report_source_snapshot", return_value=snapshot()):
+            for ref, status in (("bad", 400), ("R99", 404)):
+                with self.subTest(ref=ref):
+                    with self.assertRaises(HTTPException) as caught:
+                        self.service.get_report_player_dossier("session", player=ref)
+                    self.assertEqual(caught.exception.status_code, status)
+                    if status == 404:
+                        self.assertIn("当前版本未找到该玩家的冻结原文", caught.exception.detail)
+
+    def test_non_quick_and_retired_reports_cannot_join_question_local_numbers(self):
+        for mode in ("insight", "statistics", "quick"):
+            report = snapshot()
+            report.update(report_mode=mode, report_md="旧报告")
+            report["input_snapshot"].pop("report_engine")
+            with self.subTest(mode=mode), patch.object(self.service, "_report_source_snapshot", return_value=report):
+                with self.assertRaises(HTTPException) as caught:
+                    self.service.get_report_player_dossier("session", player="R14")
+                self.assertEqual(caught.exception.status_code, 404)
+
+    async def test_source_routes_bind_history_version_login_and_filter(self):
+        app = FastAPI()
+        app.include_router(self.router.router)
+        app.dependency_overrides[self.router.legacy_route_access] = lambda: None
+        login = {"name": "synthetic"}
+        path = "/api/report/sample/sources"
+        params = {"version": 2, "history_id": "saved"}
+        with (
+            patch.object(self.router, "_current_login", new=AsyncMock(return_value=login)),
+            patch.object(self.service, "_report_source_snapshot", return_value=snapshot()) as resolve,
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                page = await client.get(path, params={**params, "player": "R27"})
+                self.assertEqual(page.status_code, 200)
+                self.assertEqual(page.json()["total"], 2)
+                resolve.assert_called_once_with("sample", **params, login=login)
+                resolve.reset_mock()
+                detail = await client.get(path + "/player/r14", params=params)
+                self.assertEqual(detail.status_code, 200)
+                self.assertEqual(detail.json()["ids"]["账号"], "00014")
+                resolve.assert_called_once_with("sample", **params, login=login)
+                self.assertEqual((await client.get(path + "/player/bad")).status_code, 400)
+                self.assertEqual((await client.get(path + "/player/R99")).status_code, 404)
+                self.assertEqual((await client.get(path + "/player/R14?version=0")).status_code, 422)

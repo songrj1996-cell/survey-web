@@ -43,6 +43,7 @@ from app.services.survey_service import (
     columns_stream,
     columns_require_llm,
     cancel_report_run,
+    get_report_player_dossier,
     get_report_sources,
     translate_report_sources,
     prepare_report_history_session,
@@ -395,10 +396,18 @@ async def abandon_foreground_report(session_id: str, request: Request):
 @router.get("/api/report/{session_id}/sources")
 async def report_sources(session_id: str, request: Request, version: int | None = Query(None, ge=1),
                          history_id: str = "", question_key: str = "", offset: int = Query(0, ge=0),
-                         limit: int = Query(50, ge=1, le=200), q: str = Query("", max_length=500)):
+                         limit: int = Query(50, ge=1, le=200), q: str = Query("", max_length=500),
+                         player: str = Query("", max_length=64)):
     login = await _current_login(request)
     return get_report_sources(session_id, version=version, history_id=history_id, login=login,
-                              question_key=question_key, offset=offset, limit=limit, q=q)
+                              question_key=question_key, offset=offset, limit=limit, q=q, player=player)
+
+
+@router.get("/api/report/{session_id}/sources/player/{player_ref}")
+async def report_player(session_id: str, player_ref: str, request: Request,
+                        version: int | None = Query(None, ge=1), history_id: str = ""):
+    login = await _current_login(request)
+    return get_report_player_dossier(session_id, player=player_ref, version=version, history_id=history_id, login=login)
 
 
 @router.post("/api/report/{session_id}/sources/translate")

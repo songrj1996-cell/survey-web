@@ -13,7 +13,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/style.css?v=115" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
-  <link rel="stylesheet" href="/static/report-sources.css?v=3" />
+  <link rel="stylesheet" href="/static/report-sources.css?v=4" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
 </head>
 
@@ -623,6 +623,13 @@
           <div class="report-toolbar__actions">
             <button class="btn btn--ghost" id="btn-report-postwrite-review" type="button" hidden
               aria-haspopup="dialog" aria-expanded="false" aria-controls="postwrite-review-drawer" data-review-only="true">结论与统计核验</button>
+            <button class="btn btn--ghost" id="btn-report-view-sources" type="button" hidden aria-controls="report-all-sources">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M13 3H4v18h9M8 8h5M8 12h3" />
+                <circle cx="16" cy="15" r="4" /><path d="m19 18 3 3" />
+              </svg>
+              查看原文
+            </button>
             <button class="btn btn--ghost" id="btn-report-regenerate" type="button">重新生成整份报告</button>
             <button class="btn btn--ghost" id="btn-report-partial-rerun" type="button"
               aria-haspopup="dialog" aria-controls="report-partial-rerun-modal">
@@ -758,6 +765,11 @@
             <aside class="qa-side" id="qa-side">
               <div class="qa-side__header">
                 <span class="qa-side__label">继续追问</span>
+                <div class="source-tabs" id="report-source-tabs" role="group" aria-label="报告侧栏" hidden>
+                  <button type="button" data-source-tab="qa" aria-pressed="true" aria-controls="qa-messages qa-input">继续追问</button>
+                  <button type="button" data-source-tab="player" aria-pressed="false" aria-controls="report-player-dossier" hidden>玩家档案</button>
+                  <button type="button" data-source-tab="all" aria-pressed="false" aria-controls="report-all-sources">全部原文</button>
+                </div>
                 <button class="btn-qa-collapse" id="btn-qa-wide" title="展开追问面板">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <polyline points="15 3 21 3 21 9" />
@@ -783,6 +795,19 @@
                   </svg>
                 </button>
               </div>
+              <section id="report-player-dossier" class="source-pane" aria-label="玩家档案" hidden></section>
+              <section id="report-all-sources" class="source-pane" aria-label="全部原文" hidden>
+                <div class="source-filters">
+                  <input id="report-source-search" type="search" maxlength="500" aria-label="搜索原文、题干或玩家编号"
+                    placeholder="搜索原文、题干或玩家编号，如 R14" />
+                  <select id="report-source-question" aria-label="按题目筛选">
+                    <option value="">全部题目</option>
+                  </select>
+                  <div id="report-source-count" role="status"></div>
+                </div>
+                <div id="report-source-list"></div>
+                <button type="button" id="btn-report-more-sources" hidden>加载更多</button>
+              </section>
             </aside>
           </div>
         </div>
@@ -2270,14 +2295,14 @@
   <script src="/static/js/core/core.js?v=45"></script>
   <script src="/static/js/core/feature-permissions.js?v=7"></script>
   <script src="/static/js/core/excel-sheet-picker.js?v=1"></script>
-  <script src="/static/js/features/report-sources.js?v=2"></script>
+  <script src="/static/js/features/report-sources.js?v=3"></script>
   <script src="/static/js/features/survey.js?v=52"></script>
   <script src="/static/js/features/survey-entry.js?v=13"></script>
   <script src="/static/js/features/questionnaire-sources.js?v=6"></script>
   <script src="/static/js/features/report-postwrite-review.js?v=11"></script>
   <script src="/static/js/features/admin-cost.js?v=3"></script>
   <script src="/static/js/features/report-charts.js?v=3"></script>
-  <script src="/static/js/features/report.js?v=85"></script>
+  <script src="/static/js/features/report.js?v=86"></script>
   <script src="/static/js/features/profile.js?v=5"></script>
   <script src="/static/js/features/model-settings.js?v=9"></script>
   <script src="/static/js/features/settings.js?v=51"></script>

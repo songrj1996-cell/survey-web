@@ -2715,6 +2715,7 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
   renderReportLlmUsage({ running: state.viewMode === 'session' && state.sessionReport.running });
   applyCoreHighlight();
   applyPostwritePlayerCases(reportContent, ctx);
+  window.QuickReportSources?.mount(reportContent, ctx);
   removeLegacyStatsChartPayloads();
   enhanceReportTables();
   window.ReportCharts?.enhance(reportContent, ctx, activeReportId());

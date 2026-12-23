@@ -187,7 +187,7 @@ from app.services.report_versions import (
 from app.services.report_modes import (
     MODE_SNAPSHOT_FIELDS, analysis_columns, freeze_report_inputs, is_retired_quick_report,
     inherit_report_inputs, mode_fields, resolve_report_mode, selected_question_keys,
-    report_source_page, source_fingerprint,
+    frozen_source_questions, report_player_dossier, report_source_page, source_fingerprint,
     source_display_item, source_metadata_needs_backfill, enrich_source_metadata, freeze_source_player_fields,
 )
 from app.core.column_roles import question_type
@@ -2602,9 +2602,27 @@ def _report_source_snapshot(session_id: str, *, version=None, history_id: str = 
     return enrich_source_metadata(snapshot, owner_source)
 
 
-def get_report_sources(session_id: str, *, version=None, history_id: str = "", login=None, **page) -> dict:
+def get_report_sources(session_id: str, *, version=None, history_id: str = "", login=None,
+                       player: str = "", **page) -> dict:
     snapshot = _report_source_snapshot(session_id, version=version, history_id=history_id, login=login)
-    return report_source_page(snapshot, **page)
+    try:
+        return report_source_page(snapshot, player=player, **page)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def get_report_player_dossier(session_id: str, *, player: str, version=None, history_id: str = "", login=None) -> dict:
+    snapshot = _report_source_snapshot(session_id, version=version, history_id=history_id, login=login)
+    # Older analysis modes number responses within each question, not per player.
+    if snapshot.get("report_mode") not in (None, "", "quick") or is_retired_quick_report(snapshot):
+        raise HTTPException(status_code=404, detail="当前版本未找到该玩家的冻结原文")
+    try:
+        dossier = report_player_dossier(snapshot, player)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not dossier["found"]:
+        raise HTTPException(status_code=404, detail="当前版本未找到该玩家的冻结原文")
+    return dossier
 
 
 @model_operation
@@ -2612,11 +2630,12 @@ async def translate_report_sources(session_id: str, *, version: int, response_id
                                    history_id: str = "", login=None) -> dict:
     from app.services.report_source_translation import translate_report_source_items
     snapshot = _report_source_snapshot(session_id, version=version, history_id=history_id, login=login)
-    questions = (snapshot.get("input_snapshot") or {}).get("source_questions")
-    questions = questions or []
-    sources = {str(item["response_id"]): source_display_item(question, item)
-               for question in questions for item in question.get("sources") or []}
+    questions = frozen_source_questions(snapshot)
     ids = list(dict.fromkeys(response_ids))
+    requested = set(ids)
+    sources = {str(item["response_id"]): source_display_item(question, item)
+               for question in questions for item in question.get("sources") or []
+               if str(item["response_id"]) in requested}
     if not ids or len(ids) > 50 or any(ref not in sources for ref in ids):
         raise HTTPException(status_code=400, detail="所选原文不属于当前报告版本")
     namespace = json.dumps({"report": history_id or session_id, "version": version,
