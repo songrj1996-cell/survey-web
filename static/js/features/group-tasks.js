@@ -1032,9 +1032,20 @@ function annGoToAiPlayer(index) {
   annRenderAiCandidateList();
   annRenderAiProfile();
 }
+function annMergedTranslations(row) {
+  const merged = {};
+  for (const source of [row.ai?.translations, row.quality?.translations]) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) continue;
+    for (const [key, text] of Object.entries(source)) {
+      if (typeof text === 'string' && text.trim()) merged[key] = text;
+    }
+  }
+  return merged;
+}
 function annErrorDetails(row) {
   const detail = row.annotation_skipped?.detail || row.model_error_detail;
   const items = detail?.details || [];
+  const translations = row.translations ?? annMergedTranslations(row);
   const sample = !items.length && row.answers?.find(answer => String(answer.answer ?? '').trim());
   const fields = items.length ? items : sample ? [{
     col_index:sample.column, col_name:sample.question, content:Array.from(String(sample.answer)).slice(0,160).join(''),
@@ -1043,10 +1054,14 @@ function annErrorDetails(row) {
   return `<div class="gw-stuck-details">
     <div><span>${row.annotation_skipped?'原失败原因':'卡住原因'}</span>
       <strong>${h(row.annotation_skipped?.reason || detail?.reason || row.model_error || '结果校验未通过')}</strong></div>
-    ${fields.length?`<div><span>问题字段与原文内容</span>${fields.map(item=>`<section>
-      <strong>${h(item.issue)}</strong>
-      <div>${Number.isInteger(item.col_index)?`第 ${item.col_index+1} 列 · `:''}${h(item.col_name || task.headers?.[item.col_index] || '整行')}</div>
-      ${item.content?`<p>${h(item.content)}</p>`:''}</section>`).join('')}</div>`:''}
+    ${fields.length?`<div><span>问题字段与原文内容</span>${fields.map(item=>{
+      const translation = Number.isInteger(item.col_index) && translations[`col_${item.col_index}`];
+      return `<section>
+        <strong>${h(item.issue)}</strong>
+        <div>${Number.isInteger(item.col_index)?`第 ${item.col_index+1} 列 · `:''}${h(item.col_name || task.headers?.[item.col_index] || '整行')}</div>
+        ${item.content?`<p>${h(item.content)}</p>`:''}
+        ${translation?`<p>中文参考：${h(Array.from(translation).slice(0,160).join(''))}</p>`:''}</section>`;
+    }).join('')}</div>`:''}
   </div>`;
 }
 function annSkipRewardButton(row) {
@@ -1261,6 +1276,8 @@ function annRenderQualityProfile(results) {
   const overall = annQualityOverallLabel(result);
   const manual = result.manual_quality;
   const skip = result.annotation_skipped;
+  const answerText = skip && emptyAnswer ? '' : original;
+  const translationText = skip && emptyAnswer ? '' : translated || (skip ? '暂无中文翻译' : '');
   const reward = result.outcome?.complete && !annUnverified(result) ? (result.outcome.base ?? 0) + (result.outcome.excellent ?? 0) : null;
   const previousNote = pane.querySelector('[data-ann-quality-overall-note]');
   const noteDraft = previousNote?.dataset.annQualityOverallNote === String(result.id) ? previousNote.value : '';
@@ -1327,11 +1344,11 @@ function annRenderQualityProfile(results) {
         </div>
       </div>
       <div class="ann-ai-question-dots ann-quality-question-dots">${questionDots}</div>
-      ${skip?`<div class="ann-ai-answer-block"><span>主观题原文 · 第 ${col+1} 列</span><p>${h(original || '（未作答）')}</p></div>`:`<div class="ann-quality-answer-grid">
-        <div class="ann-ai-answer-block"><span>玩家原文</span><p>${esc(original || '（未作答）')}</p></div>
-        <div class="ann-ai-answer-block ann-ai-answer-block--translation"><span>中文翻译</span><p>${esc(translated || '（无内容）')}</p></div>
+      <div class="ann-quality-answer-grid">
+        <div class="ann-ai-answer-block"><span>${skip ? `主观题原文 · 第 ${col+1} 列` : '玩家原文'}</span><p>${esc(answerText || '（未作答）')}</p></div>
+        <div class="ann-ai-answer-block ann-ai-answer-block--translation"><span>中文翻译</span><p>${esc(translationText || '（无内容）')}</p></div>
       </div>
-      <div class="ann-quality-evidence-grid">
+      ${skip ? '' : `<div class="ann-quality-evidence-grid">
         <div class="ann-quality-evidence-card">
           <span>AI 原始标签与判断依据</span>
           <strong class="ann-quality-badge ${annQualityLabelClass(baseline.label)}">${esc(baseline.label)}</strong>
@@ -1399,6 +1416,7 @@ function syncAnnotation() {
   for(const row of qualityRows)responseCounts.set(row.player_id,(responseCounts.get(row.player_id)||0)+1);
   annState.qualityResults=qualityRows.map(r=>adapt(r,{
     ...(r.annotation_skipped?{}:r.quality), manual_quality:r.manual_quality, outcome:r.outcome,
+    translations:annMergedTranslations(r),
     annotation_skipped:r.annotation_skipped, reward_excluded:r.reward_excluded, skip_reward_excluded:r.skip_reward_excluded,
     source_row:r.annotation_skipped||responseCounts.get(r.player_id)>1?r.source_row:null,
   }));
