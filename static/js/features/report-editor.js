@@ -4,6 +4,7 @@ window.ReportEditor = (() => {
 
   const originals = new WeakMap();
   const marker = /^(\s*)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/;
+  const maxOrder = 999999999;
   const coreStart = /^\s*<!--\s*CORE_START\s*-->\s*$/;
   const coreEnd = /^\s*<!--\s*CORE_END\s*-->\s*$/;
   const blockTags = /^(H[1-6]|P|DIV|BLOCKQUOTE|UL|OL|LI|TABLE|PRE|HR|SECTION)$/;
@@ -188,14 +189,19 @@ window.ReportEditor = (() => {
     while (i < lines.length) {
       const item = lines[i].match(marker);
       if (!item || item[1] !== first[1] || /^\d/.test(item[2]) !== ordered) break;
+      if (ordered && item[2].at(-1) !== first[2].at(-1)) break;
       const li = element(list, 'li');
       inline(li, item[3]);
       i++;
       const children = [];
       const width = item[1].length + item[2].length + 1;
-      while (i < lines.length && lines[i].trim() && lines[i].search(/\S/) > item[1].length) {
-        children.push(lines[i].slice(Math.min(width, lines[i].search(/\S/))));
-        i++;
+      // A blank line only belongs to this item if an indented block follows.
+      for (let j = i; j < lines.length; j++) {
+        const indent = lines[j].search(/\S/);
+        if (indent < 0) continue;
+        if (indent <= item[1].length || (j > i && indent < width)) break;
+        while (i < j) { children.push(''); i++; }
+        children.push(lines[i++].slice(Math.min(width, indent)));
       }
       if (children.length) readBlocks(li, children);
     }
@@ -246,7 +252,7 @@ window.ReportEditor = (() => {
       const node = parent.lastElementChild;
       originals.set(node, {
         html: node.outerHTML, raw: lines.slice(start, i).join('\n'),
-        gap: '\n'.repeat(start - previousEnd + 1),
+        gap: '\n'.repeat(start - previousEnd + 1), previous: node.previousElementSibling,
       });
       previousEnd = i;
     }
@@ -361,8 +367,10 @@ window.ReportEditor = (() => {
       return Array.from(node.children, item => {
         // Native indent sometimes places a nested list next to its parent li.
         if (item.tagName !== 'LI') return writeBlock(item).replace(/^/gm, '    ');
-        const prefix = tag === 'OL' ? order++ + '. ' : '- ';
-        return prefix + writeBlocks(item, '\n').replace(/\n/g, '\n' + ' '.repeat(prefix.length));
+        // Only the first marker determines start. Keep subsequent markers parseable at the limit.
+        const prefix = tag === 'OL' ? (order <= maxOrder ? order++ : 1) + '. ' : '- ';
+        const body = writeBlocks(item, '\n') || '&nbsp;';
+        return prefix + body.replace(/\n/g, '\n' + ' '.repeat(prefix.length));
       }).join('\n');
     }
     const body = writeBlocks(node, '\n');
@@ -376,7 +384,7 @@ window.ReportEditor = (() => {
   }
 
   function writeBlocks(root, separator = '\n\n') {
-    let output = '', pending = [];
+    let output = '', pending = [], previousMark = '', untouched = null;
     function append(text, gap = separator) {
       if (text.trim()) output += (output ? gap : '') + text;
     }
@@ -385,9 +393,33 @@ window.ReportEditor = (() => {
         pending.push(child);
         continue;
       }
-      if (pending.length) append(richText(pending, root));
+      if (pending.length) {
+        append(richText(pending, root));
+        previousMark = '';
+        untouched = null;
+      }
       pending = [];
-      append(writeBlock(child), originals.get(child)?.gap);
+      const original = originals.get(child);
+      let text = writeBlock(child);
+      const samePair = untouched && original?.previous === untouched && original.raw === text;
+      // Markdown joins adjacent ordered lists even across blank lines. Change only
+      // the markers at this depth, keeping cached text and nested markers intact.
+      let mark = child.tagName === 'OL' && text.match(/^\s*\d+([.)])/)?.[1];
+      if (!samePair && mark && mark === previousMark) {
+        mark = mark === '.' ? ')' : '.';
+        const indent = text.search(/\S/);
+        text = text.replace(/^([ \t]*)(\d{1,9})[.)](?=[ \t])/gm, (raw, space, number) =>
+          space.length === indent ? space + number + mark : raw);
+      }
+      previousMark = mark;
+      untouched = original?.raw === text ? child : null;
+      if (!output && root.tagName === 'LI' && child.matches('ol,ul')) output = '&nbsp;';
+      let gap = original?.gap || separator;
+      const previous = child.previousElementSibling;
+      // Prevent paragraph text from becoming part of a list, or absorbing a non-1 start.
+      if (!samePair && gap === '\n' && ((previous?.matches('ol,ul') && child.matches('p,div'))
+          || (previous?.matches('p,div') && mark && child.start !== 1))) gap = '\n\n';
+      append(text, gap);
     }
     if (pending.length) append(richText(pending, root));
     return output;
@@ -395,6 +427,254 @@ window.ReportEditor = (() => {
 
   function plainText(clipboardData) {
     return (clipboardData?.getData('text/plain') || '').replace(/\r\n?|\u2028|\u2029/g, '\n').replace(/\0/g, '');
+  }
+
+  function selectionStart(range) {
+    let start = range.startContainer;
+    if (!range.collapsed && start.nodeType === 1) {
+      start = start.childNodes[range.startOffset] || start;
+      while (start.firstChild) start = start.firstChild;
+    }
+    return start.nodeType === 1 ? start : start.parentElement;
+  }
+
+  function splitList(item) {
+    const list = item.parentElement;
+    const previous = item.previousElementSibling;
+    if (!previous) return list;
+    const tail = list.ownerDocument.createElement(list.tagName);
+    list.after(tail);
+    while (previous.nextElementSibling) tail.append(previous.nextElementSibling);
+    return tail;
+  }
+
+  function selectedSiblings(first, range) {
+    const blocks = [first];
+    for (let next = first.nextElementSibling; next && range.intersectsNode(next); next = next.nextElementSibling) {
+      // Dragging up to the start of the next line does not select that line.
+      if (!range.endOffset && next.contains(range.endContainer)) {
+        const tail = range.cloneRange();
+        tail.setStart(next, 0);
+        if (!tail.toString()) break;
+      }
+      blocks.push(next);
+    }
+    return blocks;
+  }
+
+  function toggleList(range, tag, surface) {
+    const current = selectionStart(range);
+    const item = current.closest('li');
+    if (item && surface.contains(item)) {
+      const list = item.parentElement;
+      if (list.tagName !== tag) {
+        const replacement = list.ownerDocument.createElement(tag);
+        replacement.append(...list.childNodes);
+        list.replaceWith(replacement);
+        return item;
+      }
+      // Unwrap only the selected items. Native commands can leave li inside li
+      // or wrap nested lists in inline style spans.
+      const items = selectedSiblings(item, range);
+      const next = items.at(-1).nextElementSibling;
+      if (next) {
+        const index = Array.from(list.children).indexOf(next);
+        const tail = splitList(next);
+        if (tag === 'OL') tail.start = list.start + index;
+      }
+      const blocks = list.ownerDocument.createDocumentFragment();
+      for (const li of items) {
+        let paragraph;
+        for (const child of [...li.childNodes]) {
+          if (blockTags.test(child.tagName)) {
+            blocks.append(child);
+            paragraph = null;
+          } else {
+            paragraph ||= element(blocks, 'p');
+            paragraph.append(child);
+          }
+        }
+        li.remove();
+      }
+      const first = blocks.firstChild || element(blocks, 'p');
+      list.after(blocks);
+      if (!list.children.length) list.remove();
+      return first;
+    }
+
+    const first = current.closest('p,div,h1,h2,h3,h4,h5,h6');
+    if (!first || first === surface || !surface.contains(first)) return;
+    const parent = first.parentElement;
+    if (!parent.contains(range.endContainer)) return;
+    const blocks = selectedSiblings(first, range);
+    if (!blocks.every(block => block.matches('p,div,h1,h2,h3,h4,h5,h6'))) return;
+    // Keep a following list independent, even when the selection sits between two lists.
+    let list = first.previousElementSibling;
+    if (list?.tagName !== tag) {
+      list = first.ownerDocument.createElement(tag);
+      first.before(list);
+    }
+    let target;
+    for (const block of blocks) {
+      const li = element(list, 'li');
+      li.append(...block.childNodes);
+      block.remove();
+      target ||= li;
+    }
+    return target;
+  }
+
+  function changeIndent(item, outdent) {
+    const list = item.parentElement;
+    if (!outdent) {
+      const previous = item.previousElementSibling;
+      if (previous?.tagName !== 'LI') return;
+      const last = previous.lastElementChild;
+      const nested = last?.matches('ol,ul') ? last : element(previous, list.tagName);
+      nested.append(item);
+    } else {
+      const parent = list.parentElement;
+      if (parent.tagName !== 'LI') return;
+      // Everything following the lifted item stays below it in document order.
+      if (item.nextElementSibling) {
+        const last = item.lastElementChild;
+        const trailing = last?.tagName === list.tagName ? last : element(item, list.tagName);
+        while (item.nextElementSibling) trailing.append(item.nextElementSibling);
+      }
+      while (list.nextSibling) item.append(list.nextSibling);
+      parent.after(item);
+      if (!list.children.length) list.remove();
+    }
+    return item;
+  }
+
+  function numberMenu(surface, on, change) {
+    const doc = surface.ownerDocument;
+    const panel = doc.createElement('div');
+    panel.className = 'report-edit-number-menu';
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('aria-label', '编号设置');
+    function action(name, text) {
+      const button = element(panel, 'button');
+      button.type = 'button';
+      button.dataset.action = name;
+      button.textContent = text;
+      return button;
+    }
+    const restart = action('restart', '重新开始编号');
+    element(restart, 'span').textContent = '从 1 开始';
+    const resume = action('continue', '继续上面的编号');
+    const hint = element(resume, 'span');
+    const label = element(panel, 'label');
+    label.textContent = '起始编号';
+    const input = element(label, 'input');
+    input.type = 'number';
+    input.min = '0';
+    input.max = String(maxOrder);
+    input.step = '1';
+
+    let active, previous, pressed;
+    const items = list => Array.from(list.children).filter(child => child.tagName === 'LI');
+    function close() {
+      active = previous = pressed = null;
+      panel.remove();
+    }
+    function open(li, left, top, above = top) {
+      const list = li.parentElement;
+      const index = items(list).indexOf(li);
+      active = li;
+      previous = list.previousElementSibling;
+      while (previous && previous.tagName !== 'OL') previous = previous.previousElementSibling;
+      const next = previous && previous.start + items(previous).length;
+      restart.disabled = !index && list.start === 1;
+      resume.disabled = !previous || next > maxOrder;
+      hint.textContent = previous ? '接续为 ' + next + '.' : '上方无编号';
+      input.value = list.start + index;
+      doc.body.append(panel);
+      const view = doc.defaultView;
+      panel.style.left = Math.max(4, Math.min(left, view.innerWidth - panel.offsetWidth - 4)) + 'px';
+      // Do not cover the pressed marker before the browser delivers mouseup.
+      if (top + panel.offsetHeight + 4 > view.innerHeight) top = above - panel.offsetHeight - 4;
+      panel.style.top = Math.max(4, top) + 'px';
+    }
+    function apply(action) {
+      const li = active, prev = previous;
+      close();
+      if (!li || !surface.contains(li) || surface.inert) return;
+      change(() => {
+        const list = li.parentElement;
+        if (action === 'continue' && !li.previousElementSibling && list.previousElementSibling === prev) {
+          prev.append(...list.children);
+          list.remove();
+        } else {
+          const target = splitList(li);
+          if (action === 'restart') target.removeAttribute('start');
+          else target.start = action === 'continue' ? prev.start + items(prev).length : input.valueAsNumber;
+        }
+        return li;
+      });
+    }
+    function setStart() {
+      if (input.value && input.reportValidity()) apply('start');
+    }
+    function markerAt(event) {
+      const list = event.target.closest('ol,ul');
+      if (list?.tagName !== 'OL') return;
+      // The browser targets either the li marker itself or the ol's padding.
+      const candidates = event.target === list ? list.children : [event.target.closest('li')];
+      for (const li of candidates) {
+        if (li?.parentElement !== list || li.tagName !== 'LI') continue;
+        const rect = li.getBoundingClientRect();
+        if (event.clientY < rect.top) break;
+        if (event.clientX >= rect.left || event.clientX < rect.left - 32 || event.clientY > rect.bottom) continue;
+        const line = parseFloat(doc.defaultView.getComputedStyle(li).lineHeight) || rect.height;
+        if (event.clientY <= rect.top + line) return {li, left: rect.left - 24, top: rect.top + line + 4, above: rect.top};
+      }
+    }
+    on(surface, 'mousemove', event => surface.classList.toggle('is-over-number', !!markerAt(event)));
+    on(surface, 'mouseleave', () => surface.classList.remove('is-over-number'));
+    on(surface, 'mousedown', event => {
+      pressed = null;
+      if (event.button !== 0) return;
+      const marker = markerAt(event);
+      if (!marker) return;
+      event.preventDefault();
+      pressed = marker.li;
+      open(marker.li, marker.left, marker.top, marker.above);
+    });
+    on(surface, 'click', event => {
+      if (pressed && (pressed === event.target || pressed.parentElement === event.target)) event.stopPropagation();
+      pressed = null;
+    });
+    on(surface, 'contextmenu', event => {
+      const li = event.target.closest('li');
+      const item = markerAt(event)?.li || (li?.parentElement.tagName === 'OL' && li);
+      if (!item) return;
+      event.preventDefault();
+      open(item, event.clientX, event.clientY);
+    });
+    on(panel, 'mousedown', event => {
+      if (event.target.closest('button')) event.preventDefault();
+    });
+    on(restart, 'click', () => apply('restart'));
+    on(resume, 'click', () => apply('continue'));
+    on(input, 'change', setStart);
+    on(input, 'keydown', event => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      setStart();
+    });
+    on(doc, 'click', event => {
+      if (active && !panel.contains(event.target)) close();
+    });
+    on(doc, 'keydown', event => {
+      if (active && event.key === 'Escape') {
+        event.preventDefault();
+        close();
+      }
+    });
+    on(surface, 'input', close);
+    return {close};
   }
 
   function colorPicker(toolbar, on, apply) {
@@ -487,17 +767,13 @@ window.ReportEditor = (() => {
 
     let range;
     const picker = colorPicker(toolbar, on, applyColors);
+    const numbers = numberMenu(surface, on, changeList);
     function syncSelection() {
       if (surface.contentEditable !== 'true') return;
       const sel = doc.getSelection();
       if (!sel.rangeCount || !surface.contains(sel.anchorNode) || !surface.contains(sel.focusNode)) return;
       range = sel.getRangeAt(0).cloneRange();
-      let start = range.startContainer;
-      if (!range.collapsed && start.nodeType === 1) {
-        start = start.childNodes[range.startOffset] || start;
-        while (start.firstChild) start = start.firstChild;
-      }
-      const current = start.nodeType === 1 ? start : start.parentElement;
+      const current = selectionStart(range);
       const chain = [];
       for (let node = current; node && node !== surface; node = node.parentElement) chain.unshift(node);
       const activeColors = chain.reduce((active, item) => readColors(item, active), {fg: '', bg: ''});
@@ -511,9 +787,11 @@ window.ReportEditor = (() => {
         Array.from(surface.querySelectorAll('table')).some(table => range.intersectsNode(table)));
       style.value = current.closest('h2,h3')?.tagName.toLowerCase() || 'p';
       style.disabled = !!inCell;
+      const activeList = current.closest('ol,ul')?.localName;
       for (const button of buttons) {
         const format = button.dataset.format;
-        const active = inlineFormats.has(format) ? doc.queryCommandState(format) : !!current.closest(format);
+        const active = inlineFormats.has(format) ? doc.queryCommandState(format)
+          : format === 'ol' || format === 'ul' ? activeList === format : !!current.closest(format);
         button.setAttribute('aria-pressed', String(active));
         button.disabled = !!inCell && !inlineFormats.has(format);
       }
@@ -530,6 +808,23 @@ window.ReportEditor = (() => {
         selection.removeAllRanges();
         selection.addRange(range);
       }
+      return true;
+    }
+    function changeList(update) {
+      // A live Range collapses when its li moves. Save the actual endpoints
+      // so repeated Tab and toolbar actions stay on the same text.
+      const selection = doc.getSelection();
+      const {anchorNode, anchorOffset, focusNode, focusOffset} = selection;
+      const target = update();
+      if (!target) return false;
+      if (surface.contains(anchorNode) && surface.contains(focusNode)
+          && anchorNode.nodeType === 3 && focusNode.nodeType === 3) {
+        selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+      } else {
+        selection.collapse(target, 0);
+      }
+      surface.dispatchEvent(new Event('input', {bubbles: true}));
+      syncSelection();
       return true;
     }
     // Native editing commands preserve the browser's undo stack, including paste.
@@ -557,6 +852,10 @@ window.ReportEditor = (() => {
     }
     function apply(command, argument) {
       if (!restoreSelection() || (!inlineFormats.has(command) && style.disabled)) return;
+      if (command.endsWith('List')) {
+        const tag = command === 'insertOrderedList' ? 'OL' : 'UL';
+        if (changeList(() => toggleList(range, tag, surface))) return;
+      }
       // Avoid Chromium's invalid <h2><ul>…</ul></h2> when changing block types.
       if (command === 'formatBlock' && argument !== 'blockquote'
           && (doc.queryCommandState('insertOrderedList') || doc.queryCommandState('insertUnorderedList'))) {
@@ -569,6 +868,15 @@ window.ReportEditor = (() => {
       syncSelection();
     }
     on(doc, 'selectionchange', syncSelection);
+    on(surface, 'keydown', event => {
+      if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey) return;
+      syncSelection();
+      if (!range || style.disabled || !surface.contains(doc.getSelection().anchorNode)) return;
+      const item = selectionStart(range).closest('li');
+      if (!item || !surface.contains(item)) return;
+      event.preventDefault();
+      changeList(() => changeIndent(item, event.shiftKey));
+    });
     on(style, 'change', () => apply('formatBlock', style.value));
     for (const button of buttons) {
       on(button, 'mousedown', event => event.preventDefault());
@@ -596,6 +904,8 @@ window.ReportEditor = (() => {
       dirty: () => value() !== source,
       destroy() {
         picker.close();
+        numbers.close();
+        surface.classList.remove('is-over-number');
         controller.abort();
         surface.contentEditable = 'false';
       },

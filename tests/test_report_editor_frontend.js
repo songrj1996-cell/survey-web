@@ -169,6 +169,158 @@ function browserTests() {
     paint(group, '');
     check(edit.markdown() === '色板', '恢复颜色 ' + group);
   }
+
+  mount('8. **甲**\n\n乙\n\n丙\n\n丁');
+  select(surface.querySelector('p').firstChild, 0, 0);
+  button('ol').click();
+  check(surface.firstChild.children.length === 2, '光标所在段落接续相邻编号');
+  getSelection().setBaseAndExtent(surface.querySelector('p').firstChild, 0, surface.lastChild.firstChild, 1);
+  document.dispatchEvent(new Event('selectionchange'));
+  button('ol').click();
+  check(surface.children.length === 1 && edit.markdown() === '8. **甲**\n9. 乙\n10. 丙\n11. 丁',
+    '选中多段接续编号并保留原列表格式 ' + edit.markdown());
+  mount('甲\n乙\n丙');
+  select(surface.firstChild.firstChild);
+  button('ol').click();
+  check(edit.markdown() === '1. 甲\n\n乙\n丙', '编号后的普通正文不被阅读页并入列表');
+  mount('8. 甲\n\n乙\n\n5. __丙__\n   4. 丁');
+  getSelection().setBaseAndExtent(surface.querySelector('p').firstChild, 0, surface.querySelector('strong').firstChild, 0);
+  document.dispatchEvent(new Event('selectionchange'));
+  button('ol').click();
+  check(edit.markdown() === '8. 甲\n9. 乙\n\n5) __丙__\n   4. 丁', '只合并上方列表，保留下方独立编号及嵌套原文');
+  mount('1. 甲');
+  select(surface.querySelector('li').firstChild);
+  button('ol').click();
+  check(!surface.querySelector('ol,ul') && edit.markdown() === '甲', '再次点击编号取消列表');
+
+  const item = text => [...surface.querySelectorAll('li')].find(li => li.firstChild?.textContent === text);
+  const menu = () => document.querySelector('.report-edit-number-menu');
+  const menuOpen = () => !!menu()?.getClientRects().length;
+  function mouse(li, type, offset = -12) {
+    const rect = li.getBoundingClientRect();
+    const clientX = rect.left + offset, clientY = rect.top + 8;
+    const target = document.elementFromPoint(clientX, clientY);
+    const event = new MouseEvent(type, {clientX, clientY, bubbles: true, cancelable: true,
+      button: type === 'contextmenu' ? 2 : 0});
+    target.dispatchEvent(event);
+    return event;
+  }
+  function openNumberMenu(li) {
+    check(getComputedStyle(mouse(li, 'mousemove').target).cursor === 'pointer', '悬停序号显示手型');
+    check(mouse(li, 'mousedown').defaultPrevented && menuOpen(), '按下序号打开菜单并阻止选区跳动');
+    mouse(li, 'mouseup');
+    mouse(li, 'click');
+    check(menuOpen(), '松开左键后编号菜单仍然打开');
+    return {
+      restart: menu().querySelector('[data-action="restart"]'),
+      resume: menu().querySelector('[data-action="continue"]'),
+      input: menu().querySelector('input[type="number"]'),
+    };
+  }
+  mount('8) 甲\n9) 乙\n10) 丙');
+  select(item('甲').firstChild);
+  check(!mouse(item('乙'), 'mousedown', 6).defaultPrevented && !menuOpen(), '正文点击不触发编号菜单');
+  const actions = openNumberMenu(item('乙'));
+  check(actions.resume.disabled && getSelection().toString() === '甲' && !edit.dirty(), '无上方编号，打开菜单不修改选区或原文');
+  check(getComputedStyle(mouse(item('乙'), 'mousemove', 6).target).cursor !== 'pointer', '离开序号恢复正文光标');
+  actions.restart.click();
+  check(!menuOpen() && surface.children.length === 2 && surface.lastChild.start === 1, '从中间重新编号');
+  mount(edit.markdown());
+  check(surface.firstChild.start === 8 && surface.lastChild.start === 1 && surface.lastChild.textContent === '乙丙',
+    '拆分重开后保留两个独立编号');
+  const adjacent = openNumberMenu(item('乙'));
+  check(adjacent.restart.disabled && adjacent.resume.textContent.includes('接续为 9.'), '首项禁用重复重启并提示续号');
+  adjacent.resume.click();
+  check(surface.children.length === 1 && surface.firstChild.children.length === 3, '紧邻上方列表直接合并');
+  openNumberMenu(item('甲')).restart.click();
+  check(!surface.firstChild.hasAttribute('start') && edit.markdown() === '1. 甲\n2. 乙\n3. 丙', '首项重启移除 start');
+
+  mount('8. 甲\n   - 子项\n9. 乙\n\n### 标题\n\n1. 丙\n2. 丁');
+  const separated = openNumberMenu(item('丙'));
+  check(separated.resume.textContent.includes('接续为 10.'), '跨标题接续时只计同级编号');
+  separated.resume.click();
+  check(surface.children[1].tagName === 'H3' && surface.lastChild.start === 10 && edit.markdown().endsWith('10. 丙\n11. 丁'),
+    '跨标题保留独立列表并更新 Markdown');
+  const start = openNumberMenu(item('丁')).input;
+  check(start.min === '0' && start.value === '11', '起始编号显示当前序号');
+  start.value = '0';
+  start.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}));
+  check(!menuOpen() && surface.lastChild.start === 0, '回车拆分并允许从零开始');
+  mount(edit.markdown());
+  check(item('丙').parentElement.start === 10 && item('丁').parentElement.start === 0, '相邻自定义起始值重开');
+  mount('4. 甲\n\n说明\n\n8. 乙\n9. 丙\n10. 丁');
+  openNumberMenu(item('丙')).resume.click();
+  mount(edit.markdown());
+  check(item('乙').parentElement.start === 8 && item('丙').parentElement.start === 5
+    && item('丙').nextElementSibling === item('丁'), '跨正文从中间项拆分接续');
+
+  mount('1. 父\n   补充\n   1. 子\n   2. 次子\n2. 同级');
+  const childStart = openNumberMenu(item('子')).input;
+  childStart.value = '6';
+  childStart.dispatchEvent(new Event('change', {bubbles: true}));
+  openNumberMenu(item('次子')).restart.click();
+  mount(edit.markdown());
+  check(item('子').parentElement.start === 6 && item('次子').parentElement.start === 1
+    && item('父').querySelectorAll(':scope > ol').length === 2 && surface.children.length === 1,
+    '带补充段落的列表拆分子级后保持缩进与两个起始值');
+
+  function tab(text, shiftKey = false) {
+    select(item(text).firstChild, 0, 0);
+    const event = new KeyboardEvent('keydown', {key: 'Tab', shiftKey, bubbles: true, cancelable: true});
+    surface.dispatchEvent(event);
+    check(event.defaultPrevented, '列表内拦截 Tab');
+  }
+  const markerStyle = text => getComputedStyle(item(text)).listStyleType;
+  mount('- 甲\n- 乙\n- 丙');
+  tab('乙');
+  check(markerStyle('甲') === 'disc' && markerStyle('乙') === 'circle'
+    && getSelection().anchorNode === item('乙').firstChild, '圆点列表缩进后保留光标和子级样式');
+  tab('乙', true);
+  check(!edit.dirty(), '反缩进回到原圆点列表');
+  mount('1. \n2. 子');
+  tab('子');
+  mount(edit.markdown());
+  check(surface.querySelector('ol > li > ol > li') === item('子'), '父项为空时仍保留子级');
+  mount('9. 甲\n10. 乙\n11. 丙\n12. 丁\n13. 戊');
+  for (const text of ['乙', '丙', '丁', '丙']) tab(text);
+  check(markerStyle('甲') === 'decimal' && markerStyle('乙') === 'lower-alpha' && markerStyle('丙') === 'lower-roman',
+    '连续缩进进入同一子列表及三级编号');
+  mount(edit.markdown());
+  check(surface.querySelector('ol ol ol > li') === item('丙'), '三级编号重开');
+  tab('丙', true);
+  tab('乙', true);
+  check(!item('甲').querySelector('ol') && item('乙').querySelector('ol')?.textContent === '丙丁', '反缩进保留后续子项并移除空列表');
+  select(item('丙').firstChild);
+  button('ul').click();
+  check(button('ul').ariaPressed === 'true' && button('ol').ariaPressed === 'false' && markerStyle('丙') === 'circle',
+    '只激活当前层的圆点列表按钮');
+  check(edit.markdown() === '9. 甲\n10. 乙\n    - 丙\n    - 丁\n11. 戊', '整层切换保留兄弟项与父级');
+  mount(edit.markdown());
+  check(item('乙').querySelector('ul')?.textContent === '丙丁', '混合列表重开');
+  select(item('丙').firstChild);
+  button('ol').click();
+  const nested = openNumberMenu(item('丙')).input;
+  nested.value = '4';
+  nested.dispatchEvent(new Event('change', {bubbles: true}));
+  mount(edit.markdown());
+  const sublist = item('乙').querySelector('ol');
+  check(surface.firstChild.start === 9 && sublist?.start === 4 && sublist.textContent === '丙丁', '子级切回编号并修改起始值后重开');
+  check(mouse(item('丙'), 'contextmenu', 6).defaultPrevented && menuOpen(), '右键打开编号菜单');
+  document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}));
+  check(!menuOpen(), 'Esc 关闭编号菜单');
+  surface.style.position = 'fixed';
+  surface.style.inset = 'auto 0 0';
+  surface.style.minHeight = '0';
+  openNumberMenu(item('戊'));
+  check(menu().getBoundingClientRect().bottom <= item('戊').getBoundingClientRect().top, '窗口底部向上弹出不遮挡鼠标');
+  document.body.click();
+  surface.removeAttribute('style');
+  openNumberMenu(item('甲'));
+  surface.click();
+  check(!menuOpen(), '点击外部关闭编号菜单');
+  openNumberMenu(item('甲'));
+  edit.destroy();
+  check(!menu() && !mouse(item('甲'), 'mousedown').defaultPrevented && !menu(), '销毁移除菜单和事件监听');
 }
 
 function findBrowser() {

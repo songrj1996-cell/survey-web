@@ -456,6 +456,56 @@
 #report-edit-surface :is(h1,h2,h3,h4,h5,h6,th) { font-weight: 500; }
 #report-edit-surface strong { color: inherit; font-weight: 700; }
 #report-edit-surface :is(p,li,td,th) { white-space: pre-wrap; }
+#report-edit-surface :is(ol,ul) { margin: 6px 0; padding-left: 32px; }
+#report-edit-surface ol { list-style-type: decimal; }
+#report-edit-surface ol ol { list-style-type: lower-alpha; }
+#report-edit-surface ol ol ol { list-style-type: lower-roman; }
+#report-edit-surface ul { list-style-type: disc; }
+#report-edit-surface ol ul, #report-edit-surface ul ul { list-style-type: circle; }
+#report-edit-surface.is-over-number { cursor: pointer; }
+.report-edit-number-menu {
+  position: fixed;
+  z-index: 9999;
+  min-width: 206px;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgb(15 23 42 / 14%);
+  font-size: 13px;
+}
+.report-edit-number-menu :is(button, label) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 7px 10px;
+  font: inherit;
+}
+.report-edit-number-menu button {
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.report-edit-number-menu button:hover:not(:disabled) { background: var(--surface-2); }
+.report-edit-number-menu button:disabled { opacity: .5; cursor: not-allowed; }
+.report-edit-number-menu button span { color: var(--text-2); font-size: 12px; }
+.report-edit-number-menu label { margin-top: 4px; border-top: 1px solid var(--border); }
+.report-edit-number-menu input {
+  width: 88px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+.report-edit-number-menu :is(button, input):focus-visible { outline: 2px solid var(--accent); }
 #report-edit-surface [data-report-core] {
   padding: 8px 18px;
   background: var(--accent-soft);
