@@ -13,7 +13,7 @@ import annotate
 from app.core import config
 from app.schemas.group_tasks import (TaskRules, FeedbackMapping, DuplicateDecision, QualityOverride,
                                      FeedbackCorrection, TaskSettingsUpdate)
-from app.services import group_tasks as tasks
+from app.services import group_operations as ops, group_tasks as tasks
 from app.storage import group_workflow as store
 
 LOGIN = {"email": "owner@example.test", "name": "研究员甲"}
@@ -28,7 +28,7 @@ def entry(player="1234567890123456789", ori="818043063(6389)", source="group_a",
 def snapshot(entries=None):
     entries=entries or [entry()]
     sources=[{"id": source, "revision": 1, "name": "测试群"} for source in sorted({r["source_id"] for r in entries})]
-    return {"id":"snapshot_test", "read_at":tasks.now(), "sources":sources, "entries":entries,
+    return {"id":"snapshot_test", "provider":"platform", "read_at":tasks.now(), "sources":sources, "entries":entries,
             "fingerprint":tasks.fingerprint({"sources": {s["id"]:s["revision"] for s in sources}, "entries":entries})}
 
 
@@ -39,6 +39,14 @@ class WorkflowCase(unittest.TestCase):
         self.patch.start()
         self.addCleanup(self.patch.stop)
         self.addCleanup(self.tmp.cleanup)
+        store.create("operations", ops.SHARED_ID, ops._fresh())
+
+    def simulate_group_options(self):
+        # Only for settings tests simulating renamed and retired groups.
+        def options(login):
+            return [{"id": row["id"], "name": row["name"]}
+                    for row in store.list_records("sources") if row.get("enabled")]
+        self.enterContext(patch("app.services.roster_sources.group_options", options))
 
     def make_task(self, labels=("优秀反馈","优秀反馈","有效反馈","无效反馈"), requires_count=False, repeat=True, counts=None,
                   alternate_ids=None):
@@ -58,6 +66,18 @@ class WorkflowCase(unittest.TestCase):
             tasks._refresh_checks(task)
         store.mutate("tasks",created["id"],seed)
         return store.read("tasks",created["id"])
+
+
+class SyntheticSettlementCase(WorkflowCase):
+    """Match the mocked snapshots in settlement tests at the final revision check."""
+
+    def setUp(self):
+        super().setUp()
+
+        def revisions(login):
+            return {row["id"]: row["revision"] for row in store.list_records("sources") if row.get("enabled")}
+
+        self.enterContext(patch("app.services.reward_batches.current_revisions", revisions))
 
 
 class GroupTaskTests(WorkflowCase):
@@ -332,22 +352,20 @@ class GroupTaskTests(WorkflowCase):
         task = self.make_task(labels=('有效反馈',))
         task = tasks.override_quality(task['id'], task['feedback'][0]['id'],
             QualityOverride(expected_version=task['version'], label='优秀反馈', note='人工复核'), LOGIN)
-        for identifier, name in [('note_a', '备注群甲'), ('note_b', '备注群乙')]:
-            store.create('sources', identifier, {'id': identifier, 'name': name, 'enabled': True})
         request = dict(name=task['rules']['name'], payout_date=task['rules']['payout_date'],
                        base_reward=100, excellent_reward=100)
         updated = tasks.update_settings(task['id'], TaskSettingsUpdate(expected_version=task['version'],
-            group_source_ids=['note_a', 'note_b', 'note_a'], **request), LOGIN)
-        self.assertEqual(updated['rules']['group_source_ids'], ['note_a', 'note_b'])
-        self.assertEqual(updated['rules']['group_names'], ['备注群甲', '备注群乙'])
-        self.assertEqual(updated['rules']['group_name'], '备注群甲、备注群乙')
-        self.assertEqual(updated['rules']['group_source_id'], 'note_a')
+            group_source_ids=['ops-g1', 'ops-g2', 'ops-g1'], **request), LOGIN)
+        self.assertEqual(updated['rules']['group_source_ids'], ['ops-g1', 'ops-g2'])
+        self.assertEqual(updated['rules']['group_names'], ['UE Discord 1.0', 'UE Discord 2.0'])
+        self.assertEqual(updated['rules']['group_name'], 'UE Discord 1.0、UE Discord 2.0')
+        self.assertEqual(updated['rules']['group_source_id'], 'ops-g1')
         self.assertEqual(updated['feedback'], task['feedback'])
         self.assertEqual(updated['players'], task['players'])
         self.assertEqual(tasks.load_task(task['id'], LOGIN)['rules'], updated['rules'])
         # Omitting the optional group field must preserve the full selection.
         unchanged = tasks.update_settings(task['id'], TaskSettingsUpdate(expected_version=updated['version'], **request), LOGIN)
-        self.assertEqual(unchanged['rules']['group_source_ids'], ['note_a', 'note_b'])
+        self.assertEqual(unchanged['rules']['group_source_ids'], ['ops-g1', 'ops-g2'])
         cleared = tasks.update_settings(task['id'], TaskSettingsUpdate(expected_version=unchanged['version'],
             group_source_ids=[], **request), LOGIN)
         self.assertEqual(cleared['rules']['group_source_ids'], [])
@@ -356,6 +374,7 @@ class GroupTaskTests(WorkflowCase):
         self.assertEqual(cleared['rules']['group_name'], '')
 
     def test_group_multiselect_legacy_and_inactive_sources(self):
+        self.simulate_group_options()
         from app.schemas.group_tasks import TaskSettingsUpdate
         task = self.make_task(labels=('有效反馈',))
         # Simulate an old record without changing it during reads.
@@ -386,6 +405,7 @@ class GroupTaskTests(WorkflowCase):
         self.assertEqual(legacy_update['rules']['group_source_ids'], [])
 
     def test_group_multiselect_creation_derives_names_and_accepts_long_display(self):
+        self.simulate_group_options()
         names = ['群甲' * 70, '群乙' * 70]
         for identifier, name in zip(['group_1', 'group_2'], names):
             store.create('sources', identifier, {'id': identifier, 'name': name, 'enabled': True})
@@ -403,8 +423,7 @@ class GroupTaskTests(WorkflowCase):
     def test_settings_preserve_annotations_and_lock_analysis_rules(self):
         task=self.make_task(labels=('有效反馈',))
         task=tasks.override_quality(task['id'],task['feedback'][0]['id'],QualityOverride(expected_version=task['version'],label='优秀反馈',note='人工复核'),LOGIN)
-        store.create('sources','note_only',{'id':'note_only','name':'仅备注群','enabled':True})
-        updated=tasks.update_settings(task['id'],TaskSettingsUpdate(expected_version=task['version'],name='改名',payout_date='2026-11-01',base_reward=150,excellent_reward=80,group_source_id='note_only'),LOGIN)
+        updated=tasks.update_settings(task['id'],TaskSettingsUpdate(expected_version=task['version'],name='改名',payout_date='2026-11-01',base_reward=150,excellent_reward=80,group_source_id='ops-g1'),LOGIN)
         self.assertEqual(updated['feedback'][0]['quality'],task['feedback'][0]['quality'])
         self.assertEqual(updated['feedback'][0]['manual_quality'],task['feedback'][0]['manual_quality'])
         self.assertEqual(updated['players'][0]['total'],230)
@@ -606,6 +625,34 @@ class GroupTaskTests(WorkflowCase):
         result=tasks.override_quality(task["id"],rid,QualityOverride(expected_version=result["version"],restore=True,note="复核后恢复原判断"),LOGIN)
         self.assertEqual(result["players"][0]["total"],100)
         self.assertEqual(len(result["feedback"][0]["reviews"]),2)
+
+    def test_legacy_snapshot_requires_new_read_only_for_unconfirmed_tasks(self):
+        from test_group_operations import person
+        task = self.make_task(labels=("优秀反馈",))
+
+        def legacy(current):
+            current["roster_snapshot"].pop("provider")
+            current["roster_snapshot"]["sources"][0]["spreadsheet"] = "historical"
+
+        store.mutate("tasks", task["id"], legacy)
+        before = store.read("tasks", task["id"])
+        view = tasks.task_view(before, LOGIN)
+        self.assertIn("重新读取平台名单", view["confirmation_issues"][0]["message"])
+        self.assertIsNone(view["feedback"][0]["identity"])
+        with self.assertRaises(HTTPException) as caught:
+            tasks.confirm_task(task["id"], task["version"], LOGIN)
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(store.read("tasks", task["id"]), before)
+        historical = tasks.task_view({**before, "confirmed_version": task["version"]}, LOGIN)
+        self.assertFalse(historical["confirmation_issues"])
+        self.assertEqual(historical["feedback"][0]["identity"]["source_id"], "group_a")
+
+        member = dict(person(), id=entry()["player_id"], groups=["g1"], groupChats={"g1": 0})
+        store.mutate("operations", ops.SHARED_ID, lambda doc: doc["state"].update(players=[member]))
+        refreshed = asyncio.run(tasks.refresh_roster(task["id"], task["version"], LOGIN))
+        self.assertTrue(refreshed["ok"])
+        confirmed = tasks.confirm_task(task["id"], refreshed["task"]["version"], LOGIN)
+        self.assertEqual(confirmed["feedback"][0]["identity"]["source_id"], "ops-g1")
 
     def test_failed_roster_read_retains_snapshot_and_blocks_confirmation(self):
         task=self.make_task()

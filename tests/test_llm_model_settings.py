@@ -197,7 +197,7 @@ class ModelSettingsTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_default_stages_and_postwrite_rules_preserved(self):
         state = await service.get_model_settings()
         self.assertEqual(len({s["key"] for s in task_catalog()}), len(task_catalog()))
-        self.assertEqual(len(state["tasks"]), 44)
+        self.assertEqual(len(state["tasks"]), 45)
         cfg = state["configuration"]["tasks"]["insight.writer"]
         self.assertEqual(cfg["primary"]["model"], config.LLM_POSTWRITE_MODEL)
         self.assertEqual(cfg["primary"]["max_tokens"], config.POSTWRITE_WRITER_OUTPUT_TOKENS)
@@ -208,6 +208,7 @@ class ModelSettingsTests(unittest.IsolatedAsyncioTestCase):
 
     def legacy_configuration(self, *, retired=False):
         configuration = environment_defaults()
+        configuration["tasks"].pop("group_operations.announcement_translation")
         for key in LEGACY_TASK_INHERITANCE:
             del configuration["tasks"][key]
         configuration["tasks"]["survey.plan"]["timeout_seconds"] = 77
@@ -230,7 +231,7 @@ class ModelSettingsTests(unittest.IsolatedAsyncioTestCase):
                 state = await service.get_model_settings()
                 active = state["configuration"]
                 self.assertTrue(state["check"]["valid"])
-                self.assertEqual(len(active["tasks"]), 44)
+                self.assertEqual(len(active["tasks"]), 45)
                 self.assertNotIn(RETIRED_TASK_KEY, active["tasks"])
                 for new_key, old_key in LEGACY_TASK_INHERITANCE.items():
                     self.assertEqual(active["tasks"][new_key], original["tasks"][old_key])
@@ -251,7 +252,7 @@ class ModelSettingsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved["configuration"]["tasks"]["quick.plan"]["timeout_seconds"], 99)
                 on_disk = json.loads(self.path.read_bytes())
                 self.assertEqual(on_disk["history"][0]["configuration"], original)
-                self.assertEqual(len(on_disk["current"]["configuration"]["tasks"]), 44)
+                self.assertEqual(len(on_disk["current"]["configuration"]["tasks"]), 45)
                 published_restore = await self.publish(saved, restored["configuration"], restored_from=4)
                 self.assertEqual(published_restore["configuration"], active)
 
@@ -273,7 +274,7 @@ class ModelSettingsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(saved["check"]["valid"])
                 self.assertIn(identifier, {model["id"] for model in saved["configuration"]["models"]})
                 on_disk = json.loads(self.path.read_bytes())
-                self.assertEqual(len(on_disk["current"]["configuration"]["tasks"]), 44)
+                self.assertEqual(len(on_disk["current"]["configuration"]["tasks"]), 45)
                 self.assertEqual(on_disk["history"][0]["configuration"], original)
 
     async def test_incomplete_old_and_new_catalogs_fail_read_only(self):

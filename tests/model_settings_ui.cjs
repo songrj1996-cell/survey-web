@@ -77,7 +77,8 @@ const {chromium} = require('playwright');
       ['问卷分析-统计解读', ['方案规划','主题提炼','逐题主题合并','回答分类','报告写作','证据中文翻译','报告追问']],
       ['访谈报告-V1 直接生成', ['证据归并','报告写作','报告审校','问题修复']],
       ['访谈报告-V2 分组映射', ['证据归属','玩家档案','综合分析','报告写作','报告审校']],
-      ['质量标注', ['任务公告规则提取','AI 作答识别','逐题质量标注','中文翻译']],
+      ['群组管理-质量标注', ['任务公告规则提取','AI 作答识别','逐题质量标注','中文翻译']],
+      ['群组管理-公告翻译', ['公告翻译']],
       ['评论分析', ['相关性筛选','主题提取','主题合并','评论分类','简报写作','原文初筛','原文精选']],
     ];
     assert.deepEqual(await page.locator('#ms-business option').allTextContents(), groups.map(([name])=>name));
@@ -85,14 +86,26 @@ const {chromium} = require('playwright');
       await page.locator('#ms-business').selectOption({label:name});
       assert.deepEqual(await page.locator('[data-ms-task] strong').allTextContents(), stages, name);
     }
-    checks.push('8 个业务下拉名称及顺序、44 个环节名称及组内顺序与原型一致');
+    await page.locator('#ms-task-search').fill('群组管理');
+    assert.deepEqual(await page.locator('.ms-stage-group-hdr').allTextContents(),['群组管理-质量标注','群组管理-公告翻译']);
+    assert.equal(await page.locator('[data-ms-task]').count(),5);
+    for(const [key,label] of [['annotate.translation','群组管理-质量标注'],['group_operations.announcement_translation','群组管理-公告翻译']]){
+      await page.locator('[data-ms-task="'+key+'"]').click();
+      assert.equal(await page.locator('#ms-business').inputValue(),label);
+    }
+    await page.locator('#ms-task-search').fill('');
+    assert.deepEqual(await page.locator('[data-ms-task] strong').allTextContents(),['公告翻译']);
+    checks.push('9 个业务中群组管理-质量标注和群组管理-公告翻译相邻，搜索可定位 5 个环节，评论分析独立');
     assert.match(await page.locator('#model-settings-root').innerText(),/发布后用于新任务/);
     assert.match(await page.locator('#model-settings-root').innerText(),/接口未提供的容量可留空/);
     assert(!fs.existsSync(configFile),'Reading settings must not create configuration');
     await page.getByRole('button', {name: '导出配置', exact: true}).click();
     const defaultExport = page.getByRole('dialog', {name: '导出模型配置'});
     assert(await defaultExport.getByRole('radio', {name: '当前环境默认配置'}).isChecked());
-    assert.equal(JSON.parse(await defaultExport.getByRole('textbox', {name: 'JSON 预览'}).inputValue()).source_version, 0);
+    const announcementKey='group_operations.announcement_translation';
+    const defaults=JSON.parse(await defaultExport.getByRole('textbox', {name: 'JSON 预览'}).inputValue());
+    assert.equal(defaults.source_version,0);
+    assert(defaults.configuration.tasks[announcementKey]?.primary.model);
     await defaultExport.getByRole('button', {name: '关闭'}).click();
     await page.locator('.ms-transfer-dialog').waitFor({state: 'detached'});
     assert(!fs.existsSync(configFile),'Exporting settings must not create configuration');
@@ -558,6 +571,55 @@ const {chromium} = require('playwright');
     await page.reload();
     await page.getByText('最新保存 v' + newerVersion.current.version, {exact: true}).waitFor();
     checks.push('并发发布后旧页面导入返回 409，保留输入和已发布新版本');
+
+    // Simulate an older installation using only the private, synthetic settings fixture.
+    const legacy=readSaved();
+    for(const version of [legacy.current,...legacy.history])delete version.configuration.tasks[announcementKey];
+    fs.writeFileSync(configFile,JSON.stringify(legacy));
+    await page.reload();
+    await page.locator('#ms-business').selectOption({label:'群组管理-公告翻译'});
+    const announcement=page.locator('[data-ms-task="'+announcementKey+'"]');
+    assert.equal(await announcement.getAttribute('aria-pressed'),'true');
+    assert.match(await page.locator('.ms-editor-head').innerText(), /下次翻译生效，已有译文和质量标注保持不变/);
+    assert.match(await page.locator('[data-ms-advanced] summary').innerText(), /等待 120 秒 · 请求 2 次/);
+    assert.equal(await announcement.locator('.ms-stage-model').innerText(),defaults.configuration.tasks[announcementKey].primary.model);
+    assert.deepEqual(readSaved(),legacy,'Opening an old version must not rewrite it');
+    const projected=await (await fetch(base+'/api/model-settings')).json();
+    assert.equal(projected.tasks.find(s=>s.key===announcementKey).default_group,'LLM_GROUP_OPS_TRANSLATION');
+    assert(projected.history.every(v=>v.configuration.tasks[announcementKey]));
+    await chooseModel('主模型','ui-model-test');
+    await page.getByRole('combobox',{name:'主模型推理程度',exact:true}).selectOption('high');
+    await page.locator('[data-ms-advanced] summary').click();
+    for(const [name,value] of [['主模型最大输出','8192'],['真实请求上限','2']]){
+      const field=page.getByRole('spinbutton',{name,exact:true});
+      await field.fill(value);await field.press('Tab');
+    }
+    for(let i=0;i<projected.configuration.tasks[announcementKey].fallbacks.length;i++){
+      await page.getByRole('button',{name:'移除备用 1',exact:true}).click();
+    }
+    await page.getByRole('button',{name:'＋ 添加备用',exact:true}).click();
+    await chooseModel('备用模型 1','claude-sonnet-5');
+    await page.getByRole('combobox',{name:'备用模型 1推理程度',exact:true}).selectOption('medium');
+    await page.getByRole('button',{name:'预览发布',exact:true}).click();
+    const announcementDiff=container=>container.locator('.ms-diff-item').filter({hasText:'群组管理-公告翻译 / 公告翻译'});
+    assert.match(await announcementDiff(reviewDialog).innerText(),/ui-model-test/);
+    assert.deepEqual(readSaved(),legacy,'Checking the announcement draft must not save it');
+    await reviewDialog.getByRole('button',{name:'发布配置版本',exact:true}).click();
+    const nextVersion=legacy.current.version+1;
+    const publishedDiff=announcementDiff(page.locator('#ms-history-'+nextVersion));
+    assert.match(await publishedDiff.innerText(),/claude-sonnet-5（中/);
+    const savedTasks=readSaved().current.configuration.tasks;
+    assert.equal(savedTasks[announcementKey].primary.model,'ui-model-test');
+    assert.equal(savedTasks[announcementKey].primary.reasoning,'high');
+    assert.equal(savedTasks[announcementKey].primary.max_tokens,8192);
+    assert.equal(savedTasks[announcementKey].max_http_attempts,2);
+    assert.deepEqual(savedTasks[announcementKey].fallbacks.map(c=>[c.model,c.reasoning]),[['claude-sonnet-5','medium']]);
+    assert.deepEqual(savedTasks,{...projected.configuration.tasks,[announcementKey]:savedTasks[announcementKey]});
+    await page.reload();
+    await page.locator('#ms-business').selectOption({label:'群组管理-公告翻译'});
+    assert.equal(await announcement.locator('.ms-stage-model').innerText(),'ui-model-test');
+    assert.equal(await page.getByRole('combobox',{name:'备用模型 1推理程度',exact:true}).inputValue(),'medium');
+    checks.push('旧版补齐群组管理公告翻译，单独配置主备和推理、检查、发布、版本比较及重载均不影响质量标注');
 
     await businessTab.click();
     await page.locator('#ms-business').selectOption({label:'问卷分析-观点洞察'});

@@ -10,7 +10,7 @@ FEATURE_TREE = [
     {"key": "groups", "label": "群组管理", "children": [
         {"key": "annotate", "label": "质量标注"},
         {"key": "reward", "label": "奖励整理"},
-        {"key": "roster", "label": "名单来源"},
+        {"key": "roster", "label": "玩家管理"},
     ]},
     {"key": "settings", "label": "设置", "children": [
         {"key": "prompts", "label": "提示词管理", "tab": "prompts"},
@@ -26,6 +26,13 @@ FEATURE_TREE = [
 ]
 ALL_PERMS = [item["key"] for group in FEATURE_TREE for item in group["children"]]
 LEGACY_PERMS = ["survey", "interview", "annotate", "comment", "reward"]
+GROUP_GRANT = "groups"
+GROUP_FEATURES = tuple(item["key"] for group in FEATURE_TREE if group["key"] == GROUP_GRANT
+                       for item in group["children"] if not item.get("admin_only"))
+
+
+def has_group_access(levels: dict) -> bool:
+    return bool(GROUP_FEATURES) and all(levels.get(key) == "use" for key in GROUP_FEATURES)
 
 
 def feature_catalog() -> list[dict]:
@@ -39,13 +46,20 @@ def permission_levels(user: dict) -> dict[str, str]:
         levels = {
             key: ("read" if value in ("read", "readonly", "read_only") else "use")
             for key, value in raw.items()
-            if key in ALL_PERMS and value in (True, "use", "edit", "read", "readonly", "read_only")
+            if (key in ALL_PERMS or key == GROUP_GRANT) and value in (True, "use", "edit", "read", "readonly", "read_only")
         }
     elif isinstance(raw, list):
-        levels = {key: "use" for key in raw if isinstance(key, str) and key in ALL_PERMS}
+        levels = {key: "use" for key in raw if isinstance(key, str) and (key in ALL_PERMS or key == GROUP_GRANT)}
     else:
         return {}
     saved = user.get("permission_levels")
+    # The whitelist stores one grant. Existing menu and API checks use feature keys.
+    if GROUP_GRANT in levels:
+        grant = levels.pop(GROUP_GRANT)
+        if isinstance(saved, dict) and saved.get(GROUP_GRANT) in ("read", "readonly", "read_only"):
+            grant = "read"
+        for key in GROUP_FEATURES:
+            levels[key] = "read" if levels.get(key) == "read" else grant
     if isinstance(saved, dict):
         for key in levels:
             if saved.get(key) in ("read", "readonly", "read_only"):

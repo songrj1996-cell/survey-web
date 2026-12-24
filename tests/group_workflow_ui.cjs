@@ -28,16 +28,32 @@ for (const script of ['time.js','feature-permissions.js']) {
   vm.runInContext(fs.readFileSync(path.join(root,'static/js/core',script),'utf8'),context);
 }
 const permissions=context.window.PlatformPermissions;
-permissions.apply({is_admin:true,feature_catalog:[{key:'groups',label:'群组管理',children:[{key:'annotate',label:'质量标注'},{key:'reward',label:'奖励整理'},{key:'roster',label:'名单来源'}]}],permission_levels:{annotate:'read',reward:'use'}});
+const groupIdentity={is_admin:true,feature_catalog:[{key:'groups',label:'群组管理',children:[{key:'annotate',label:'质量标注'},{key:'reward',label:'奖励整理'},{key:'roster',label:'名单来源'}]}],permission_levels:{annotate:'read',reward:'use'}};
+permissions.apply(groupIdentity);
 assert.equal(permissions.allowed('annotate'),true);assert.equal(permissions.canUse('annotate'),false);assert.equal(permissions.canUse('reward'),true);assert.equal(permissions.allowed('roster'),false);
 const editor=new Element();permissions.tree(editor,[]);
 const fieldset=editor.children[0],parent=fieldset.children[0].children[0].children[0];
 const leaves=fieldset.querySelectorAll('[data-permission]');
 assert.equal(leaves.filter(x=>x.checked).length,0,'new members have no initial grants');
-parent.checked=true;parent.onchange();assert.equal(leaves.filter(x=>x.checked).length,3);
-leaves[2].checked=false;leaves[2].onchange();assert.equal(parent.indeterminate,true);assert.equal(parent.checked,false);
+assert.equal(leaves.length,1,'one switch for all group features');
+parent.checked=true;parent.onchange();assert.deepEqual(Array.from(permissions.selected(editor)),['groups']);
+permissions.tree(editor,['annotate','reward','roster']);
+assert.deepEqual(Array.from(permissions.selected(editor)),['groups']);
+permissions.tree(editor,['annotate','reward','roster'],false,{annotate:'read'});
+assert.deepEqual(Array.from(permissions.selected(editor)),['annotate','reward','roster']);
+permissions.tree(editor,['annotate','reward']);
+const partial=editor.querySelectorAll('[data-permission]')[0];
+assert.equal(partial.indeterminate,true);assert.equal(partial.checked,false);
 assert.deepEqual(Array.from(permissions.selected(editor)),['annotate','reward']);
+partial.checked=true;partial.onchange();assert.deepEqual(Array.from(permissions.selected(editor)),['groups']);
+partial.checked=false;partial.onchange();assert.deepEqual(Array.from(permissions.selected(editor)),[]);
 permissions.tree(editor,[],true);assert.equal(editor.querySelectorAll('[data-permission]').every(x=>x.disabled),true);
+permissions.apply({feature_catalog:[{key:'research',label:'调研分析',children:[{key:'survey',label:'问卷分析'},{key:'comment',label:'评论分析'}]}],permission_levels:{}});
+permissions.tree(editor,['survey']);
+const research=editor.children[0].children[0].children[0].children[0];
+assert(research.indeterminate);research.checked=true;research.onchange();
+assert.deepEqual(Array.from(permissions.selected(editor)),['survey','comment'],'non-group grants retain their child checkboxes');
+permissions.apply(groupIdentity);
 
 // These tests exercise the real delegated handlers with deferred in-memory responses.
 async function verifyRuleEditSafety() {
@@ -218,8 +234,8 @@ async function verifyRuleEditSafety() {
   panel.querySelector=selector=>{const rule=selector.match(/data-rule="([^"]+)"/);if(rule)return fields.get(rule[1]);const suggestion=selector.match(/data-suggestion="([^"]+)"/);if(suggestion){if(!hints.has(suggestion[1]))hints.set(suggestion[1],new Element());return hints.get(suggestion[1]);}return null;};
   panel.querySelectorAll=()=>[];
   const task={id:'task',rules:{name:'已存名称'},summary:{complete_count:0,feedback_count:0},owner_name:'合成操作者',version:1,status:'draft',can_edit:true};
-  let poll;const requests=[],toasts=[],clipboardWrites=[];let fetchedTask=task,requestHook,actionPanel;
-  const ui={window:{addEventListener(){},workflowConfirm:async()=>false,workflowRequest:async(url,options)=>{requests.push({url,options});if(requestHook){const handled=await requestHook(url,options);if(handled!==undefined)return handled;}if(url.endsWith('/groups'))return {groups:[{id:'group_a',name:'群甲'},{id:'group_b',name:'群乙'}]};if(url.endsWith('/announcement'))return{suggestions:{name:{value:'识别名称',evidence:'公告'},base_reward:{value:100,evidence:'100'}},warnings:[]};return fetchedTask;}},document:{hidden:false,createElement:tag=>new Element(tag)},$,esc:x=>String(x??''),workflowTime:context.window.workflowTime,showToast:(...args)=>toasts.push(args),confirm:()=>false,setInterval:fn=>{poll=fn;},PlatformPermissions:permissions,console,Blob,navigator:{clipboard:{writeText:async text=>clipboardWrites.push(text)}}};
+  let poll;const requests=[],toasts=[];let fetchedTask=task,requestHook,actionPanel;
+  const ui={window:{addEventListener(){},workflowConfirm:async()=>false,workflowRequest:async(url,options)=>{requests.push({url,options});if(requestHook){const handled=await requestHook(url,options);if(handled!==undefined)return handled;}if(url.endsWith('/groups'))return {groups:[{id:'group_a',name:'群甲'},{id:'group_b',name:'群乙'}]};if(url.endsWith('/announcement'))return{suggestions:{name:{value:'识别名称',evidence:'公告'},base_reward:{value:100,evidence:'100'}},warnings:[]};return fetchedTask;}},document:{hidden:false,createElement:tag=>new Element(tag)},$,esc:x=>String(x??''),workflowTime:context.window.workflowTime,showToast:(...args)=>toasts.push(args),confirm:()=>false,setInterval:fn=>{poll=fn;},PlatformPermissions:permissions,console};
   ui.formatReportDuration=String;
   vm.createContext(ui);vm.runInContext(fs.readFileSync(path.join(root,'static/js/features/group-tasks.js'),'utf8'),ui);
   const click=async(action,extra={})=>{const button={dataset:{gw:action,...extra},disabled:false,isConnected:true,closest:()=>actionPanel};await panel.listeners.click({target:{closest:selector=>selector==='[data-gw]'?button:null}});};
@@ -352,15 +368,25 @@ async function verifyRuleEditSafety() {
     roster_snapshot:{read_at:'2026-10-29T01:00:00Z'},status:'confirmed'};
   await click('records',{id:'task'});
   const records=()=>$('gw-result-body').innerHTML;
-  assert.match(records(),/当前任务记录已确认，可以复制/);
+  const assertPlatformRecords=()=>{
+    assert.match(records(),/平台名单/);
+    assert.doesNotMatch(records(),/data-gw="copy"|gw-formula-badge|复制|飞书公式/);
+  };
+  assertPlatformRecords();
+  assert.match(records(),/当前任务记录已确认/);
   assert.doesNotMatch(records(),/gw-record-details|gw-record-issue|data-gw="record-response"/,'normal players appear only in the table');
-  assert.equal((records().match(/<th scope="col">/g)||[]).length,12);
+  assert.deepEqual(Array.from(records().matchAll(/<th scope="col">([^<]*)<\/th>/g),m=>m[1]),
+    ['发奖日期','任务名称','playerid','ori','ADV','当前群内状态','表单有效','体验次数 / 反馈份数','数据任务完成','基础奖励','优秀追加','其他奖励']);
   assert.equal((records().match(/<td>/g)||[]).length,24,'one row per player, 12 columns per row');
-  assert.match(records(),/全部群 · 2 位玩家/);
-  assert.doesNotMatch(records(),/data-gw="copy" disabled/);
+  assert.match(records(),/核对范围：全部群 · 2 位玩家/);
+  assert.doesNotMatch(records(),/data-gw="record-confirm"/);
   assert.match($('ga-panel-6').querySelector('.panel__header').innerHTML,/data-tab="records" aria-selected="true"/);
   // Identity resolution has no note control or note payload; only current members compete.
   const stableTask=fetchedTask;
+  fetchedTask={...stableTask,players:players.map(row=>({...row,source_id:'ops-g1'}))};
+  await click('records',{id:'task'});
+  assertPlatformRecords();
+  fetchedTask=stableTask;await click('records',{id:'task'});
   const activeChoices=[{key:'a',group_name:'群甲',ori:'800000000(6001)',status:'群内成员'},
     {key:'b',group_name:'群乙',ori:'800000000(6001)',status:'群内成员'}];
   const ambiguous={...feedback[0],identity:null,identity_choices:activeChoices,identity_candidates:activeChoices,
@@ -423,7 +449,7 @@ async function verifyRuleEditSafety() {
   await click('record-exclude',{id:'response0'});
   assert.match(records(),/已排除该玩家在本任务中的全部奖励/);
   assert(records().indexOf('data-gw="record-restore-reward"')<records().indexOf('class="workflow-table-wrap gw-record-table"'),'restore action is above the table');
-  assert.match(records(),/复制范围：全部群 · 1 位玩家/);
+  assert.match(records(),/核对范围：全部群 · 1 位玩家 · 已排除 1 位玩家奖励/);
   assert.match(records(),/恢复该玩家奖励/);
   requestHook=async(url,options)=>{if(url.endsWith('/feedback/response0')){
     assert.equal(options.body.reward_excluded,false);fetchedTask=inactiveTask;return fetchedTask;
@@ -448,7 +474,7 @@ async function verifyRuleEditSafety() {
   }};
   await click('record-exclude',{id:'response0'});
   assert.match(records(),/恢复该玩家奖励/);
-  assert.match(records(),/复制范围：全部群 · 1 位玩家/);
+  assert.match(records(),/核对范围：全部群 · 1 位玩家 · 已排除 1 位玩家奖励/);
   requestHook=async(url,options)=>{if(url.endsWith('/feedback/response0')){
     assert.equal(options.body.reward_excluded,false);fetchedTask=unmatchedTask;return fetchedTask;
   }};
@@ -468,8 +494,9 @@ async function verifyRuleEditSafety() {
   fetchedTask={...stableTask,can_edit:false,feedback:[{...feedback[0],reward_excluded:true}],
     players:[{...players[0],reward_excluded:true,base:0,excellent:0,total:0}]};
   await click('records',{id:'task'});
-  assert.match(records(),/当前任务记录已确认，本范围没有可复制玩家/);
-  assert.match(records(),/data-gw="copy" disabled/);
+  assertPlatformRecords();
+  assert.match(records(),/当前任务记录已确认/);
+  assert.match(records(),/核对范围：全部群 · 0 位玩家 · 已排除 1 位玩家奖励/);
   assert.match(records(),/data-gw="record-restore-reward" disabled/);
   assert.doesNotMatch(records(),/gw-record-details/);
   const advIssue='同一玩家有不同 ADV，请明确选择记录账号';
@@ -494,51 +521,45 @@ async function verifyRuleEditSafety() {
   await $('gw-group').onchange({target:{value:'group_b'}});
   assert.match(records(),/群乙 · 1 位玩家/);
   assert(records().includes(players[1].player_id)&&!records().includes(players[0].player_id));
-  let clipboardFailure=false;
-  const payload={text:Array.from({length:12},(_,i)=>String(i)).join('\t'),html:'<table><tr>'+Array.from({length:12},(_,i)=>'<td>'+i+'</td>').join('')+'</tr></table>',columns:12,count:1,scope:'群乙'};
-  requestHook=async url=>{if(url.includes('/clipboard?')){if(clipboardFailure)throw Object.assign(new Error('任务已更新'),{status:409});return payload;}};
-  await click('copy');
-  assert.equal(clipboardWrites.at(-1),payload.text);
-  assert.match(requests.at(-1).url,/clipboard\?version=7&source_id=group_b$/);
-  assert(toasts.some(([message,type])=>type==='success'&&message.includes('已复制群乙，1 行')));
-  assert(!panel.innerHTML.includes('gw-copy-dialog'),'copy has no preview dialog');
-  ui.window.ClipboardItem=class {constructor(formats){this.formats=formats;}};
-  ui.navigator.clipboard.write=async items=>{
-    const formats=items[0].formats;
-    const [plain,html]=await Promise.all([formats['text/plain'],formats['text/html']]);
-    clipboardWrites.push({text:await plain.text(),html:await html.text()});
-  };
-  await click('copy');
-  assert.deepEqual(clipboardWrites.at(-1),{text:payload.text,html:payload.html},'plain text and HTML preserve one server result');
-  let release,startCopy;
-  const copyStarted=new Promise(resolve=>{startCopy=resolve;});
-  requestHook=url=>url.includes('/clipboard?')?new Promise(resolve=>{release=resolve;startCopy();}):undefined;
-  const copying=click('copy');
-  await copyStarted;
-  assert.equal(await ui.window.groupWorkflowMayLeave(),false,'leaving is blocked while the clipboard result is being prepared');
-  const beforeRequests=requests.length;await click('copy');
-  assert.equal(requests.length,beforeRequests,'double click does not issue a second copy request');
-  release(payload);await copying;
-  requestHook=async url=>{if(url.includes('/clipboard?'))throw Object.assign(new Error('公式目标未同步'),{status:409});};
-  const copiedCount=clipboardWrites.length;
-  await click('copy');
-  assert.equal(clipboardWrites.length,copiedCount);
-  assert.match(records(),/复制失败：公式目标未同步（HTTP 409）/);
+  assertPlatformRecords();
+  assert.deepEqual(Array.from(records().matchAll(/<td>([^<]*)<\/td>/g),m=>m[1]),
+    [stableTask.rules.payout_date,stableTask.rules.name,players[1].player_id,players[1].ori,'—','群内人员','是','','不适用','100','100','0']);
+  assert.match(records(),/<span>合计<\/span><strong>200 钻<\/strong>/);
   fetchedTask={...fetchedTask,version:8,confirmed_version:null,updated_at:'2026-10-29T02:00:00Z'};
   await poll();
-  assert.match(records(),/data-gw="copy" disabled/,'changed results must be confirmed again');
+  assert.match(records(),/data-gw="record-confirm"(?! disabled)/,'changed results must be confirmed again');
   assert.match(records(),/群乙 · 1 位玩家/,'background refresh preserves the selected group');
+  let rejectConfirm;
+  requestHook=url=>url.endsWith('/confirm')?new Promise((resolve,reject)=>{rejectConfirm=reject;}):undefined;
+  const confirming=click('record-confirm');
+  await new Promise(setImmediate);
+  assert.equal(typeof rejectConfirm,'function');
+  assert.equal(requests.at(-1).options.body.expected_version,8);
+  assert.match(records(),/data-gw="record-confirm" disabled/);
+  assert.match(records(),/id="gw-group" disabled/);
+  assert.equal(await ui.window.groupWorkflowMayLeave(),false,'leaving is blocked while confirmation is pending');
+  const beforeRequests=requests.length;await click('record-confirm');
+  assert.equal(requests.length,beforeRequests,'double click does not issue a second confirmation');
+  fetchedTask={...fetchedTask,version:9,updated_at:'2026-10-29T02:01:00Z'};
+  rejectConfirm(Object.assign(new Error('任务已更新'),{status:409}));await confirming;
+  assert.match(records(),/任务已更新（HTTP 409）/);
+  assert.match(records(),/群乙 · 1 位玩家/);
   requestHook=async(url,options)=>{
-    if(url.endsWith('/confirm')){assert.equal(options.body.expected_version,8);fetchedTask={...fetchedTask,confirmed_version:8};return fetchedTask;}
+    if(url.endsWith('/confirm')){
+      assert.equal(options.method,'POST');assert.equal(options.body.expected_version,9);
+      fetchedTask={...fetchedTask,confirmed_version:9};return fetchedTask;
+    }
     if(url.endsWith('/roster')){fetchedTask={...fetchedTask,confirmed_version:null,confirmation_issues:[{kind:'roster',message:'合成名单读取失败'}],roster_error:'合成名单读取失败'};return{ok:false,task:fetchedTask};}
   };
-  await click('record-confirm');assert.match(records(),/当前任务记录已确认，可以复制/);
+  await click('record-confirm');assert.match(records(),/当前任务记录已确认/);
+  assert.doesNotMatch(records(),/data-gw="record-confirm"/);
+  assertPlatformRecords();
   await click('record-roster');
-  assert.match(records(),/合成名单读取失败/);assert.match(records(),/data-gw="copy" disabled/);
-  requestHook=undefined;fetchedTask={...fetchedTask,confirmation_issues:[],roster_error:'',can_edit:false,confirmed_version:8};
+  assert.match(records(),/合成名单读取失败/);assert.match(records(),/data-gw="record-confirm" disabled/);
+  requestHook=undefined;fetchedTask={...fetchedTask,confirmation_issues:[],roster_error:'',can_edit:false,confirmed_version:9};
   await click('records',{id:'task'});
   assert.match(records(),/data-gw="record-roster" disabled/,'read-only viewers cannot refresh or save');
-  assert.doesNotMatch(records(),/data-gw="copy" disabled/,'confirmed records remain copyable for authorized readers');
+  assertPlatformRecords();
   await $('gw-group').onchange({target:{value:'group_b'}});
   await click('record-response',{id:'response1'});
   assert.match($('ga-quality-profile-pane').innerHTML,/100000000000000001/,'source link opens the selected player: '+JSON.stringify(toasts.slice(-2)));
@@ -546,13 +567,15 @@ async function verifyRuleEditSafety() {
   assert.match(records(),/群乙 · 1 位玩家/,'returning from quality review retains the group filter');
   fetchedTask={...fetchedTask,players:[players[0]],feedback:[feedback[0]],updated_at:'2026-10-29T03:00:00Z'};
   await poll();
-  assert.match(records(),/原选群（当前无记录） · 0 位玩家/,'a vanished group never silently expands the copy scope');
-  assert.match(records(),/data-gw="copy" disabled/);
+  assert.match(records(),/原选群（当前无记录） · 0 位玩家/,'a vanished group never silently expands the selected scope');
+  assert.match(records(),/<td colspan="12">当前范围没有玩家记录。/);
+  assertPlatformRecords();
   fetchedTask={...fetchedTask,annotation:{...fetchedTask.annotation,complete:false}};
   const requestsBefore=requests.length;await click('records',{id:'task'});
   assert(toasts.at(-1)[0].includes('完成质量标注后'));
   assert.equal(requests.length,requestsBefore+2,'opening an unfinished task only fetches groups and task');
-  console.log('Task-record handlers passed: direct entry, 12 columns, scoped copy, rich clipboard, busy protection, stale versions, roster failures, read-only state and exact player navigation.');
+  assert(!requests.some(r=>r.url.includes('/clipboard')),'reviewing and confirming records never calls the old clipboard endpoint');
+  console.log('Task-record handlers passed: direct entry, 12 columns, group scope, confirmation, busy protection, stale versions, roster failures, read-only state and exact player navigation.');
 
   for(const filter of ['overall','question','adjustment'])$('ga-quality-'+filter+'-filter').value='all';
   const editableTask={...stableTask,feedback:[{...feedback[0],manual_quality:{label:'有效反馈',note:'人工说明'}},feedback[1]]};
@@ -593,9 +616,9 @@ async function verifyRuleEditSafety() {
   fetchedTask={...editableTask,quality_edit_lock:batch};
   await click('records',{id:'task'});
   assert.match(records(),/data-gw="record-roster" disabled/);
-  assert.doesNotMatch(records(),/data-gw="copy" disabled/,'confirmed locked records are still copyable');
+  assertPlatformRecords();
   assert.doesNotMatch(records(),/<select data-filter id="gw-group" disabled/);
-  assert.match(records(),/当前任务记录已确认，可以复制/);
+  assert.match(records(),/当前任务记录已确认/);
 
   const lockedUnconfirmed={...editableTask,confirmed_version:null,quality_edit_lock:batch,
     feedback:[{...feedback[0],issues:[{kind:'roster_identity',message:'合成名单待核对'}],reward_exclusion_available:true},feedback[1]],
@@ -609,7 +632,8 @@ async function verifyRuleEditSafety() {
     await click(action,{id:'response0'});
     assert.equal(requests.length,before,'locked mutation must not be sent: '+action);
   }
-  assert.match(records(),/锁定期间无法确认或复制/);
+  assert.match(records(),/锁定期间无法确认/);
+  assertPlatformRecords();
   await click('settings',{id:'task'});
   assert.match($('gw-content').innerHTML,/<input disabled data-rule="name"/);
   assert.match($('gw-content').innerHTML,/data-gw="save-settings" disabled/);
@@ -643,5 +667,5 @@ async function verifyRuleEditSafety() {
   await poll();
   assert.equal(draftField.value,'未保存的任务名');
   assert(!draftField.disabled&&!saveButton.disabled&&preDisabled.disabled);
-  console.log('Batch edit lock UI passed: pending and paid, protected jump, quality, rules, AI, task records, copy and draft recovery.');
+  console.log('Batch edit lock UI passed: pending and paid, protected jump, quality, rules, AI, task records and draft recovery.');
 })().catch(err=>{console.error(err);process.exitCode=1;});

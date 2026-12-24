@@ -47,7 +47,7 @@ async function settingsChecks(){
   const extract=name=>{const match=js.match(new RegExp('async function '+name+'\\([^)]*\\) \\{[\\s\\S]*?^\\}', 'm'));assert(match);return match[0];};
   vm.runInContext(extract('loadSystemSettings')+'\n'+extract('saveGroupManagementScope'),env.context);
   await env.context.loadSystemSettings();
-  assert.match(env.$('stab-content-system').innerHTML,/群组管理 · 个人查看范围/);
+  assert.match(env.$('stab-content-system').innerHTML,/质量标注与奖励整理 · 个人查看范围/);
   let input=env.$('setting-group-only-self');assert.equal(input.checked,false);
   input.checked=true;await env.context.saveGroupManagementScope(input);
   assert.equal(input.checked,true);assert.equal(input.disabled,false);assert.equal(saved.only_self,true);

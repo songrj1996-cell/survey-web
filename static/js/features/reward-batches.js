@@ -63,7 +63,7 @@ window.RewardBatches = (() => {
     const wizard=typeof rrGoStep==='function' ? $('rr-wizard') : null;
     if(wizard)$('rr-wizard-parking').append(wizard);
     const tabs=[['create','发起新发奖'],['batches','发奖批次记录'],['extras','其他奖励 / 导入 Excel']];
-    root.innerHTML=`<header class="rb-module-heading"><div class="workflow-heading"><div><h1 class="panel__title">奖励整理</h1><p class="panel__desc">明确选择日期与来源，核对最新名单，再保存发奖 TXT 批次。</p></div>${button('refresh','刷新奖励列表',false,false,'title="更新任务、其他奖励与导入记录；核对名单请点击读取最新名单并预览"')}</div>
+    root.innerHTML=`<header class="rb-module-heading"><div class="workflow-heading"><div><h1 class="panel__title">奖励整理</h1><p class="panel__desc">明确选择日期与来源，核对最新名单，再保存发奖 TXT 批次。</p></div>${window.GroupNav?.teamButton('rewards')||''}${button('refresh','刷新奖励列表',false,false,'title="更新任务、其他奖励与导入记录；核对名单请点击读取最新名单并预览"')}</div>
       <nav class="rb-feature-tabs" aria-label="奖励整理功能">${tabs.map(([id,label])=>button(id==='batches'?'history':'feature-tab',label,rewardTab===id,false,`data-tab="${id}" aria-current="${rewardTab===id}"`)).join('')}</nav></header><div id="rb-other"></div><div id="rb-body"></div>`;
     if(rewardTab==='batches'){renderHistory();return;}
     if(rewardTab==='extras'){
@@ -208,7 +208,7 @@ window.RewardBatches = (() => {
     const identity=p.identity_issues.map(issue=>'<article class="workflow-subcard"><strong>'+h(issue.player_id)+' · '+h(issue.task)+'</strong><p class="workflow-error">'+h(issue.message)+'</p>'+
       (issue.can_choose?'<select data-rb-identity="'+h(issue.row_id)+'" aria-label="选择 '+h(issue.player_id)+' '+h(issue.task)+' 的名单身份"><option value="">请选择匹配身份</option>'+
       issue.candidates.map(candidate=>'<option value="'+h(candidate.key)+'" '+(candidate.key===(choiceByRow[issue.row_id]??issue.selected_key)?'selected':'')+'>'+h(candidate.group_name)+' · '+h(candidate.ori)+' · '+h(candidate.status)+' · 第 '+candidate.row_number+' 行</option>').join('')+'</select>':
-      '<p class="workflow-muted">请在「名单来源」检查身份和群内状态，修正后重新读取名单。若确认本次无需发放，可勾选下方选项。</p>'+
+      '<p class="workflow-muted">请在「玩家管理」核对账号与在群状态。若确认本次无需发放，可勾选下方选项。</p>'+
       '<label class="rr-review-confirm"><input type="checkbox" data-rb-identity-skip="'+h(issue.row_id)+'" '+
       (choiceByRow[issue.row_id]===SKIP_IDENTITY_CHOICE?'checked':'')+'> 确认本次不发放（跳过该身份，移入「本次不发放」）</label>')+'</article>').join('');
     const conflicts=p.conflicts.map(conflict=>{

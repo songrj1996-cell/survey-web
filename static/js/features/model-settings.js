@@ -1,5 +1,7 @@
 // Administrator model configuration, draft editing, and version review.
 window.ModelSettings = (() => {
+  // The admin drawer uses the document. An embedded workspace supplies its own event root.
+  const surface = document.currentScript?.modelSettingsRoot || document;
   const copy = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
   const equal = (a, b) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
@@ -63,9 +65,10 @@ window.ModelSettings = (() => {
     review = null; editor = null; restoredFrom = null; conflict = false; merges = [];
     importedDraft = null;
   }
-  async function load({showCatalog = false, showSyncReport = false} = {}) {
-    root = document.getElementById('model-settings-root');
+  async function load({showCatalog = false, showSyncReport = false, initialTask = ''} = {}) {
+    root = surface.getElementById('model-settings-root');
     if (!root) return;
+    if (!saved && initialTask) task = initialTask;
     if (showCatalog) {
       tab = 'models';
       syncReportOpen = showSyncReport;
@@ -368,6 +371,12 @@ window.ModelSettings = (() => {
   function renderTasks() {
     const groups = [...new Set(saved.tasks.map(s => s.business))];
     const selected = saved.tasks.find(s => s.key === task), cfg = current();
+    const announcement = task === 'group_operations.announcement_translation';
+    const description = announcement
+      ? '任务和活动的英文、印尼语公告共用此配置。发布后下次翻译生效，已有译文和质量标注保持不变。'
+      : '仅调整此环节，其他环节独立配置';
+    const wait = cfg.timeout_seconds ?? (announcement ? 120 : null);
+    const attempts = cfg.max_http_attempts ?? (announcement && !cfg.fallbacks.length ? 2 : null);
     const options = [['all','全部',saved.tasks.length], ['dirty','已修改',changedTasks().length],
       ['warning','异常引用',saved.tasks.filter(s => taskWarning(s.key)).length]];
     return `<div class="ms-tasks-toolbar tasks-toolbar">
@@ -378,11 +387,11 @@ window.ModelSettings = (() => {
       <div class="model-settings-workspace">
         <nav class="model-settings-stages" aria-label="业务环节">${renderStages()}</nav>
         <section class="model-settings-editor">
-          <header class="ms-editor-head"><div><h3>${html(selected.label)}</h3><p class="model-settings-muted">${html(selected.business)} · 仅调整此环节，其他环节独立配置</p></div>
+          <header class="ms-editor-head"><div><h3>${html(selected.label)}</h3><p class="model-settings-muted">${html(selected.business)} · ${description}</p></div>
             ${taskChanged(task) ? button('撤销本环节修改', 'data-ms="discard-task"') : ''}</header>
           <div class="ms-primary-grid">${candidateFields(cfg.primary, -1)}</div>
           <details class="ms-adv-details" data-ms-advanced ${advanced ? 'open' : ''}>
-            <summary>高级设置 <span>输出 ${html(capacityLabel(cfg.primary.max_tokens))} tokens · 等待 ${html(cfg.timeout_seconds == null ? '原规则' : `${cfg.timeout_seconds} 秒`)} · 请求 ${html(cfg.max_http_attempts == null ? '原规则' : `${cfg.max_http_attempts} 次`)}</span></summary>
+            <summary>高级设置 <span>输出 ${html(capacityLabel(cfg.primary.max_tokens))} tokens · 等待 ${html(wait == null ? '原规则' : `${wait} 秒`)} · 请求 ${html(attempts == null ? '原规则' : `${attempts} 次`)}</span></summary>
             <div class="ms-adv-grid">
               ${field('主模型最大输出', `<input aria-label="主模型最大输出" type="number" min="1024" step="1" value="${html(cfg.primary.max_tokens)}" data-ms-candidate="-1" data-field="max_tokens">`)}
               ${field('单次最长等待', `<input aria-label="单次最长等待" type="number" min="1" step="1" placeholder="沿用原有规则" value="${html(cfg.timeout_seconds)}" data-ms-route="timeout_seconds">`, '<small>单位：秒</small>')}
@@ -488,7 +497,7 @@ window.ModelSettings = (() => {
           <span>${html(syncScheduleLabel(sync))}</span>
         </div>
         <div class="catalog-sync-actions">
-          ${button('调整自动同步', 'data-ms="adjust-sync"')}
+          ${surface === document ? button('调整自动同步', 'data-ms="adjust-sync"') : ''}
           ${button('立即同步', 'data-ms="sync"' + (syncDisabled ? ' title="请先处理模型配置草稿或冲突"' : ''), true, syncDisabled)}
         </div>
       </div>
@@ -721,6 +730,8 @@ window.ModelSettings = (() => {
   }
   function render() {
     if (!root || !saved) return;
+    // A field can change before the browser dispatches the queued details toggle.
+    advanced = root.querySelector('[data-ms-advanced]')?.open ?? advanced;
     const oldModal = root.querySelector('.ms-modal-dialog[open], .ms-review-dialog[open]');
     const modalScroll = oldModal?.scrollTop ?? 0;
     picker = null;
@@ -755,7 +766,6 @@ window.ModelSettings = (() => {
       ${editor ? modelForm() : reviewPanel()}
     </section>`;
     if (busy) root.querySelectorAll('button,input,select,textarea').forEach(el => {el.disabled = true;});
-    root.querySelector('[data-ms-advanced]')?.addEventListener('toggle', e => {advanced = e.target.open;});
     const modal = root.querySelector('.ms-modal-dialog, .ms-review-dialog');
     if (modal) {
       modal.addEventListener('cancel', e => {e.preventDefault();closeModal();});
@@ -908,8 +918,8 @@ window.ModelSettings = (() => {
       case 'reconcile':return action(reconcile);
     }
   }
-  document.addEventListener('click',e=>{if(e.target.closest('#model-settings-root'))handleClick(e).catch(()=>{error='操作未完成，草稿已保留，请重试。';busy=false;render();});});
-  document.addEventListener('change',e=>{
+  surface.addEventListener('click',e=>{if(e.target.closest('#model-settings-root'))handleClick(e).catch(()=>{error='操作未完成，草稿已保留，请重试。';busy=false;render();});});
+  surface.addEventListener('change',e=>{
     if(!root?.contains(e.target)||busy||!saved)return;
     const el=e.target;
     if(el.id==='ms-business'){
@@ -928,7 +938,7 @@ window.ModelSettings = (() => {
     }
     if(el.dataset.msRoute){startEdit();current()[el.dataset.msRoute]=el.value===''?null:Number(el.value);render();}
   });
-  document.addEventListener('input',e=>{
+  surface.addEventListener('input',e=>{
     if(!root?.contains(e.target)||busy)return;
     if(e.target.id==='ms-note')note=e.target.value;
     if(e.target.id==='ms-picker-search'){pickerResults(e.target.value);return;}
@@ -951,7 +961,7 @@ window.ModelSettings = (() => {
       editor[el.name]=el.name==='verified'?el.checked:el.name==='efforts'?el.value.split(/[,，]/).map(v=>v.trim()).filter(Boolean):['context_tokens','max_output_tokens'].includes(el.name)?(el.value===''?null:Number(el.value)):el.value;
     }
   });
-  document.addEventListener('submit',e=>{
+  surface.addEventListener('submit',e=>{
     if(e.target.getAttribute('id')!=='ms-model-form')return;e.preventDefault();if(busy)return;
     const m={...copy(editor)};delete m.original;
     const problems=[];
@@ -967,7 +977,7 @@ window.ModelSettings = (() => {
     message='模型目录已更新到草稿，尚未保存版本。';render();
     (trigger && root.querySelector(trigger) || root.querySelector('[data-ms="new-model"]'))?.focus({preventScroll:true});
   });
-  document.addEventListener('keydown',e=>{
+  surface.addEventListener('keydown',e=>{
     if(root?.contains(e.target)&&e.target.hasAttribute('data-ms-picker')&&['ArrowDown','ArrowUp'].includes(e.key)&&!busy){e.preventDefault();openPicker(Number(e.target.dataset.msPicker));return;}
     if(picker&&root?.contains(e.target)){
       if(e.key==='Escape'){e.preventDefault();closePicker(true);return;}
@@ -983,8 +993,8 @@ window.ModelSettings = (() => {
     const tabs=[...root.querySelectorAll('[data-ms-tab]')],i=tabs.indexOf(e.target),j=e.key==='Home'?0:e.key==='End'?tabs.length-1:(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length;
     e.preventDefault();tabs[j].click();root.querySelector('#'+tabs[j].id)?.focus();
   });
-  document.addEventListener('click',e=>{if(picker&&!e.target.closest('.ms-picker'))closePicker();});
-  document.addEventListener('focusin',e=>{if(picker&&!e.target.closest('.ms-picker'))closePicker();});
+  surface.addEventListener('click',e=>{if(picker&&!e.target.closest('.ms-picker'))closePicker();});
+  surface.addEventListener('focusin',e=>{if(picker&&!e.target.closest('.ms-picker'))closePicker();});
   window.addEventListener('beforeunload',e=>{if(hasDraft()){e.preventDefault();e.returnValue='';}});
   return {load, hasDraft, timeLabel, syncFrequencyLabel, syncScheduleLabel, applySyncStatus};
 })();

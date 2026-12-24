@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'self'">
+  <title>群组管理 · 调研分析平台</title>
+  <script>
+    // Old bookmarks also enter through the platform navigation.
+    if (window === window.top) {
+      const source = new URL(location.href), dest = new URL('/', location.origin);
+      for (const name of ['group', 'tab', 'calendarSource']) {
+        if (source.searchParams.has(name)) dest.searchParams.set(name, source.searchParams.get(name));
+      }
+      const page = source.searchParams.has('models') ? 'models' : source.hash.slice(1);
+      dest.hash = 'group/' + (page === 'settings' ? 'players' : page || 'home');
+      location.replace(dest);
+    } else if (parent.location.origin === location.origin) {
+      document.documentElement.dataset.theme = parent.document.documentElement.dataset.theme || 'dark';
+    }
+  </script>
+  <link rel="icon" href="/static/web-icon.jpg">
+  <link rel="stylesheet" href="/static/js/features/group-ops/base.css?v=4">
+  <link rel="stylesheet" href="/static/js/features/group-ops/home.css?v=9">
+  <link rel="stylesheet" href="/static/js/features/group-ops/calendar.css?v=9">
+  <link rel="stylesheet" href="/static/js/features/group-ops/players.css?v=5">
+  <link rel="stylesheet" href="/static/js/features/group-ops/tasks.css?v=4">
+  <link rel="stylesheet" href="/static/js/features/group-ops/quality.css?v=1">
+  <link rel="stylesheet" href="/static/js/features/group-ops/stats.css?v=1">
+  <link rel="stylesheet" href="/static/js/features/group-ops/rpt.css?v=1">
+  <link rel="stylesheet" href="/static/js/features/group-ops/rpt-tasks.css?v=1">
+  <link rel="stylesheet" href="/static/js/features/group-ops/rpt-people.css?v=1">
+  <link rel="stylesheet" href="/static/js/features/group-ops/rpt-notes.css?v=1">
+  <link rel="stylesheet" href="/static/js/features/group-ops/crew.css?v=1">
+  <link rel="stylesheet" href="/static/js/features/group-ops/crew-recruit.css?v=1">
+  <link rel="stylesheet" href="/static/js/features/group-ops/crew-handoff.css?v=1">
+  <link rel="stylesheet" href="/static/js/features/group-ops/workspace.css?v=1">
+  <link rel="stylesheet" href="/static/js/features/group-ops/entry.css?v=6">
+  <link rel="stylesheet" href="/static/js/features/group-ops/task-languages.css?v=1">
+</head>
+<body>
+  <div class="desk">
+    <header id="top"></header>
+    <main id="main"><div class="card pad">正在加载群组工作台…</div></main>
+  </div>
+  <div id="drawer" class="layer" onclick="if(event.target===this)closeDrawer()"></div>
+  <div id="modal" class="layer" onclick="if(event.target===this)closeModal()"></div>
+  <div id="toast" role="status"></div>
+  <dialog id="ops-problem" class="card pad">
+    <div class="stack">
+      <h2 id="ops-problem-title">暂时无法保存</h2>
+      <p id="ops-error"></p>
+      <p class="hint">重新载入会放弃尚未保存的更改。</p>
+      <div class="row">
+        <button class="btn" onclick="opsReload()">重新载入</button>
+        <button class="btn" id="ops-local" onclick="opsDraftDownload()">下载未保存的更改</button>
+        <button class="btn primary" id="ops-retry" onclick="opsRetry()">重试保存</button>
+      </div>
+    </div>
+  </dialog>
+  <script src="/static/js/core/time.js"></script>
+  <script src="/static/js/features/group-ops/workspace.js?v=31"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+.ops-roster-card p,.ops-source>p{margin-top:6px}
+.ops-source{border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.ops-source.active{border-color:color-mix(in srgb,var(--accent) 42%,var(--line));background:color-mix(in srgb,var(--soft) 35%,var(--surface))}
+#ops-show-feishu{margin-top:8px;padding-inline:0}
+#ops-show-feishu[aria-expanded=true] svg{transform:rotate(180deg)}
+.ops-roster #roster-sources-panel{margin-top:14px;padding-top:16px;border-top:1px solid var(--line);font-size:13px}
+.ops-roster .workflow-heading,.ops-roster .workflow-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.ops-roster .workflow-heading h2{font-size:15px}
+.ops-roster :is(.workflow-muted,.panel__desc){font-size:12px;color:var(--muted)}
+.ops-roster .workflow-card{margin-top:12px;border:1px solid var(--line);background:var(--surface);padding:14px;border-radius:10px;display:grid;gap:10px;grid-template-columns:minmax(0,1fr)}
+.ops-roster .workflow-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px}
+.ops-roster .workflow-wide{grid-column:1/-1}
+.ops-roster .workflow-field{display:grid;gap:5px;align-content:start}
+.ops-roster .workflow-card>.btn{justify-self:start}
+.ops-roster .workflow-table-wrap{overflow:auto;max-height:32vh}
+.ops-roster .workflow-badge{font-size:12px;color:var(--muted)}
+.ops-roster .workflow-empty{padding:12px 0;color:var(--muted)}
+.ops-roster .workflow-error{color:var(--red)}
+.ops-roster .btn--primary{background:var(--accent);color:white}
+.ops-roster :is(summary,a){color:var(--accent);cursor:pointer}
+@media(max-width:640px){.ops-roster .workflow-form-grid{grid-template-columns:minmax(0,1fr)}.ops-source{padding:12px}}

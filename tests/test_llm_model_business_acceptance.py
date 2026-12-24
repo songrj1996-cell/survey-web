@@ -304,9 +304,35 @@ class BusinessAcceptanceTests(AcceptanceCase):
         self.assertIn("qa_done", [event["type"] for event in qa], qa)
         self.assert_usage(["quick.qa"])
 
-    async def test_all_44_published_stages_reach_transport_with_independent_options(self):
+    async def test_announcement_uses_published_backup_then_new_model_on_next_click(self):
+        from app.schemas.group_operations import TaskCopyTranslation
+        from app.services import group_ops_translation as translation
+
+        key = "group_operations.announcement_translation"
+        self.answers[key] = {"en": "Survey [[G0]]", "id": "Survei [[G0]]"}
+        self.failures[key] = "503"
+        self.stack.enter_context(patch.object(config, "GROUP_OPS_SANDBOX", False))
+        self.stack.enter_context(patch.object(translation, "require_background_llm_api_key", return_value=FIXTURE_KEY))
+        self.stack.enter_context(patch.object(translation.ops, "_get_user_permission_levels", return_value={
+            "roster": "use", "reward": "use", "annotate": "use",
+        }))
+        request = Request({"type": "http", "method": "POST", "path": "/api/group-operations/translate", "headers": []})
+        body = TaskCopyTranslation(text="问卷 【问卷链接】", targets=["en", "id"], workspace=translation.ops._key(LOGIN))
+        first = await translation.translate_task_copy(body, LOGIN, request=request)
+        self.assertEqual(first["translations"], {"en": "Survey 【问卷链接】", "id": "Survei 【问卷链接】"})
+        self.assertEqual([c["model"].rsplit("-", 1)[-1] for c in self.calls], ["primary", "backup"])
+        self.assert_usage([key], missing=1)  # The simulated 503 reports no token counts.
+
+        await self.publish("b")
+        self.calls.clear()
+        self.failures.clear()
+        self.assertEqual(await translation.translate_task_copy(body, LOGIN, request=request), first)
+        self.assertEqual([c["model"] for c in self.calls], [configuration("b")["tasks"][key]["primary"]["model"]])
+        self.assert_usage([key], version=2)
+
+    async def test_all_published_stages_reach_transport_with_independent_options(self):
         self.answers = {key: "synthetic answer" for key in configuration()["tasks"]}
-        recorder = llm_usage.start_llm_usage_task(LOGIN, category="other", action="44 环节验收")
+        recorder = llm_usage.start_llm_usage_task(LOGIN, category="other", action="发布环节验收")
         async with settings.model_operation_scope():
             with bind_llm_api_key(FIXTURE_KEY), bind_llm_attempt_observer(recorder.on_attempt_event):
                 for stage in self.answers:
@@ -315,7 +341,8 @@ class BusinessAcceptanceTests(AcceptanceCase):
                     self.assertEqual(answer, "synthetic answer")
                     self.assertEqual(self.stage_for_model(model), stage)
         recorder.finish("completed")
-        self.assertEqual(len(self.calls), 44)
+        self.assertIn("group_operations.announcement_translation", self.answers)
+        self.assertEqual(len(self.calls), len(self.answers))
         self.assert_usage(self.answers)
         self.assertTrue(all(PRIVATE_MATERIAL in json.dumps(c, ensure_ascii=False) for c in self.calls))
 

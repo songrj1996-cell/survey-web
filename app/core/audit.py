@@ -10,7 +10,7 @@ AUDIT_FEATURES = [
     {"key": "interview", "label": "访谈报告"},
     {"key": "quant", "label": "定量分析"},
     {"key": "annotate", "label": "质量标注"},
-    {"key": "roster", "label": "名单来源"},
+    {"key": "roster", "label": "玩家管理"},
     {"key": "comment", "label": "评论分析"},
     {"key": "reward", "label": "奖励整理"},
     {"key": "report", "label": "报告导出与追问"},

@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from app.core import config
 from app.core.llm_model_registry import (
+    ANNOUNCEMENT_TRANSLATION,
     LEGACY_TASK_INHERITANCE,
     RETIRED_TASK_KEY,
     active_model_configuration,
@@ -145,7 +146,8 @@ async def import_model_settings_draft(request: ImportModelSettingsRequest) -> di
     compatibility_notes = []
     if RETIRED_TASK_KEY in imported["tasks"]:
         compatibility_notes.append(f"已忽略停用环节「{RETIRED_TASK_KEY}」。")
-    projected_tasks = active_model_configuration(imported)["tasks"]
+    # Importing a pre-announcement export must not replace an administrator's selection.
+    projected_tasks = active_model_configuration(imported, include_new=False)["tasks"]
     for key, settings in baseline["tasks"].items():
         if key not in projected_tasks:
             projected_tasks[key] = settings
@@ -155,6 +157,13 @@ async def import_model_settings_draft(request: ImportModelSettingsRequest) -> di
             compatibility_notes.append(f"环节「{labels[key]}」已沿用导入包中的「{labels[source]}」。")
 
     models = imported["models"] if request.scope == "full" else baseline["models"]
+    if request.scope == "full" and ANNOUNCEMENT_TRANSLATION not in imported["tasks"]:
+        preserved = projected_tasks[ANNOUNCEMENT_TRANSLATION]
+        needed = {candidate["model"] for candidate in [preserved["primary"], *preserved["fallbacks"]]}
+        missing = needed - {model["id"] for model in models}
+        models = [*models, *(m for m in baseline["models"] if m["id"] in missing)]
+        if len(models) > 200:
+            _reject_model_import(["保留公告翻译所用模型后目录超过 200 项，请先精简导入包。"])
     configuration = ModelConfiguration(models=models, tasks=projected_tasks).model_dump()
     check = check_configuration(configuration, baseline)
     if request.scope == "full":
@@ -374,6 +383,8 @@ def model_operation(function=None, *, resume_from=None, persist_result=False, bu
 
 def _configured_task(configuration: dict, key: str):
     tasks = configuration["tasks"]
+    if key == ANNOUNCEMENT_TRANSLATION and key not in tasks:
+        return active_model_configuration(configuration)["tasks"][key]
     return tasks.get(key, tasks.get(LEGACY_TASK_INHERITANCE.get(key)))
 
 

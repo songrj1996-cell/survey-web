@@ -85,7 +85,7 @@ def create_task(rules: TaskRules, login: dict | None) -> dict:
     identifier = uuid.uuid4().hex
     task = {
         "id": identifier, **owner_identity(login), "created_at": now(), "updated_at": now(),
-        "version": 1, "rules": _rules_metadata(rules), "confirmed_version": None,
+        "version": 1, "rules": _rules_metadata(rules, login=login), "confirmed_version": None,
         "feedback": [], "uploads": [], "mapping": None, "headers": [],
         "duplicate_decisions": {}, "player_adv": {}, "events": [], "runs": [], "run": None,
         "roster_snapshot": None, "roster_error": "", "ai_confirmation_complete": False,
@@ -125,7 +125,7 @@ def _invalidate_model(row: dict) -> None:
         row.pop(key, None)
 
 
-def _rules_metadata(rules, previous=None):
+def _rules_metadata(rules, previous=None, *, login=None):
     updated = rules.model_dump(mode="json")
     previous = previous or {}
     identifiers = updated.get("group_source_ids")
@@ -137,22 +137,25 @@ def _rules_metadata(rules, previous=None):
         previous_ids = [previous["group_source_id"]] if previous.get("group_source_id") else []
     previous_names = dict(zip(previous_ids, previous.get("group_names") or [previous.get("group_name", "")]))
     names = []
+    available = {}
+    if identifiers:
+        from app.services.roster_sources import group_options
+        available = {g["id"]: g["name"] for g in group_options(login)}
     for identifier in identifiers:
-        source = store.read("sources", identifier)
-        if source and source.get("enabled"):
-            names.append(source["name"])
+        if identifier in available:
+            names.append(available[identifier])
         elif identifier in previous_ids:
             names.append(previous_names.get(identifier, identifier))
         else:
-            raise HTTPException(422, "任务归属群组已停用或不存在，请重新选择")
+            raise HTTPException(422, "任务归属群组已停用或不存在，请重新选择平台群组")
     updated.update(group_source_ids=identifiers, group_names=names,
                    group_source_id=next(iter(identifiers), ""), group_name="、".join(names))
     return updated
 
 
-def _apply_rules(task, rules: TaskRules) -> dict:
+def _apply_rules(task, rules: TaskRules, login=None) -> dict:
     previous = task["rules"]
-    updated = _rules_metadata(rules, previous)
+    updated = _rules_metadata(rules, previous, login=login)
     if rules_locked(task) and any(previous.get(key) != value for key, value in updated.items() if key not in EDITABLE_SETTINGS):
         raise HTTPException(409, "新建配置已完成，数据校验、重复提交和标注依据不能修改；请新建任务")
     task["rules"] = updated
@@ -161,7 +164,7 @@ def _apply_rules(task, rules: TaskRules) -> dict:
 
 
 def update_rules(task_id, version, rules: TaskRules, login):
-    return _change(task_id, login, version, "修改任务规则", lambda task: _apply_rules(task, rules))
+    return _change(task_id, login, version, "修改任务规则", lambda task: _apply_rules(task, rules, login))
 
 
 def rules_locked(task):
@@ -199,7 +202,7 @@ def update_settings(task_id, request, login):
     def mutate(task):
         if not request.name.strip():
             raise HTTPException(422, "请填写任务名称")
-        details = _apply_rules(task, TaskRules(**{**task["rules"], **values}))
+        details = _apply_rules(task, TaskRules(**{**task["rules"], **values}), login)
         if updates_id_column:
             details.update(_update_id_column(task, request.id_col))
         return details
@@ -362,10 +365,19 @@ def _refresh_checks(task: dict) -> None:
             task["input_issues"].append({"kind": "mapping", "message": "请确认身份列和完整反馈题目列"})
         return
     snapshot = task.get("roster_snapshot")
+    # Preserve confirmed history. A pending task must recheck identities before
+    # confirming against a cached Feishu sheet. Early platform snapshots only
+    # identified themselves through the ops- group prefix.
+    legacy = (snapshot and snapshot.get("provider") != "platform"
+              and task.get("confirmed_version") != task.get("version")
+              and any(not s["id"].startswith("ops-") for s in snapshot.get("sources", ())))
+    if legacy:
+        snapshot = None
     entries = (snapshot or {}).get("entries", [])
     by_player = PlayerIdentityIndex((entry["player_id"], entry) for entry in entries)
     if not snapshot or task.get("roster_error"):
-        task["input_issues"].append({"kind": "roster", "message": task.get("roster_error") or "请读取已配置的飞书名单以核查身份"})
+        message = "旧名单已停用，请重新读取平台名单并核对玩家身份" if legacy else "请读取当前名单以核查身份"
+        task["input_issues"].append({"kind": "roster", "message": task.get("roster_error") or message})
     for row in task["feedback"]:
         edits = row["corrections"]
         row["player_id"] = str(edits.get("player_id", _cell(row, mapping["id_col"]))).strip()
@@ -393,7 +405,7 @@ def _refresh_checks(task: dict) -> None:
         if snapshot and row["player_id"] and not row["identity"]:
             message = ("多个名单条目均为群内成员，请选择所属群" if len(active) > 1 else
                        "匹配的名单条目均不在群内，可排除该玩家奖励" if candidates and row["reward_exclusion_available"] else
-                       "名单状态尚未识别，请维护名单来源后重新读取" if candidates else
+                       "名单状态尚未识别，请在玩家管理核对后重新读取" if candidates else
                        "名单中找不到 playerid，请核对名单后重新读取，或排除该玩家奖励")
             row["issues"].append({"kind": "roster_identity", "message": message})
         if row["identity"] and row["identity"].get("identity_error"):

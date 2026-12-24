@@ -1,0 +1,12 @@
+#ops-problem{width:min(500px,92vw);max-height:90vh;color:var(--text);overflow:auto}
+#ops-problem::backdrop{background:rgba(15,22,46,.35)}
+#ops-problem button[hidden]{display:none}
+#ops-save{white-space:nowrap}
+.identity strong,#ops-error{overflow-wrap:anywhere}
+.ops-migrate textarea{width:100%;min-height:160px;resize:vertical}
+.ops-migrate input[type=file]{height:auto;max-width:100%}
+.ops-migrate .table-wrap{max-height:280px}
+.ops-migrate pre{font:12px/1.6 Consolas,monospace;white-space:pre-wrap;word-break:break-word;margin:0}
+.ops-migrate,.ops-migrate .field{min-width:0}
+.ops-help{line-height:1.8}
+.ops-help b{display:block}

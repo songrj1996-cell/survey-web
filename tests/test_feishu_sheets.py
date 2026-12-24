@@ -1,37 +1,30 @@
 import asyncio
 from unittest.mock import AsyncMock, patch
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
-from test_group_tasks import WorkflowCase, LOGIN, entry
+from test_group_tasks import WorkflowCase, LOGIN
+from test_group_operations import person
 from app.core import config
 from app.integrations import feishu_sheets as sheets
+from app.routers import roster_sources as routes
 from app.schemas.roster_sources import RosterSourceInput
+from app.schemas.group_operations import OperationsUpdate
+from app.services import group_operations as ops
 from app.services import roster_sources as sources
 from app.storage import group_workflow as store
 
 
 class FeishuSheetsTests(WorkflowCase):
-    def test_formula_reference_preserves_raw_id_and_rejects_normalized_duplicates(self):
-        from copy import deepcopy
-        source = {**RosterSourceInput(name='测试群', spreadsheet_url='abcdefghij123456', sheet_id='sheet_a',
-                  player_col=0, ori_col=1, status_col=2).model_dump(), 'id': 'group_a', 'revision': 1,
-                  'sheet_title': '名单'}
-        source['formula'].update(mode='same_workbook', sheet_title='名单', target_spreadsheet='abcdefghij123456')
-        store.create('sources', source['id'], source)
-        raw_id = '\u202a' + entry()['player_id'] + '\u202c'
-        payload = {'spreadsheet': 'abcdefghij123456', 'sheet': {'title': '名单'},
-                   'values': [['playerid', 'ori', '状态'], [raw_id, '818043063(6389)', '群内人员']]}
-        before = deepcopy(payload)
-        with patch.object(sheets, 'read_sheet', AsyncMock(return_value=payload)):
-            reference = asyncio.run(sources.validate_formula_reference('group_a', {**LOGIN, 'token': 'fake'}))
-        self.assertEqual(reference['player_ids'][entry()['player_id']], raw_id)
-        self.assertEqual(payload, before)
-        payload['values'].append([entry()['player_id'], '818043064(6389)', '群内人员'])
-        with patch.object(sheets, 'read_sheet', AsyncMock(return_value=payload)):
-            with self.assertRaises(HTTPException) as caught:
-                asyncio.run(sources.validate_formula_reference('group_a', {**LOGIN, 'token': 'fake'}))
-        self.assertIn('重复 playerid', caught.exception.detail)
+    def test_old_formula_entry_cannot_read_saved_source_or_look_up_a_player(self):
+        with patch.object(store, "read", side_effect=AssertionError("unexpected configuration read")), \
+             patch.object(sheets, "read_sheet", side_effect=AssertionError("unexpected external read")):
+            for identifier in ("group_a", "ops-g1"):
+                with self.assertRaises(HTTPException) as caught:
+                    asyncio.run(sources.validate_formula_reference(identifier, LOGIN))
+                self.assertEqual(caught.exception.status_code, 410)
+                self.assertIn("玩家管理", caught.exception.detail)
 
     def test_urls_are_parsed_not_fetched_and_private_hosts_rejected(self):
         self.assertEqual(sheets.parse_reference("https://tenant.feishu.cn/wiki/abcdefghij123456?sheet=sheet_a"),("wiki","abcdefghij123456"))
@@ -59,46 +52,63 @@ class FeishuSheetsTests(WorkflowCase):
         with patch.object(sheets,"list_sheets",AsyncMock(side_effect=[[a],[b]])),patch.object(sheets,"read_range",AsyncMock(return_value=[[],[],[]])):
             with self.assertRaises(sheets.SheetsError):asyncio.run(sheets.read_sheet("abcdefghij123456","sheet_a","fake",max_column=2))
 
-    def test_source_mapping_header_drift_and_string_identity(self):
-        source={**RosterSourceInput(name="测试群",spreadsheet_url="abcdefghij123456",sheet_id="sheet_a",player_col=2,ori_col=0,status_col=1).model_dump(),"id":"group_a","revision":1,"expected_headers":{"0":"ori","1":"状态","2":"playerid"}}
-        payload={"spreadsheet":"abcdefghij123456","sheet":{"title":"名单"},"values":[["ori","状态","playerid"],["818043063(6389)","群内人员","1234567890123456789"]]}
-        with patch.object(sheets,"read_sheet",AsyncMock(return_value=payload)):
-            result=asyncio.run(sources._read_source(source,{**LOGIN,"token":"fake"}))
-        self.assertEqual(result["entries"][0]["player_id"],"1234567890123456789")
-        payload["values"][0][1]="新列"
-        with patch.object(sheets,"read_sheet",AsyncMock(return_value=payload)):
-            with self.assertRaises(sheets.SheetsError):asyncio.run(sources._read_source(source,{**LOGIN,"token":"fake"}))
+    def test_old_roster_routes_do_not_read_or_mutate_configuration(self):
+        app = FastAPI()
+        app.include_router(routes.router)
+        payload = RosterSourceInput(name="测试群", spreadsheet_url="abcdefghij123456", sheet_id="sheet_a",
+                                    player_col=0, ori_col=1, status_col=2).model_dump()
+        archived = {**payload, "id": "group_a", "revision": 1}
+        store.create("sources", archived["id"], archived)
+        base = "/api/roster-sources"
+        with patch.object(routes, "_current_login", AsyncMock(return_value=LOGIN)), \
+             patch.object(store, "read", side_effect=AssertionError("unexpected read")), \
+             patch.object(store, "list_records", side_effect=AssertionError("unexpected list")), \
+             patch.object(sheets, "_get", side_effect=AssertionError("unexpected external read")), \
+             TestClient(app) as client:
+            for response in (client.get(base),
+                             client.post(base + "/inspect", json={"spreadsheet_url": payload["spreadsheet_url"]}),
+                             client.post(base, json=payload),
+                             client.put(base + "/group_a", json={**payload, "enabled": False, "expected_revision": 1})):
+                self.assertEqual(response.status_code, 410, response.text)
+                self.assertIn("玩家管理", response.json()["detail"])
+                self.assertNotIn(payload["spreadsheet_url"], response.text)
+        self.assertEqual(store.list_records("sources"), [archived])
 
-    def test_one_failed_source_prevents_partial_snapshot(self):
-        for identifier in ("group_a","group_b"):
-            store.create("sources",identifier,{"id":identifier,"name":identifier,"sheet_id":"sheet_a","revision":1,"enabled":True})
-        result={"entries":[entry()],"spreadsheet":"book","sheet_title":"名单","read_at":"now"}
-        with patch.object(sources,"_read_source",AsyncMock(side_effect=[result,sheets.SheetsError("权限不足")])):
-            with self.assertRaises(HTTPException) as caught:asyncio.run(sources.read_roster_snapshot(LOGIN))
-        self.assertIn("group_b",caught.exception.detail)
-        self.assertEqual(store.list_records("snapshots"),[])
+    def test_legacy_selection_with_no_players_cannot_produce_partial_snapshot(self):
+        store.mutate("operations", ops.SHARED_ID, lambda doc: doc["state"].update(usePlatformRoster=False))
+        for identifier in ("group_a", "group_b"):
+            store.create("sources", identifier, {"id": identifier, "revision": 1, "enabled": True})
+        with patch.object(sheets, "_get", side_effect=AssertionError("unexpected external read")):
+            with self.assertRaises(HTTPException) as caught:
+                asyncio.run(sources.read_roster_snapshot(LOGIN))
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertIn("玩家管理", caught.exception.detail)
+            self.assertEqual(store.list_records("snapshots"), [])
 
     def test_same_layout_but_changed_values_rejects_mixed_revision(self):
         metadata=[{'sheet_id':'sheet_a','title':'名单','grid_properties':{'row_count':3,'column_count':3}}]
         with patch.object(sheets,'list_sheets',AsyncMock(return_value=metadata)),patch.object(sheets,'read_range',AsyncMock(side_effect=[sheets.RangeValues([[],[]],1),sheets.RangeValues([[]],2)])),patch.object(config,'FEISHU_SHEETS_RANGE_ROWS',2):
             with self.assertRaises(sheets.SheetsError):asyncio.run(sheets.read_sheet('abcdefghij123456','sheet_a','fake',max_column=2))
 
-    def test_numeric_long_id_is_flagged_and_text_keeps_leading_zero(self):
-        source={**RosterSourceInput(name='测试群',spreadsheet_url='abcdefghij123456',sheet_id='sheet_a',player_col=0,ori_col=1,status_col=2).model_dump(),'id':'group_a','revision':1}
-        payload={'spreadsheet':'abcdefghij123456','sheet':{'title':'名单'},'values':[['playerid','ori','状态'],[1234567890123456789,'818043063(6389)','群内人员'],['001234567890123456789','818043064(6389)','群内人员']]}
-        with patch.object(sheets,'read_sheet',AsyncMock(return_value=payload)):
-            result=asyncio.run(sources._read_source(source,{**LOGIN,'token':'fake'}))
-        self.assertIn('精度',result['entries'][0]['identity_error'])
-        self.assertEqual(result['entries'][1]['player_id'],'001234567890123456789')
-        self.assertEqual(result['entries'][1]['identity_error'],'')
+    def test_numeric_long_id_is_rejected_and_text_keeps_leading_zero(self):
+        def save(identifier):
+            ops.update(LOGIN, OperationsUpdate(workspace=ops.read(LOGIN, True)["workspace"], version=0,
+                                               change_id="identity_check", changes={"players": [
+                                                   dict(person(), id=identifier)]}))
 
-    def test_inaccessible_existing_source_can_be_disabled_but_not_reenabled(self):
-        from app.schemas.roster_sources import RosterSourceUpdate
-        payload=RosterSourceInput(name='测试群',spreadsheet_url='abcdefghij123456',sheet_id='sheet_a',player_col=0,ori_col=1,status_col=2).model_dump()
-        previous={**payload,'id':'group_a','revision':1,'spreadsheet':'abcdefghij123456','sheet_title':'名单','last_read_at':'old','row_count':2}
-        store.create('sources','group_a',previous)
-        with patch.object(sources,'_read_source',AsyncMock(side_effect=sheets.SheetsError('无权限'))) as remote:
-            result=asyncio.run(sources.save_source(RosterSourceUpdate(**{**payload,'enabled':False},expected_revision=1),LOGIN,'group_a'))
-            remote.assert_not_awaited()
-            self.assertEqual(result['last_read_status'],'已停用')
-            with self.assertRaises(HTTPException):asyncio.run(sources.save_source(RosterSourceUpdate(**payload,expected_revision=2),LOGIN,'group_a'))
+        with self.assertRaises(HTTPException) as caught:
+            save(1234567890123456789)
+        self.assertEqual(caught.exception.status_code, 422)
+        save("001234567890123456789")
+        snapshot = asyncio.run(sources.read_roster_snapshot(LOGIN))
+        self.assertEqual({e["player_id"] for e in snapshot["entries"]}, {"001234567890123456789"})
+        self.assertTrue(all(not e["identity_error"] for e in snapshot["entries"]))
+
+    def test_retired_source_endpoints_still_enforce_grants(self):
+        with patch.object(sources, "require_permission", side_effect=HTTPException(403, "无权访问")):
+            with self.assertRaises(HTTPException) as caught:
+                sources.list_sources(LOGIN)
+            self.assertEqual(caught.exception.status_code, 403)
+            with self.assertRaises(HTTPException) as caught:
+                asyncio.run(sources.save_source(None, LOGIN))
+            self.assertEqual(caught.exception.status_code, 403)

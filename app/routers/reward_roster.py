@@ -10,10 +10,10 @@ from app.services.reward_roster import (
     analyze_reward_session,
     create_reward_session,
     get_reward_session,
+    require_import,
     resolve_reward_conflicts,
     reward_workbook_template,
 )
-from app.services.group_access import require_record
 
 
 router = APIRouter()
@@ -31,7 +31,7 @@ async def download_reward_template(request: Request):
 
 async def _require_reward_session(request: Request, session_id: str) -> dict | None:
     login = await _require_feature(request, "reward")
-    require_record(get_reward_session(session_id), login, write=request.method != "GET")
+    require_import(get_reward_session(session_id), login, write=request.method != "GET")
     return login
 
 

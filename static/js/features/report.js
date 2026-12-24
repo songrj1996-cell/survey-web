@@ -3268,6 +3268,9 @@ state.feishu = {
 
 function applyPermGating() {
   const allowedModes = window.PlatformPermissions.apply(state.feishu);
+  $('btn-restart').style.display = currentMode === 'survey' && allowedModes.includes('survey') ? '' : 'none';
+  const entry = window.GroupNav?.entry(allowedModes);
+  if (entry) { switchMode(entry, {home:true}); return; }
   if (!allowedModes.includes(currentMode)) {
     if (allowedModes.length) switchMode(allowedModes[0]);
     else {

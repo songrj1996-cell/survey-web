@@ -1,0 +1,49 @@
+/* 批量清退 / 补员后的外部操作清单 */
+.ch-center{justify-content:center;padding-bottom:16px}
+.ch-toolbar{padding:18px 20px 10px}
+.ch-caption{padding:0 20px 16px}
+.ch-toolbar select{height:34px}
+.ch-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:normal;overflow-wrap:anywhere;max-width:280px;min-width:160px;margin-top:4px}
+.ch-meter{min-width:155px;font-size:12px}
+.ch-meter .bar{margin-top:7px}
+.ch-filter input[type=search]{width:245px}
+.ch-grid{border:1px solid var(--line);border-radius:11px}
+.ch-grid th,.ch-grid td{padding:12px 11px}
+.ch-grid .hint{margin-top:4px}
+.ch-grid th:first-child,.ch-grid td:first-child{padding-left:16px}
+.ch-grid tbody tr:has(input:checked) td{background:var(--soft)}
+.ch-grid tr.ch-void{color:var(--muted)}
+.ch-void .ch-action{text-decoration:line-through}
+.ch-grid input:disabled{cursor:not-allowed}
+.ch-text{white-space:pre-wrap;overflow-wrap:anywhere;min-width:120px;max-width:245px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+.ch-actions.row{gap:7px}
+.ch-foot{width:100%}
+.ch-foot b{white-space:nowrap}
+.ch-details{display:grid;grid-template-columns:138px minmax(0,1fr);gap:8px 15px;font-size:13px}
+.ch-details>div,.ch-event p{white-space:pre-wrap;overflow-wrap:anywhere}
+.ch-event{padding:11px 14px;border-radius:8px;background:var(--surface-2);font-size:13px}
+.ch-accounts{font-family:Consolas,monospace;width:100%}
+@media(max-width:680px){
+ .ch-toolbar{padding:14px 14px 8px}
+ .ch-caption{padding:0 14px 14px}
+ .ch-toolbar .seg button{padding:5px 7px}
+ .ch-toolbar select{padding:0 4px}
+ .ch-filter input[type=search]{width:100%}
+ .ch-foot{gap:5px}
+ .ch-foot .btn.small{padding-inline:7px}
+ .ch-details{grid-template-columns:108px minmax(0,1fr)}
+ .ch-grid th:nth-child(1),.ch-grid td:nth-child(1){position:sticky;left:0;background:var(--surface);z-index:1;border-right:1px solid var(--line)}
+ .ch-grid th:nth-child(1){background:var(--surface-2)}
+ .ch-actions{max-height:23vh;overflow:auto}
+}
+
+
+@media(max-width:680px){
+ .ch-grid table,.ch-grid tbody{display:block}.ch-grid thead{display:block;background:var(--surface-2)}.ch-grid thead tr{display:flex;align-items:center;padding:9px 12px;gap:10px}
+ .ch-grid thead th{display:none}.ch-grid thead th:first-child{display:flex;align-items:center;gap:10px;border:0;padding:0}.ch-grid thead th:first-child:after{content:"全选当前可处理成员"}
+ .ch-grid table tbody tr{display:grid;grid-template-columns:20px minmax(0,1fr) auto;padding:13px 12px;gap:5px 10px;align-items:start;border-top:1px solid var(--line)}
+ .ch-grid tbody tr:has(input:checked){background:var(--soft)}.ch-grid table tbody tr td{padding:0;border:0;white-space:normal;position:static;overflow-wrap:anywhere;background:transparent}
+ .ch-grid table tbody td:first-child{grid-area:1/1/3/2;padding:0;border:0;position:static}.ch-grid tbody td:nth-child(2){grid-area:1/2}.ch-grid tbody td:nth-child(2) .hint{display:inline;margin-left:8px}.ch-grid tbody td:nth-child(3){grid-area:2/2;display:flex;align-items:center;flex-wrap:wrap;gap:8px;color:var(--accent)}.ch-grid tbody td:nth-child(3) .hint{margin:0}.ch-grid tbody td:nth-child(4){grid-area:3/2/4/4;font-size:12px}.ch-grid tbody td:nth-child(5){grid-area:4/2/5/4}.ch-grid tbody td:nth-child(6){grid-area:5/2/6/4;display:flex;gap:8px}.ch-grid tbody td:last-child{grid-area:1/3/3/4;align-self:center}
+ .ch-grid .ch-text{max-width:100%;min-width:0}.ch-grid .ch-text:empty{display:none}
+ .ch-grid tbody td:first-child input{margin:3px 0}.ch-filter{gap:9px}
+}

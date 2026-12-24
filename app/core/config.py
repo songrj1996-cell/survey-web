@@ -645,6 +645,12 @@ DEFAULT_REPORT_SOURCE_TRANSLATION_SYSTEM = """你是用户研究原始反馈的�
 DATA_DIR = os.getenv("DATA_DIR") or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 GROUP_WORKFLOW_DATA_DIR = Path(DATA_DIR) / "group_workflow"
+GROUP_OPS_POLL_SECONDS = max(5, _env_int("GROUP_OPS_POLL_SECONDS", 60))
+GROUP_OPS_SANDBOX = _env_bool("GROUP_OPS_SANDBOX", False) and not FEISHU_LOGIN_REQUIRED
+GROUP_OPS_IMPORT_LIMIT = max(1024, _env_int("GROUP_OPS_IMPORT_LIMIT", 16 * 1024 * 1024))
+# Keep short announcements independent from report generation and grading models.
+LLM_GROUP_OPS_TRANSLATION_MODEL = os.getenv("LLM_GROUP_OPS_TRANSLATION_MODEL", "deepseek-v4-flash").strip()
+LLM_GROUP_OPS_TRANSLATION_MAX_TOKENS = max(1024, _env_int("LLM_GROUP_OPS_TRANSLATION_MAX_TOKENS", 16000))
 
 FEISHU_NAVIGATION_DATA_DIR = Path(DATA_DIR) / "feishu_navigation"
 REPORT_SOURCE_TRANSLATIONS_DIR = Path(DATA_DIR) / "report_source_translations"

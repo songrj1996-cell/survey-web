@@ -15,7 +15,7 @@ from app.services.group_access import can_read, record_scope, require_record
 from app.services.reward_roster import _build_conflicts, _build_result, _parse_account, analyze_reward_session, get_reward_session, delete_import, import_is_ready
 from app.services.auth import _get_user_permission_levels
 from app.core import config
-from app.services.roster_sources import read_roster_snapshot
+from app.services.roster_sources import current_revisions, group_options, read_roster_snapshot
 from app.services.task_records import aggregate_players
 from app.storage import group_workflow as store
 
@@ -101,7 +101,7 @@ def choices(login):
             **{key: record.get(key) for key in ("id", "filename", "owner_name", "analysis_request", "created_at")},
             "estimated_totals": dict(totals), "can_delete": may_write, "selectable": may_write,
         })
-    groups = [{"id": source["id"], "name": source["name"]} for source in store.list_records("sources") if source["enabled"]]
+    groups = group_options(login)
     default_names = _default_batch_names(ledger["batches"].values())
     return {"tasks": available, "other_rewards": others, "imports": imports, "groups": groups,
             "batches": [{**{key: batch.get(key) for key in ("id", "created_at", "owner_name", "dates", "total_diamonds", "unique_accounts")},
@@ -115,6 +115,8 @@ async def create_other_reward(request, login):
     if not request.reason.strip() or not request.player_id.strip():
         raise HTTPException(422, "请填写 playerid 和奖励原因")
     snapshot = await read_roster_snapshot(login)
+    if request.source_id not in {source["id"] for source in snapshot["sources"]}:
+        raise HTTPException(422, "所属群已停用或不存在，请刷新后重新选择平台群组")
     candidates = [row for row in snapshot["entries"] if row["source_id"] == request.source_id and row["player_id"] == request.player_id.strip()]
     chosen = [row for row in candidates if row["key"] == request.candidate_key] if request.candidate_key else candidates
     if len(chosen) != 1 or chosen[0]["identity_error"]:
@@ -146,7 +148,7 @@ async def create_other_rewards_bulk(request, login):
         return replay(saved)
     snapshot = await read_roster_snapshot(login)
     if request.source_id not in {source["id"] for source in snapshot["sources"]}:
-        raise HTTPException(422, "所属群已停用或不存在，请刷新后重新选择")
+        raise HTTPException(422, "所属群已停用或不存在，请刷新后重新选择平台群组")
     by_player = PlayerIdentityIndex(
         (row["player_id"], row) for row in snapshot["entries"] if row["source_id"] == request.source_id
     )
@@ -277,6 +279,12 @@ def _collect_sources(selection, login):
 
 
 def _reconcile(rows, snapshot, identity_choices):
+    # Do not turn rewards from retired groups into missing players that could
+    # be silently skipped and claimed.
+    available = {s["id"] for s in snapshot["sources"]}
+    if any(r.get("source_kind") == "other" and r.get("source_id")
+           and r["source_id"] not in available for r in rows):
+        raise HTTPException(409, "所选其他奖励来自另一份名单，请在玩家管理核对群组和玩家编号，确认未发放后按平台群组重新登记，再选择新记录预览")
     by_player = PlayerIdentityIndex((entry["player_id"], entry) for entry in snapshot["entries"])
     source_ids_by_name = defaultdict(set)
     for source in snapshot["sources"]:
@@ -300,7 +308,7 @@ def _reconcile(rows, snapshot, identity_choices):
             if len(group_ids) == 1:
                 source_id = next(iter(group_ids))
             else:
-                group_issue = f"导入所属群组“{import_group}”未唯一匹配当前名单来源"
+                group_issue = f"导入所属群组“{import_group}”未唯一匹配平台群组，请核对表格群组名称后重新导入"
         candidates = []
         if not group_issue:
             accept_source = (lambda entry: entry["source_id"] == source_id) if source_id else None
@@ -344,9 +352,9 @@ def _reconcile(rows, snapshot, identity_choices):
         row.update(identity=identity, account=ori, uid=uid, zoneid=zoneid, sheet=identity["group_name"])
         before = row.get("previous_identity") or {"ori": row.get("previous_account", ""), "status": row.get("previous_status", "")}
         def comparable_status(value):
-            if value in ("群内人员", "群内成员"):
+            if value in ("群内人员", "群内成员", "在群"):
                 return "in_group"
-            if value in ("已退群", "退群", "不在群内"):
+            if value in ("已退群", "退群", "不在群内", "已离群"):
                 return "out_of_group"
             return value
         changed_fields = []
@@ -483,9 +491,9 @@ async def generate_batch(identifier, request, login):
         if current["revision"] != request.expected_revision:
             raise HTTPException(409, "预览已更新，请重新核对")
         # Configuration and all selected task versions are rechecked while holding the commit lock.
-        revisions = {s["id"]: s["revision"] for s in store.list_records("sources") if s["enabled"]}
+        revisions = current_revisions(login)
         if revisions != {s["id"]: s["revision"] for s in snapshot["sources"]}:
-            raise HTTPException(409, "名单来源配置刚刚变化，请重新预览")
+            raise HTTPException(409, "平台名单刚刚变化，请重新预览")
         for import_id in current["selection"]["imported_session_ids"]:
             imported = store.read("imports", import_id)
             if not imported or imported.get("deleted_at"):

@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 import httpx
 from pydantic import ValidationError
 
-from test_group_tasks import WorkflowCase, LOGIN, snapshot
+from test_group_tasks import SyntheticSettlementCase, LOGIN, snapshot
 from app.core import config, security
 from app.schemas.group_tasks import TaskSettingsUpdate
 from app.schemas.requests import GroupManagementPreferencesPatch
@@ -22,7 +22,7 @@ ADMIN_B = {"email": "admin-b@example.test", "name": "管理员乙"}
 OTHER = {"email": "other@example.test", "name": "其他成员"}
 
 
-class GroupAdminAccessTests(WorkflowCase):
+class GroupAdminAccessTests(SyntheticSettlementCase):
     def setUp(self):
         super().setUp()
         self.enterContext(patch.object(security, "FEISHU_ADMIN_EMAILS", {ADMIN['email'], ADMIN_B['email']}))

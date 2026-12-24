@@ -9,7 +9,7 @@ import httpx
 from fastapi import FastAPI, HTTPException
 from openpyxl import Workbook
 
-from test_group_tasks import WorkflowCase, LOGIN, entry, snapshot
+from test_group_tasks import SyntheticSettlementCase, LOGIN, entry, snapshot
 from app.core import config, security
 from app.schemas.reward_roster import RewardAnalyzeRequest, RewardSheetMapping
 from app.schemas.reward_batches import RewardSelection, BatchResolution, BatchGenerate
@@ -17,7 +17,7 @@ from app.services import reward_roster as imports, reward_batches as rewards, ro
 from app.storage import group_workflow as store
 
 
-class RewardImportReviewTests(WorkflowCase):
+class RewardImportReviewTests(SyntheticSettlementCase):
     def upload_with_background(self, sheets, *, task='补发奖励', group='group_a'):
         workbook = Workbook()
         workbook.remove(workbook.active)
@@ -35,6 +35,19 @@ class RewardImportReviewTests(WorkflowCase):
         )
         imports.analyze_reward_session(uploaded['session_id'], request, latest_roster=True)
         return uploaded['session_id']
+
+    def test_shared_import_reads_peer_mapping_and_rejects_a_stale_save(self):
+        sid = self.upload_with_background({'Sheet1': 35})
+        stale = imports.get_reward_session(sid)
+        def peer_edit(record):
+            record['analysis_request']['background']['task_name'] = '同事核对'
+            record['revision'] += 1
+        store.mutate('imports', sid, peer_edit)
+        latest = imports.get_reward_session(sid)
+        self.assertEqual(latest['analysis_request']['background']['task_name'], '同事核对')
+        with self.assertRaises(HTTPException) as conflict:
+            imports._persist_import(stale)
+        self.assertEqual(conflict.exception.status_code, 409)
 
     def test_saved_background_is_replayed_with_fresh_roster_after_session_reopen(self):
         sid = self.upload_with_background({'Sheet1': 35})
@@ -204,7 +217,8 @@ class RewardImportReviewTests(WorkflowCase):
         self.assertEqual(len(blocked['identity_issues']), 2)
 
     def test_multiple_active_choices_persist_and_duplicate_reward_stays_blocked(self):
-        sid, _ = self.upload()
+        sid, request = self.upload()
+        original = imports.get_reward_session(sid)['content']
         roster = snapshot([entry(), entry(source='group_b')])
         preview = self.preview(sid, roster)
         self.assertEqual(len(preview['identity_issues']), 2)
@@ -213,8 +227,9 @@ class RewardImportReviewTests(WorkflowCase):
         self.assertTrue(resolved['ready'])
         self.assertEqual(rewards.get_preview(preview['id'], LOGIN)['identity_choices'], choices)
         self.generate(resolved, roster)
-        # A fresh upload of the same file must not evade immutable source claims.
-        duplicate, _ = self.upload()
+        # Reuse the exact file. Rebuilding the ZIP can change its timestamps and source claim.
+        duplicate = imports.create_reward_session('奖励测试.xlsx', original, LOGIN)['session_id']
+        imports.analyze_reward_session(duplicate, request, latest_roster=True)
         with self.assertRaises(HTTPException): self.preview(duplicate, roster)
 
     def test_differences_use_real_excel_values_and_location(self):
@@ -280,10 +295,12 @@ class RewardImportReviewTests(WorkflowCase):
                 self.assertFalse(rewards.choices(LOGIN)['imports'][0]['can_delete'])
             self.assertEqual(asyncio.run(request(LOGIN)).status_code, 200)
 
-    def test_in_group_synonyms_keep_custom_status_mapping_authoritative(self):
-        source = {'eligible_statuses': ['群内人员'], 'ineligible_statuses': ['不在群内']}
-        self.assertTrue(roster_sources.status_eligibility('群内成员', source))
-        self.assertFalse(roster_sources.status_eligibility('不在群内', source))
-        self.assertIsNone(roster_sources.status_eligibility('待核实', source))
-        source['ineligible_statuses'].append('群内成员')
-        self.assertFalse(roster_sources.status_eligibility('群内成员', source))
+    def test_platform_membership_is_authoritative_even_if_old_mappings_disagree(self):
+        from test_group_operations import person
+        store.create("sources", "archived", {"enabled": True, "eligible_statuses": ["已离群"],
+                                            "ineligible_statuses": ["在群"]})
+        players = [person(), dict(person(), id="P2", active=False)]
+        store.mutate("operations", "team", lambda doc: doc["state"].update(players=players))
+        snapshot = asyncio.run(roster_sources.read_roster_snapshot(LOGIN))
+        self.assertEqual({(e["player_id"], e["status"], e["eligible"]) for e in snapshot["entries"]},
+                         {("P1", "在群", True), ("P2", "已离群", False)})

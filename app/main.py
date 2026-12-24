@@ -28,6 +28,7 @@ from app.services.auth import _current_login, _login_allowed
 from app.services.feishu_navigation_auto_update import navigation_lifespan
 from app.services.llm_model_catalog_sync import catalog_sync_lifespan
 from app.services.group_task_runner import group_workflow_lifespan
+from app.services.group_operations import operations_lifespan
 from app.services.request_logging import RequestLoggingContextMiddleware
 from app.storage.sessions import _sweep_old_sessions
 
@@ -40,7 +41,8 @@ async def app_lifespan(app_instance):
     # 兼容 `python -m uvicorn` 与 `python server.py`：后者会在导入本模块后
     # 重新配置 Uvicorn logger，因此应用真正启动时再配置一次。
     configure_runtime_logging()
-    async with navigation_lifespan(app_instance), group_workflow_lifespan(app_instance), catalog_sync_lifespan(app_instance):
+    async with (navigation_lifespan(app_instance), group_workflow_lifespan(app_instance),
+                catalog_sync_lifespan(app_instance), operations_lifespan()):
         yield
 
 
@@ -105,11 +107,13 @@ from app.routers import (
     settings_api,
     survey,
     group_tasks,
+    group_operations,
     roster_sources,
     reward_batches,
 )
 
 app.include_router(group_tasks.router)
+app.include_router(group_operations.router)
 app.include_router(roster_sources.router)
 app.include_router(reward_batches.router)
 

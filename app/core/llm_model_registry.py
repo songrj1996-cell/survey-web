@@ -95,6 +95,9 @@ class TaskSpec:
     fallback_key: str | None = None
 
 
+ANNOUNCEMENT_TRANSLATION = "group_operations.announcement_translation"
+
+
 TASKS = (
     TaskSpec("survey.translation", "问卷分析-数据导入与题型识别", "问卷文本翻译", "LLM_COLUMN"),
     TaskSpec("survey.columns", "问卷分析-数据导入与题型识别", "题型识别", "LLM_COLUMN"),
@@ -126,9 +129,11 @@ TASKS = (
     *(TaskSpec("interview_v2." + key, "访谈报告-V2 分组映射", label, "INTERVIEW_V2_" + prefix, fallback_key="INTERVIEW_V2_MODEL_FALLBACKS")
       for key, label, prefix in (("attribute", "证据归属", "ATTRIBUTE"), ("dossier", "玩家档案", "DOSSIER"),
                                  ("analysis", "综合分析", "ANALYSIS"), ("report", "报告写作", "REPORT"), ("audit", "报告审校", "REPORT_AUDIT"))),
-    TaskSpec("other.announcement", "质量标注", "任务公告规则提取", "LLM_TASK_ANNOUNCEMENT", "", "LLM_TASK_ANNOUNCEMENT_MAX_TOKENS", ""),
-    *(TaskSpec("annotate." + key, "质量标注", label, "LLM_ANNOTATE_" + prefix)
+    TaskSpec("other.announcement", "群组管理-质量标注", "任务公告规则提取", "LLM_TASK_ANNOUNCEMENT", "", "LLM_TASK_ANNOUNCEMENT_MAX_TOKENS", ""),
+    *(TaskSpec("annotate." + key, "群组管理-质量标注", label, "LLM_ANNOTATE_" + prefix)
       for key, label, prefix in (("ai", "AI 作答识别", "AI"), ("quality", "逐题质量标注", "QUALITY"), ("translation", "中文翻译", "TRANSLATION"))),
+    TaskSpec(ANNOUNCEMENT_TRANSLATION, "群组管理-公告翻译", "公告翻译", "LLM_GROUP_OPS_TRANSLATION",
+             reasoning_key="", tokens_key="LLM_GROUP_OPS_TRANSLATION_MAX_TOKENS", fallback_key=""),
     *(TaskSpec("comment." + key, "评论分析", label, "LLM_COMMENT_" + prefix,
                "LLM_COMMENT_" + ("FAST" if fast else "SYNTHESIS") + "_REASONING",
                "LLM_COMMENT_CLASSIFY_MAX_TOKENS" if key == "classify" else "LLM_COMMENT_MAX_TOKENS")
@@ -178,13 +183,31 @@ def environment_defaults() -> dict:
 RETIRED_TASK_KEY = "quick.summary"
 
 
-def active_model_configuration(configuration: dict) -> dict:
+def active_model_configuration(configuration: dict, *, include_new=True) -> dict:
     """Project persisted configurations onto the currently supported task catalog."""
     tasks = {key: value for key, value in configuration["tasks"].items() if key != RETIRED_TASK_KEY}
     for key, legacy_key in LEGACY_TASK_INHERITANCE.items():
         if key not in tasks and legacy_key in tasks:
             tasks[key] = deepcopy(tasks[legacy_key])
-    return {**configuration, "tasks": tasks}
+    models = configuration["models"]
+    if include_new and ANNOUNCEMENT_TRANSLATION not in tasks:
+        # Announcements had their own default before the settings UI existed.
+        # Upgrade the view only. Stored revisions and frozen jobs keep their exact contents.
+        defaults = environment_defaults()
+        settings = defaults["tasks"][ANNOUNCEMENT_TRANSLATION]
+        primary = settings["primary"]
+        identifier = primary["model"]
+        entry = next((item for item in models if item["id"] == identifier), None)
+        if identifier and not entry:
+            if len(models) < 200:
+                models = [*models, next(item for item in defaults["models"] if item["id"] == identifier)]
+            else:
+                # A full catalog must remain editable; do not silently substitute a different model.
+                primary["model"] = ""
+        if entry and entry.get("max_output_tokens"):
+            primary["max_tokens"] = min(primary["max_tokens"], entry["max_output_tokens"])
+        tasks[ANNOUNCEMENT_TRANSLATION] = settings
+    return {**configuration, "models": models, "tasks": tasks}
 
 
 def check_configuration(configuration: dict, baseline: dict, *, allow_retired=False) -> dict:
@@ -196,6 +219,7 @@ def check_configuration(configuration: dict, baseline: dict, *, allow_retired=Fa
     if allow_retired:
         actual.discard(RETIRED_TASK_KEY)
         accepted.append(expected - LEGACY_TASK_INHERITANCE.keys())
+        accepted.extend([keys - {ANNOUNCEMENT_TRANSLATION} for keys in accepted])
     if actual not in accepted:
         problems.append("业务环节清单与当前版本不一致，请重新加载配置后再编辑")
     models = {m["id"]: m for m in configuration["models"]}

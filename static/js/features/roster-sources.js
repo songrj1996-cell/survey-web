@@ -1,18 +1,23 @@
-window.RosterSources = (() => {
-  const root=$('roster-sources-panel'), api=window.workflowRequest, h=value=>esc(String(value??''));
+// Reuse one editor in group settings and for operators with only roster permissions.
+window.createRosterSources = ({root,api,h,workflowTime,showToast,canEdit,ask,onList}) => {
+  const $=id=>root.querySelector('#'+id);
   let sources=[], editing=null, metadata=[], headers=[], dirty=false;
-  window.rosterHasDraft=()=>dirty;
-  window.rosterMayLeave=async()=>{if(!dirty)return true;if(!await window.workflowConfirm('名单来源有未保存的修改，放弃后才会离开。'))return false;dirty=false;editing=null;return true;};
-  window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
+  const mayLeave=async()=>{if(!dirty)return true;if(!await ask('飞书名单配置尚未保存，确定放弃修改？'))return false;dirty=false;editing=null;return true;};
   const button=(action,label,primary=false)=>`<button type="button" class="btn ${primary?'btn--primary':'btn--ghost'}" data-rs="${action}" ${action==='new'&&editing?'disabled':''}>${label}</button>`;
   async function open({home=false}={}){
-    if(home){if(!await window.rosterMayLeave())return;editing=null;metadata=[];headers=[];}
-    root.classList.remove('panel--hidden');try{sources=(await api('/api/roster-sources')).sources;render();}catch(e){showToast(e.message,'error');}
+    if(home){if(!await mayLeave())return;editing=null;metadata=[];headers=[];}
+    root.classList.remove('panel--hidden');
+    try{
+      sources=(await api('/api/roster-sources')).sources;
+      render();onList?.(sources);
+    }catch(e){
+      onList?.(null);root.textContent='飞书名单配置暂时无法读取，请稍后重试。';showToast(e.message,'error');
+    }
   }
   function render(){
-    root.innerHTML=`<div class="workflow-heading"><div><h1 class="panel__title">名单来源</h1><p class="panel__desc">配置群、工作表和各自的列结构。每次奖励预览与生成批次前，都会重新读取全部启用来源。</p></div>${PlatformPermissions.canUse('roster')?button('new','新增来源',true):''}</div>
-      <div id="rs-editor"></div><div class="workflow-source-grid">${sources.map(source=>`<article class="workflow-card"><div class="workflow-heading"><h2>${h(source.name)}</h2><span class="workflow-badge">${source.enabled?'已启用':'已停用'}</span></div><p>${h(source.sheet_title)} · 表头第 ${source.header_row} 行</p><p class="workflow-muted">playerid 第 ${source.player_col+1} 列 / ori 第 ${source.ori_col+1} 列 / 状态第 ${source.status_col+1} 列</p><p>最近读取：${source.last_read_at?h(workflowTime(source.last_read_at)):'尚未读取'} · ${h(source.last_read_status||'')}</p>${source.last_read_error?`<p class="workflow-error">${h(source.last_read_error)}</p>`:''}<p class="workflow-muted">${source.row_count??0} 个名单条目 · ${source.auth_mode==='user'?'操作者飞书身份':'应用身份'}</p><a href="${h(source.spreadsheet_url.startsWith('https://')?source.spreadsheet_url:'#')}" target="_blank" rel="noopener noreferrer">打开来源表格</a> ${PlatformPermissions.canUse('roster')?`<button class="btn btn--ghost" data-rs="edit" data-id="${source.id}" ${editing?'disabled':''}>编辑来源</button>`:''}</article>`).join('')||'<div class="workflow-empty">还没有名单来源。配置后，成员不需要为每个任务重复上传人员名单。</div>'}</div>`;
-    root.insertAdjacentHTML('beforeend',`<section class="workflow-card"><div class="workflow-heading"><div><h2>名单预览</h2><p class="workflow-muted">按保存的列映射读取示例行；实际标注与发奖读取完整名单，不受飞书页面筛选影响。</p></div></div><div class="workflow-toolbar"><label>名单来源 <select id="rs-preview-source" aria-label="预览名单来源">${sources.map(source=>`<option value="${source.id}">${h(source.name)}</option>`).join('')}</select></label>${sources.length?button('preview','查看名单示例'):''}</div><div id="rs-preview-content" class="workflow-muted">${sources.length?'选择来源后读取预览。':'请先配置名单来源。'}</div></section>`);
+    root.innerHTML=`<div class="workflow-heading"><div><h2 class="panel__title">${onList?'飞书名单配置':'群组设置 · 名单来源'}</h2><p class="panel__desc">飞书表格配置由团队共享。修改后会影响所有使用飞书名单的账号。</p></div>${canEdit()?button('new','新增来源',true):''}</div>
+      <div id="rs-editor"></div><div class="workflow-source-grid">${sources.map(source=>`<article class="workflow-card"><div class="workflow-heading"><h2>${h(source.name)}</h2><span class="workflow-badge">${source.enabled?'已启用':'已停用'}</span></div><p>${h(source.sheet_title)} · 表头第 ${source.header_row} 行</p><p class="workflow-muted">playerid 第 ${source.player_col+1} 列 / ori 第 ${source.ori_col+1} 列 / 状态第 ${source.status_col+1} 列</p><p>最近读取：${source.last_read_at?h(workflowTime(source.last_read_at)):'尚未读取'} · ${h(source.last_read_status||'')}</p>${source.last_read_error?`<p class="workflow-error">${h(source.last_read_error)}</p>`:''}<p class="workflow-muted">${source.row_count??0} 个名单条目 · ${source.auth_mode==='user'?'操作者飞书身份':'应用身份'}</p><a href="${h(source.spreadsheet_url.startsWith('https://')?source.spreadsheet_url:'#')}" target="_blank" rel="noopener noreferrer">打开来源表格</a> ${canEdit()?`<button class="btn btn--ghost" data-rs="edit" data-id="${source.id}" ${editing?'disabled':''}>编辑来源</button>`:''}</article>`).join('')||'<div class="workflow-empty">还没有飞书名单来源。使用平台名单时无需配置。</div>'}</div>`;
+    root.insertAdjacentHTML('beforeend',`<section class="workflow-card"><div class="workflow-heading"><div><h2>名单预览</h2><p class="workflow-muted">按保存的列映射预览示例行。使用飞书名单时会读取完整名单，不受表格筛选影响。</p></div></div><div class="workflow-toolbar"><label>名单来源 <select id="rs-preview-source" aria-label="预览名单来源">${sources.map(source=>`<option value="${source.id}">${h(source.name)}</option>`).join('')}</select></label>${sources.length?button('preview','查看名单示例'):''}</div><div id="rs-preview-content" class="workflow-muted">${sources.length?'选择来源后读取预览。':'请先配置名单来源。'}</div></section>`);
     if(editing)renderEditor();
   }
   function options(value,optional=false){return `${optional?'<option value="">不映射</option>':'<option value="">请选择列</option>'}`+headers.map((title,i)=>`<option value="${i}" ${value===i?'selected':''}>第 ${i+1} 列 · ${h(title||'无标题')}</option>`).join('');}
@@ -47,7 +52,7 @@ window.RosterSources = (() => {
       }
       if(action==='new'){dirty=false;editing={name:'',spreadsheet_url:'',auth_mode:'user',enabled:true};metadata=[];headers=[];render();}
       if(action==='edit'){editing=structuredClone(sources.find(s=>s.id===b.dataset.id));metadata=[{sheet_id:editing.sheet_id,title:editing.sheet_title}];headers=Array(Math.max(editing.player_col,editing.ori_col,editing.status_col,editing.nickname_col||0)+1).fill('');Object.entries(editing.expected_headers||{}).forEach(([i,title])=>headers[+i]=title);render();}
-      if(action==='cancel'){if(!await window.rosterMayLeave())return;editing=null;dirty=false;render();}
+      if(action==='cancel'){if(!await mayLeave())return;editing=null;dirty=false;render();}
       if(action==='inspect'||action==='headers'){
         editing=collect();const data=await api('/api/roster-sources/inspect',{method:'POST',body:{spreadsheet_url:editing.spreadsheet_url,auth_mode:editing.auth_mode,sheet_id:action==='headers'?editing.sheet_id:'',header_row:editing.header_row}});
         metadata=data.sheets;if(data.headers)headers=data.headers;renderEditor();
@@ -63,5 +68,15 @@ window.RosterSources = (() => {
   });
   root.addEventListener('input',event=>{if(editing&&event.target.closest('#rs-editor')){dirty=true;editing=collect();}});
   root.addEventListener('change',event=>{if(editing&&event.target.closest('#rs-editor')){dirty=true;editing=collect();}});
-  return {open};
-})();
+  return {open,mayLeave,hasDraft:()=>dirty};
+};
+if(document.getElementById('roster-sources-panel')){
+  window.RosterSources=window.createRosterSources({
+    root:document.getElementById('roster-sources-panel'),api:window.workflowRequest,
+    h:value=>esc(String(value??'')),workflowTime:window.workflowTime,showToast:(...args)=>showToast(...args),
+    canEdit:()=>PlatformPermissions.canUse('roster'),ask:window.workflowConfirm
+  });
+  window.rosterHasDraft=window.RosterSources.hasDraft;
+  window.rosterMayLeave=window.RosterSources.mayLeave;
+  window.addEventListener('beforeunload',event=>{if(window.rosterHasDraft()){event.preventDefault();event.returnValue='';}});
+}

@@ -5,7 +5,9 @@ window.PlatformPermissions = (() => {
   const canUse = key => levels[key] === 'use';
   const tabs = feature => feature.tabs || (feature.tab ? [feature.tab] : []);
   const featureForTab = name => catalog.flatMap(group => group.children).find(feature => tabs(feature).includes(name));
+  const teamAccess = () => groupKeys().length > 0 && groupKeys().every(canUse);
   const canOpenTab = name => {
+    if (name === 'group_log') return teamAccess();
     const feature = featureForTab(name);
     if (!feature || !allowed(feature.key)) return false;
     return (!feature.admin_only || isAdmin || (isLocal && feature.allow_local_read === true))
@@ -53,6 +55,12 @@ window.PlatformPermissions = (() => {
       });
       section.hidden = !visible;
     });
+    const operations = window.GroupNav?.mount(teamAccess(), identity) || [];
+    const logs = document.getElementById('stab-group_log-nav');
+    if (logs && teamAccess()) {
+      logs.style.display = '';
+      settingsVisible = true;
+    }
     const settingsEntry = document.getElementById('nav-settings');
     if (settingsEntry) settingsEntry.hidden = !settingsVisible;
     document.querySelectorAll('[data-settings-group]').forEach(group => {
@@ -66,9 +74,26 @@ window.PlatformPermissions = (() => {
       const heading = document.getElementById('settings-page-heading');
       if (heading) heading.hidden = true;
     }
-    return catalog.flatMap(group => group.children.filter(f => !f.tab && allowed(f.key)).map(f => f.key));
+    return catalog.flatMap(group => [
+      ...(group.key === 'groups' ? operations : []),
+      ...group.children.filter(f => !f.tab && f.key !== 'roster' && allowed(f.key)).map(f => f.key)
+    ]);
   }
-  function tree(container, selected = [], disabled = false) {
+  function groupKeys() {
+    return (catalog.find(group => group.key === 'groups')?.children || [])
+      .filter(feature => !feature.admin_only).map(feature => feature.key);
+  }
+  function memberGrants(keys, saved = {}) {
+    const parts = groupKeys();
+    if (!parts.length || !parts.every(key => keys.includes(key) && saved[key] !== 'read')) return keys;
+    return [...keys.filter(key => !parts.includes(key)), 'groups'];
+  }
+  function selected(element) {
+    return [...element.querySelectorAll('[data-permission]')].flatMap(input =>
+      input.indeterminate ? input.legacyGrants || [] : input.checked ? [input.value] : []);
+  }
+  function tree(container, selected = [], disabled = false, saved = {}) {
+    selected = memberGrants(selected, saved);
     container.replaceChildren();
     catalog.forEach(group => {
       const children = group.children.filter(feature => !feature.admin_only);
@@ -77,6 +102,24 @@ window.PlatformPermissions = (() => {
       const legend = document.createElement('legend'), parentLabel = document.createElement('label');
       const parent = document.createElement('input'); parent.type = 'checkbox'; parent.disabled = disabled;
       parentLabel.append(parent, ' ' + group.label); legend.append(parentLabel); fieldset.append(legend);
+      if (group.key === 'groups') {
+        parent.value = parent.dataset.permission = 'groups';
+        parent.checked = selected.includes('groups');
+        parent.legacyGrants = selected.filter(key => children.some(item => item.key === key));
+        parent.indeterminate = !parent.checked && parent.legacyGrants.length > 0;
+        const hint = document.createElement('div');
+        hint.className = 'workflow-muted';
+        const explain = () => {
+          hint.textContent = parent.indeterminate
+            ? '保留原有部分权限。勾选可开放全部群组功能，再取消可移除群组权限。'
+            : '共同维护所有群组的成员、排期、备注和违规记录，处理质量标注与奖励。';
+        };
+        parent.onchange = () => { parent.indeterminate = false; explain(); };
+        explain();
+        fieldset.append(hint);
+        container.append(fieldset);
+        return;
+      }
       const countLabel = document.createElement('small'); countLabel.className = 'permission-count'; parentLabel.append(countLabel);
       children.forEach(feature => {
         const label = document.createElement('label'), input = document.createElement('input');
@@ -90,7 +133,7 @@ window.PlatformPermissions = (() => {
       inputs.forEach(input => input.onchange = update); update(); container.append(fieldset);
     });
   }
-  return {apply, allowed, canUse, tree, canOpenTab, featureForTab, canOpenSettings: () => settingsVisible, catalog: () => catalog, selected: element => [...element.querySelectorAll('[data-permission]:checked')].map(input => input.value)};
+  return {apply, allowed, canUse, tree, canOpenTab, featureForTab, canOpenSettings: () => settingsVisible, catalog: () => catalog, selected, memberGrants};
 })();
 
 window.workflowTime = value => {

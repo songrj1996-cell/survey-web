@@ -7,7 +7,7 @@ from fastapi import HTTPException
 import httpx
 from fastapi import FastAPI
 
-from test_group_tasks import WorkflowCase, LOGIN, entry, snapshot
+from test_group_tasks import WorkflowCase, SyntheticSettlementCase, LOGIN, entry, snapshot
 from app.schemas.group_tasks import TaskRules, FeedbackMapping, RunTask, ConfirmAI, DuplicateDecision, QualityOverride, TaskSettingsUpdate
 from app.schemas.reward_batches import RewardSelection, BatchGenerate
 from app.services import group_tasks as tasks, group_task_runner as runner, roster_sources, reward_batches
@@ -15,7 +15,7 @@ from app.services.task_records import clipboard_records
 from app.storage import group_workflow as store
 
 
-class WorkflowRestoreTests(WorkflowCase):
+class WorkflowRestoreTests(SyntheticSettlementCase):
     def create(self, ai=True, count=False, repeat=False):
         return tasks.create_task(TaskRules(name='完整流程验收',payout_date='2026-10-15',base_reward=50,
             excellent_reward=100,ai_detect=ai,requires_count=count,min_count=3 if count else None,allow_repeat=repeat),LOGIN)
@@ -73,6 +73,7 @@ class WorkflowRestoreTests(WorkflowCase):
         self.assertIsNone(task['feedback'][1]['count'])
 
     def test_group_is_metadata_only_and_disabled_source_cannot_be_newly_selected(self):
+        self.simulate_group_options()
         task=self.upload(self.create(ai=False))
         store.create('sources','label_group',{'id':'label_group','name':'任务归属记录群','enabled':True})
         updated=tasks.update_rules(task['id'],task['version'],TaskRules(**{**task['rules'],'group_source_id':'label_group','group_source_ids':['label_group'],'group_name':'伪造群名'}),LOGIN)
