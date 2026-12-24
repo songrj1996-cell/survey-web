@@ -1554,10 +1554,10 @@ function playerCaseText(element) {
 function playerCaseLabelKind(text) {
   text = text.trim();
   if (/^典型玩家案例\s*[:：]?$/.test(text)) return 'label';
-  return /^典型玩家案例\s*(?:[:：｜|]\s*\S|\n\s*R\d+)/.test(text) ? 'inline' : '';
+  return /^典型玩家案例\s*(?:[:：｜|]\s*\S|\n\s*[RP]\d+)/.test(text) ? 'inline' : '';
 }
 
-const playerCasePerson = /^R[0-9]+(?:\s*[:：｜|]|\s*(?:号)?玩家|\s+)/i;
+const playerCasePerson = /^[RP][0-9]+(?:\s*[:：｜|]|\s*(?:号)?玩家|\s+)/i;
 const playerCaseFollowUp = /^(?:该玩家|这位玩家|这名玩家)\s*(?:(?:也|还|又|进一步|特别|另外|再次)\s*)*(?:说|解释|说明|补充|提到|表示|指出|强调|回忆|描述|反馈|分享)/;
 const playerCaseExampleLead = /(?:例如|比如|如下|举例)\s*[:：]\s*$/;
 const playerCaseAnalysis = /^(?:(?:(?:从|由)\s*)?(?:这个|该|本|这一)(?:玩家)?案例|总体(?:而言|来看)|综上|本节小结|(?:小结|分析|结论|建议)\s*[:：])/;

@@ -55,11 +55,15 @@ window.QuickReportSources = (() => {
     return {host, ref, labels};
   }
 
+  function playerKey(label) {
+    return (label || '').replace(/^[RP]0*(?=\d)/, 'R');
+  }
+
   function distinctPlayers(labels) {
-    // The dossier treats R01 and R1 as the same player. Keep the first spelling.
+    // The dossier treats P00065, P65 and R65 as one player. Keep the first spelling.
     const players = new Map();
     for (const label of labels) {
-      const key = label.replace(/^R0+(?=\d)/, 'R');
+      const key = playerKey(label);
       if (!players.has(key)) players.set(key, label);
     }
     return [...players.values()];
@@ -70,13 +74,13 @@ window.QuickReportSources = (() => {
     const nodes = [];
     let node;
     while ((node = walker.nextNode())) {
-      if (node.data.includes('R') && !node.parentElement.closest('code,pre,a,button,script,style,.r-player-ref,.r-player-host,.r-cluster-host,[data-review-only]')) {
+      if (/[RP]\d/.test(node.data) && !node.parentElement.closest('code,pre,a,button,script,style,.r-player-ref,.r-player-host,.r-cluster-host,[data-review-only]')) {
         nodes.push(node);
       }
     }
     const refs = [];
     // Slash can join player labels, but a standalone path like q1/R2 isn't a reference.
-    const sequence = /(?<![A-Za-z0-9_/])R\d+(?![A-Za-z0-9_])(?:\s*[、，,/和与及]\s*R\d+(?![A-Za-z0-9_]))*/g;
+    const sequence = /(?<![A-Za-z0-9_/])[RP]\d+(?![A-Za-z0-9_])(?:\s*[、，,/和与及]\s*[RP]\d+(?![A-Za-z0-9_]))*/g;
     for (const text of nodes) {
       const fragment = document.createDocumentFragment();
       let start = 0;
@@ -88,7 +92,7 @@ window.QuickReportSources = (() => {
         start = to;
       }
       for (const match of text.data.matchAll(sequence)) {
-        const tokens = [...match[0].matchAll(/R\d+/g)];
+        const tokens = [...match[0].matchAll(/[RP]\d+/g)];
         const labels = distinctPlayers(tokens.map(token => token[0]));
         if (labels.length < 3) {
           for (const token of tokens) {
@@ -191,7 +195,8 @@ window.QuickReportSources = (() => {
       tabs.querySelectorAll('button').forEach(el => el.setAttribute('aria-pressed', String(el.dataset.sourceTab === tab)));
       refs.forEach(entry => {
         const {ref, host} = entry;
-        const active = tab === 'player' && (entry === group || ref.dataset.playerRef === selected);
+        const active = tab === 'player' && (entry === group ||
+          !!ref.dataset.playerRef && playerKey(ref.dataset.playerRef) === playerKey(selected));
         ref.classList.toggle('is-active', active);
         host.classList.toggle('is-active', active);
       });
@@ -428,7 +433,7 @@ window.QuickReportSources = (() => {
         }
       }
       for (const choice of switcher.children) {
-        choice.setAttribute('aria-pressed', String(choice.textContent === selected));
+        choice.setAttribute('aria-pressed', String(playerKey(choice.textContent) === playerKey(selected)));
       }
       if (group) {
         const index = group.labels.indexOf(selected);
@@ -468,7 +473,7 @@ window.QuickReportSources = (() => {
 
     async function openPlayer(ref, nextGroup = null) {
       if (!current()) return;
-      const samePlayer = ref === selected;
+      const samePlayer = playerKey(ref) === playerKey(selected);
       const groupChanged = group !== nextGroup;
       group = nextGroup;
       selected = ref;

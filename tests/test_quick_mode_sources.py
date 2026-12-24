@@ -191,6 +191,26 @@ class QuickModeSourcesTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(ref=ref), self.assertRaises(ValueError):
                 self.modes.report_player_dossier(report, ref)
 
+    def test_postwrite_p_references_resolve_exactly_to_their_frozen_players(self):
+        report = snapshot()
+        report["input_snapshot"]["source_questions"] = [{
+            "question_key": "1", "question": "合成体验", "question_type": "open_text",
+            "sources": [
+                {"response_id": f"q1/r{n}", "source_id": f"P{n:05d}", "text": f"合成回答{n}"}
+                for n in (65, 97, 169, 151)
+            ],
+        }]
+        original = deepcopy(report)
+        for n in (65, 97, 169, 151):
+            for ref in (f"P{n:05d}", f"P{n}", f"R{n}"):
+                with self.subTest(ref=ref):
+                    player = self.modes.report_player_dossier(report, ref)
+                    self.assertTrue(player["found"])
+                    self.assertEqual(player["player_label"], f"R{n}")
+                    self.assertEqual(player["source_id"], f"P{n:05d}")
+                    self.assertEqual([item["text"] for item in player["open_answers"]], [f"合成回答{n}"])
+        self.assertEqual(report, original)
+
     def test_page_search_by_player_text_and_question_with_version_wide_count(self):
         report = snapshot()
         for ref in ("R14", "r14", "P00014", "14"):

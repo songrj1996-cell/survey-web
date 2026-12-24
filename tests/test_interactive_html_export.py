@@ -430,6 +430,76 @@ class HtmlContentTests(InteractiveHtmlTestCase):
         self.assertRegex(page, r"<blockquote>\s*<p>普通引文。</p>\s*</blockquote>")
         self.assertRegex(page, r"<blockquote>\s*<p>后续引文。</p>\s*</blockquote>")
 
+    async def test_p_players_share_dossier_keys_and_keep_first_spelling_in_mixed_clusters(self):
+        labels = "P00065, P00097, P00169, P00151"
+        sample = frozen_report(
+            f"P00065、P65 与 R65。\n\n{labels}。\n\n"
+            "（R65/P00065、P00097和R169与P00151及P65等）。\n\n"
+            "AP00486 A_P486 P486b P486_A q1/P486 /P486 _P486 p486 "
+            "`P00486` [P00486](https://example.invalid/P00486)"
+        )
+        sample["input_snapshot"]["source_questions"][0]["sources"].extend([
+            {"response_id": f"1/r{n}", "source_id": f"P{n:05d}", "text": f"合成玩家答复{n}"}
+            for n in (65, 97, 169, 151, 486)
+        ])
+        original = deepcopy(sample)
+        page, players = await self.render(sample)
+        self.assertEqual(list(players), ["R65", "R97", "R169", "R151"])
+        self.assertEqual(players["R65"]["player_label"], "P00065")
+        self.assertEqual(players["R65"]["source_id"], "P00065")
+        for spelling in ("P00065", "P65", "R65"):
+            self.assertIn(f'data-player-ref="{spelling}"', page)
+        self.assertIn('data-cluster="P00065,P00097,P00169,P00151"', page)
+        self.assertIn('data-cluster="R65,P00097,R169,P00151"', page)
+        self.assertIn("P00065 等4人 ▾", page)
+        self.assertIn("4位玩家 ▾", page)
+        self.assertEqual(page.count('class="r-cluster-pill"'), 2)
+        self.assertNotIn('data-player-ref="P00486"', page)
+        self.assertNotIn("R486", players)
+        self.assertEqual(sample, original)
+        self.model.assert_not_called()
+
+    async def test_p_player_case_cards_cover_standalone_mixed_lists_and_follow_up(self):
+        sample = frozen_report(
+            "### 典型玩家案例\n\n- P00065：第一位。\n- R97 玩家第二位。\n\n"
+            "总体而言，普通分析。\n\n"
+            "> **典型玩家案例**\n>\n> P00065：举例：\n>\n> - 具体例子。\n>\n> 这位玩家还补充了一句。\n\n"
+            "典型玩家案例\nP00065：换行的案例。\n\n"
+            "典型玩家案例\n\n- P00065：混合列表。\n- 这条是分析。\n\n"
+            "```text\n典型玩家案例｜P00486：代码。\n```"
+        )
+        sample["input_snapshot"]["source_questions"][0]["sources"].extend([
+            {"response_id": f"1/r{n}", "source_id": f"P{n:05d}", "text": "合成答复"}
+            for n in (65, 97)
+        ])
+        page, players = await self.render(sample)
+        cards = re.findall(r'<section class="report-player-case"[^>]*>(.*?)</section>', page, re.S)
+        self.assertEqual(len(cards), 3)
+        self.assertIn('data-player-ref="P00065"', cards[0])
+        self.assertIn('data-player-ref="R97"', cards[0])
+        self.assertIn("具体例子。", cards[1])
+        self.assertIn("这位玩家还补充了一句。", cards[1])
+        self.assertIn("换行的案例。", cards[2])
+        self.assertNotRegex("".join(cards), "普通分析|混合列表|代码")
+        self.assertEqual(list(players), ["R65", "R97"])
+
+    async def test_unresolved_p_reference_stays_visible_without_hiding_resolved_players(self):
+        sample = frozen_report("P00001, P00002, P00486。")
+        page, players = await self.render(sample)
+        self.assertEqual(list(players), ["R1", "R2"])
+        self.assertNotIn('class="r-cluster-pill"', page)
+        self.assertIn('data-player-ref="P00001"', page)
+        self.assertIn('data-player-ref="P00002"', page)
+        self.assertNotIn('data-player-ref="P00486"', page)
+        self.assertIn(", P00486。", page)
+
+    def test_p_and_r_keys_agree_with_frozen_source_index_without_numeric_rounding(self):
+        for label in ("P00065", "P65", "R00065", "R65"):
+            with self.subTest(label=label):
+                self.assertEqual(self.html._key(label), "R65")
+        large = "123456789012345678901234567890"
+        self.assertEqual(self.html._key("P00" + large), "R" + large)
+
     async def test_standalone_player_case_boundaries_and_ordinary_quotes(self):
         sample = frozen_report(
             "### 典型玩家案例\n\n- R1：第一位。\n- R2 玩家第二位。\n\n"

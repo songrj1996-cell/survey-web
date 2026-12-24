@@ -554,7 +554,7 @@ $palette_css
   <!-- sources -->
   const players = JSON.parse(byId('player-data').textContent);
   const keys = Object.keys(players);
-  const keyOf = label => label.toUpperCase().replace(/^R0+(?=\d)/, 'R');
+  const keyOf = label => label.toUpperCase().replace(/^[RP]0*(?=\d)/, 'R');
   const refs = Array.from(reading.querySelectorAll('[data-player-ref], [data-cluster]'));
   const collapse = byId('sideCollapseBtn'), reopen = byId('reopenSideBtn');
   const dossier = byId('panePlayer'), side = byId('expSide');

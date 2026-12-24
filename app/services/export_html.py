@@ -31,19 +31,21 @@ from app.services.report_modes import (
 )
 from app.services.report_postwrite_inputs import is_postwrite
 from app.services.report_render import (
-    _CASE_ANALYSIS, _CASE_EXAMPLE_LEAD, _CASE_FOLLOW_UP, _CASE_LABEL, _CASE_PERSON,
+    _CASE_ANALYSIS, _CASE_EXAMPLE_LEAD, _CASE_FOLLOW_UP, _CASE_LABEL,
     _prep_export_md,
 )
 
 
 # Match report-sources.js. A slash is valid *between* references, never in q1/R2.
 _SEQUENCE = re.compile(
-    r"(?<![A-Za-z0-9_/])R([0-9]+)(?![A-Za-z0-9_])(?:\s*[、，,/和与及]\s*R[0-9]+(?![A-Za-z0-9_]))*"
+    r"(?<![A-Za-z0-9_/])[RP]([0-9]+)(?![A-Za-z0-9_])(?:\s*[、，,/和与及]\s*[RP][0-9]+(?![A-Za-z0-9_]))*"
 )
-_PLAYER = re.compile(r"R[0-9]+")
+_PLAYER = re.compile(r"[RP][0-9]+")
 _TRAILING_DENG = re.compile(r"\s*等(?=$|[\s，。、；：！？,.!?:;）)])")
 _CORE = re.compile(r"^(?:[一二三四五六七八九十0-9]+[、.．)）]\s*)?核心结论[:：]?$")
-_CASE_PREFIX = re.compile(r"^\s*典型玩家案例(?:\s*[:：｜|]\s*(?=\S)|\s*\n\s*(?=R\d+)|(?:\s*[:：])?\s*$)")
+_CASE_PREFIX = re.compile(r"^\s*典型玩家案例(?:\s*[:：｜|]\s*(?=\S)|\s*\n\s*(?=[RP]\d+)|(?:\s*[:：])?\s*$)")
+# Match report.js here without changing other export formats' case grouping.
+_CASE_PERSON = re.compile(r"^[RP][0-9]+(?:\s*[:：｜|]|\s*(?:号)?玩家|\s+)", re.IGNORECASE)
 _TAGS = frozenset(
     "h1 h2 h3 h4 h5 h6 p strong b em i del s u span br hr ul ol li blockquote pre code "
     "table thead tbody tr th td sup sub".split()
@@ -277,7 +279,7 @@ class _Body(HTMLParser):
             return
         if self.heading:
             self.heading[2].append(data)
-        if self.literal or "R" not in data:
+        if self.literal or not re.search(r"[RP][0-9]", data):
             self.parts.append(escape(data))
             return
         cursor = 0
