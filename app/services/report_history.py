@@ -10,6 +10,7 @@ import unicodedata
 
 from fastapi import HTTPException
 
+from app.core import config
 from app.core.config import MAX_REPORT_VERSIONS
 from app.core.runtime_logging import runtime_log
 from app.core.time_utils import beijing_now_iso
@@ -21,19 +22,23 @@ from app.core.security import (
     _trim_history_for_owner,
     _visible_to_owner,
 )
+from app.services.feature_access import history_feature, require_permission, require_record
 from app.services.questionnaire_family_history import (
     family_history_fields,
     has_matching_family_provenance,
 )
 from app.services.report_versions import (
+    _next_version_number,
     append_report_version,
     complete_postwrite_audit_version,
     delete_report_version,
+    machine_version_count,
     normalize_report_versions,
     report_version_summaries,
     resolve_report_version,
     sync_active_report_version,
     update_report_version,
+    upsert_manual_report_version,
 )
 from app.services.report_modes import is_retired_quick_report, MODE_SNAPSHOT_FIELDS, resolve_report_mode
 from app.services.report_partial_rerun import (
@@ -143,14 +148,7 @@ def _history_version_source(
     session_versions = normalize_report_versions(session_source)
     history_numbers = {item["version"] for item in history_versions}
     session_numbers = {item["version"] for item in session_versions}
-    history_next_version = max(history_numbers) + 1
-    try:
-        history_next_version = max(
-            history_next_version,
-            int(old_entry.get("next_report_version") or 0),
-        )
-    except (TypeError, ValueError):
-        pass
+    history_next_version = _next_version_number(old_entry, history_versions)
     merged_by_version = {
         item["version"]: deepcopy(item)
         for item in history_versions
@@ -158,6 +156,13 @@ def _history_version_source(
     for item in session_versions:
         version = item["version"]
         persisted = merged_by_version.get(version, {})
+        # Manual edits are committed directly to the archive. An older session
+        # saving a follow-up must not resurrect a deleted edit or undo a new one.
+        if item["kind"] == "manual" and any(
+            item.get(key) != persisted.get(key)
+            for key in ("kind", "created_at", "base_version", "report_md")
+        ):
+            continue
         if len((persisted.get("report_audit") or {}).get("resume_attempts") or []) > len((item.get("report_audit") or {}).get("resume_attempts") or []):
             # Keep newer audit metadata while allowing an independent follow-up
             # or explicit title update from this session to be saved normally.
@@ -174,23 +179,16 @@ def _history_version_source(
     # A strict-subset session is stale, so it must not reactivate its old V1.
     # When both sides know the same versions, the live session remains the
     # source of truth for active-version state.
-    if history_numbers - session_numbers:
+    session_active = resolve_report_version(session_source)["version"]
+    if history_numbers - session_numbers or session_active not in merged_by_version:
         history_source["active_report_version"] = resolve_report_version(
             old_entry,
         )["version"]
     else:
-        history_source["active_report_version"] = resolve_report_version(
-            session_source,
-        )["version"]
+        history_source["active_report_version"] = session_active
 
-    configured_next = []
-    for candidate in (old_entry, session_source):
-        try:
-            configured_next.append(int(candidate.get("next_report_version") or 0))
-        except (TypeError, ValueError):
-            continue
-    history_source["next_report_version"] = max(
-        [max(merged_by_version) + 1, *configured_next]
+    history_source["next_report_version"] = _next_version_number(
+        session_source, session_versions, minimum=history_next_version,
     )
     sync_active_report_version(history_source)
     return history_source
@@ -365,7 +363,7 @@ def _is_exact_survey_duplicate(entry: dict, sess: dict, login: dict | None) -> b
 
 def _duplicate_report_summary(entry: dict) -> dict:
     versions = normalize_report_versions(entry)
-    active_version = resolve_report_version(entry)["version"]
+    active = resolve_report_version(entry)
     return {
         "id": entry.get("id", ""),
         "history_id": entry.get("id", ""),
@@ -373,8 +371,9 @@ def _duplicate_report_summary(entry: dict) -> dict:
         "title": entry.get("title", "未命名报告"),
         "filename": entry.get("filename", ""),
         "created_at": entry.get("created_at", ""),
-        "version_count": len(versions),
-        "active_version": active_version,
+        "version_count": machine_version_count(versions),
+        "active_version": active["version"],
+        **({"active_kind": "manual"} if active["kind"] == "manual" else {}),
     }
 
 
@@ -581,15 +580,84 @@ def _copy_report_version_state(target: dict, source: dict) -> None:
             target.pop(field, None)
 
 
+def require_manual_report_access(source: dict, login: dict | None) -> None:
+    """A read-only administrator cannot edit another person's report."""
+    if config.FEISHU_LOGIN_REQUIRED or _history_owner_key(source):
+        require_record(source, login, write=True)
+    require_permission(login, history_feature(source), write=True)
+
+
+def save_manual_report(
+    history_id: str, login: dict | None, *, report_md: str, base_version,
+    session_id: str = "", session: dict | None = None,
+) -> tuple[dict, dict, str]:
+    """Edit the latest archive under its lock, or a session without an archive."""
+    def edit(source: dict) -> dict:
+        require_manual_report_access(source, login)
+        if not _supports_report_versions(source):
+            raise HTTPException(400, "当前报告尚未完成或不支持编辑正文")
+        try:
+            return upsert_manual_report_version(source, report_md=report_md, base_version=base_version)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    if session is not None and not any(item.get("id") == history_id for item in _load_history()):
+        edited = dict(session)
+        manual = edit(edited)
+        save_session(session_id, edited)
+        return edited, manual, ""
+
+    originals = {}
+
+    def persist(history: list) -> tuple[dict, dict, str]:
+        entry = next((item for item in history if item.get("id") == history_id), None)
+        if not entry or (session is not None and _history_owner_key(session) != _history_owner_key(entry)):
+            raise HTTPException(404, "历史报告不存在或无权访问")
+        manual = edit(entry)
+        sessions = {session_id: session} if session is not None else {}
+        # A rerun may have its own temporary session as well as the original one.
+        if history_id not in sessions:
+            try:
+                original = get_session(history_id)
+            except HTTPException as exc:
+                if exc.status_code not in (400, 404):
+                    raise
+            else:
+                if (_history_owner_key(original) == _history_owner_key(entry)
+                        and (original.get("rerun_target_history_id") or history_id) == history_id):
+                    sessions[history_id] = original
+        for sid, current in sessions.items():
+            updated = dict(current)
+            _copy_report_version_state(updated, entry)
+            save_session(sid, updated)
+            originals[sid] = current
+        return entry, manual, history_id
+
+    try:
+        return mutate_history(persist)
+    except Exception:
+        # mutate_history publishes via atomic replace. If publication fails,
+        # restore only the temporary sessions already written by this request.
+        for sid, original in originals.items():
+            try:
+                save_session(sid, original)
+            except OSError as exc:
+                runtime_log("手工修订", "error", "保存失败，临时任务未能恢复，请重新打开历史报告",
+                            error=type(exc).__name__)
+        raise
+
+
 def postwrite_session_version_source(session_id: str, sess: dict, *, history_loader=None) -> dict:
-    """Read an audit's authoritative archive, including session-save recovery."""
-    if not any(v.get("report_audit", {}).get("checkpoint") for v in normalize_report_versions(sess)):
+    """Read the latest audit or manual edit, including for a separate rerun session."""
+    versions = normalize_report_versions(sess)
+    refresh = any(v["kind"] == "manual" or v.get("report_audit", {}).get("checkpoint") for v in versions)
+    if not refresh and not (versions and sess.get("rerun_target_history_id")):
         return sess
     history_id = str(sess.get("rerun_target_history_id") or session_id)
     load = history_loader if history_loader is not None else _load_history
     entry = next((h for h in load() if h.get("id") == history_id
                   and _history_owner_key(h) == _history_owner_key(sess)), None)
-    if not entry:
+    if not entry or not (refresh or any(v.get("kind") == "manual" for v in entry.get("report_versions") or [])):
         return sess
     result = deepcopy(sess)
     _copy_report_version_state(result, entry)
@@ -774,7 +842,7 @@ def sync_exact_rerun_qa_to_history(
 
 def delete_history_report_version(
     history_id: str,
-    version: int,
+    version: int | str,
     login: dict | None,
 ) -> dict:
     """Delete one owned history version atomically while preserving at least one."""
@@ -834,7 +902,7 @@ def delete_history_report_version(
         "version": active["version"],
         "selected_version": active["version"],
         "next_version": entry.get("next_report_version"),
-        "version_count": len(summaries),
+        "version_count": machine_version_count(summaries),
         "max_versions": MAX_REPORT_VERSIONS,
         "can_generate_version": False,
     }

@@ -11,10 +11,10 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=114" />
+  <link rel="stylesheet" href="/static/style.css?v=115" />
   <link rel="stylesheet" href="/static/js/features/group-navigation.css?v=1" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
-  <link rel="stylesheet" href="/static/report-sources.css?v=3" />
+  <link rel="stylesheet" href="/static/report-sources.css?v=9" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
 </head>
 
@@ -613,6 +613,7 @@
                   <div class="report-version-picker__menu" id="report-version-menu" role="listbox"
                     aria-label="选择报告版本" hidden></div>
                 </div>
+                <button class="report-manual-pill" id="report-manual-version" type="button" hidden>手工版</button>
                 <button class="report-version-bar__manage" id="btn-report-version-manage" type="button" hidden>管理版本</button>
               </div>
               <div class="report-toolbar__history-meta" id="report-history-meta" hidden>
@@ -623,11 +624,19 @@
             </div>
           </div>
           <div class="report-toolbar__actions">
+            <button class="btn btn--ghost" id="btn-report-edit" type="button" hidden disabled
+              aria-controls="report-edit-toolbar report-edit-surface">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M14 5l5 5m-16 11 1-5L17 3a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L8 20z"/>
+              </svg>编辑正文
+            </button>
             <button class="btn btn--ghost" id="btn-report-postwrite-review" type="button" hidden
               aria-haspopup="dialog" aria-expanded="false" aria-controls="postwrite-review-drawer" data-review-only="true">结论与统计核验</button>
             <button class="btn btn--ghost" id="btn-report-regenerate" type="button">重新生成整份报告</button>
-            <button class="btn btn--ghost" id="btn-report-partial-rerun" type="button">
+            <button class="btn btn--ghost" id="btn-report-partial-rerun" type="button"
+              aria-haspopup="dialog" aria-controls="report-partial-rerun-modal">
               局部重做
+              <span class="partial-rerun-btn-badge" id="report-partial-rerun-badge" hidden></span>
             </button>
             <button class="btn btn--ghost comparison-validation-trigger" id="btn-comparison-validation" type="button"
               aria-haspopup="dialog" aria-expanded="false" aria-controls="comparison-validation-modal"
@@ -666,7 +675,7 @@
                   <polyline points="7 10 12 15 17 10" />
                   <line x1="12" y1="15" x2="12" y2="3" />
                 </svg>
-                导出
+                <span id="report-export-label" aria-live="polite">导出</span>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                   style="width:11px;height:11px;opacity:.6">
                   <polyline points="6 9 12 15 18 9" />
@@ -697,8 +706,8 @@
                 <div class="report-export-format" data-export-format="feishu">
                   <button class="export-dropdown__item" id="btn-export-feishu" data-export-format-trigger="feishu" type="button" role="menuitem" aria-haspopup="menu" aria-expanded="false" aria-controls="report-export-feishu-options">飞书文档<span aria-hidden="true">›</span></button>
                   <div class="report-export-submenu" id="report-export-feishu-options" role="menu" aria-label="飞书文档导出内容" hidden>
-                    <button type="button" role="menuitem" data-report-export="feishu" data-export-scope="body">正文</button>
-                    <button type="button" role="menuitem" data-report-export="feishu" data-export-scope="evidence">正文 + 证据</button>
+                    <button type="button" role="menuitem" data-report-export="feishu" data-export-scope="body">正文文档</button>
+                    <button type="button" role="menuitem" id="btn-export-feishu-evidence" data-report-export="feishu" data-export-scope="evidence" title="生成内嵌交互式中文 HTML 的飞书文档">飞书可交互报告</button>
                   </div>
                 </div>
                 <div id="feishu-link-inline" style="display:none"></div>
@@ -740,6 +749,41 @@
                 <ul class="report-toc__list" id="report-toc-list"></ul>
               </nav>
               <div class="report-body">
+                <div class="report-edit-toolbar" id="report-edit-toolbar" role="toolbar" aria-label="编辑报告正文" hidden>
+                  <div class="report-edit-formats">
+                    <select data-style aria-label="段落样式">
+                      <option value="p">正文</option>
+                      <option value="h2">二级标题</option>
+                      <option value="h3">三级标题</option>
+                    </select>
+                    <span class="report-edit-divider" aria-hidden="true"></span>
+                    <button type="button" data-format="bold" aria-pressed="false" aria-label="加粗" title="加粗 (Ctrl+B)">B</button>
+                    <button type="button" data-format="strikeThrough" aria-pressed="false" aria-label="删除线" title="删除线">S</button>
+                    <button type="button" data-format="italic" aria-pressed="false" aria-label="斜体" title="斜体 (Ctrl+I)">I</button>
+                    <button type="button" data-format="underline" aria-pressed="false" aria-label="下划线" title="下划线 (Ctrl+U)">U</button>
+                    <div class="report-edit-color">
+                      <button type="button" data-color-toggle aria-expanded="false" aria-controls="report-edit-palette"
+                        aria-label="字体和背景颜色" title="字体和背景颜色"><span>A</span> ▾</button>
+                      <div id="report-edit-palette" role="group" aria-label="字体和背景颜色" hidden>
+                        <div>字体颜色</div>
+                        <div data-palette="fg"></div>
+                        <div>背景颜色</div>
+                        <div data-palette="bg"></div>
+                        <button type="button" data-color-reset title="清除选区的字体颜色和背景颜色">恢复默认</button>
+                      </div>
+                    </div>
+                    <span class="report-edit-divider" aria-hidden="true"></span>
+                    <button type="button" data-format="ul" aria-pressed="false">• 列表</button>
+                    <button type="button" data-format="ol" aria-pressed="false">1. 编号</button>
+                    <button type="button" data-format="blockquote" aria-pressed="false">❝ 引用</button>
+                  </div>
+                  <div class="report-edit-actions">
+                    <button type="button" id="btn-report-edit-discard">放弃</button>
+                    <button type="button" id="btn-report-edit-save" title="只保留最后一次保存的手工版，机器版不变">保存为手工版</button>
+                  </div>
+                </div>
+                <div class="report-content markdown-body" id="report-edit-surface" hidden role="textbox"
+                  aria-label="报告正文" aria-multiline="true" spellcheck="false"></div>
                 <div class="comparison-validation-alert" id="comparison-validation-alert" data-status="needs_review" hidden>
                   <div class="comparison-validation-alert__copy">
                     <strong id="comparison-validation-alert-title">统计比较校验需要关注</strong>
@@ -758,6 +802,10 @@
             <aside class="qa-side" id="qa-side">
               <div class="qa-side__header">
                 <span class="qa-side__label">继续追问</span>
+                <div class="source-tabs" id="report-source-tabs" role="group" aria-label="报告侧栏" hidden>
+                  <button type="button" data-source-tab="qa" aria-pressed="true" aria-controls="qa-messages qa-input">继续追问</button>
+                  <button type="button" data-source-tab="player" aria-pressed="false" aria-controls="report-player-dossier" hidden>玩家档案</button>
+                </div>
                 <button class="btn-qa-collapse" id="btn-qa-wide" title="展开追问面板">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <polyline points="15 3 21 3 21 9" />
@@ -783,6 +831,7 @@
                   </svg>
                 </button>
               </div>
+              <section id="report-player-dossier" class="source-pane" aria-label="玩家档案" hidden></section>
             </aside>
           </div>
         </div>
@@ -2209,8 +2258,10 @@
       aria-labelledby="report-partial-rerun-title">
       <div class="modal-shell__header">
         <div>
-          <div class="modal-shell__title" id="report-partial-rerun-title">局部重做报告</div>
-          <p class="modal-shell__desc">只重跑所选题目范围，并安全替换所属完整 Part；其他 Part 和标题保持原样。</p>
+          <div class="modal-shell__title" id="report-partial-rerun-title">局部重做报告
+            <span class="report-partial-rerun-base" id="report-partial-rerun-base"></span>
+          </div>
+          <p class="modal-shell__desc">可同时选择多个 Part 或多道主观题。局部重做在后台运行，基础版本会保留。</p>
         </div>
         <button class="modal-shell__close" id="btn-report-partial-rerun-close" type="button" aria-label="关闭">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -2220,30 +2271,34 @@
         </button>
       </div>
       <div class="modal-shell__body report-partial-rerun-body">
-        <div class="report-partial-rerun-base" id="report-partial-rerun-base"></div>
-        <div class="report-partial-rerun-grid">
-          <label class="report-version-modal__field" for="report-partial-rerun-type">
-            <span>重做范围</span>
-            <select id="report-partial-rerun-type">
-              <option value="question">重做此题</option>
-              <option value="part">重做此 Part</option>
-            </select>
-          </label>
-          <label class="report-version-modal__field" for="report-partial-rerun-target">
-            <span>选择目标</span>
-            <select id="report-partial-rerun-target"></select>
-          </label>
+        <div class="report-partial-rerun-alert" id="report-partial-rerun-alert" hidden>
+          <strong id="report-partial-rerun-alert-text"></strong>
+          <button type="button" class="report-version-modal__quick-btn" data-partial-select="missing">一键勾选全部缺失</button>
         </div>
-        <div class="report-partial-rerun-impact" id="report-partial-rerun-impact"></div>
+        <div class="report-partial-rerun-controls">
+          <div class="report-partial-rerun-tabs" id="report-partial-rerun-type" role="group" aria-label="重做范围">
+            <button type="button" data-partial-type="part" aria-pressed="true">按 Part 多选</button>
+            <button type="button" data-partial-type="question" aria-pressed="false">按主观题多选</button>
+          </div>
+          <div class="report-partial-rerun-shortcuts">
+            <button type="button" class="report-version-modal__quick-btn" data-partial-select="missing" id="report-partial-rerun-missing">勾选缺失统计</button>
+            <button type="button" class="report-version-modal__quick-btn" data-partial-select="incomplete" id="report-partial-rerun-incomplete" hidden>含部分兜底</button>
+            <button type="button" class="report-version-modal__quick-btn" data-partial-select="clear" id="report-partial-rerun-clear">清空</button>
+          </div>
+        </div>
+        <div class="report-partial-rerun-targets" id="report-partial-rerun-target" role="group" aria-label="选择重做目标"></div>
+        <label class="report-partial-rerun-protect" id="report-partial-rerun-protect" hidden>
+          <input type="checkbox" id="report-partial-rerun-skip-ok" checked>
+          跳过所选 Part 中已有完整观点统计的主观题（推荐）
+        </label>
+        <div class="report-partial-rerun-impact" id="report-partial-rerun-impact" aria-live="polite"></div>
         <label class="report-version-modal__field" for="report-partial-rerun-instruction">
           <span>补充要求（选填）</span>
-          <textarea id="report-partial-rerun-instruction" rows="4"
-            placeholder="例如：重点总结玩家对概念排名原因中的决策标准，并保留少数反对意见"></textarea>
+          <textarea id="report-partial-rerun-instruction" rows="2" aria-describedby="report-partial-rerun-warning"
+            placeholder="例如，补齐各观点的提及人数和占比，保留少数反对意见"></textarea>
         </label>
-        <div class="report-partial-rerun-warning">
-          局部重做在后台运行，完成后自动归档为新版本，基础版本会保留。
-        </div>
-        <div class="report-partial-rerun-progress" id="report-partial-rerun-progress" hidden>
+        <div class="report-partial-rerun-warning" id="report-partial-rerun-warning"></div>
+        <div class="report-partial-rerun-progress" id="report-partial-rerun-progress" role="status" hidden>
           <div class="spinner"></div>
           <div>
             <strong id="report-partial-rerun-progress-title">准备局部重做</strong>
@@ -2252,8 +2307,9 @@
         </div>
       </div>
       <div class="modal-shell__footer">
+        <span id="report-partial-rerun-summary"></span>
         <button class="btn btn--ghost" id="btn-report-partial-rerun-cancel" type="button">取消</button>
-        <button class="btn btn--primary" id="btn-report-partial-rerun-start" type="button">开始局部重做</button>
+        <button class="btn btn--primary" id="btn-report-partial-rerun-start" type="button" disabled>开始局部重做</button>
       </div>
     </div>
   </div>
@@ -2268,29 +2324,30 @@
   <script src="/static/js/core/core.js?v=45"></script>
   <script src="/static/js/core/feature-permissions.js?v=11"></script>
   <script src="/static/js/core/excel-sheet-picker.js?v=1"></script>
-  <script src="/static/js/features/report-sources.js?v=2"></script>
-  <script src="/static/js/features/survey.js?v=52"></script>
+  <script src="/static/js/features/report-sources.js?v=6"></script>
+  <script src="/static/js/features/survey.js?v=53"></script>
   <script src="/static/js/features/survey-entry.js?v=13"></script>
   <script src="/static/js/features/questionnaire-sources.js?v=6"></script>
   <script src="/static/js/features/report-postwrite-review.js?v=11"></script>
   <script src="/static/js/features/admin-cost.js?v=3"></script>
   <script src="/static/js/features/report-charts.js?v=3"></script>
-  <script src="/static/js/features/report.js?v=84"></script>
+  <script src="/static/js/features/report-editor.js?v=2"></script>
+  <script src="/static/js/features/report.js?v=91"></script>
   <script src="/static/js/features/profile.js?v=5"></script>
-  <script src="/static/js/features/model-settings.js?v=10"></script>
+  <script src="/static/js/features/model-settings.js?v=11"></script>
   <script src="/static/js/features/settings.js?v=53"></script>
-  <script src="/static/js/features/history.js?v=43"></script>
+  <script src="/static/js/features/history.js?v=45"></script>
   <script src="/static/js/features/interview.js?v=10"></script>
   <script src="/static/js/features/interview-v2.js?v=8"></script>
   <script src="/static/js/features/reward-roster.js?v=5"></script>
-  <script src="/static/js/features/group-tasks.js?v=27"></script>
+  <script src="/static/js/features/group-tasks.js?v=28"></script>
   <script src="/static/js/features/group-navigation.js?v=1"></script>
-  <script src="/static/js/features/reward-batches.js?v=13"></script>
-  <script src="/static/js/features/report-jobs.js?v=4"></script>
+  <script src="/static/js/features/reward-batches.js?v=14"></script>
+  <script src="/static/js/features/report-jobs.js?v=5"></script>
   <script src="/static/js/features/nav.js?v=50"></script>
   <script src="/static/js/features/comment.js?v=29"></script>
-<script src="/static/js/features/annotate.js?v=47"></script>
-<script src="/static/js/features/annotate_review.js?v=3"></script>
+<script src="/static/js/features/annotate.js?v=48"></script>
+<script src="/static/js/features/annotate_review.js?v=4"></script>
 </body>
 
 </html>

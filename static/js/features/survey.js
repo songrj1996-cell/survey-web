@@ -202,7 +202,7 @@ function promptDuplicateReport(report) {
   $('duplicate-report-meta').textContent = [
     createdText,
     `${versionCount} 个版本`,
-    `当前 V${activeVersion}`,
+    report.active_kind === 'manual' ? '当前为手工版' : `当前 V${activeVersion}`,
   ].filter(Boolean).join(' · ');
   const instruction = $('duplicate-report-instruction');
   if (instruction) instruction.value = '';

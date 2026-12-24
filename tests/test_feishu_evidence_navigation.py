@@ -228,6 +228,22 @@ class BlockNavigationTests(unittest.TestCase):
         shuffled = [self.blocks[0], *reversed(self.blocks[1:])]
         self.assertEqual(feishu._block_navigation_updates(shuffled, DOC, URL, self.plan), expected)
 
+    def test_empty_heading_preserves_all_evidence_links_but_nonempty_heading_still_fails(self):
+        expected = feishu._block_navigation_updates(self.blocks, DOC, URL, self.plan)
+        self.assertTrue(expected)
+        heading = {"block_id": "extra", "parent_id": DOC, "block_type": 3, "heading1": {"elements": []}}
+        self.blocks.append(heading)
+        children = self.blocks[0]["children"]
+        source = next(block for block in self.blocks if plain(block) == "证据：[E1] [E2]")
+        children.insert(children.index(source["block_id"]), heading["block_id"])
+        for elements in ([], [feishu._text_element("  \t")]):
+            heading["heading1"]["elements"] = elements
+            self.assertEqual(feishu._block_navigation_updates(self.blocks, DOC, URL, self.plan), expected)
+
+        heading["heading1"]["elements"] = [feishu._text_element("新增章节")]
+        with self.assertRaises(ValueError):
+            feishu._block_navigation_updates(self.blocks, DOC, URL, self.plan)
+
     def test_replay_does_not_duplicate_links_or_change_text(self):
         updates = feishu._block_navigation_updates(self.blocks, DOC, URL, self.plan)
         by_id = {block["block_id"]: block for block in self.blocks}

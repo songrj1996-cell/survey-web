@@ -9,7 +9,8 @@ const nodes=new Map(), toasts=[];
 function element(){
   let html='', overallNote=null;
   return {
-    value:'',checked:false,disabled:false,textContent:'',dataset:{},listeners:{},
+    value:'',checked:false,disabled:false,textContent:'',dataset:{},listeners:{},style:{},
+    insertAdjacentHTML(position,markup){html+=markup;},setAttribute(){},
     classList:{add(){},remove(){},toggle(){},contains(){return false;}},
     addEventListener(type,listener){this.listeners[type]=listener;},querySelectorAll(){return [];},
     querySelector(selector){return selector==='[data-ann-quality-overall-note]'?overallNote:null;},
@@ -26,7 +27,7 @@ let workflowRequest=async()=>({});
 const context={window:{workflowRequest:(...args)=>workflowRequest(...args),addEventListener(){}},$: $,esc:String,document:{hidden:false},
   PlatformPermissions:{canUse:()=>true},setInterval(){},showToast(...args){toasts.push(args);},formatReportDuration(){return '';},console};
 vm.createContext(context);
-vm.runInContext(source.replace('return {open,list};','return {open,list,tests:{annTemplates,pipelineStages,renderPipeline,annState,annUpdateStartBtn,syncAnnotation,annQualityQuestionLabel,annQualityBaseline,annRenderQualityPlayerList,annRenderQualityProfile,annRenderQualityPreview,bindQualityReview,setTask(value){task=value;},setStep(value){step=value;}}};'),context);
+vm.runInContext(source.replace('return {open,list};','return {open,list,tests:{annTemplates,pipelineStages,renderPipeline,annState,annUpdateStartBtn,syncAnnotation,annQualityQuestionLabel,annQualityBaseline,annRenderQualityPlayerList,annRenderQualityProfile,annRenderQualityPreview,bindQualityReview,render,action,recordIssues,setTask(value){task=value;},setStep(value){step=value;}}};'),context);
 const t=context.window.GroupTasks.tests;
 assert(!t.annTemplates['6'].includes('专注审阅'),'results have a single readable split layout');
 assert(!source.includes('进入名单与奖励核对'),'roster checking belongs to reward batches');
@@ -179,7 +180,81 @@ async function checkOverallReview() {
   assert.match(summary.innerHTML,/有效反馈<\/span><strong>2 位/);
 }
 
-checkOverallReview().then(() => {
+async function checkSkipFlow() {
+  context.esc=value=>String(value).replaceAll('<','&lt;').replaceAll('>','&gt;');
+  for(const panel of ['ga-panel-3','ga-panel-5','ga-panel-6']){
+    $(panel).querySelector=selector=>$(panel+selector);
+  }
+  const detail={stage:'ai',reason:'中文翻译缺失',details:[
+    {col_index:1,col_name:'游戏体验',content:'<sample>',issue:'中文翻译缺失'}]};
+  const stuck={id:'a',source_row:2,player_id:'1234567890123456789',model_error_detail:detail,
+    answers:[{column:1,answer:'<sample>'},{column:2,answer:'另一道题的原文'}]};
+  const good={...stuck,id:'b',source_row:3,ai_complete:true,model_error_detail:null};
+  const annotation={...task.annotation,phase:'ai_progress',complete:false,stuck_ids:['a'],total:2,ai_done:1,
+    quality_done:0,quality_total:2,options:{ai_detect:true,quality:true}};
+  const start={id:'skip-test',version:7,rules:{ai_detect:true},status:'ready',can_edit:true,
+    headers:['ID','游戏体验','建议'],mapping:{id_col:0,open_text_cols:[1,2]},summary:{feedback_count:2,complete_count:0},
+    feedback:[stuck,good],workflow:{max_step:3},annotation};
+  const skipped={...stuck,model_error_detail:null,annotation_skipped:{stage:'ai',reason:detail.reason,detail}};
+  const afterSkip={...start,version:8,feedback:[skipped,good],workflow:{max_step:4},
+    annotation:{...annotation,phase:'quality_progress',stuck_ids:[],ai_complete:true,total:1,quality_total:1,skipped_count:1}};
+  const results={...afterSkip,status:'awaiting_confirmation',workflow:{max_step:5},
+    feedback:[skipped,{...good,quality_complete:true,quality:{overall:'有效反馈',q_labels:{col_1:'有效反馈'}}}],
+    annotation:{...afterSkip.annotation,complete:true,phase:'results',quality_done:1,quality_complete:true}};
+  const click=(gw,id)=>t.action({dataset:{gw,id}});
+  const calls=[], replies=[afterSkip,results];
+  workflowRequest=async (url,{method,body})=>{
+    calls.push({url,method,...body});
+    return replies.shift();
+  };
+  t.setTask(start);t.setStep(3);t.render();
+  const cards=$('ga-ai-warn-log').innerHTML;
+  assert.match(cards,/第 2 行[\s\S]*1234567890123456789[\s\S]*跳过此条并继续/);
+  assert.match(cards,/中文翻译缺失[\s\S]*第 2 列 · 游戏体验[\s\S]*&lt;sample&gt;/);
+  assert.match($('gw-content').innerHTML,/跳过全部卡住条目并继续/);
+  await click('skip-stuck');
+  assert.equal(calls[0].url,'/api/group-tasks/skip-test/skip-stuck');
+  assert.deepEqual(Array.from(calls[0].response_ids),['a']);
+  assert.equal(calls[0].expected_version,7);
+  assert.equal(calls[1].stage,'quality');
+  assert.equal(calls[1].expected_version,8);
+  const banner=$('ga-skip-notice'), pane=$('ga-quality-profile-pane'), list=$('ga-quality-player-list');
+  assert.match(banner.innerHTML,/1 条反馈已跳过[\s\S]*第 2 行[\s\S]*只看未校验条目/);
+  assert.equal($('ga-btn-download').disabled,false);
+  await click('show-skipped');
+  assert.match(list.innerHTML,/已跳过 · 未校验/);
+  assert.doesNotMatch(list.innerHTML,/data-ann-quality-player-id="b"/);
+  assert.match(pane.innerHTML,/AI 作答识别[\s\S]*中文翻译缺失[\s\S]*人工补标整体质量/);
+  assert.doesNotMatch(pane.innerHTML,/data-ann-quality-label=|AI 原始标签/);
+  pane.listeners.click({target:{closest:selector=>selector==='[data-ann-quality-question-nav]'?
+    {dataset:{annQualityQuestionNav:'next'}}:null}});
+  assert.match(pane.innerHTML,/另一道题的原文/);
+  assert.match(t.recordIssues(),/排除本条奖励/);
+  const excluded={...results,version:9,feedback:[{...skipped,skip_reward_excluded:true,reward_excluded:true},results.feedback[1]]};
+  replies.push(excluded);
+  await click('skip-reward','a');
+  assert.equal(calls[2].reward_excluded,true);
+  assert.match(banner.innerHTML,/已排除奖励/);
+  assert.match(pane.innerHTML,/恢复本条奖励/);
+  const labeled={...excluded,version:10,feedback:[{...excluded.feedback[0],manual_quality:{label:'优秀反馈'}},results.feedback[1]],
+    annotation:{...excluded.annotation,skipped_count:0}};
+  replies.push(labeled);
+  const labelButton={dataset:{annQualityOverallLabel:'优秀反馈'},hasAttribute:()=>false};
+  await pane.listeners.click({target:{closest:selector=>selector.startsWith('[data-ann-quality-overall-label]')?labelButton:null}});
+  assert.equal(calls[3].note,'人工补标整体质量');
+  assert.equal(banner.hidden,true);
+  assert.match(pane.innerHTML,/人工判定[\s\S]*撤销人工补标/);
+  t.setTask({...excluded,quality_edit_lock:{status:'paid'}});
+  await assert.rejects(click('unskip','a'),/已锁定/);
+  t.setTask(excluded);
+  replies.push({...start,version:10},{...start,version:10,status:'queued'});
+  await click('unskip','a');
+  assert.equal(calls[4].url,'/api/group-tasks/skip-test/feedback/a/unskip');
+  assert.equal(calls[5].stage,'ai');
+  assert.deepEqual(Array.from(calls[5].response_ids),['a']);
+}
+
+checkOverallReview().then(checkSkipFlow).then(() => {
   console.log('Annotation selection and overall-review UI contracts passed.');
 }).catch(error => {
   console.error(error);

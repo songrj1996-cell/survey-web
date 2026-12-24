@@ -78,6 +78,7 @@ from app.services.analysis_preferences import (
 )
 from app.services.auth import _current_login
 from app.services.branch_logic import filter_cached_branch_rules, infer_branch_rules
+from app.services.export_html import schedule_referenced_source_pretranslation
 from app.services.glossary_service import (
     normalize_glossary_terms,
     prepare_glossary_messages,
@@ -157,6 +158,8 @@ from app.services.report_history import (
     delete_history_report_version as _delete_history_report_version,
     find_exact_survey_duplicate_entry,
     find_exact_survey_duplicate_report,
+    require_manual_report_access,
+    save_manual_report,
     save_to_history,
     sync_exact_rerun_qa_to_history,
 )
@@ -165,6 +168,7 @@ from app.services.report_partial_rerun import (
     build_partial_rerun_source,
     extract_h2_section,
     partial_rerun_capability,
+    partial_theme_status,
     replace_action_section,
     replace_core_block,
     replace_h2_section,
@@ -174,9 +178,11 @@ from app.services.report_partial_rerun import (
     verify_partial_rerun_source,
 )
 from app.services.report_versions import (
+    _next_version_number,
     append_report_version,
     complete_postwrite_audit_version,
     delete_report_version,
+    machine_version_count,
     normalize_report_versions,
     report_version_summaries,
     resolve_report_version,
@@ -186,7 +192,7 @@ from app.services.report_versions import (
 from app.services.report_modes import (
     MODE_SNAPSHOT_FIELDS, analysis_columns, freeze_report_inputs, is_retired_quick_report,
     inherit_report_inputs, mode_fields, resolve_report_mode, selected_question_keys,
-    report_source_page, source_fingerprint,
+    frozen_source_questions, report_player_dossier, report_source_page, source_fingerprint,
     source_display_item, source_metadata_needs_backfill, enrich_source_metadata, freeze_source_player_fields,
 )
 from app.core.column_roles import question_type
@@ -1588,15 +1594,6 @@ def save_qualitative_context(
     return find_exact_survey_duplicate_report(sess, login)
 
 
-def _next_history_version_number(entry: dict, versions: list[dict]) -> int:
-    minimum = max((item["version"] for item in versions), default=0) + 1
-    try:
-        configured = int(entry.get("next_report_version") or minimum)
-    except (TypeError, ValueError):
-        configured = minimum
-    return max(minimum, configured)
-
-
 def prepare_duplicate_report_rerun(
     session_id: str,
     login: dict | None,
@@ -1631,7 +1628,7 @@ def prepare_duplicate_report_rerun(
 
     try:
         versions = normalize_report_versions(entry)
-        if len(versions) >= MAX_REPORT_VERSIONS:
+        if machine_version_count(versions) >= MAX_REPORT_VERSIONS:
             raise HTTPException(
                 status_code=409,
                 detail=f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个），请先删除一个旧版本。",
@@ -1657,7 +1654,7 @@ def prepare_duplicate_report_rerun(
     report_style = _validate_report_style(base_snapshot.get("report_style", "full"))
     supplement = str(instruction or "").strip()
     version_instruction = supplement or DEFAULT_RERUN_VERSION_INSTRUCTION
-    target_version = _next_history_version_number(entry, versions)
+    target_version = _next_version_number(entry, versions)
     sess["plan"] = deepcopy(plan)
     if isinstance(plan, dict) and isinstance(plan.get("branch_rules"), list):
         sess["branch_rules"] = deepcopy(plan["branch_rules"])
@@ -2596,30 +2593,61 @@ def _report_source_snapshot(session_id: str, *, version=None, history_id: str = 
         owner_source = sess
         try:
             snapshot = {**resolve_report_version(sess, version), "owner_key": _history_owner_key(sess)}
+            if snapshot.get("report_mode") == "quick" and sess.get("rerun_target_history_id"):
+                snapshot["rerun_target_history_id"] = sess["rerun_target_history_id"]
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     return enrich_source_metadata(snapshot, owner_source)
 
 
-def get_report_sources(session_id: str, *, version=None, history_id: str = "", login=None, **page) -> dict:
+def get_report_sources(session_id: str, *, version=None, history_id: str = "", login=None,
+                       player: str = "", **page) -> dict:
     snapshot = _report_source_snapshot(session_id, version=version, history_id=history_id, login=login)
-    return report_source_page(snapshot, **page)
+    try:
+        return report_source_page(snapshot, player=player, **page)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def get_report_player_dossier(session_id: str, *, player: str, version=None, history_id: str = "", login=None) -> dict:
+    from app.services.report_source_translation import lookup_cached_source_translations, translation_namespace
+
+    snapshot = _report_source_snapshot(session_id, version=version, history_id=history_id, login=login)
+    # Older analysis modes number responses within each question, not per player.
+    if snapshot.get("report_mode") not in (None, "", "quick") or is_retired_quick_report(snapshot):
+        raise HTTPException(status_code=404, detail="当前版本未找到该玩家的冻结原文")
+    try:
+        dossier = report_player_dossier(snapshot, player)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not dossier["found"]:
+        raise HTTPException(status_code=404, detail="当前版本未找到该玩家的冻结原文")
+    resolved_version = snapshot.get("version") or snapshot.get("selected_version") or version or 1
+    cached = lookup_cached_source_translations(
+        dossier["open_answers"],
+        namespace=translation_namespace(snapshot, history_id or session_id, resolved_version),
+        task_key=business_model_key("evidence_translation", snapshot),
+    )
+    for answer in dossier["open_answers"]:
+        if answer["response_id"] in cached:
+            answer["translation_zh"] = cached[answer["response_id"]]
+    return dossier
 
 
 @model_operation
 async def translate_report_sources(session_id: str, *, version: int, response_ids: list[str],
                                    history_id: str = "", login=None) -> dict:
-    from app.services.report_source_translation import translate_report_source_items
+    from app.services.report_source_translation import translate_report_source_items, translation_namespace
     snapshot = _report_source_snapshot(session_id, version=version, history_id=history_id, login=login)
-    questions = (snapshot.get("input_snapshot") or {}).get("source_questions")
-    questions = questions or []
-    sources = {str(item["response_id"]): source_display_item(question, item)
-               for question in questions for item in question.get("sources") or []}
+    questions = frozen_source_questions(snapshot)
     ids = list(dict.fromkeys(response_ids))
+    requested = set(ids)
+    sources = {str(item["response_id"]): source_display_item(question, item)
+               for question in questions for item in question.get("sources") or []
+               if str(item["response_id"]) in requested}
     if not ids or len(ids) > 50 or any(ref not in sources for ref in ids):
         raise HTTPException(status_code=400, detail="所选原文不属于当前报告版本")
-    namespace = json.dumps({"report": history_id or session_id, "version": version,
-                            "owner": _history_owner_key(snapshot)}, sort_keys=True)
+    namespace = translation_namespace(snapshot, history_id or session_id, version)
     items = await translate_report_source_items(
         [sources[ref] for ref in ids], namespace=namespace,
         task_key=business_model_key("evidence_translation", snapshot),
@@ -2840,7 +2868,7 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
             await target_lock.acquire()
             owner = postwrite_session_version_source(session_id, sess, history_loader=_load_history)
         versions = normalize_report_versions(owner)
-        if not resume_audit and len(versions) >= MAX_REPORT_VERSIONS:
+        if not resume_audit and machine_version_count(versions) >= MAX_REPORT_VERSIONS:
             raise ValueError(f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个）")
         base = resolve_report_version(owner, base_version or sess.get("rerun_base_version")) if versions else None
         if base and not (generation_kind == "regenerate" or resume_audit or target_id):
@@ -3049,6 +3077,12 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
             except Exception:
                 save_session(session_id, precommit)
                 raise
+        if quick and not resume_audit and (current_llm_api_key() or LLM_API_KEY):
+            # History reruns belong to the original report, not the temporary rerun session.
+            schedule_referenced_source_pretranslation(
+                {**version, "owner_key": _history_owner_key(committed if target_id else latest)},
+                report_id=target_id or session_id, request=request,
+            )
         yield sse_event({"type": "report_done", **_session_report_version_payload(latest), **version,
                          **({"audit_updated": True} if resume_audit else {}),
                          **({"history_id": target_id} if target_id else {})})
@@ -3187,7 +3221,7 @@ async def _full_report_stream(
                 base_snapshot = resolve_report_version(sess, resolved_base_version)
                 requested_report_style = base_snapshot.get("report_style", "full")
 
-        if len(existing_versions) >= MAX_REPORT_VERSIONS:
+        if machine_version_count(existing_versions) >= MAX_REPORT_VERSIONS:
             raise ValueError(
                 f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个），请先删除一个旧版本。"
             )
@@ -4172,27 +4206,84 @@ def _replace_report_in_qa_context(qa_context: str, report_md: str) -> str:
     return ""
 
 
+def _partial_stats_rule(instruction: str, options: dict) -> tuple[str, bool]:
+    """Resolve explicit boundaries locally. Only a pure retry may suppress writing."""
+    text = re.sub(r"\s+", "", instruction or "").lower()
+    if not text:
+        return "unchanged", True
+    text = re.sub(
+        r"(?:不改(?:变|动)?|不调整|保留|保持|沿用)(?:原有?|当前|已有|现有)?(?:样本筛选|样本范围|客观统计|客观表)(?:条件)?(?:不变)?",
+        "", text,
+    )
+    scale = re.search(r"量表|量程|评分|打分|均分|均值|分值|分制|得分|满意度", text)
+    combine = re.search(r"合并|强合|合成|并排|放在一起|对比|比较|横向|汇总成|合表", text)
+    # A grouping or sample change wins even in a mixed request for subjective counts.
+    if (
+        re.search(
+            r"(?:新增|新建|增加|添加|重新|改用|改成|调整|做|补充|计算|生成|补跑).{0,10}交叉(?:表|分组|统计|分析|对比)?"
+            r"|(?:按|根据|依照|以)(?!主观题|开放题|题目|观点|主题|提及人数).{1,18}(?:拆分|分组|分层|分群|细分|分别统计|交叉|分开统计)"
+            r"|(?:按|根据|依照|分)(?:不同)?(?:地区|国家|区服|性别|年龄|付费|城市|平台|渠道|人群|等级|新老).{0,12}(?:统计|计算|比较|对比|汇总)"
+            r"|(?:修改|改变|新增|调整|更换|更改|更新|重设|重新|取消|放宽|缩小).{0,6}(?:筛选|样本|过滤条件)"
+            r"|样本筛选|筛选.{0,12}(?:样本|玩家|用户|受访者)|剔除|过滤掉"
+            r"|(?:仅|只)(?:看|保留|统计|分析|纳入)(?!提及|各观点|每个观点|观点|主观题|开放题).{1,12}(?:玩家|用户|样本)"
+            r"|显著性|置信区间|相关系数|回归分析|加权均值|未(?:提供|采集|统计)的.{0,10}(?:指标|数据|分组)"
+            r"|(?:计算|新增|重算|补算|补充|统计|增加).{0,8}(?:客观(?:题)?(?:统计)?指标|nps|净推荐值|方差|中位数|标准差|分位数)",
+            text,
+        )
+        or (scale and combine and (
+            not options or re.search(r"跨(?:不同)?(?:part|章节|量程|量表范围)|不同量程|不同分制", text)
+            or len(set(re.findall(r"part(\d+)", text))) > 1
+        ))
+    ):
+        return "unsupported", False
+
+    # Do not let a mention of viewpoints mask another request in the same sentence.
+    if re.search(r"观点|主观题|开放题|提及|主题|缺失统计|量级", text):
+        remainder = re.sub(
+            r"part\d+|q\d+|第?\d+题|主观题|开放题|观点|主题|量级|提及|人数|人次|占比|比例|"
+            r"统计|分类|归类|聚类|归纳|频次|排序|从高到低|玩家|回答|缺失|缺少|缺漏|没有|部分兜底|"
+            r"请|帮我|针对|只需|仅|只|所有|全部|各个|每个|每道|各|逐题|本次|这些|上述|把|按|标明|列出|"
+            r"重跑|补跑|重做|重试|重新|补上|补充|补齐|补全|恢复|计算|整理|展示|生成|标注|明确|具体|准确|精确|"
+            r"的|与|和|以及|及|并|、|，|。|；|：|,|\.|！|/|\+|（|）|\(|\)",
+            "", text,
+        )
+        if not remainder:
+            return "unchanged", True
+    if not scale and re.search(r"改写|重写|润色|精简|优化措辞|文字|分析侧重|强调|重点分析", text) and not re.search(
+        r"客观|选项|指标|分组|交叉|样本|人群|分层|分群|拆分|分布|分数|率|平均|新增|合并|加权|推算|估算|[a-z]{2,}",
+        text,
+    ):
+        return "unchanged", False
+    return "", False
+
+
 async def _parse_partial_stats_intent(instruction, options, report_source, on_attempt_event):
-    """One bounded classification request, without rows, tables or computed values."""
+    """Use at most one bounded classification call, without rows or computed values."""
+    action, retry_only = _partial_stats_rule(instruction, options)
     messages = [
         {"role": "system", "content": (
-            '仅解析局部重做要求，输出一个 JSON 对象。只改文字时返回 {"action":"unchanged"}。'
+            '仅解析局部重做要求，输出一个 JSON 对象。目录只列客观量表题。'
+            '整理或补跑主观题、开放题的观点统计、观点量级、提及人数与占比、主题归类，'
+            '以及只改文字或分析侧重，均返回 {"action":"unchanged"}，不要求这些题在目录内。'
+            '若同时提出越界客观统计则优先拒绝。目录为空或多 Part 时禁止合并客观量表。'
             '要求同 Part 的多道量表题合并对比时返回 '
             '{"action":"combine","question_ids":["目录中的ID"],"keep_single":false,"keep_cross":true}。'
             '按用户指定题目和顺序选 ID。默认替换选中题目的单题表并保留已有交叉表。'
-            '要求目录之外的题目、新样本筛选、新交叉分组、未提供的统计指标，或不能唯一选定全部题目时，'
+            '要求目录之外的客观题、新样本筛选、新交叉分组、跨 Part 或跨量程合并、'
+            '未提供的客观统计指标，或不能唯一选定全部量表题时，'
             '返回 {"action":"unsupported"}。箱型图可与合并表一同提供。不得输出统计数字、表格、解释或额外字段。'
         )},
         {"role": "user", "content": json.dumps({
             "instruction": instruction,
-            "catalog": json.loads(describe_scale_options(options)),
+            "catalog": [] if action else json.loads(describe_scale_options(options)),
         }, ensure_ascii=False)},
     ]
     response = ""
     attempts = 0
     started = time.monotonic()
-    reason = "model_unavailable"
+    reason = action or "model_unavailable"
     spec = None
+    logical_calls = 0
 
     def record(event):
         nonlocal attempts
@@ -4200,7 +4291,8 @@ async def _parse_partial_stats_intent(instruction, options, report_source, on_at
         if on_attempt_event:
             return on_attempt_event(event)
 
-    try:
+    async def classify():
+        nonlocal response, reason
         settings = model_call_options(business_model_key("report", report_source), {
             "models": (LLM_REPORT_MODEL,), "max_tokens": 600,
         })
@@ -4218,24 +4310,35 @@ async def _parse_partial_stats_intent(instruction, options, report_source, on_at
         reason = "invalid_spec"
         spec = parse_partial_stats_spec(response, options)
         reason = spec["action"]
+        return spec
+
+    try:
+        if action:
+            spec = {"action": action}
+        else:
+            logical_calls = 1
+            spec = await classify()
     except TimeoutError:
         reason = "timeout"
         raise ValueError("统计重做意图识别超时，本次保留原报告。请重试或缩短补充要求。") from None
     except ValueError as exc:
         if str(exc) == SCALE_SCOPE_LIMIT:
             reason = "unsupported"
-            raise
-        raise ValueError("统计重做意图未通过校验，本次保留原报告。请重试。") from None
+            spec = {"action": reason}
+        else:
+            raise ValueError("统计重做意图未通过校验，本次保留原报告。请重试。") from None
     except Exception:
         raise ValueError("统计重做意图暂时无法识别，本次保留原报告。请重试。") from None
     finally:
         diagnostics = {
             "reason": reason, "elapsed_seconds": round(time.monotonic() - started, 3),
-            "logical_calls": 1, "http_attempts": attempts, "input_chars": sum(len(m["content"]) for m in messages),
+            "logical_calls": logical_calls, "http_attempts": attempts,
+            "input_chars": sum(len(m["content"]) for m in messages) if logical_calls else len(instruction or ""),
             "output_chars": len(response), "selected_count": len((spec or {}).get("question_ids") or []),
+            "retry_only": retry_only,
         }
         result_text = {
-            "combine": "已识别量表合并范围", "unchanged": "补充要求沿用原统计展示",
+            "combine": "已识别量表合并范围", "unchanged": "补充要求沿用原客观统计展示",
             "unsupported": "统计要求超出可核验的数据范围", "timeout": "识别统计重做意图超时",
             "invalid_spec": "统计重做意图未通过校验", "model_unavailable": "统计重做意图识别暂不可用",
         }[reason]
@@ -4266,7 +4369,9 @@ async def partial_report_rerun_stream(
     *,
     base_version: int,
     target_type: str,
-    target_key: str,
+    target_key: str = "",
+    target_keys: list[str] | None = None,
+    only_incomplete_scopes: bool = False,
     instruction: str = "",
     usage_tracker: _ReportLLMUsageTracker | None = None,
 ):
@@ -4352,7 +4457,7 @@ async def partial_report_rerun_stream(
         entry = _find_history_for_login(history, target_id, login)
         if not entry:
             raise HTTPException(status_code=404, detail="历史报告不存在或无权访问")
-        if len(normalize_report_versions(entry)) >= MAX_REPORT_VERSIONS:
+        if machine_version_count(normalize_report_versions(entry)) >= MAX_REPORT_VERSIONS:
             raise ValueError(
                 f"报告版本已达上限（{MAX_REPORT_VERSIONS} 个），请先删除一个旧版本。"
             )
@@ -4370,7 +4475,14 @@ async def partial_report_rerun_stream(
             source,
             target_type=target_type,
             target_key=target_key,
+            target_keys=target_keys,
+            only_incomplete_scopes=only_incomplete_scopes,
+            artifacts=artifacts,
         )
+        target_parts = target["target_parts"]
+        multi_part = len(target_parts) > 1
+        questions = {item["scope_key"]: item for item in capability["questions"]}
+        missing_keys = set(capability["missing_scope_keys"])
         expected_plan_fingerprint = str(capability["plan_fingerprint"])
         expected_source_fingerprint = str(capability["source_fingerprint"])
         scope_keys = list(target["scope_keys"])
@@ -4388,50 +4500,56 @@ async def partial_report_rerun_stream(
         supplement = str(instruction or "").strip()
         layouts = deepcopy((base.get("rerun_details") or {}).get("stats_layouts") or {})
         comparison_catalog = frozen.get("comparison_catalog", source.get("comparison_catalog")) or []
-        comparison = None
+        comparisons = {}
         stats_intent = None
         distributions = frozen.get("scale_distributions") or source.get("scale_distributions") or []
-        if supplement or target["part_title"] in layouts:
+        if (supplement and not multi_part) or any(title in layouts for title in target["part_titles"]):
             distributions = await _partial_scale_distributions(target_id, login, frozen, source, plan)
-            options = scale_options(
+        if supplement:
+            options = {} if multi_part else scale_options(
                 distributions, plan, comparison_catalog, part_title=target["part_title"],
             )
-            if supplement:
-                yield progress("validate", 1, "active", "正在识别补充要求中的统计展示需求")
-                spec, stats_intent = await _parse_partial_stats_intent(
-                    supplement, options, report_source,
-                    usage_tracker.callback("writing") if usage_tracker else None,
-                )
-                if spec["action"] == "unsupported":
-                    raise ValueError(SCALE_SCOPE_LIMIT + "本次保留原报告。")
-                if spec["action"] == "combine":
-                    layouts[target["part_title"]] = spec
-            if spec := layouts.get(target["part_title"]):
-                comparison = spec, parse_scale_selection(spec["question_ids"], options)
-                # Validate the full table before any expensive report-writing work.
+            yield progress("validate", 1, "active", "正在核对补充要求中的统计范围")
+            spec, stats_intent = await _parse_partial_stats_intent(
+                supplement, options, report_source,
+                usage_tracker.callback("writing") if usage_tracker else None,
+            )
+            if spec["action"] == "unsupported" or (spec["action"] == "combine" and not options):
+                raise ValueError(SCALE_SCOPE_LIMIT + "本次保留原报告。")
+            if spec["action"] == "combine":
+                layouts[target["part_title"]] = spec
+        retry_only = not supplement or bool(stats_intent and stats_intent.get("retry_only"))
+        # Restore each inherited layout independently, never offer it as a multi-Part selection.
+        for title in target["part_titles"]:
+            if spec := layouts.get(title):
+                catalog = scale_options(distributions, plan, comparison_catalog, part_title=title)
+                comparison = spec, parse_scale_selection(spec["question_ids"], catalog)
                 render_scale_comparison(comparison[1])
+                comparisons[title] = comparison
 
         clustered_themes = {
-            str(key): deepcopy(value)
-            for key, value in (artifacts.get("clustered_themes") or {}).items()
+            str(key): value for key, value in (artifacts.get("clustered_themes") or {}).items()
+            if isinstance(value, dict)
         }
         cluster_diagnostics = {
-            str(key): deepcopy(value)
-            for key, value in (
-                artifacts.get("open_text_cluster_diagnostics") or {}
-            ).items()
+            str(key): value for key, value in (artifacts.get("open_text_cluster_diagnostics") or {}).items()
+            if isinstance(value, dict)
         }
         partial_cluster_metrics: dict = {
             "scope_count": 0,
             "elapsed_seconds": 0,
         }
-        changed_themes = False
+        changed_keys = set()
+        recovered_keys = []
+        updated_keys = []
+        failed_keys = []
+        skipped_keys = []
         if target_scopes:
             yield progress(
                 "themes",
                 2,
                 "active",
-                f"正在重做 {len(target_scopes)} 个目标 scope；其他 scope 直接复用",
+                f"正在重新统计 {len(target_scopes)} 道主观题，其他题沿用原结果",
                 scope_keys=scope_keys,
             )
             new_themes: dict = {}
@@ -4455,7 +4573,10 @@ async def partial_report_rerun_stream(
                         2,
                         payload.get("status") or "active",
                         payload.get("message") or "正在处理目标题目",
-                        scope_key=payload.get("scope_key"),
+                        **{key: payload[key] for key in (
+                            "scope_key", "step", "question_name", "part_name", "part_index",
+                            "item_index", "item_total", "impact", "elapsed_seconds",
+                        ) if key in payload},
                     )
                 elif item[0] == "diagnostics":
                     new_diagnostics = item[1]
@@ -4463,22 +4584,58 @@ async def partial_report_rerun_stream(
                     partial_cluster_metrics = item[1]
                 elif item[0] == "result":
                     new_themes = item[1]
-            for key, value in new_themes.items():
-                clustered_themes[str(key)] = deepcopy(value)
-            removed_themes = False
-            for key, value in new_diagnostics.items():
-                scoped_key = str(key)
-                cluster_diagnostics[scoped_key] = deepcopy(value)
-                if value.get("stop_reason") in {"identifier_column", "scope_deadline"} or (
-                    value.get("status") == "failed" and value.get("split_count")
-                ):
-                    removed_themes |= clustered_themes.pop(scoped_key, None) is not None
-            changed_themes = bool(new_themes) or removed_themes
+            new_themes = {str(k): v for k, v in new_themes.items()}
+            new_diagnostics = {str(k): v for k, v in new_diagnostics.items()}
+            failures = []
+            for key in scope_keys:
+                status, reason = partial_theme_status(key, new_themes, new_diagnostics)
+                name = questions[key]["question_name"]
+                diag = new_diagnostics.get(key) or {}
+                if status in {"ok", "degraded"}:
+                    clustered_themes[key] = new_themes[key]
+                    changed_keys.add(key)
+                    if key in missing_keys:
+                        recovered_keys.append(key)
+                        outcome = "已恢复统计"
+                    else:
+                        updated_keys.append(key)
+                        outcome = "已更新统计"
+                else:
+                    # A failed rerun must not present stale counts as new evidence.
+                    previous = clustered_themes.pop(key, None) or {}
+                    if previous.get("themes") or previous.get("all_themes"):
+                        changed_keys.add(key)
+                    if status == "skipped":
+                        skipped_keys.append(key)
+                        outcome = "已跳过统计"
+                    else:
+                        failed_keys.append(key)
+                        outcome = "未取得统计，沿用原文兜底"
+                    failures.append(f"Part {questions[key]['part_index']} {name}（{reason}）")
+                cluster_diagnostics[key] = diag or {
+                    "status": "completed" if status in {"ok", "degraded"} else "failed",
+                    "reason": reason,
+                }
+                yield progress(
+                    "themes", 2, {"ok": "completed", "skipped": "skipped"}.get(status, "degraded"),
+                    f"{name}：{outcome}，{reason}", scope_key=key, theme_status=status,
+                    question_name=name, part_index=questions[key]["part_index"],
+                    impact=reason if status in {"missing", "degraded"} else "none",
+                )
+            if (
+                retry_only and set(scope_keys) <= missing_keys and not recovered_keys
+                and all(part["scope_keys"] for part in target_parts)
+            ):
+                raise ValueError(
+                    "本次未能补齐任何主观题观点统计，已保留原报告，未重写正文，不占用新版本。"
+                    + "；".join(failures)
+                )
             yield progress(
                 "themes",
                 2,
                 "completed",
-                f"目标 scope 已处理完成；复用了 {max(0, len(clustered_themes) - len(new_themes))} 个其他 scope",
+                f"恢复 {len(recovered_keys)} 题，更新 {len(updated_keys)} 题，"
+                f"未取得统计 {len(failed_keys)} 题，跳过 {len(skipped_keys)} 题",
                 elapsed_seconds=partial_cluster_metrics.get("elapsed_seconds", 0),
             )
         else:
@@ -4486,19 +4643,24 @@ async def partial_report_rerun_stream(
                 "themes",
                 2,
                 "skipped",
-                "目标 Part 没有开放题，仅重写该 Part 的客观统计解读",
+                "所选 Part 没有主观题，仅重写客观统计解读",
             )
 
         report_viewpoints = deepcopy(artifacts.get("report_viewpoints") or [])
         viewpoint_stats_md = str(artifacts.get("viewpoint_stats_md") or "")
+        synthesis_diagnostics = (base.get("viewpoint_diagnostics") or {}).get("synthesis") or {}
         if resolve_report_mode(report_source) == "statistics":
+            if changed_keys:
+                report_viewpoints = []
+                synthesis_diagnostics = {"status": "skipped"}
+                viewpoint_stats_md = render_viewpoint_stats(clustered_themes, report_viewpoints)
             yield progress(
                 "synthesis",
                 3,
                 "skipped",
                 "当前报告方式为统计解读，跳过跨题观点归纳",
             )
-        elif changed_themes:
+        elif changed_keys:
             yield progress(
                 "synthesis",
                 3,
@@ -4506,7 +4668,8 @@ async def partial_report_rerun_stream(
                 "目标题目的主题已变化，正在重新执行跨题归纳",
             )
             report_viewpoints = []
-            synthesis_seen = False
+            synthesis_diagnostics = {}
+            synthesis_outcome = {}
             async for item in build_report_viewpoint_stats(
                 clustered_themes,
                 source.get("open_text") or {},
@@ -4518,13 +4681,18 @@ async def partial_report_rerun_stream(
                     yield sse_event({"type": "heartbeat"})
                 elif item[0] in {"progress", "analysis_progress"}:
                     payload = item[1] if isinstance(item[1], dict) else {"message": item[1]}
-                    synthesis_seen = True
+                    if payload.get("status") in {"completed", "skipped", "degraded"}:
+                        synthesis_outcome = payload
+                        continue
                     yield progress(
                         "synthesis",
                         3,
                         payload.get("status") or "active",
                         payload.get("message") or "正在重算跨题观点",
+                        impact=payload.get("impact", "none"),
                     )
+                elif item[0] == "diagnostics":
+                    synthesis_diagnostics = item[1]
                 elif item[0] == "result":
                     report_viewpoints = item[1]
             viewpoint_stats_md = render_viewpoint_stats(
@@ -4534,8 +4702,11 @@ async def partial_report_rerun_stream(
             yield progress(
                 "synthesis",
                 3,
-                "completed" if synthesis_seen else "skipped",
-                "跨题观点已更新" if synthesis_seen else "可用题目不足两道，未生成跨题观点",
+                synthesis_outcome.get("status") or ("completed" if report_viewpoints else "skipped"),
+                synthesis_outcome.get("message") or (
+                    "跨题观点已更新" if report_viewpoints else "未生成跨题观点，保留逐题分析结果"
+                ),
+                impact=synthesis_outcome.get("impact", "none"),
             )
         else:
             yield progress(
@@ -4545,146 +4716,180 @@ async def partial_report_rerun_stream(
                 "主题未变化，沿用基础版本的跨题观点",
             )
 
-        yield progress(
-            "writing",
-            4,
-            "active",
-            f"正在重写 {target['part_title']}，随后同步核心结论和行动建议",
-        )
         headers = source.get("headers") or []
         parts_meta = _writer_parts_meta(plan, headers)
-        part_meta = parts_meta[target["part_index"] - 1]
         base_report = str(base.get("report_md") or "")
-        base_part = extract_h2_section(base_report, target["part_title"])
+        patched_report = base_report
         stats_blocks_by_part = render_qualitative_stats_by_part(
-            source.get("stats_md") or "",
-            plan,
-            comparison=comparison,
-            scale_distributions=distributions,
+            source.get("stats_md") or "", plan, scale_distributions=distributions,
             comparison_catalog=comparison_catalog,
         )
-        part_stats = stats_blocks_by_part.get(target["part_title"], "")
-        if comparison or f"\n**{SCALE_COMPARISON_TITLE}" in part_stats:
-            base_part = strip_model_stats_tables(base_part)
-        part_viewpoint_stats_md = render_viewpoint_stats(
-            clustered_themes, report_viewpoints, part_index=target["part_index"],
-        )
-        writer_instruction = (
-            "原 Part 的旧客观统计表已由系统移除。本轮新统计表已由 Python 计算完毕，"
-            "见 <stats>，系统将在校验通过后自动注入。只根据 <stats> 撰写客观统计的文字解读，引用时保持原口径。"
-            "禁止计算或改写表格数值、推算未给出的分组或指标。正文任何位置都禁止输出客观统计表，"
-            "包括在“相关具体信息引用”下也不要重画客观数值对比表。"
-            if comparison else ""
-        )
-        part_query = (
-            "这是一次报告局部重做。只允许重写指定完整 Part；标题、其他 Part、Bug 模块不在本轮范围。\n\n"
-            f"<partial_rerun>\n基础版本：V{base_version}\n重做类型：{target['target_type']}\n"
-            f"重做目标：{target['target_label']}\n补充要求：{supplement or '无'}\n</partial_rerun>\n\n"
-            f"<base_part>\n{base_part}\n</base_part>\n\n"
-            f"<stats>\n{part_stats or '（本 Part 无可注入的客观统计表）'}\n</stats>\n\n"
-            f"<open_text>\n{_partial_scope_evidence(target_scopes)}\n</open_text>\n\n"
-            f"<part_theme_catalog>\n{_partial_part_theme_evidence(clustered_themes, target['part_index'])}\n"
-            "</part_theme_catalog>\n\n"
-            f"{part_viewpoint_stats_md}\n\n"
-            "基础 Part 中不属于重做目标、且未被新证据影响的有效信息应保留；受新主题影响的总结、观点和引用必须更新。"
-            f"不要自行复制客观统计表，系统会在新 Part 校验后确定性注入一次。\n{writer_instruction}\n\n"
-            + _build_writer_part_query(part_meta, quantitative_first=False)
-        )
-        part_messages = [_report_writer_system_message()]
-        async for event in writer_round(part_query, messages=part_messages):
-            yield event
-        new_part = validate_single_part(writer_round.out, target["part_title"])
-        part_messages.extend([
-            {"role": "user", "content": part_query},
-            {"role": "assistant", "content": writer_round.out},
-        ])
-        includes_stats_block = bool(part_stats and part_stats in new_part)
-        if comparison and (includes_stats_block or has_model_stats_table(new_part)):
-            yield progress(
-                "writing", 4, "active", "检测到章节草稿夹带客观统计表，正在尝试一次删表纠错",
+        for title, comparison in comparisons.items():
+            stats_blocks_by_part[title] = render_qualitative_stats_by_part(
+                source.get("stats_md") or "", plan, comparison=comparison,
+                scale_distributions=distributions, comparison_catalog=comparison_catalog,
+            )[title]
+
+        def recovery_note(keys, *, core=False):
+            if not keys:
+                return ""
+            names = "、".join(f"{questions[k]['question_name']}（QVIEW:{k}）" for k in keys)
+            return (
+                f"本轮已补齐以下题目的 <subjective_viewpoint_stats>：{names}。"
+                "请用目录中可核验的精确提及人数与占比替换原稿中“无提及统计”“多位玩家”“不排序”等兜底表述。"
+                "仅在统计可比时排序，部分兜底的题目需注明统计可能偏低，仍缺统计的题目不得估算。"
+                + ("请同步更新核心结论中的统计覆盖范围说明。" if core else "")
+                + "\n\n"
             )
-            repair_query = (
-                "上一轮输出夹带了应由 Python 注入的客观统计表。请仅删除所有客观统计表"
-                "以及复制的系统统计块，逐字保留完整的文字解读和正确的引用。"
-                "不要改写或重新计算数据。仍只输出标题不变的单个完整 Part。"
+
+        rewritten_titles = []
+        for part in target_parts:
+            part_index = part["part_index"]
+            part_title = part["part_title"]
+            part_scopes = [scope for scope in target_scopes if scope[2] == part_index]
+            part_keys = {str(scope[0]) for scope in part_scopes}
+            if (
+                multi_part and retry_only and part["scope_keys"]
+                and part_keys <= missing_keys and not part_keys.intersection(changed_keys)
+            ):
+                reason = "未恢复统计" if part_keys else "已有统计全部复用"
+                yield progress("writing", 4, "active", f"{part_title} {reason}，保留原章节")
+                continue
+            yield progress("writing", 4, "active", f"正在重写 {part_title}", part_index=part_index)
+            part_meta = parts_meta[part_index - 1]
+            base_part = extract_h2_section(base_report, part_title)
+            part_label = part_title if target["target_type"] == "part" else "、".join(
+                questions[str(scope[0])]["question_name"] for scope in part_scopes
             )
-            repair_started = time.monotonic()
-            repair_candidate = ""
-            repair_accepted = False
-            repair_reason = "删表纠错调用未完成"
-            try:
-                async with aclosing(writer_round(
-                    repair_query,
-                    messages=part_messages,
-                    step="part_stats_table_repair",
-                    part_index=target["part_index"],
-                )) as events:
-                    async for event in events:
-                        yield event
-                repair_candidate = writer_round.out
-                repair_reason = "纠错稿未通过单个 Part 结构校验"
-                new_part = validate_single_part(repair_candidate, target["part_title"])
-                repair_accepted = not (
-                    (part_stats and part_stats in new_part) or has_model_stats_table(new_part)
-                )
-                repair_reason = "纠错稿已通过校验" if repair_accepted else "纠错稿仍夹带客观统计表"
-            except TimeoutError:
-                repair_reason = "删表纠错超时"
-            except ValueError:
-                pass
-            finally:
-                runtime_log(
-                    "局部重做", "info" if repair_accepted else "warning",
-                    "已采用章节删表纠错稿" if repair_accepted else "章节删表纠错未通过，保留原报告",
-                    run_id=report_run_id, part_index=target["part_index"], step="part_stats_table_repair",
-                    elapsed_seconds=round(time.monotonic() - repair_started, 3),
-                    timeout_seconds=_PART_STATS_TABLE_REPAIR_TIMEOUT_SECONDS, logical_calls=1,
-                    input_chars=len(repair_query) + sum(len(message["content"]) for message in part_messages),
-                    output_chars=len(repair_candidate), reason=repair_reason,
-                )
-            if not repair_accepted:
-                raise ValueError("模型改写了应由 Python 生成的客观统计表，本次保留原报告。")
+            part_recovered = [key for key in recovered_keys if key in part_keys]
+            comparison = comparisons.get(part_title)
+            part_stats = stats_blocks_by_part.get(part_title, "")
+            if comparison or f"\n**{SCALE_COMPARISON_TITLE}" in part_stats:
+                base_part = strip_model_stats_tables(base_part)
+            part_viewpoint_stats_md = render_viewpoint_stats(
+                clustered_themes, report_viewpoints, part_index=part_index,
+            )
+            writer_instruction = (
+                "原 Part 的旧客观统计表已由系统移除。本轮新统计表已由 Python 计算完毕，"
+                "见 <stats>，系统将在校验通过后自动注入。只根据 <stats> 撰写客观统计的文字解读，引用时保持原口径。"
+                "禁止计算或改写表格数值、推算未给出的分组或指标。正文任何位置都禁止输出客观统计表，"
+                "包括在“相关具体信息引用”下也不要重画客观数值对比表。"
+                if comparison else ""
+            )
+            part_query = (
+                "这是一次报告局部重做。只允许重写指定完整 Part；标题、其他 Part、Bug 模块不在本轮范围。\n\n"
+                f"<partial_rerun>\n基础版本：V{base_version}\n重做类型：{target['target_type']}\n"
+                f"重做目标：{part_label}\n补充要求：{supplement or '无'}\n</partial_rerun>\n\n"
+                f"<base_part>\n{base_part}\n</base_part>\n\n"
+                f"<stats>\n{part_stats or '（本 Part 无可注入的客观统计表）'}\n</stats>\n\n"
+                f"<open_text>\n{_partial_scope_evidence(part_scopes)}\n</open_text>\n\n"
+                f"<part_theme_catalog>\n{_partial_part_theme_evidence(clustered_themes, part_index)}\n"
+                "</part_theme_catalog>\n\n"
+                f"{recovery_note(part_recovered)}"
+                f"{part_viewpoint_stats_md}\n\n"
+                "基础 Part 中不属于重做目标、且未被新证据影响的有效信息应保留；受新主题影响的总结、观点和引用必须更新。"
+                f"不要自行复制客观统计表，系统会在新 Part 校验后确定性注入一次。\n{writer_instruction}\n\n"
+                + _build_writer_part_query(part_meta, quantitative_first=False)
+            )
+            part_messages = [_report_writer_system_message()]
+            async for event in writer_round(part_query, messages=part_messages):
+                yield event
+            new_part = validate_single_part(writer_round.out, part_title)
             part_messages.extend([
-                {"role": "user", "content": repair_query},
-                {"role": "assistant", "content": repair_candidate},
+                {"role": "user", "content": part_query},
+                {"role": "assistant", "content": writer_round.out},
             ])
-        elif includes_stats_block:
-            raise ValueError("模型输出夹带了系统统计块，已拒绝重复插表")
-        async with aclosing(_repair_part_mentions(
-            new_part,
-            part_title=target["part_title"],
-            part_index=target["part_index"],
-            part_stats=part_stats,
-            part_viewpoint_stats_md=part_viewpoint_stats_md,
-            quantitative_first=False,
-            messages=part_messages,
-            writer_round=writer_round,
-            run_id=report_run_id,
-        )) as events:
-            async for kind, value in events:
-                if kind == "event":
-                    yield value
-                else:
-                    new_part = value
-        new_part = inject_qualitative_stats(
-            new_part,
-            source.get("stats_md") or "",
-            plan,
-            blocks=stats_blocks_by_part,
-        )
-        if part_stats and new_part.count(part_stats) != 1:
-            raise ValueError("新 Part 的客观统计未能安全地只注入一次")
-        patched_report = replace_h2_section(
-            base_report,
-            target["part_title"],
-            new_part,
-        )
+            includes_stats_block = bool(part_stats and part_stats in new_part)
+            if comparison and (includes_stats_block or has_model_stats_table(new_part)):
+                yield progress(
+                    "writing", 4, "active", "检测到章节草稿夹带客观统计表，正在尝试一次删表纠错",
+                )
+                repair_query = (
+                    "上一轮输出夹带了应由 Python 注入的客观统计表。请仅删除所有客观统计表"
+                    "以及复制的系统统计块，逐字保留完整的文字解读和正确的引用。"
+                    "不要改写或重新计算数据。仍只输出标题不变的单个完整 Part。"
+                )
+                repair_started = time.monotonic()
+                repair_candidate = ""
+                repair_accepted = False
+                repair_reason = "删表纠错调用未完成"
+                try:
+                    async with aclosing(writer_round(
+                        repair_query,
+                        messages=part_messages,
+                        step="part_stats_table_repair",
+                        part_index=part_index,
+                    )) as events:
+                        async for event in events:
+                            yield event
+                    repair_candidate = writer_round.out
+                    repair_reason = "纠错稿未通过单个 Part 结构校验"
+                    new_part = validate_single_part(repair_candidate, part_title)
+                    repair_accepted = not (
+                        (part_stats and part_stats in new_part) or has_model_stats_table(new_part)
+                    )
+                    repair_reason = "纠错稿已通过校验" if repair_accepted else "纠错稿仍夹带客观统计表"
+                except TimeoutError:
+                    repair_reason = "删表纠错超时"
+                except ValueError:
+                    pass
+                finally:
+                    runtime_log(
+                        "局部重做", "info" if repair_accepted else "warning",
+                        "已采用章节删表纠错稿" if repair_accepted else "章节删表纠错未通过，保留原报告",
+                        run_id=report_run_id, part_index=part_index, step="part_stats_table_repair",
+                        elapsed_seconds=round(time.monotonic() - repair_started, 3),
+                        timeout_seconds=_PART_STATS_TABLE_REPAIR_TIMEOUT_SECONDS, logical_calls=1,
+                        input_chars=len(repair_query) + sum(len(message["content"]) for message in part_messages),
+                        output_chars=len(repair_candidate), reason=repair_reason,
+                    )
+                if not repair_accepted:
+                    raise ValueError("模型改写了应由 Python 生成的客观统计表，本次保留原报告。")
+                part_messages.extend([
+                    {"role": "user", "content": repair_query},
+                    {"role": "assistant", "content": repair_candidate},
+                ])
+            elif includes_stats_block:
+                raise ValueError("模型输出夹带了系统统计块，已拒绝重复插表")
+            async with aclosing(_repair_part_mentions(
+                new_part,
+                part_title=part_title,
+                part_index=part_index,
+                part_stats=part_stats,
+                part_viewpoint_stats_md=part_viewpoint_stats_md,
+                quantitative_first=False,
+                messages=part_messages,
+                writer_round=writer_round,
+                run_id=report_run_id,
+            )) as events:
+                async for kind, value in events:
+                    if kind == "event":
+                        yield value
+                    else:
+                        new_part = value
+            new_part = inject_qualitative_stats(
+                new_part,
+                source.get("stats_md") or "",
+                plan,
+                blocks=stats_blocks_by_part,
+            )
+            if part_stats and new_part.count(part_stats) != 1:
+                raise ValueError("新 Part 的客观统计未能安全地只注入一次")
+            patched_report = replace_h2_section(
+                patched_report,
+                part_title,
+                new_part,
+            )
+            rewritten_titles.append(part_title)
+
+        yield progress("writing", 4, "active", "正在同步核心结论、复核结论并更新行动建议")
 
         has_bug = "## Bug 或待确认问题" in patched_report
         analysis_focus = plan.get("analysis_focus") if isinstance(plan, dict) else None
         core_query = (
             "下面是只替换了目标 Part 后的完整报告。请把它视为已经生成的全部章节，"
             "只重新输出核心结论；未受目标变化影响的结论应保持稳定。\n\n"
+            f"{recovery_note(recovered_keys, core=True)}"
             f"<current_report>\n{patched_report}\n</current_report>\n\n"
             f"{viewpoint_stats_md}\n\n"
             + _build_writer_core_query(
@@ -4758,7 +4963,7 @@ async def partial_report_rerun_stream(
             "finalize",
             5,
             "active",
-            "正在核对 fingerprints、比较关系并原子保存新版本",
+            "正在核对基础版本、统计来源与比较关系，全部通过后保存一个新版本",
         )
         comparison_result = survey_stats.analyze_comparison_claims(
             patched_report,
@@ -4776,8 +4981,9 @@ async def partial_report_rerun_stream(
             "coverage": "量表均值的最高/最低、两两关系、排序、名次和并列关系",
             "catalog_group_count": len(comparison_catalog),
         })
-        if comparison and render_scale_comparison(comparison[1]) not in patched_report:
-            raise ValueError("量表对比表未通过最终校验，本次保留原报告。")
+        for title, comparison in comparisons.items():
+            if render_scale_comparison(comparison[1]) not in extract_h2_section(patched_report, title):
+                raise ValueError("量表对比表未通过最终校验，本次保留原报告。")
         report_charts = await build_report_charts(
             patched_report, scale_distributions=distributions,
             stats_blocks=(base.get("input_snapshot") or {}).get("stats_blocks"),
@@ -4785,7 +4991,7 @@ async def partial_report_rerun_stream(
             use_llm=not bool(layouts),
             on_attempt_event=usage_tracker.callback("finalize") if usage_tracker else None,
         )
-        if comparison:
+        for comparison in comparisons.values():
             expected_views = {"rating_stacked"}
             if all(item["dist"]["boxplot_eligible"] for item in comparison[1]):
                 expected_views.add("boxplot")
@@ -4801,6 +5007,16 @@ async def partial_report_rerun_stream(
             artifacts.get("open_text_cluster_metrics") or {}
         )
         base_cluster_metrics["last_partial_rerun"] = deepcopy(partial_cluster_metrics)
+        viewpoint_diagnostics = finalize_viewpoint_diagnostics(
+            build_viewpoint_diagnostics(
+                clustered_themes, report_viewpoints, viewpoint_stats_md,
+                cluster_diagnostics=cluster_diagnostics,
+                cluster_metrics=partial_cluster_metrics,
+                synthesis_diagnostics=synthesis_diagnostics,
+            ),
+            patched_report,
+            writer_context_included=bool(viewpoint_stats_md),
+        )
         updated_artifacts = build_analysis_artifacts(
             source,
             use_large_mode=artifacts.get("report_generation_mode") == "large",
@@ -4814,10 +5030,18 @@ async def partial_report_rerun_stream(
             "base_version": base_version,
             "target_type": target["target_type"],
             "target_key": target["target_key"],
+            "target_keys": target["target_keys"],
             "target_label": target["target_label"],
             "target_part": target["part_title"],
+            "target_parts": target["part_titles"],
+            "only_incomplete_scopes": target["only_incomplete_scopes"],
+            "reused_ok_scope_keys": target["reused_ok_scope_keys"],
+            "recovered_scope_keys": recovered_keys,
+            "updated_scope_keys": updated_keys,
+            "failed_scope_keys": failed_keys,
+            "skipped_scope_keys": skipped_keys,
             "scope_keys": scope_keys,
-            "changed_sections": [target["part_title"], "核心结论", "行动建议"],
+            "changed_sections": [*rewritten_titles, "核心结论", "行动建议"],
             "full_report_rerun": False,
             "elapsed_seconds": elapsed_seconds,
             "theme_elapsed_seconds": partial_cluster_metrics.get("elapsed_seconds", 0),
@@ -4854,6 +5078,7 @@ async def partial_report_rerun_stream(
             "analyst_app": str(base.get("analyst_app") or "standard"),
             "comparison_validation": comparison_validation,
             "analysis_artifacts": updated_artifacts,
+            "viewpoint_diagnostics": viewpoint_diagnostics,
             "rerun_details": rerun_details,
             "report_completed_at": beijing_now_iso(timespec="milliseconds"),
             "report_duration_seconds": elapsed_seconds,
@@ -4902,10 +5127,11 @@ async def partial_report_rerun_stream(
             "finalize",
             5,
             "completed",
-            f"V{committed['version']} 已原子保存；未执行整份报告重跑",
+            f"已保存 V{committed['version']}，更新 {len(rewritten_titles)} 个 Part、核心结论和行动建议",
         )
         yield sse_event({
             "type": "partial_rerun_done",
+            "partial_rerun": partial_rerun_capability(committed_entry, committed),
             "history_id": target_id,
             "version": committed["version"],
             "active_version": committed["version"],
@@ -4931,34 +5157,42 @@ async def partial_report_rerun_stream(
 # ── 当前会话 QA SSE ─────────────────────────────────────────────
 
 
-def _session_report_version_payload(sess: dict) -> dict:
+def _session_report_version_payload(sess: dict, *, selected: dict | None = None) -> dict:
     versions = normalize_report_versions(sess)
-    active_version = (
-        resolve_report_version(sess)["version"] if versions else None
-    )
-    highest_version = max((item["version"] for item in versions), default=0)
-    try:
-        next_version = int(sess.get("next_report_version") or highest_version + 1)
-    except (TypeError, ValueError):
-        next_version = highest_version + 1
-    next_version = max(next_version, highest_version + 1)
+    active = resolve_report_version(sess) if versions else {}
+    capability = partial_rerun_capability(sess, selected or active)
+    version_count = machine_version_count(versions)
     return {
-        "report_style": resolve_report_version(sess).get("report_style", "full") if versions else "full",
+        "report_style": active.get("report_style", "full"),
+        **({"history_id": sess["rerun_target_history_id"]} if sess.get("rerun_target_history_id") else {}),
+        "partial_rerun": {
+            key: capability[key] for key in (
+                "available", "reason", "missing_scope_keys", "degraded_scope_keys", "missing_part_indexes",
+            )
+        },
         "versions": report_version_summaries(sess),
-        "active_version": active_version,
-        "next_version": next_version,
-        "version_count": len(versions),
+        "active_version": active.get("version"),
+        "next_version": _next_version_number(sess, versions),
+        "version_count": version_count,
         "max_versions": MAX_REPORT_VERSIONS,
         # 新版本只能从重新上传后的数据确认页发起；报告页仅保留查看能力。
-        "can_generate_version": len(versions) < MAX_REPORT_VERSIONS,
-        "report_mode": resolve_report_mode(resolve_report_version(sess)) if versions else resolve_report_mode(sess),
-        "report_status": resolve_report_version(sess).get("report_status", "complete") if versions else "complete",
+        "can_generate_version": version_count < MAX_REPORT_VERSIONS,
+        "report_mode": resolve_report_mode(active or sess),
+        "report_status": active.get("report_status", "complete"),
     }
 
 
 def _report_session_version_source(session_id: str, sess: dict) -> dict:
     """Read the authoritative archive, including recovery after session save failure."""
     return postwrite_session_version_source(session_id, sess, history_loader=_load_history)
+
+
+def _can_edit_session_report(sess: dict, login: dict | None) -> bool:
+    try:
+        require_manual_report_access(sess, login)
+    except HTTPException:
+        return False
+    return True
 
 
 def get_session_report_versions(session_id: str) -> dict:
@@ -4971,7 +5205,7 @@ def get_session_report_versions(session_id: str) -> dict:
     return _session_report_version_payload(sess)
 
 
-def get_session_report_version(session_id: str, version: int) -> dict:
+def get_session_report_version(session_id: str, version: int | str, login: dict | None = None) -> dict:
     """读取当前 session 的指定报告版本，不改变 active 版本。"""
     sess = _report_session_version_source(session_id, get_session(session_id))
     if not _uses_report_versions(sess):
@@ -4984,16 +5218,61 @@ def get_session_report_version(session_id: str, version: int) -> dict:
         **snapshot,
         "version": snapshot["version"],
         "selected_version": snapshot["version"],
-        **_session_report_version_payload(sess),
+        "can_edit": _can_edit_session_report(sess, login),
+        **_session_report_version_payload(sess, selected=snapshot),
         "report_style": snapshot.get("report_style", "full"),
         "report_mode": resolve_report_mode(snapshot),
         "report_status": snapshot.get("report_status", "complete"),
     }
 
 
+def save_manual_report_edit(
+    report_id: str, login: dict | None, *, report_md: str, base_version=None, from_history: bool = False,
+) -> dict:
+    """Pure text save. Never start a writer, audit, or source translation task."""
+    session_id = "" if from_history else report_id
+    session = None
+    history_id = report_id
+    if not from_history:
+        session = require_session_access(session_id, login, loader=get_session)
+        require_manual_report_access(session, login)
+        if not _uses_report_versions(session) or not session.get("report_md"):
+            raise HTTPException(400, "当前报告尚未完成或不支持编辑正文")
+        history_id = session.get("rerun_target_history_id") or session_id
+    for target in {report_id, history_id}:
+        if (target in _REPORT_CANCEL_EVENTS or _report_generation_lock(target).locked()
+                or _report_rerun_target_lock(target).locked()):
+            raise HTTPException(409, "报告正在生成、核验或处理追问，请稍后再保存手工版")
+    try:
+        source, manual, archive_id = save_manual_report(
+            history_id, login, report_md=report_md, base_version=base_version,
+            session_id=session_id, session=session,
+        )
+    except OSError as exc:
+        runtime_log("手工修订", "error", "手工版写入失败，请保留当前编辑并重试", error=type(exc).__name__)
+        raise HTTPException(500, "手工版写入失败，请保留当前编辑并重试") from exc
+    result = _session_report_version_payload(source, selected=manual)
+    if not archive_id:
+        result.pop("history_id", None)
+    return {
+        **result,
+        "ok": True,
+        "can_edit": True,
+        **({"id": archive_id, "history_id": archive_id} if archive_id else {}),
+        "report_versions": result["versions"],
+        "active_report_version": manual["version"],
+        "selected_version": manual["version"],
+        "version_created_at": manual["created_at"],
+        "report_engine": (manual.get("input_snapshot") or {}).get("report_engine", ""),
+        **{key: manual[key] for key in (
+            "version", "kind", "base_version", "created_at", "report_md", "title", "qa_messages", "report_charts",
+        ) if key in manual},
+    }
+
+
 def delete_session_report_version(
     session_id: str,
-    version: int,
+    version: int | str,
     login: dict | None = None,
 ) -> dict:
     """在用户明确选择后删除一个旧版本；最后一版受保护。"""
@@ -5012,13 +5291,26 @@ def delete_session_report_version(
     if not _uses_report_versions(sess):
         raise HTTPException(status_code=400, detail="该报告类型不支持版本管理")
     rerun_history_id = str(sess.get("rerun_target_history_id") or "").strip()
+    has_manual = any(v.get("kind") == "manual" for v in sess.get("report_versions") or [])
+    if has_manual:
+        # Do not replace a newer archive with the session's older machine list
+        # or recreate an expired archive while removing the temporary edit.
+        target = rerun_history_id or session_id
+        archived = next((h for h in _load_history() if h.get("id") == target), None)
+        if archived is None:
+            rerun_history_id = ""
+        elif _history_owner_key(archived) != _history_owner_key(sess):
+            raise HTTPException(404, "历史报告不存在或无权访问")
+        elif target == session_id:
+            return delete_owned_history_report_version(target, version, login)
     if rerun_history_id:
         result = delete_owned_history_report_version(
             rerun_history_id,
             version,
             login,
         )
-        entry = find_exact_survey_duplicate_entry(sess, login, rerun_history_id)
+        entry = (_report_session_version_source(session_id, sess) if has_manual
+                 else find_exact_survey_duplicate_entry(sess, login, rerun_history_id))
         if entry:
             _copy_report_version_state(sess, entry)
             save_session(session_id, sess)
@@ -5030,11 +5322,12 @@ def delete_session_report_version(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         save_session(session_id, sess)
-        save_to_history(
-            session_id,
-            sess,
-            replace_report_versions=True,
-        )
+        if not has_manual:
+            save_to_history(
+                session_id,
+                sess,
+                replace_report_versions=True,
+            )
     except Exception:
         sess.clear()
         sess.update(predelete_session)
@@ -5053,7 +5346,7 @@ def delete_session_report_version(
 
 def delete_owned_history_report_version(
     history_id: str,
-    version: int,
+    version: int | str,
     login: dict | None,
 ) -> dict:
     """Delete from a history card unless it is being regenerated or queried."""

@@ -159,12 +159,28 @@ window.ReportJobs = (() => {
     [...$('report-jobs-notifications').children].find(card => card.dataset.jobId === jobId)?.remove();
   }
 
+  async function openResult(job, when) {
+    const version = job.result_version;
+    // 只有本次分析的整份报告可从会话读取。局部重做的新版本只写入归档。
+    if (job.type === 'report' && job.session_id && job.session_id === state.sessionId
+        && Number.isInteger(version) && version > 0) {
+      if (reportInteractionBusy()) {
+        if (!when) showToast('当前报告操作尚未完成，请稍候再切换', 'info');
+        return false;
+      }
+      const opened = await loadSessionReportVersion(version, {job, when});
+      if (opened !== null) return opened;
+    }
+    // 会话过期或尚未同步时，仍可查看任务实际归档的版本。
+    return openHistoryEntry(job.result_history_id, job.result_version, {when, quiet: true});
+  }
+
   async function openCompleted(job, when = null) {
     const id = job.job_id;
     if (visited.has(id) || opening.has(id)) return false;
     opening.add(id);
     try {
-      if (!await openHistoryEntry(job.result_history_id, job.result_version, {when, quiet: true})) return false;
+      if (!await openResult(job, when)) return false;
       rememberJob(visitedKey, visited, id);
       removeNotification(id);
       renderGlobal();
@@ -195,8 +211,10 @@ window.ReportJobs = (() => {
     const id = job.job_id;
     if (!trackedRunning.has(id) || visited.has(id) || notified.has(id) || opening.has(id)) return;
     if (job.result_history_id) refreshHistoryEntryAfterGeneration(job.result_history_id).catch(() => {});
-    const stillWatching = () => watched?.job_id === id && currentMode === 'survey' && state.viewStep === 4
-      && !state.historyLoading && !document.querySelector('.drawer--open, dialog[open], .modal-shell:not([hidden])');
+    const request = watchingRequest;
+    const stillWatching = () => request === watchingRequest && watched?.job_id === id
+      && currentMode === 'survey' && state.viewStep === 4 && !state.historyLoading
+      && !document.querySelector('.drawer--open, dialog[open], .modal-shell:not([hidden])');
     if (stillWatching() && await openCompleted(job, stillWatching)) return;
     if (!enabled || visited.has(id) || notified.has(id) || readJobIds(notifiedKey).includes(id)) return;
     rememberJob(notifiedKey, notified, id);

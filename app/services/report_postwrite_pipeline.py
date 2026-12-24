@@ -49,9 +49,13 @@ _ERROR_TYPES = {
 
 def _call_failure(entry, error, model):
     """Use structured upstream facts only; never persist exception bodies or text."""
-    terminal = next((e for e in reversed(entry["events"]) if e.get("status") in {"failed", "completed"}), {})
-    truncated = any(e.get("finish_reason") in _TRUNCATED_REASONS
-                    or e.get("error_category") == "output_truncated" for e in entry["events"])
+    # Some collectors only report the finish reason, without an attempt status.
+    terminals = [e for e in entry["events"] if e.get("status") in {"failed", "completed"}
+                 or (not e.get("status") and e.get("finish_reason") in _TRUNCATED_REASONS)]
+    terminal = terminals[-1] if terminals else {}
+    truncated = (terminal.get("finish_reason") in _TRUNCATED_REASONS
+                 or terminal.get("error_category") == "output_truncated")
+    output_cap = terminal.get("max_output_tokens", entry["output_cap"])
     category = "output_truncated" if truncated else terminal.get("error_category", "unknown_error")
     error_type = terminal.get("error_type") or type(error).__name__
     stage = "初稿" if entry["stage"] == "writer" else "本批"
@@ -63,17 +67,18 @@ def _call_failure(entry, error, model):
         "pool_timeout": "等待可用连接超时，未取得完整结果。",
         "upstream_stream_error": "模型服务在返回响应的过程中报错，未取得完整结果。",
     }
-    message = (f"{stage}输出达到本次上限（{entry['output_cap']:,} tokens），内容被截断，尚未完成。"
-               "本次已停止，没有自动重试。") if truncated else (
-                   explanations[category] + "本次已停止，没有自动重试。" if category in explanations else
-                   f"模型调用失败（{error_type}），具体原因尚未确认。")
-    return {"stage": entry["stage"], "model": model, "error_type": error_type,
+    message = (f"{stage}输出达到本次上限（{output_cap:,} tokens），内容被截断，尚未完成。"
+               if truncated else explanations.get(category, f"模型调用失败（{error_type}），具体原因尚未确认。"))
+    if len(terminals) > 1:
+        message += f"共尝试 {len(terminals)} 次，已停止。"
+    elif truncated or category in explanations:
+        message += "本次已停止，没有自动重试。"
+    return {"stage": entry["stage"], "model": terminal.get("model") or model, "error_type": error_type,
             "wrapper_error_type": type(error).__name__, "call_id": terminal.get("call_id"),
             "request_id": terminal.get("request_id"),
             "error_category": category, "http_status": terminal.get("http_status"),
-            "finish_reason": next((e["finish_reason"] for e in reversed(entry["events"])
-                                   if e.get("finish_reason") in _TRUNCATED_REASONS), None),
-            "output_cap": entry["output_cap"], "message": message}
+            "finish_reason": terminal.get("finish_reason") if truncated else None,
+            "output_cap": output_cap, "message": message}
 
 
 class BoundedCaller:
@@ -111,9 +116,13 @@ class BoundedCaller:
                          self.registry_output_tokens if stage == "registry" else self.output_tokens)
         task_key = "insight." + (stage if stage in {"writer", "registry"} else "meaning" if stage.startswith("meaning:") else "quantity")
         managed = task_model_settings(task_key)
+        attempts = 1
         if managed:
-            output_tokens = max(c["max_tokens"] for c in [managed["primary"], *managed["fallbacks"]])
-        reserve = (estimate_tokens(request) + output_tokens) * (managed["max_http_attempts"] or 1) if managed else estimate_tokens(request) + output_tokens
+            candidates = [managed["primary"], *managed["fallbacks"]]
+            output_tokens = max(c["max_tokens"] for c in candidates)
+            attempts = managed["max_http_attempts"] or len(candidates)
+        input_estimate = estimate_tokens(request)
+        reserve = (input_estimate + output_tokens) * attempts
         remaining = (self.max_seconds - self.previous_seconds - (time.monotonic() - self.started)
                      if self.max_seconds > 0 else None)
         if self.manual_deadline is not None:
@@ -129,7 +138,7 @@ class BoundedCaller:
         if budgeted and any(c.get("state") in {"started", "cancelled", "failed"}
                             and not c.get("usage_complete") for c in self.ledger):
             raise BudgetStop("上次请求用量不完整，停止继续付费调用")
-        entry = {"stage": stage, "state": "started", "input_estimate": estimate_tokens(request),
+        entry = {"stage": stage, "state": "started", "input_estimate": input_estimate,
                  "output_cap": output_tokens,
                  "charged_or_reserved_tokens": reserve, "events": [], "usage_complete": False}
         self.ledger.append(entry)
@@ -141,6 +150,8 @@ class BoundedCaller:
                 safe["capacity_estimate"] = capacity
             if type(item.get("http_status")) is int and 100 <= item["http_status"] <= 599:
                 safe["http_status"] = item["http_status"]
+            if type(item.get("max_output_tokens")) is int and item["max_output_tokens"] > 0:
+                safe["max_output_tokens"] = item["max_output_tokens"]
             if item.get("error_category") in _ERROR_CATEGORIES:
                 safe["error_category"] = item["error_category"]
             if item.get("error_type") in _ERROR_TYPES:
@@ -163,7 +174,8 @@ class BoundedCaller:
         try:
             deadlines = [limit for limit in (self.call_seconds, remaining) if limit is not None and limit > 0]
             pending = call_model(self.collect, task_key, request, models=[self.model], max_tokens=output_tokens,
-                reasoning_effort=self.reasoning or None, max_http_attempts=(managed["max_http_attempts"] or 1) if managed else 1, on_attempt_event=event)
+                reasoning_effort=self.reasoning or None, max_http_attempts=attempts,
+                reserve_fallback_attempts=bool(managed and managed["fallbacks"]), on_attempt_event=event)
             text, model = await asyncio.wait_for(pending, timeout=min(deadlines)) if deadlines else await pending
             if any(e.get("status") != "failed" and e.get("finish_reason") in {"length", "max_tokens", "max_output_tokens"} for e in entry["events"]):
                 raise ValueError("模型输出被截断，本批未完成")
@@ -174,7 +186,7 @@ class BoundedCaller:
             raise
         except Exception as exc:
             entry.update(state="failed", error_type=type(exc).__name__)
-            entry["failure"] = _call_failure(entry, exc, self.model)
+            entry["failure"] = _call_failure(entry, exc, managed["primary"]["model"] if managed else self.model)
             if isinstance(exc, TimeoutError) and self.manual_deadline is not None and time.monotonic() >= self.manual_deadline:
                 entry["failure"]["message"] = "本轮手动核验已达时间预算，已完成结果已保留"
             raise

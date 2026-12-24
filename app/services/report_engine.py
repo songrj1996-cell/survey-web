@@ -1937,7 +1937,7 @@ async def _batch_qualitative_analysis(
     )
 
     if (
-        _scopes_override is None
+        _scope_position is None
         and len(scopes) > 1
         and LLM_QUALITATIVE_SCOPE_CONCURRENCY > 1
     ):

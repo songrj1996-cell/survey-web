@@ -385,7 +385,7 @@ async function annRunAiDetect(options = {}) {
   bar.style.width = '0%';
   msg.textContent = '正在连接…';
   warnLog.innerHTML = '';
-  annState.missingTranslationIds = [];
+  if (!options.translationOnly) annState.missingTranslationIds = [];
   const diagnostics = [];
 
   try {
@@ -442,7 +442,7 @@ async function annRunAiDetect(options = {}) {
         } else if (missingTranslationIds.length > 0) {
           msg.textContent = `AI 识别完成，共 ${results.length} 条结果；${missingTranslationIds.length} 行中文翻译待补齐`;
           appendAiLog(
-            `AI 判断结果均已保留，仍有 ${missingTranslationIds.length} 行译文待补齐。后续质量打标会继续尝试修复。`,
+            `AI 判断结果均已保留，${missingTranslationIds.length} 行暂无译文，可查看原文。`,
           );
         } else {
           msg.textContent = `AI 检测完成，共 ${results.length} 条结果`;
@@ -472,10 +472,18 @@ async function annRunAiDetect(options = {}) {
       annRenderAiConfirm(annState.reviewAiResults);
       annGoStep(4);
     } else {
-      showToast(`未发现需要复核的 AI 作答（≥ ${annState.aiReviewThreshold}%），自动跳过确认步骤`, 'info');
+      if (!options.translationOnly) {
+        showToast(`未发现需要复核的 AI 作答（≥ ${annState.aiReviewThreshold}%），自动跳过确认步骤`, 'info');
+      }
       await annAfterAiConfirm();
     }
   } catch (e) {
+    if (options.translationOnly) {
+      annGoStep(6);
+      annShowDone({ quiet: true });
+      showToast(`补译未完成，已有 AI 结果仍可下载。原因：${e.message}`, 'info');
+      return;
+    }
     msg.textContent = `AI 识别失败：${e.message}`;
     appendAiLog(e.message, 'error');
     backBtn.style.display = '';
@@ -814,22 +822,19 @@ async function annRunQuality(options = {}) {
     }, ['quality_done']);
     if (annState.sessionId !== runSessionId) return;
     if (!completed) throw new Error('连接已结束，尚未收到完整结果；已有结果会保留');
-    if (annState.missingQualityIds.length > 0 || annState.missingOverallIds.length > 0 || annState.missingTranslationIds.length > 0) {
+    if (annState.missingQualityIds.length > 0 || annState.missingOverallIds.length > 0) {
       const missingQualityCount = annState.missingQualityIds.length;
       const missingOverallCount = annState.missingOverallIds.length;
       const incompleteQualityCount = new Set([...annState.missingQualityIds, ...annState.missingOverallIds].map(String)).size;
       const missingTranslationCount = annState.missingTranslationIds.length;
       const retainedSummary = `已有 ${annState.qualityCount} 行质量判断完整，已成功的逐题和整体判断均会保留。`;
       const retryScope = `逐题判断待补 ${missingQualityCount} 行，整体判断待补 ${missingOverallCount} 行。仅处理未完成行，结合该玩家完整作答补齐缺失判断。`;
-      if (incompleteQualityCount > 0 && missingTranslationCount > 0) {
+      if (missingTranslationCount > 0) {
         retryBtn.textContent = '重试失败行并补译';
         retryHint.textContent = `${retainedSummary}${retryScope}中文翻译待补 ${missingTranslationCount} 行。`;
-      } else if (incompleteQualityCount > 0) {
+      } else {
         retryBtn.textContent = `补齐未完成的 ${incompleteQualityCount} 行`;
         retryHint.textContent = `${retainedSummary}${retryScope}`;
-      } else {
-        retryBtn.textContent = `补齐 ${missingTranslationCount} 行中文翻译`;
-        retryHint.textContent = '质量打标已完成，本次仅补齐缺失译文，保留已有质量结果。';
       }
       retryActions.style.display = '';
       $('ann-btn-quality-preview').hidden = annState.qualityResults.length === 0;
@@ -841,7 +846,9 @@ async function annRunQuality(options = {}) {
     annShowDone();
   } catch (e) {
     if (annState.sessionId === runSessionId) {
-      if (receivedResults && annState.qualityResults.length > 0) {
+      if (options.translationOnly) {
+        showToast(`补译未完成，已有质量结果仍可下载。原因：${e.message}`, 'info');
+      } else if (receivedResults && annState.qualityResults.length > 0) {
         annGoStep(6);
         annShowDone({ quiet: true, refreshCompletion: false });
         showToast(`连接提前结束，已保留 ${annState.qualityResults.length} 条已返回结果；可查看并继续补齐缺失项`, 'info');
@@ -877,11 +884,14 @@ function annBuildDoneSummary() {
     ? annState.aiResults.length
     : annState.qualityCount;
   const lines = [
-    `<div class="ann-summary-title">${annHasIncompleteResults() || annState.completion?.partial ? '当前标注结果（部分完成）' : `完成共 ${totalCount} 条反馈的标注`}</div>`,
+    `<div class="ann-summary-title">${annHasIncompleteResults() ? '当前标注结果（部分完成）' : `完成共 ${totalCount} 条反馈的标注`}</div>`,
   ];
   if (annState.completion) {
     const c = annState.completion;
     lines.push(`<p>共 ${c.total} 位玩家，${c.complete} 位结果完整，${c.missing_ids.length} 位有待补齐项。以下质量结论仅基于已完成判断。</p>`);
+  }
+  if (annState.missingTranslationIds.length) {
+    lines.push(`<p>${annState.missingTranslationIds.length} 行暂无中文翻译，可查看原文，不影响复核和下载。</p>`);
   }
   if (annState.tasks.ai_detect) {
     lines.push(
@@ -906,7 +916,7 @@ function annBuildDoneSummary() {
 }
 
 function annHasIncompleteResults() {
-  return annState.completion?.partial || [annState.missingAiIds, annState.missingQualityIds, annState.missingOverallIds, annState.missingTranslationIds]
+  return annState.completion?.partial || [annState.missingAiIds, annState.missingQualityIds, annState.missingOverallIds]
     .some(ids => (ids || []).length > 0);
 }
 
@@ -921,7 +931,6 @@ function annShowDone(options = {}) {
   if (missingAi.length) missingParts.push(`AI 检测漏返 ${missingAi.length} 行`);
   if (missingQ.length) missingParts.push(`逐题判断待补 ${missingQ.length} 行`);
   if (missingOverall.length) missingParts.push(`整体判断待补 ${missingOverall.length} 行`);
-  if (missingTranslations.length) missingParts.push(`中文翻译缺失 ${missingTranslations.length} 行`);
   if (missingParts.length) {
     $('ann-done-text').innerHTML =
       summary +
@@ -936,9 +945,12 @@ function annShowDone(options = {}) {
   if (annState.historySaved === false) {
     $('ann-done-text').innerHTML += '<p role="alert">历史保存未成功；页面结果仍保留，请尝试下载，勿关闭页面。</p>';
   }
-  const canCompleteQuality = annState.tasks.quality && (missingQ.length || missingOverall.length || missingTranslations.length);
-  $('ann-btn-quality-complete').hidden = !canCompleteQuality;
-  $('ann-btn-quality-complete').style.display = canCompleteQuality ? '' : 'none';
+  const translationOnly = !annHasIncompleteResults() && missingTranslations.length > 0;
+  const canRetry = translationOnly || (annState.tasks.quality && (missingQ.length || missingOverall.length));
+  const retryButton = $('ann-btn-quality-complete');
+  retryButton.textContent = translationOnly ? `仅补译 ${missingTranslations.length} 行` : '补齐未完成结果';
+  retryButton.hidden = !canRetry;
+  retryButton.style.display = canRetry ? '' : 'none';
   annRenderQualityPreview();
   annRenderPartialRetry();
   if (
@@ -1210,7 +1222,7 @@ function annRenderQualityProfile(results) {
           ${annState.qualityReviewSaving
             ? '正在保存人工调整…'
             : incomplete
-              ? '结果尚未完整，请先补齐逐题判断、整体判断和译文后再人工调整'
+              ? '结果尚未完整，请先补齐缺失的判断后再人工调整'
               : review
                 ? `人工调整记录：${esc(annCanonicalQualityLabel(review.from_label))} → ${esc(annCanonicalQualityLabel(review.to_label))}；下载时以当前标签为准`
                 : emptyAnswer
@@ -1331,6 +1343,15 @@ for (const filterId of [
 
 $('ann-btn-quality-complete').addEventListener('click', () => {
   if (annState.qualityReviewRunning || annState.qualityReviewSaving || window.AnnotateReview?.busy()) return;
+  if (!annHasIncompleteResults() && annState.missingTranslationIds.length) {
+    const options = { retryIds: annState.missingTranslationIds, translationOnly: true };
+    if (annState.tasks.quality) {
+      $('ann-btn-quality-complete').textContent = '正在补译…';
+      return annRunQuality({ ...options, preserveReview: true });
+    }
+    annGoStep(3);
+    return annRunAiDetect(options);
+  }
   annGoStep(5);
   annRunQuality();
 });
@@ -1450,7 +1471,7 @@ function annApplyServerCompletion(completion) {
 
   annState.completion = completion;
   annState.missingAiIds = matching(part => part === 'AI判断');
-  annState.missingTranslationIds = matching(part => part.endsWith('中文翻译'));
+  annState.missingTranslationIds = completion.missing_translation_ids || [];
   const qualityStageAvailable = !annState.tasks.ai_detect || completion.ai_confirmation_complete === true;
   annState.missingOverallIds = qualityStageAvailable
     ? matching(part => part === '整体质量判断') : [];
@@ -1472,7 +1493,25 @@ async function annFetchServerCompletion(sessionId = annState.sessionId) {
   if (!data.annotate_completion || typeof data.annotate_completion !== 'object') {
     throw new Error('历史记录尚未保存最新完成情况');
   }
-  return data.annotate_completion;
+  const completion = data.annotate_completion;
+  // Older history snapshots put translation warnings in the list of failed judgments.
+  if (Array.isArray(completion.missing_translation_ids)) return completion;
+  const gaps = completion.gaps || {};
+  const translationIds = [];
+  const missingIds = annCompletionMissingIds(completion).filter(id => {
+    const parts = gaps[id];
+    if (!Array.isArray(parts)) return true;
+    const judgments = parts.filter(part => !String(part).endsWith('中文翻译'));
+    if (judgments.length === parts.length) return true;
+    translationIds.push(id);
+    if (judgments.length) gaps[id] = judgments;
+    else delete gaps[id];
+    return judgments.length > 0;
+  });
+  if (!translationIds.length) return completion;
+  const detail = (completion.detail || '').split('；').filter(part => !part.startsWith('中文翻译缺失')).join('；');
+  return { ...completion, gaps, detail, partial: !!(missingIds.length || detail),
+    missing_ids: missingIds, missing_translation_ids: translationIds, complete: completion.total - missingIds.length };
 }
 
 async function annRefreshPartialRetry(options = {}) {
@@ -1523,7 +1562,7 @@ function annRenderPartialRetry() {
     : completionIds.length || annState.completion
       ? completionIds
       : [...new Set([
-        ...annState.missingQualityIds, ...annState.missingOverallIds, ...annState.missingTranslationIds,
+        ...annState.missingQualityIds, ...annState.missingOverallIds,
       ].map(String))];
   box.hidden = !ids.length;
   if (!ids.length) { box.innerHTML = ''; return; }

@@ -79,6 +79,7 @@ def register_document(doc_token: str, doc_url: str, *, recipient_open_id: str = 
         documents[doc_token] = {
             "doc_token": doc_token, "doc_url": doc_url,
             "status": "pending", "subscribed": False, "attempts": 0,
+            "watch_checks": 0, "watch_next_at": 0,
             "next_at": current, "created_at": current, "updated_at": current,
             "lease_until": 0, "claim_id": "", "event_ids": [],
             "last_started_at": 0, "updated_blocks": 0,
@@ -117,26 +118,37 @@ def enqueue_event(doc_token: str, event_id: str, *, cooldown: float, now: float 
         return True
 
 
-def claim_job(*, lease_seconds: float, max_attempts: int, notify: bool = False, now: float | None = None) -> dict | None:
+def claim_job(
+    *, lease_seconds: float, max_attempts: int, notify: bool = False,
+    poll_watching: bool = False, now: float | None = None,
+) -> dict | None:
     current = time.time() if now is None else now
     with _registry() as documents:
         for record in documents.values():
             expired = record["status"] == "processing" and record["lease_until"] <= current
             pending = record["status"] == "pending" and record["next_at"] <= current
-            if not (expired or pending):
+            watching = (poll_watching and record["status"] == "watching"
+                        and 0 < record.get("watch_next_at", 0) <= current)
+            if not (expired or pending or watching):
                 continue
             if record["attempts"] >= max_attempts:
-                record.update(status="failed", last_error="attempts_exhausted", updated_at=current)
+                record.update(status="failed", last_error="attempts_exhausted", updated_at=current,
+                              watch_next_at=0, claim_id="", lease_until=0)
                 if notify:
                     _queue_notification(record, "failed", current)
                 continue
+            # Reserve an attempt before leaving the lock so a crashed poll counts too.
+            # A successful "not yet moved" check releases the budget in finish_job.
             record.update(
                 status="processing", claim_id=uuid.uuid4().hex,
                 lease_until=current + lease_seconds, last_started_at=current,
                 attempts=record["attempts"] + 1, updated_at=current,
-                rerun_requested=False,
+                rerun_requested=False, watch_next_at=0,
             )
-            return deepcopy(record)
+            job = deepcopy(record)
+            if watching:
+                job["watch_poll"] = True
+            return job
     return None
 
 
@@ -146,23 +158,25 @@ def finish_job(
     notify: bool = False,
 ) -> bool:
     current = time.time() if now is None else now
-    allowed = {"status", "subscribed", "next_at", "last_error", "wiki_url", "updated_blocks", "skipped_links"}
+    allowed = {"status", "subscribed", "next_at", "last_error", "wiki_url",
+               "updated_blocks", "skipped_links", "watch_checks", "watch_next_at"}
     if set(result) - allowed:
         raise ValueError("invalid navigation result")
     with _registry() as documents:
         record = documents.get(doc_token)
         if not record or record["status"] != "processing" or record["claim_id"] != claim_id:
             return False
-        followup = result["status"] == "watching" and record.get("rerun_requested", False)
         record.update(result)
-        if followup:
-            record.update(
-                status="pending", next_at=max(current, record["last_started_at"] + followup_delay),
-                attempts=0,
-            )
+        if result["status"] == "watching":
+            record["attempts"] = 0
+            if record.get("rerun_requested", False):
+                record.update(status="pending", watch_next_at=0,
+                              next_at=max(current, record["last_started_at"] + followup_delay))
         record.update(claim_id="", lease_until=0, updated_at=current)
-        if notify and record["status"] in _TERMINAL | {"failed"}:
-            _queue_notification(record, record["status"], current)
+        if record["status"] in _TERMINAL | {"failed"}:
+            record["watch_next_at"] = 0
+            if notify:
+                _queue_notification(record, record["status"], current)
         return True
 
 

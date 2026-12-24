@@ -16,21 +16,25 @@ def aggregate_players(task: dict) -> list[dict]:
     output = []
     for player_id, rows in groups.items():
         outcomes = [effective_result(task, row) for row in rows]
+        # A skipped response can be excluded independently of the player's other
+        # submissions. Keep the full history but reconcile only participating rows.
+        participating = [row for row in rows if not row.get("skip_reward_excluded")]
+        reward_excluded = not participating or player_id in task.get("reward_exclusions", {})
         identities = {((row.get("identity") or {}).get("source_id", ""),
-                       (row.get("identity") or {}).get("ori", "")) for row in rows}
-        advs = sorted({row.get("adv", "") for row in rows if row.get("adv")})
+                       (row.get("identity") or {}).get("ori", "")) for row in participating}
+        advs = sorted({row.get("adv", "") for row in participating if row.get("adv")})
         decision = task.get("player_adv", {}).get(player_id)
-        reward_excluded = player_id in task.get("reward_exclusions", {})
         issues = []
         if not reward_excluded and (len(identities) != 1 or not all(source and ori for source, ori in identities)):
             issues.append("同一玩家的群或 ori 不唯一，请修正反馈身份")
         if not reward_excluded and len(advs) > 1 and decision is None:
             issues.append("同一玩家有不同 ADV，请明确选择记录账号")
-        identity = rows[0].get("identity") or {}
+        identity = (participating or rows)[0].get("identity") or {}
         complete = all(item["complete"] for item in outcomes)
         base = sum(item["base"] or 0 for item in outcomes) if complete else None
         excellent = sum(item["excellent"] or 0 for item in outcomes) if complete else None
-        composition = Counter(item["label"] or "待补齐" for item in outcomes)
+        composition = Counter(item["label"] or ("已跳过未校验" if item["source"] == "skipped" else "待补齐")
+                              for item in outcomes)
         rules = task["rules"]
         output.append({
             "player_id": player_id, "ori": identity.get("ori", ""),
@@ -41,9 +45,10 @@ def aggregate_players(task: dict) -> list[dict]:
             "feedback_count": len(rows), "composition": dict(composition), "issues": issues,
             "complete": complete, "base": base, "excellent": excellent,
             "total": base + excellent if complete else None,
-            "form_valid": any(item["label"] in ("优秀反馈", "有效反馈") for item in outcomes),
-            "data_value": len(rows) if rules["allow_repeat"] else rows[0].get("count") if rules["requires_count"] else "",
-            "data_pass": any(row.get("gate", {}).get("status") == "pass" for row in rows) if rules["requires_count"] else None,
+            "form_valid": any(item["label"] in ("优秀反馈", "有效反馈") and not row.get("skip_reward_excluded")
+                              for row, item in zip(rows, outcomes)),
+            "data_value": len(participating) if rules["allow_repeat"] else rows[0].get("count") if rules["requires_count"] else "",
+            "data_pass": any(row.get("gate", {}).get("status") == "pass" for row in participating) if rules["requires_count"] else None,
         })
     return output
 

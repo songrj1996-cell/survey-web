@@ -17,7 +17,9 @@ from app.services.report_history import (
 )
 from app.services.report_versions import (
     _active_version_number,
+    _next_version_number,
     inspect_report_version_summaries,
+    machine_version_count,
     resolve_report_version,
 )
 from app.services.report_partial_rerun import partial_rerun_capability
@@ -69,14 +71,7 @@ def _can_generate_report_version(entry: dict, login: dict | None) -> bool:
 
 
 def _next_report_version_number(entry: dict, versions: list[dict]) -> int | None:
-    if not versions:
-        return None
-    minimum = max(item["version"] for item in versions) + 1
-    try:
-        configured = int(entry.get("next_report_version") or minimum)
-    except (TypeError, ValueError):
-        configured = minimum
-    return max(minimum, configured)
+    return _next_version_number(entry, versions) if versions else None
 
 
 def _history_version_metadata(
@@ -95,7 +90,7 @@ def _history_version_metadata(
         "active_report_version": active_version,
         "active_version": active_version,
         "next_version": _next_report_version_number(entry, summaries),
-        "version_count": len(summaries),
+        "version_count": machine_version_count(summaries),
         "max_versions": MAX_REPORT_VERSIONS,
         "can_generate_version": supports_versions and _can_generate_report_version(entry, login),
     }, versions, active_raw
@@ -127,7 +122,7 @@ def _history_version_display(
         "source_group_key": "",
         "source_group_label": "",
     }
-    if not metadata["version_count"]:
+    if not versions:
         return display
 
     fallback_mode = (
@@ -269,7 +264,7 @@ def get_history_entry(
 
     metadata, _, _ = _history_version_metadata(entry, login)
     replaced_fields = _DETAIL_REPLACED_FIELDS
-    if metadata["version_count"]:
+    if metadata["versions"]:
         replaced_fields = replaced_fields.union(_SELECTED_VERSION_FIELDS)
     result = {
         key: deepcopy(value)
@@ -279,7 +274,7 @@ def get_history_entry(
     result["can_edit"] = _visible_to_owner(entry, login) and _get_user_permission_levels(login).get(history_feature(entry)) == "use"
     result.update(metadata)
     result.update(family_history_fields(entry))
-    if metadata["version_count"]:
+    if metadata["versions"]:
         selected = resolve_report_version(
             entry,
             None if version in (None, "") else version,
@@ -289,6 +284,10 @@ def get_history_entry(
                 result[field] = selected[field]
             else:
                 result.pop(field, None)
+        if selected["kind"] == "manual":
+            for field in ("mode", "plan"):
+                if field in selected:
+                    result[field] = selected[field]
         result.update({
             "version": selected["version"],
             "selected_version": selected["version"],

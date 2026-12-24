@@ -385,7 +385,6 @@ def _annotate_incomplete_detail(sess: dict) -> str:
     missing_ai = set(sess.get("missing_ai_ids", []) or [])
     missing_q = set(sess.get("missing_quality_ids", []) or [])
     missing_overall = set(sess.get("missing_overall_ids", []) or [])
-    missing_translations = sess.get("missing_translation_ids", []) or []
     parts = []
     if tasks.get("ai_detect"):
         missing_ai.update(expected_ids - ai_result_ids)
@@ -411,11 +410,6 @@ def _annotate_incomplete_detail(sess: dict) -> str:
         ordered = sorted(missing_overall)
         ids_preview = ", ".join(ordered[:5]) + ("…" if len(ordered) > 5 else "")
         parts.append(f"整体质量判断待补 {len(missing_overall)} 行（ID：{ids_preview}）")
-    if missing_translations:
-        ids_preview = ", ".join(missing_translations[:5]) + (
-            "…" if len(missing_translations) > 5 else ""
-        )
-        parts.append(f"中文翻译缺失 {len(missing_translations)} 行（ID：{ids_preview}）")
     return "；".join(parts)
 
 
@@ -437,19 +431,13 @@ def _annotate_completion(sess: dict) -> dict:
                 parts.append(f"第{col + 1}列质量判断")
             if not _has_valid_overall(result):
                 parts.append("整体质量判断")
-        translations = {**(ai.get(rid, {}).get("translations") or {}),
-                        **(quality.get(rid, {}).get("translations") or {})}
-        if any(tasks.values()):
-            for col in sess.get("open_text_cols") or []:
-                original = str(row[col] or "").strip() if col < len(row) else ""
-                if original and not _translation_is_usable(original, translations.get(f"col_{col}", "")):
-                    parts.append(f"第{col + 1}列中文翻译")
         if parts:
             gaps[rid] = parts
     detail = _annotate_incomplete_detail(sess)
     total = max(0, len(sess.get("rows") or []) - 1)
     return {"partial": bool(detail or gaps), "total": total, "complete": total - len(gaps),
             "missing_ids": sorted(gaps), "gaps": gaps, "detail": detail,
+            "missing_translation_ids": sorted(sess.get("missing_translation_ids") or []),
             "ai_confirmation_complete": bool(sess.get("ai_confirmation_complete"))}
 
 
@@ -470,7 +458,9 @@ def validate_annotate_retry_ids(sid: str, retry_ids: list[str] | None) -> set[st
     if unknown:
         raise HTTPException(status_code=400, detail="所选玩家不属于当前任务，请刷新结果后重新选择")
 
-    available = set(_annotate_completion(sess)["missing_ids"])
+    # An explicit translation retry is allowed even when every judgment is complete.
+    completion = _annotate_completion(sess)
+    available = set(completion["missing_ids"]) | set(completion["missing_translation_ids"])
     retryable = selected & available
     if not retryable:
         raise HTTPException(status_code=400, detail="所选玩家当前都没有缺项，请刷新结果后重新选择")
@@ -677,11 +667,9 @@ def validate_annotate_session_for_ai(sid: str) -> None:
         raise HTTPException(status_code=400, detail="当前任务未启用 AI 作答识别")
     if sess.get("ai_status") == "running":
         raise HTTPException(status_code=409, detail="AI 作答识别正在运行，请勿重复启动")
-    if (
-        sess.get("ai_status") == "complete"
-        and not sess.get("missing_translation_ids")
-        and not sess.get("missing_ai_ids")
-    ):
+    if sess.get("ai_status") == "complete" and not sess.get("missing_ai_ids"):
+        if sess.get("missing_translation_ids"):
+            return  # Do not reopen completed judgments while preparing an optional retry.
         raise HTTPException(status_code=409, detail="AI 作答识别已经完成，无需重复运行")
     sess["ai_status"] = "running"
 
@@ -705,12 +693,13 @@ def validate_annotate_session_for_quality(sid: str) -> None:
     question_gaps, overall_gaps = _quality_gap_ids(sess)
     if (
         sess.get("quality_status") == "complete"
-        and not sess.get("missing_translation_ids")
         and not sess.get("missing_quality_ids")
         and not sess.get("missing_overall_ids")
         and not question_gaps
         and not overall_gaps
     ):
+        if sess.get("missing_translation_ids"):
+            return
         raise HTTPException(status_code=409, detail="质量打标已经完成，无需重复运行")
     _start_quality_timing(sess)
     sess["quality_status"] = "running"
@@ -1063,6 +1052,26 @@ def _is_likely_chinese(text: str) -> bool:
     return _contains_cjk(value) and not re.search(r"[\u3040-\u30ff]", value)
 
 
+def _preserves_short_name_list(original: str, translation: str) -> bool:
+    """Allow list punctuation to change, keeping the names, case and order intact."""
+    if len(original) > 80 or len(translation) > 80:
+        return False
+    separators = r"[,，、/／&＆;；]"
+    source = [" ".join(part.split()) for part in re.split(separators, original)]
+    target = [" ".join(part.split()) for part in re.split(separators, translation)]
+    # One side may use just spaces. With explicit separators, preserve item boundaries.
+    if len(source) > 1 and len(target) > 1 and source != target:
+        return False
+    names = source if len(source) > 1 else target
+    return len(names) >= 2 and " ".join(source) == " ".join(target) and all(
+        len(name) <= 40 and re.fullmatch(
+            r"[A-Z][A-Za-z0-9'._+-]*(?:\s+(?:[A-Z][A-Za-z0-9'._+-]*|\d+|of|the)){0,3}",
+            name,
+        )
+        for name in names
+    )
+
+
 def _translation_is_usable(original: str, translation: str) -> bool:
     original = str(original or "").strip()
     translation = str(translation or "").strip()
@@ -1073,6 +1082,8 @@ def _translation_is_usable(original: str, translation: str) -> bool:
     if _is_likely_chinese(original) or _contains_cjk(translation):
         return True
     if not re.search(r"[A-Za-z\u3040-\u30ff\uac00-\ud7af]", original):
+        return True
+    if _preserves_short_name_list(original, translation):
         return True
     if translation != original:
         return False
@@ -1102,18 +1113,21 @@ def _public_llm_error(error: str) -> str:
     return ""
 
 
+_GROUP_CALL_FAILURES = ("模型服务响应超时", "模型服务暂时不可用", "模型调用失败")
+
+
 def _validation_error_summary(errors: list[str]) -> str:
     categories: list[str] = []
     joined = " ".join(str(error) for error in errors)
     for token, label in (
-        ("中文翻译", "中文翻译缺失"),
         ("非空回答不能为 N/A", "非空回答被错误标为 N/A"),
         ("标签非法", "标签格式错误"),
         ("缺少原因", "判断原因缺失"),
         ("整体判断或原因待补", "整体质量判断待补"),
         ("原文证据", "AI 原文证据无效"),
         ("LLM", "模型调用失败"),
-        ("模型服务", "模型服务暂时不可用"),
+        ("模型服务", "模型服务响应超时" if "模型服务响应超时" in joined else "模型服务暂时不可用"),
+        ("模型调用失败", "模型调用失败"),
     ):
         if token in joined and label not in categories:
             categories.append(label)
@@ -1677,6 +1691,42 @@ async def _run_ai_direct_batch(
         return [], _public_llm_error(str(exc))
 
 
+def _pending_translation_items(
+    results_by_id: dict[str, dict], rows_by_id: dict[str, list], open_text_cols: list[int],
+) -> list[dict]:
+    pending = []
+    for row_id, result in results_by_id.items():
+        row = rows_by_id.get(row_id)
+        if row is None:
+            continue
+        translations = annotate.optional_translations(result)
+        for col in open_text_cols:
+            key = f"col_{col}"
+            original = str(row[col]).strip() if col < len(row) else ""
+            if original and not _translation_is_usable(original, translations.get(key, "")):
+                pending.append({"id": row_id, "key": key, "text": original})
+    return pending
+
+
+async def _best_effort_translations(
+    sid: str, results: list[dict], batch_rows: list[list], id_col: int,
+    open_text_cols: list[int], stage: str, retry_ids: set[str] | None = None,
+) -> set[str]:
+    """Keep validated judgments even if translation processing fails. Propagate cancellation."""
+    try:
+        missing, _ = await _repair_missing_translations(
+            sid, results, batch_rows, id_col, open_text_cols, stage, retry_ids=retry_ids,
+        )
+        return missing
+    except Exception as exc:
+        _annotate_ai_log("translation repair failed", sid=sid, stage=stage, error=_public_llm_error(str(exc)))
+        pending = _pending_translation_items(
+            {str(result.get("id", "")): result for result in results},
+            {_row_id(row, id_col): row for row in batch_rows}, open_text_cols,
+        )
+        return {item["id"] for item in pending}
+
+
 async def _repair_missing_translations(
     sid: str,
     results: list[dict],
@@ -1696,7 +1746,7 @@ async def _repair_missing_translations(
         row = rows_by_id.get(row_id)
         if row is None:
             continue
-        translations = result.setdefault("translations", {})
+        translations = result["translations"] = annotate.optional_translations(result)
         for col in open_text_cols:
             key = f"col_{col}"
             original = str(row[col]).strip() if col < len(row) else ""
@@ -1707,20 +1757,6 @@ async def _repair_missing_translations(
                 r"[A-Za-z\u3040-\u30ff\uac00-\ud7af]", original
             ):
                 translations[key] = original
-
-    def pending_items() -> list[dict]:
-        pending: list[dict] = []
-        for row_id, result in results_by_id.items():
-            row = rows_by_id.get(row_id)
-            if row is None:
-                continue
-            translations = result.setdefault("translations", {})
-            for col in open_text_cols:
-                key = f"col_{col}"
-                original = str(row[col]).strip() if col < len(row) else ""
-                if original and not _translation_is_usable(original, translations.get(key, "")):
-                    pending.append({"id": row_id, "key": key, "text": original})
-        return pending
 
     async def run_repair_pass(
         items: list[dict],
@@ -1814,25 +1850,14 @@ async def _repair_missing_translations(
                         item["key"]
                     ] = translation
 
-    pending = [item for item in pending_items() if retry_ids is None or item["id"] in retry_ids]
-    await run_repair_pass(pending, 20, "primary")
-    pending = [item for item in pending_items() if retry_ids is None or item["id"] in retry_ids]
-    if pending:
-        await run_repair_pass(pending, 5, "retry", fallback_first=True)
-
-    missing_ids: set[str] = set()
-    for row_id, result in results_by_id.items():
-        row = rows_by_id.get(row_id)
-        if row is None:
-            continue
-        translations = result.get("translations") or {}
-        if any(
-            str(row[col]).strip() and not _translation_is_usable(
-                str(row[col]).strip(), translations.get(f"col_{col}", "")
-            )
-            for col in open_text_cols if col < len(row)
-        ):
-            missing_ids.add(row_id)
+    pending = _pending_translation_items(results_by_id, rows_by_id, open_text_cols)
+    for chunk_size, pass_name in ((20, "primary"), (5, "retry")):
+        selected = [item for item in pending if retry_ids is None or item["id"] in retry_ids]
+        if not selected:
+            break
+        await run_repair_pass(selected, chunk_size, pass_name, fallback_first=pass_name == "retry")
+        pending = _pending_translation_items(results_by_id, rows_by_id, open_text_cols)
+    missing_ids = {item["id"] for item in pending}
     return missing_ids, ("中文翻译缺失" if missing_ids else "")
 
 
@@ -2067,15 +2092,12 @@ async def _run_ai_batch_checked(
     else:
         errors = []
 
-    translation_missing, translation_error = await _repair_missing_translations(
+    translation_missing = await _best_effort_translations(
         sid, valid, batch, id_col, open_text_cols, f"ai-{batch_num}",
     )
     if err and missing and not errors:
         errors.append(err)
-    detail = _validation_error_summary(errors)
-    if translation_missing and not detail:
-        detail = translation_error
-    return batch_num, valid, missing, translation_missing, detail
+    return batch_num, valid, missing, translation_missing, _validation_error_summary(errors)
 
 
 @model_operation
@@ -2104,6 +2126,9 @@ async def _ai_detect_stream(sid: str, request: Request, retry_ids: set[str] | No
     for row_id in target_ids:
         results_by_id.pop(row_id, None)
 
+    # New batches already try both translation passes. Only cached rows need a separate pass.
+    cached_results = list(results_by_id.values())
+    all_missing_translation_ids: set[str] = set()
     empty_rows = [
         row for row in body
         if _row_id(row, id_col) in target_ids
@@ -2182,6 +2207,7 @@ async def _ai_detect_stream(sid: str, request: Request, retry_ids: set[str] | No
                         ),
                     })
                 if translation_missing:
+                    all_missing_translation_ids.update(translation_missing)
                     yield sse_event({
                         "type": "warn",
                         "msg": (
@@ -2199,15 +2225,10 @@ async def _ai_detect_stream(sid: str, request: Request, retry_ids: set[str] | No
             results_by_id.values(),
             key=lambda result: order.get(str(result.get("id", "")), len(order)),
         )
-        all_missing_translation_ids, _ = await _repair_missing_translations(
-            sid,
-            all_results,
-            body,
-            id_col,
-            open_text_cols,
-            "ai-final",
-            retry_ids=retry_ids,
-        )
+        if cached_results:
+            all_missing_translation_ids.update(await _best_effort_translations(
+                sid, cached_results, body, id_col, open_text_cols, "ai-final", retry_ids=retry_ids,
+            ))
         sess["ai_results"] = all_results
         sess["ai_status"] = "complete" if not all_missing_ids else "incomplete"
         sess.pop("missing_ai_ids", None)
@@ -2439,6 +2460,7 @@ async def _run_one_quality_batch_strict(
     existing_results: list[dict] | None = None,
     background: str = "",
     on_progress=None,
+    question_issues: dict[tuple[str, int], str] | None = None,
 ) -> tuple[int, list[dict], set[str], str]:
     """Retain trusted fields and fill gaps using complete, untruncated player text."""
     rows_by_id = {_row_id(row, id_col): row for row in batch}
@@ -2501,8 +2523,9 @@ async def _run_one_quality_batch_strict(
                     continue
                 shared_result = by_id[row_id]
                 base = dict(shared_result)
-                for field in ("q_labels", "q_reasons", "q_evidence", "q_checks", "translations", "q_invalid_reviews"):
+                for field in ("q_labels", "q_reasons", "q_evidence", "q_checks", "q_invalid_reviews"):
                     base[field] = deepcopy(shared_result.get(field) or {})
+                base["translations"] = annotate.optional_translations(shared_result)
                 confidence_by_key = shared_result.get("q_validity_confidence")
                 base["q_validity_confidence"] = (
                     deepcopy(confidence_by_key) if isinstance(confidence_by_key, dict) else {}
@@ -2519,6 +2542,9 @@ async def _run_one_quality_batch_strict(
                     if not annotate.quality_reason_is_valid(
                         (incoming.get("q_reasons") or {}).get(key), original_answer=original_answer,
                     ) or not _quality_check_is_usable(incoming, key, original_answer, strict=True):
+                        # Keep the cause before normalization discards the rejected model fields.
+                        if question_issues is not None:
+                            question_issues[row_id, col] = _quality_issue(incoming, key, original_answer)
                         continue
                     incoming_confidence = incoming.get("q_validity_confidence")
                     confidence = annotate.normalize_validity_confidence(
@@ -2550,7 +2576,7 @@ async def _run_one_quality_batch_strict(
                         if key in source:
                             base.setdefault(field, {})[key] = deepcopy(source[key])
                     base["q_validity_confidence"][key] = confidence
-                source_translations = incoming.get("translations") or {}
+                source_translations = annotate.optional_translations(incoming)
                 translations = base.setdefault("translations", {})
                 for col in open_text_cols:
                     key = f"col_{col}"
@@ -2582,6 +2608,12 @@ async def _run_one_quality_batch_strict(
     )
     if missing:
         errors.extend(call_errors)
+        if question_issues is not None and not question_issues:
+            # A failed group request can leave every field empty. Report its
+            # actual cause instead of presenting those fields as rejected labels.
+            for cause in _GROUP_CALL_FAILURES:
+                if any(cause in error for error in call_errors):
+                    return batch_num, retained, missing, cause
     budget_errors = [error for error in errors if "超过输入预算" in error]
     return batch_num, retained, missing, (
         budget_errors[0] if budget_errors else _validation_error_summary(errors)
@@ -2603,6 +2635,57 @@ def group_column_metadata(rows: list) -> dict:
             "detected_id_col": id_col, "detected_open_text_cols": [i for i in questions if i != id_col and i not in empty]}
 
 
+def _quality_issue(result: dict, key: str, original: str) -> str:
+    label = annotate.canonical_quality_label((result.get("q_labels") or {}).get(key))
+    if not label:
+        return "质量判断缺失"
+    if label not in annotate.QUALITY_LABELS:
+        return "标签非法"
+    if label == "N/A":
+        return "有回答时不能标为 N/A"
+    if not annotate.quality_reason_is_valid((result.get("q_reasons") or {}).get(key), original_answer=original):
+        return "质量判断原因缺失或无效"
+    evidence = (result.get("q_evidence") or {}).get(key)
+    if not isinstance(evidence, str) or not evidence.strip() or evidence.strip() not in str(original):
+        return "证据缺失或不是同题连续原文"
+    return "必答要求检查缺失或与标签矛盾"
+
+
+def group_error_detail(task: dict, row: dict, stage: str, reason: str, *, question_issues=None, row_error=False) -> dict:
+    """Describe only unresolved fields, always previewing the original workbook cells."""
+    headers, cells = task.get("headers") or [], row.get("cells") or []
+    columns = [col for col in (task.get("mapping") or {}).get("open_text_cols", [])
+               if col < len(cells) and not _is_effectively_empty_answer(cells[col])]
+    result = row.get(stage) or {}
+    details = []
+
+    def add(col, issue):
+        details.append({"col_index": col, "col_name": str(headers[col]) if col < len(headers) else "",
+                        "content": str(cells[col])[:160], "issue": issue})
+
+    if result and not row_error and reason not in _GROUP_CALL_FAILURES and "超过输入预算" not in reason:
+        if stage == "ai":
+            translations = result.get("translations") or {}
+            for col in columns:
+                if not _translation_is_usable(cells[col], translations.get(f"col_{col}")):
+                    add(col, "中文翻译缺失")
+        else:
+            # Rejected checks are removed during normalization. For legacy rows
+            # keep the group workflow's label-based completeness rules.
+            labels = result.get("q_labels") or {}
+            for col in columns:
+                key = f"col_{col}"
+                label = annotate.canonical_quality_label(labels.get(key))
+                if _pending_invalid_quality_review(result, key):
+                    add(col, "无效初判尚待复核")
+                elif label not in annotate.QUALITY_LABELS or label == "N/A":
+                    issue = (question_issues or {}).get((row.get("id"), col))
+                    add(col, issue or _quality_issue(result, key, cells[col]))
+    if not details and columns:
+        add(columns[0], "整行异常，以下为首个非空主观题预览")
+    return {"stage": stage, "reason": reason, "details": details}
+
+
 @model_operation
 async def annotate_group_feedback(task: dict, feedback: dict, checkpoint) -> None:
     """Use the existing strict evidence/holistic engine without a browser/SSE session.
@@ -2610,6 +2693,8 @@ async def annotate_group_feedback(task: dict, feedback: dict, checkpoint) -> Non
     Internal response IDs distinguish legal repeated submissions. Individual successful
     stages are checkpointed before another upstream call; retries retain trusted fields.
     """
+    if feedback.get("annotation_skipped"):
+        return
     columns = task["mapping"]["open_text_cols"]
     headers = list(task["headers"]) + ["内部反馈编号"]
     id_col = len(headers) - 1
@@ -2626,44 +2711,67 @@ async def annotate_group_feedback(task: dict, feedback: dict, checkpoint) -> Non
     if stage == "quality" and task["rules"]["ai_detect"] and not task.get("ai_confirmation_complete"):
         raise HTTPException(409, "请先确认 AI 作答，再开始质量打标")
     if task["rules"]["ai_detect"] and not current.get("ai_complete"):
+        error = ""
+        translation_missing = set()
         if not _has_open_text(row, columns):
             result = _empty_ai_result(row, id_col, columns, "主观题均为空，无法构成 AI 内容生成证据")
-            missing, translation_missing, error = set(), set(), ""
-        elif current.get("ai"):
-            result = deepcopy(current["ai"])
-            valid, missing, errors = _validated_ai_results([result], [row], id_col, columns)
-            if valid and not missing:
-                translation_missing, error = await _repair_missing_translations(sid, valid, [row], id_col, columns, "group-ai-repair")
-                result = valid[0]
-            else:
-                _, valid, missing, translation_missing, error = await _run_ai_batch_checked(sid, 1, [row], headers, columns, id_col, background)
-                result = valid[0] if valid else None
+            missing = set()
         else:
-            _, valid, missing, translation_missing, error = await _run_ai_batch_checked(sid, 1, [row], headers, columns, id_col, background)
+            # Older checkpoints may already contain a valid judgment despite ai_complete=False.
+            cached = [current["ai"]] if current.get("ai") else []
+            valid, missing, _ = _validated_ai_results(cached, [row], id_col, columns)
+            if valid and not missing:
+                translation_missing = await _best_effort_translations(
+                    sid, valid, [row], id_col, columns, "group-ai-repair",
+                )
+            else:
+                _, valid, missing, translation_missing, error = await _run_ai_batch_checked(
+                    sid, 1, [row], headers, columns, id_col, background,
+                )
             result = valid[0] if valid else None
-        update = {"ai": result, "ai_complete": bool(result) and not missing and not translation_missing,
-                  "model_error": error or ("AI 识别或翻译待补齐" if missing or translation_missing else "")}
+        ai_complete = bool(result) and not missing
+        if result:
+            if translation_missing:
+                result["translation_warning"] = "部分回答暂无中文翻译，请查看原文。"
+            else:
+                result.pop("translation_warning", None)
+        reason = "" if ai_complete else (error or "AI 识别结果缺失")
+        update = {"ai": result, "ai_complete": ai_complete, "model_error": reason,
+                  "model_error_detail": group_error_detail(task, {**current, "ai": result}, "ai", reason) if reason else None}
         checkpoint(update)
         current.update(update)
-    if stage == "ai" or current.get("confirmed_ai"):
+    if stage == "ai" or current.get("confirmed_ai") or (task["rules"]["ai_detect"] and not current.get("ai_complete")):
         return
     from app.services.group_tasks import quality_result_complete
     if not quality_result_complete(task, current):
+        question_issues = {}
         if not _has_open_text(row, columns):
             result, missing, error = _empty_quality_result(row, id_col, columns), set(), ""
         else:
             seed = deepcopy(current.get("quality") or {})
             seed.setdefault("id", feedback["id"])
             if current.get("ai"):
-                seed["translations"] = {**current["ai"].get("translations", {}), **seed.get("translations", {})}
+                seed["translations"] = {
+                    **annotate.optional_translations(current["ai"]), **annotate.optional_translations(seed),
+                }
             _, retained, missing, error = await _run_one_quality_batch_strict(
                 sid, 1, [row], headers, columns, id_col, not task["rules"]["ai_detect"],
                 existing_results=[seed], background=quality_background,
+                question_issues=question_issues,
                 on_progress=lambda results: checkpoint({"quality": deepcopy(results[0]), "quality_complete": False}),
             )
             result = retained[0] if retained else seed
-        checkpoint({"quality": result, "quality_complete": bool(result) and not missing,
-                    "model_error": error or current.get("model_error", "")})
+        current.update(quality=result, quality_complete=bool(result) and not missing)
+        complete = quality_result_complete(task, current)
+        detail = None
+        if not complete:
+            detail = group_error_detail(task, current, "quality", error or "质量判断缺失", question_issues=question_issues)
+            # The shared validator removes invalid fields. Missing labels would otherwise
+            # make every rejected check look like a label-format error.
+            if "标签格式错误" in detail["reason"] and detail["details"]:
+                detail["reason"] = detail["reason"].replace("标签格式错误", detail["details"][0]["issue"])
+        checkpoint({"quality": result, "quality_complete": complete,
+                    "model_error": detail["reason"] if detail else "", "model_error_detail": detail})
 
 
 @model_operation
@@ -2828,12 +2936,10 @@ async def _quality_stream(sid: str, request: Request, retry_ids: set[str] | None
         }
         all_results = list(results_by_id.values())
         for result in all_results:
-            ai_translations = (
-                ai_by_id.get(str(result.get("id", "")), {}).get("translations") or {}
-            )
-            merged = dict(ai_translations)
-            merged.update(result.get("translations") or {})
-            result["translations"] = merged
+            ai_result = ai_by_id.get(str(result.get("id", "")), {})
+            result["translations"] = {
+                **annotate.optional_translations(ai_result), **annotate.optional_translations(result),
+            }
 
         translation_targets = dict(ai_by_id)
         translation_targets.update({
@@ -2846,7 +2952,7 @@ async def _quality_stream(sid: str, request: Request, retry_ids: set[str] | None
             "msg": "质量判断已返回，正在补齐中文翻译…",
         }
         yield sse_event(translation_progress)
-        translation_task = asyncio.create_task(_repair_missing_translations(
+        translation_task = asyncio.create_task(_best_effort_translations(
             sid,
             list(translation_targets.values()),
             rows[1:],
@@ -2861,7 +2967,7 @@ async def _quality_stream(sid: str, request: Request, retry_ids: set[str] | None
             )
             if not finished:
                 yield sse_event(translation_progress)
-        missing_translation_ids, _ = await translation_task
+        missing_translation_ids = await translation_task
         translation_task = None
         order = {_row_id(row, id_col): index for index, row in enumerate(rows[1:])}
         all_results.sort(key=lambda result: order.get(str(result.get("id", "")), len(order)))
@@ -2925,6 +3031,10 @@ async def _annotation_stream_with_settings(stage, sid, request, retry_ids):
     sess = get_annotate_session(sid)
     saved = (sess.get("llm_model_stage_snapshots") or {}).get(stage) or {}
     resuming = bool(saved or sess.get(stage + "_results") or retry_ids is not None)
+    # Validation leaves completed stages intact for a voluntary translation retry.
+    # Use the usual running lock during the actual stream, even for these retries.
+    status_key = stage + "_status"
+    translation_only = sess.get(status_key) == "complete" and bool(sess.get("missing_translation_ids"))
 
     @model_operation(resume_from="previous")
     async def run(previous=None):
@@ -2946,6 +3056,9 @@ async def _annotation_stream_with_settings(stage, sid, request, retry_ids):
         raise
     except ValueError as exc:
         yield sse_event({"type": "error", "message": str(exc)})
+    finally:
+        if translation_only:
+            sess[status_key] = "complete"
 
 
 async def ai_detect_stream(sid: str, request: Request, retry_ids: set[str] | None = None):

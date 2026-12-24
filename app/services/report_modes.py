@@ -184,11 +184,64 @@ def freeze_source_player_fields(frozen: dict, source: dict) -> None:
                                if index < len(row) and row[index] is not None and str(row[index]).strip()}
 
 
+def _player_number(value: str | None) -> int | None:
+    match = re.fullmatch(r"[RrPp]?([0-9]{1,64})", value.strip()) if isinstance(value, str) else None
+    return (int(match[1]) or None) if match else None
+
+
+def _require_player_number(player: str) -> int:
+    number = _player_number(player)
+    if number is None:
+        raise ValueError("玩家编号格式无效，请输入 R14、P00014 或 14")
+    return number
+
+
+def _source_player_number(source: dict) -> int | None:
+    number = _player_number(source.get("source_id"))
+    if number is not None:
+        return number
+    match = re.search(r"/[rR]([0-9]{1,64})$", str(source.get("response_id") or ""))
+    return (int(match[1]) or None) if match else None
+
+
+def frozen_source_questions(snapshot: dict) -> list[dict]:
+    """Join only this version's question metadata, leaving its evidence untouched."""
+    frozen = snapshot.get("input_snapshot") or {}
+    definitions = {}
+    for column in frozen.get("confirmed_columns") or []:
+        if not isinstance(column, dict):
+            continue
+        try:
+            key = str(column["question_key"]) if "question_key" in column else question_key(column)
+        except ValueError:
+            continue
+        definitions[key] = column
+    for meta in (frozen.get("postwrite_packet") or {}).get("questions") or []:
+        if not isinstance(meta, dict):
+            continue
+        key = str(meta.get("key", meta.get("question_key", "")))
+        column = {**definitions.get(key, {}), **(meta.get("definition") or {})}
+        column["role"] = meta.get("type") or meta.get("question_type") or question_type(column)
+        definitions[key] = column
+    questions = []
+    for question in frozen.get("source_questions") or []:
+        column = definitions.get(str(question["question_key"]), {})
+        role = question_type(column) or column.get("question_type") or question.get("question_type") or ""
+        questions.append({**question, "definition": column, "question_type": role})
+    return questions
+
+
+def _source_answer(question: dict, source: dict) -> dict:
+    return {"response_id": source["response_id"], "text": source["text"],
+            "question_key": question["question_key"], "question": question["question"],
+            "question_type": question.get("question_type", "")}
+
+
 def source_display_item(question: dict, source: dict) -> dict:
     """Expose confirmed respondent metadata without inventing missing values."""
-    return {"response_id": source["response_id"], "text": source["text"],
-            "source_id": source.get("source_id", ""),
-            "question_key": question["question_key"], "question": question["question"],
+    number = _source_player_number(source)
+    return {**_source_answer(question, source), "source_id": source.get("source_id", ""),
+            "player_label": f"R{number}" if number else "",
             "profile": deepcopy(source.get("profile") if isinstance(source.get("profile"), dict) else {}),
             "ids": deepcopy(source.get("ids") if isinstance(source.get("ids"), dict) else {})}
 
@@ -273,21 +326,70 @@ def inherit_report_inputs(source: dict, snapshot: dict) -> dict:
     return result
 
 
-def report_source_page(snapshot: dict, *, question_key: str = "", offset: int = 0, limit: int = 50, q: str = "") -> dict:
-    questions = (snapshot.get("input_snapshot") or {}).get("source_questions") or []
+def report_source_page(snapshot: dict, *, question_key: str = "", offset: int = 0, limit: int = 50,
+                       q: str = "", player: str = "") -> dict:
+    target = _require_player_number(player) if player else None
+    questions = frozen_source_questions(snapshot)
     query = q.strip().casefold()
-    items = []
-    for question in questions:
-        if question_key and question.get("question_key") != question_key:
-            continue
-        for source in question.get("sources") or []:
-            if query and query not in str(source.get("text") or "").casefold():
-                continue
-            items.append(source_display_item(question, source))
+    # Plain numbers remain searchable as ratings or other answer text.
+    query_player = _player_number(query) if query.startswith(("r", "p")) else None
     offset = max(0, int(offset))
     limit = max(1, min(200, int(limit)))
-    return {"items": items[offset:offset + limit], "total": len(items), "offset": offset, "limit": limit,
+    players = set()
+    total = 0
+    items = []
+    for question in questions:
+        selected = not question_key or question["question_key"] == question_key
+        matches_title = query in str(question["question"]).casefold()
+        for source in question.get("sources") or []:
+            number = _source_player_number(source)
+            if number is not None:
+                players.add(number)
+            if not selected or (target is not None and number != target):
+                continue
+            matches_player = query_player is not None and number == query_player
+            if not matches_title and not matches_player and query not in str(source["text"]).casefold():
+                continue
+            if offset <= total < offset + limit:
+                items.append(source_display_item(question, source))
+            total += 1
+    return {"items": items, "total": total, "offset": offset, "limit": limit, "player_count": len(players),
             "questions": [{"question_key": x["question_key"], "question": x["question"], "count": len(x.get("sources") or [])} for x in questions]}
+
+
+def _is_open_answer(question: dict, source: dict) -> bool:
+    role = question["question_type"]
+    if role in {"open_text", "choice_other_text", "other_text"} or source.get("source") == "choice_other_text":
+        return True
+    if "（其他补充）" in str(question["question"]):
+        return True
+    if role not in {"single_choice", "multi_choice"} or not question["definition"].get("other_text"):
+        return False
+    # Quick reports freeze the whole cell, including ordinary selections. Use the
+    # survey's own option/alias/Other rules to classify it, preserving its exact text.
+    column = {**question["definition"], "index": 0, "role": role}
+    return bool(survey_stats.collect_open_text([[question["question"]], [source["text"]]],
+                                               {"columns": [column]}, include_choice_other=True))
+
+
+def report_player_dossier(snapshot: dict, player: str) -> dict:
+    number = _require_player_number(player)
+    result = {"found": False, "player_label": f"R{number}", "source_id": "", "source_row": None,
+              "ids": {}, "profile": {}, "open_answers": [], "objective_answers": []}
+    for question in frozen_source_questions(snapshot):
+        for source in question.get("sources") or []:
+            if _source_player_number(source) != number:
+                continue
+            result.update(found=True, source_id=f"P{number:05d}", source_row=number)
+            for group in ("ids", "profile"):
+                fields = source.get(group)
+                if isinstance(fields, dict):
+                    for name, value in fields.items():
+                        if value is not None and value not in ([], {}) and str(value).strip():
+                            result[group].setdefault(name, deepcopy(value))
+            answers = "open_answers" if _is_open_answer(question, source) else "objective_answers"
+            result[answers].append(_source_answer(question, source))
+    return result
 
 
 def evidence_markdown(snapshot: dict) -> str:

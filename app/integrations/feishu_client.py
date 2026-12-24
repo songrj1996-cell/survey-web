@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import Counter
 from copy import deepcopy
 import hashlib
 import hmac
@@ -26,6 +27,7 @@ import uuid
 import httpx
 from dotenv import load_dotenv
 
+from app.core.report_rich_text import inline_runs
 from app.core.runtime_logging import runtime_log
 
 # 自包含:确保 .env 已加载后再读取下方环境变量(不依赖被谁先 import)
@@ -190,10 +192,12 @@ async def create_doc_via_bot(
     apply_report_format: bool = False,
     block_navigation: dict | list[dict] | None = None,
     player_case_specs: list[dict] | None = None,
+    preserve_emphasis: bool = False,
 ) -> tuple[str, str, str]:
     """用 tenant_access_token 创建文档，返回 (URL, doc_token, doc_type)。
     若提供 open_id，文档创建后转移所有权给该用户（文档移入用户我的空间）。
     """
+    content, rich_text = _prepare_rich_import(content, preserve_emphasis=preserve_emphasis)
     fname = f"{title}.md"
     md_bytes = content.encode("utf-8")
     app_token = await _app_access_token()
@@ -249,6 +253,10 @@ async def create_doc_via_bot(
                 doc_url = task.get("url") or f"https://feishu.cn/{doc_type}/{doc_token}"
                 break
             raise RuntimeError(f"导入失败: status={status} {task.get('job_error_msg','')}")
+
+    # 在结构调整前恢复行内格式。后续卡片、表格和导航均以已恢复的元素为准。
+    if rich_text:
+        await _restore_rich_import(doc_token, app_token, rich_text)
 
     # 4. 高亮块处理（best-effort，必须在转移所有权前做，确保机器人仍有编辑权限）
     if callout_sections:
@@ -336,6 +344,187 @@ async def upload_pdf_via_bot(
             )
 
     return file_url, file_token, "file"
+
+
+class HtmlFileTransferError(RuntimeError):
+    """飞书已保存文件，但未能确认所有权转移。"""
+
+
+async def upload_html_via_bot(
+    title: str,
+    content: bytes,
+    open_id: str | None = None,
+) -> tuple[str, str, str]:
+    """保留单文件网页的原始字节，直接上传云盘，不走文档导入。"""
+    safe_title = re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", (title or "").strip())[:120] or "调研报告"
+    filename = f"{safe_title}.html"
+    headers = {"Authorization": f"Bearer {await _app_access_token()}"}
+    async with httpx.AsyncClient(timeout=120) as client:
+        response = await client.post(
+            f"{FEISHU_BASE}/drive/v1/files/upload_all",
+            headers=headers,
+            files={"file": (filename, content, "text/html; charset=utf-8")},
+            data={"file_name": filename, "parent_type": "explorer", "parent_node": "", "size": str(len(content))},
+        )
+        result = response.json()
+        data = result.get("data") or {}
+        file_token = data.get("file_token")
+        if result.get("code") != 0 or not file_token:
+            runtime_log("飞书导出", "error", "上传 HTML 未取得云盘文件编号", code=result.get("code"))
+            raise RuntimeError(f"上传 HTML 失败 code={result.get('code')}")
+
+        if open_id:
+            try:
+                transfer = await client.post(
+                    f"{FEISHU_BASE}/drive/v1/permissions/{quote(file_token, safe='')}/members/transfer_owner",
+                    headers=headers,
+                    params={"type": "file"},
+                    json={"member_type": "openid", "member_id": open_id},
+                    timeout=10,
+                )
+                transfer_result = transfer.json()
+                code = transfer_result.get("code") if isinstance(transfer_result, dict) else None
+            except (httpx.HTTPError, ValueError) as exc:
+                raise HtmlFileTransferError("未收到有效的所有权转移结果") from exc
+            if code != 0:
+                raise HtmlFileTransferError(f"转移 HTML 文件所有权失败 code={code}")
+
+    file_url = data.get("url") or data.get("file_url")
+    if not file_url:
+        base = urlsplit(FEISHU_BASE)
+        file_url = f"{base.scheme}://{base.netloc.removeprefix('open.')}/file/{quote(file_token, safe='')}"
+    return file_url, file_token, "file"
+
+
+class HtmlDocumentError(RuntimeError):
+    """创建交互式文档失败，仅携带操作名称和数字错误码。"""
+
+
+def _html_doc_result(response: httpx.Response, action: str) -> dict:
+    """飞书可能用 HTTP 200 返回业务错误，两个状态都需要确认。"""
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise HtmlDocumentError(f"{action}失败，飞书未返回有效结果") from exc
+    code = result.get("code") if isinstance(result, dict) else None
+    if not response.is_success or type(code) is not int or code != 0:
+        reason = f"飞书错误码 {code}" if type(code) is int and code else f"HTTP {response.status_code}，未确认成功"
+        raise HtmlDocumentError(f"{action}失败，{reason}")
+    return result.get("data") or {}
+
+
+def _html_doc_file_blocks(children: list[dict]) -> tuple[str, str | None]:
+    """文件块可直接返回，或作为 view 的子块编号（也兼容内联子块）。"""
+    file_id = next((block["block_id"] for block in children
+                    if block.get("block_type") == 23 and block.get("block_id")), None)
+    for block in children:
+        if block.get("block_type") == 33:
+            for child in block.get("children") or []:
+                if isinstance(child, dict) and child.get("block_type", 23) == 23:
+                    child = child.get("block_id")
+                if isinstance(child, str) and child and (not file_id or child == file_id):
+                    return child, block.get("block_id")
+    if file_id:
+        # A parent_id alone does not tell us whether the parent is a view.
+        return file_id, None
+    raise HtmlDocumentError("飞书未返回 HTML 文件块编号")
+
+
+async def _find_html_doc_view(client: httpx.AsyncClient, headers: dict, blocks: str, file_id: str) -> str:
+    """绑定后按文件编号查找外层视图，兼容父子块分属不同页的响应。"""
+    params = {"page_size": 500}
+    seen_tokens = set()
+    views = set()
+    parent_id = None
+    while True:
+        response = await client.get(blocks, headers=headers, params=params, timeout=10)
+        page = _html_doc_result(response, "查询 HTML 预览视图")
+        for block in page.get("items") or []:
+            block_id = block.get("block_id")
+            if block.get("block_type") == 23 and block_id == file_id:
+                parent_id = block.get("parent_id")
+            elif block.get("block_type") == 33 and block_id:
+                views.add(block_id)
+                for child in block.get("children") or []:
+                    if (child.get("block_id") if isinstance(child, dict) else child) == file_id:
+                        return block_id
+        if parent_id in views:
+            return parent_id
+        if not page.get("has_more"):
+            raise HtmlDocumentError("未找到包裹 HTML 文件的视图块")
+        token = page.get("page_token")
+        if not token or token in seen_tokens:
+            raise HtmlDocumentError("查询 HTML 预览视图时飞书返回的分页信息无效")
+        seen_tokens.add(token)
+        params = {"page_size": 500, "page_token": token}
+
+
+async def create_html_embedded_doc_via_bot(
+    title: str, html_bytes: bytes, open_id: str | None = None,
+) -> tuple[str, str, str]:
+    """将 HTML 作为新文档的文件块上传、绑定，成功后将文档转给用户。"""
+    safe_title = re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", title.strip())[:120] or "调研报告"
+    filename = f"{safe_title}.html"
+    headers = {"Authorization": f"Bearer {await _app_access_token()}"}
+    documents = f"{FEISHU_BASE}/docx/v1/documents"
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(documents, headers=headers, json={"title": title})
+        data = _html_doc_result(response, "创建飞书文档")
+        document = data.get("document") or data
+        doc_id = document.get("document_id")
+        if not doc_id:
+            raise HtmlDocumentError("飞书未返回文档编号")
+        doc_key = quote(doc_id, safe="")
+        blocks = f"{documents}/{doc_key}/blocks"
+        response = await client.post(
+            f"{blocks}/{doc_key}/children", headers=headers,
+            json={"children": [{"block_type": 23, "file": {}}]},
+        )
+        children = _html_doc_result(response, "创建 HTML 文件块").get("children") or []
+        file_id, view_id = _html_doc_file_blocks(children)
+
+        response = await client.post(
+            f"{FEISHU_BASE}/drive/v1/medias/upload_all", headers=headers,
+            data={"file_name": filename, "parent_type": "docx_file", "parent_node": file_id,
+                  "size": str(len(html_bytes))},
+            files={"file": (filename, html_bytes, "text/html; charset=utf-8")}, timeout=120,
+        )
+        token = _html_doc_result(response, "上传 HTML 素材").get("file_token")
+        if not token:
+            raise HtmlDocumentError("飞书未返回 HTML 素材编号")
+        response = await client.patch(
+            f"{blocks}/{quote(file_id, safe='')}", headers=headers, json={"replace_file": {"token": token}},
+        )
+        _html_doc_result(response, "绑定 HTML 文件块")
+
+        try:
+            if not view_id:
+                view_id = await _find_html_doc_view(client, headers, blocks, file_id)
+            response = await client.patch(
+                f"{blocks}/{quote(view_id, safe='')}", headers=headers,
+                json={"update_view": {"view_type": 2}}, timeout=10,
+            )
+            _html_doc_result(response, "切换 HTML 预览视图")
+        except Exception as exc:
+            # HtmlDocumentError 只含安全的操作说明和错误码，网络异常不记录原文。
+            runtime_log("飞书导出", "warning", "未能切换到预览视图，已保留 HTML 文件块",
+                        error=str(exc) if isinstance(exc, HtmlDocumentError) else type(exc).__name__)
+
+        if open_id:
+            try:
+                response = await client.post(
+                    f"{FEISHU_BASE}/drive/v1/permissions/{doc_key}/members/transfer_owner",
+                    headers=headers, params={"type": "docx"},
+                    json={"member_type": "openid", "member_id": open_id}, timeout=10,
+                )
+                _html_doc_result(response, "转移飞书文档所有权")
+            except Exception as exc:
+                raise HtmlFileTransferError("已嵌入 HTML，但未能确认飞书文档所有权转移成功") from exc
+
+    base = urlsplit(FEISHU_BASE)
+    doc_url = (document.get("url") or data.get("url")
+               or f"{base.scheme}://{base.netloc.removeprefix('open.')}/docx/{doc_key}")
+    return doc_url, doc_id, "docx"
 
 
 async def send_message_to_user(open_id: str, text: str) -> None:
@@ -433,11 +622,14 @@ async def _poll_import(user_token: str, ticket: str, timeout_seconds: int = 180)
 
 async def create_doc_as_user(title: str, content: str, user_token: str) -> tuple[str, str]:
     """以登录用户身份导入 markdown → docx，返回 (url, doc_token)。文档归该用户所有。"""
+    content, rich_text = _prepare_rich_import(content)
     fname = f"{title}.md"
     file_token = await _upload_md(user_token, fname, content.encode("utf-8"))
     ticket = await _import_task(user_token, file_token, fname)
     res = await _poll_import(user_token, ticket)
     doc_token = res["token"]
+    if rich_text:
+        await _restore_rich_import(doc_token, user_token, rich_text)
     doc_type = res.get("type") or "docx"
     url = res.get("url") or f"https://feishu.cn/{doc_type}/{doc_token}"
     return url, doc_token
@@ -485,56 +677,170 @@ def _text_element(content: str, **style) -> dict:
     return {"text_run": run}
 
 
-_INLINE_LINK = r"\[([^\]\n]+)\]\((https?://[^\s()]+)\)"
-_INLINE_LINK_RE = re.compile(_INLINE_LINK, re.IGNORECASE)
-_INLINE_MARKUP_RE = re.compile(
-    _INLINE_LINK + r"|<u>.+?</u>|\*\*\*.+?\*\*\*|\*\*.+?\*\*|__.+?__|(?<!\*)\*[^*]+?\*(?!\*)|`[^`]+`",
-    flags=re.IGNORECASE | re.DOTALL,
-)
-
 def _markdown_inline_elements(text: str, base_style: dict | None = None) -> list[dict]:
-    """把核心结论的常用 Markdown/HTML 强调转换成飞书富文本元素。"""
+    """显式行内格式优先于卡片、标题等默认样式。"""
+    base = base_style or {}
+    return [
+        _text_element(content, **{**base, **style})
+        for content, style in inline_runs(str(text or ""))
+    ] or [_text_element("", **base)]
 
-    def parse_fragment(fragment: str, inherited: dict) -> list[dict]:
-        elements: list[dict] = []
+
+_IMPORT_MARKER = re.compile(r"ReportRun[0-9a-f]{32}End")
+_RICH_TAG = re.compile(r"</?(?:span|u|s|del|strike|i|em|b|strong)\b", re.I)
+_BLOCK_PREFIX = re.compile(r"^[ \t]*(?:>[ \t]*)*(?:(?:#{1,6}|[-*+]|\d{1,9}[.)])[ \t]+)?")
+_TABLE_RULE = re.compile(r"\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?")
+
+
+def _prepare_rich_import(content: str, *, preserve_emphasis: bool = False) -> tuple[str, dict[str, list[dict]]]:
+    """飞书原生导入负责块结构。用唯一标记区分内容相同但样式不同的段落和单元格。"""
+    replacements = {}
+
+    def protect(field: str, *, cell: bool = False) -> str:
+        raw = field.strip()
+        tags = _RICH_TAG.search(raw)
+        if not tags and "~~" not in raw and "*" not in raw and "__" not in raw:
+            return field
+        text = re.sub(r"\\([\\|])", r"\1", raw) if cell else raw
+        elements = _markdown_inline_elements(text)
+        # 机器稿普通加粗沿用原生导入。手工版逐段恢复并核对每一种显式格式。
+        if not tags and not any(
+            style.get("italic") or style.get("strikethrough") or (preserve_emphasis and style.get("bold"))
+            for style in (item["text_run"].get("text_element_style", {}) for item in elements)
+        ):
+            return field
+        key = f"ReportRun{uuid.uuid4().hex}End"
+        replacements[key] = elements
+        return field.replace(raw, key, 1)
+
+    def protect_row(body: str) -> str:
+        cells = []
+        start = 0
+        for match in re.finditer(r"\\.|[|]", body):
+            if match[0] == "|":
+                cells.append(protect(body[start:match.start()], cell=True))
+                start = match.end()
+        cells.append(protect(body[start:], cell=True))
+        return "|".join(cells)
+
+    lines = content.splitlines(keepends=True)
+    fence = ""
+    in_table = False
+    for i, line in enumerate(lines):
+        prefix = _BLOCK_PREFIX.match(line)[0]
+        body = line[len(prefix):]
+        marker = re.match(r"(\x60{3,}|~{3,})(.*)", body)
+        if fence or marker:
+            if not fence:
+                fence = marker[1]
+            elif marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            in_table = False
+            continue
+        if not in_table and "|" in body and i + 1 < len(lines):
+            rule = lines[i + 1].lstrip(" \t>").rstrip()
+            in_table = "|" in rule and bool(_TABLE_RULE.fullmatch(rule))
+        if "|" not in body:
+            in_table = False
+        # 原有整段斜体引用（包括自动添加的免责声明）已有原生导入和引用样式保障。
+        if not preserve_emphasis and not in_table and ">" in prefix and re.fullmatch(r"\*[^*<~]+\*", body.strip()):
+            continue
+        lines[i] = prefix + (protect_row(body) if in_table else protect(body))
+    return "".join(lines), replacements
+
+
+def _element_slice(elements: list[dict], start: int, stop: int) -> list[dict]:
+    """按文本偏移截取原元素，保留链接等样式，非文字元素各占一个位置。"""
+    if stop <= start:
+        return []
+    result = []
+    offset = 0
+    for element in elements:
+        run = element.get("text_run")
+        text = run["content"] if run else "\ufffc"
+        end = offset + len(text)
+        if start <= offset and end <= stop:
+            result.append(element)
+        elif run and offset < stop and end > start:
+            result.append({**element, "text_run": {
+                **run, "content": text[max(start - offset, 0):stop - offset],
+            }})
+        offset = end
+    return result
+
+
+def _rich_import_updates(blocks: list[dict], replacements: dict[str, list[dict]]) -> list[dict]:
+    """遍历全部块（含表格和嵌套列表），允许导入器合并行或把同一标记拆成多个元素。"""
+    remaining = dict(replacements)
+    updates = []
+    for block in blocks:
+        key = next((key for key in _TEXT_BLOCK_KEYS if key in block), None)
+        if not key:
+            continue
+        elements = block[key].get("elements", [])
+        text = "".join(e.get("text_run", {}).get("content", "\ufffc") for e in elements)
         cursor = 0
-        for match in _INLINE_MARKUP_RE.finditer(fragment):
-            if match.start() > cursor:
-                elements.append(_text_element(fragment[cursor:match.start()], **inherited))
-            token = match.group(0)
-            style = dict(inherited)
-            lowered = token.casefold()
-            link = _INLINE_LINK_RE.fullmatch(token)
-            if link:
-                content = link[1]
-                style["link"] = {"url": link[2]}
-            elif lowered.startswith("<u>") and lowered.endswith("</u>"):
-                content = token[3:-4]
-                style["underline"] = True
-            elif token.startswith("***"):
-                content = token[3:-3]
-                style["bold"] = True
-                style["italic"] = True
-            elif token.startswith(("**", "__")):
-                content = token[2:-2]
-                style["bold"] = True
-            elif token.startswith("*"):
-                content = token[1:-1]
-                style["italic"] = True
-            else:
-                content = token[1:-1]
-                style["inline_code"] = True
-            if style.get("inline_code"):
-                elements.append(_text_element(content, **style))
-            else:
-                elements.extend(parse_fragment(content, style))
+        restored = []
+        for match in _IMPORT_MARKER.finditer(text):
+            if match[0] not in replacements:
+                continue
+            if match[0] not in remaining:
+                raise RuntimeError("飞书重复导入了带格式的文字，请重新导出。")
+            restored.extend(_element_slice(elements, cursor, match.start()))
+            restored.extend(remaining.pop(match[0]))
             cursor = match.end()
-        if cursor < len(fragment):
-            elements.append(_text_element(fragment[cursor:], **inherited))
-        return elements
+        if cursor:
+            restored.extend(_element_slice(elements, cursor, len(text)))
+            updates.append({"block_id": block["block_id"], "update_text_elements": {"elements": restored}})
+    if remaining:
+        raise RuntimeError("未能在飞书文档中定位全部带格式的文字，请重新导出。")
+    return updates
 
-    base = dict(base_style or {})
-    return parse_fragment(str(text or ""), base) or [_text_element("", **base)]
+
+def _rich_import_confirmed(blocks: list[dict], updates: list[dict]) -> bool:
+    """按块 ID、字符和指定样式回读核对，允许飞书拆分或合并相邻的相同格式。"""
+    by_id = {block["block_id"]: block for block in blocks}
+    keys = ("bold", "italic", "underline", "strikethrough", "text_color", "background_color")
+
+    def characters(elements):
+        for element in elements:
+            run = element.get("text_run", {})
+            style = run.get("text_element_style", {})
+            flags = {key: style[key] for key in keys if style.get(key)}
+            for char in run.get("content", "\ufffc"):
+                yield char, flags
+
+    for update in updates:
+        block = by_id.get(update["block_id"], {})
+        key = next((key for key in _TEXT_BLOCK_KEYS if key in block), None)
+        if not key:
+            return False
+        expected = characters(update["update_text_elements"]["elements"])
+        actual = characters(block[key].get("elements", []))
+        for char, style in expected:
+            original, current = next(actual, (None, {}))
+            if char != original or not style.items() <= current.items():
+                return False
+        if next(actual, None) is not None:
+            return False
+    return True
+
+
+async def _restore_rich_import(doc_token: str, token: str, replacements: dict[str, list[dict]]) -> None:
+    """手工格式必须写入成功后才能继续处理文档和转交所有权。"""
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=utf-8"}
+    runtime_log("飞书导出", "progress", f"正在恢复 {len(replacements)} 处文字格式")
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            blocks = await _list_doc_blocks(client, headers, doc_token)
+            updates = _rich_import_updates(blocks, replacements)
+            await _batch_report_updates(client, headers, doc_token, updates, "文字格式", required=True)
+            if not _rich_import_confirmed(await _list_doc_blocks(client, headers, doc_token), updates):
+                raise RuntimeError("飞书返回的正文或样式与写入内容不一致。")
+    except Exception as exc:
+        runtime_log("飞书导出", "error", "文字格式恢复失败，已停止导出", error_type=type(exc).__name__)
+        raise RuntimeError("飞书文档的文字格式未能完整恢复，请重新导出。") from exc
+    runtime_log("飞书导出", "success", f"已恢复 {len(replacements)} 处文字格式")
 
 
 def _text_block(
@@ -598,7 +904,7 @@ def _core_callout_children(lines: list[str], *, player_cases: bool = False) -> l
         if text == "---" or re.match(r"^##\s+核心结论\s*$", text) or _is_sample_note(text):
             list_stack.clear()
             continue
-        bullet = re.match(r"^(?:[-*•])\s+(.+)$", text)
+        bullet = re.match(r"^[-+*•]\s+(.+)$", text)
         rich_ordered = re.fullmatch(r"\*\*\d+[.)、]\s*(.+?)\*\*(.*)", text)
         ordered = re.match(r"^\d+[.)、]\s*(.+)$", text)
         if bullet or ordered or rich_ordered:
@@ -656,6 +962,14 @@ def _heading_level(block: dict) -> int:
         if key in block:
             return i
     return 0
+
+
+def _empty_heading(block: dict) -> bool:
+    """Only discard blank headings, never embedded content or child blocks."""
+    level = _heading_level(block)
+    if not level or block.get("children") or _block_text(block).strip():
+        return False
+    return all(set(element) == {"text_run"} for element in block[f"heading{level}"].get("elements", []))
 
 
 async def _list_doc_blocks(client: httpx.AsyncClient, headers: dict, doc_token: str) -> list[dict]:
@@ -755,12 +1069,60 @@ def _link_text_elements(elements: list[dict], links: list[dict], targets: dict[s
     return result
 
 
-def _block_navigation_updates(blocks: list[dict], doc_token: str, doc_url: str, plan: dict) -> list[dict]:
-    """Resolve an entire ordered heading/text plan before preparing any edits.
+def _partial_navigation_links(node: dict, elements: list[dict], targets: dict[str, str]) -> list[dict]:
+    """Map planned spans to the original runs without changing imported whitespace."""
+    text = "".join(element["text_run"]["content"] for element in elements)
+    planned = node["text"]
+    leading = len(text) - len(text.lstrip())
+    offsets = None
+    if text.strip() != planned:
+        # The normalized index guarantees identical words. Only non-space
+        # characters have unambiguous positions inside changed whitespace.
+        offsets = dict(zip(
+            (i for i, char in enumerate(planned) if not char.isspace()),
+            (i for i, char in enumerate(text) if not char.isspace()),
+            strict=True,
+        ))
 
-    Exact section, block kind and complete text must identify a unique block.
+    existing = []
+    offset = 0
+    for element in elements:
+        run = element["text_run"]
+        end = offset + len(run["content"])
+        link = run.get("text_element_style", {}).get("link")
+        if link and end > offset:
+            existing.append((offset, end, unquote(link.get("url", ""))))
+        offset = end
+
+    links = []
+    previous_end = 0
+    for link in sorted(node["links"], key=lambda item: item["start"]):
+        start, end = link["start"], link["end"]
+        url = targets.get(link["target"])
+        if not url or not 0 <= start < end <= len(planned):
+            continue
+        if offsets is None:
+            start, end = start + leading, end + leading
+        elif start in offsets and end - 1 in offsets:
+            start, end = offsets[start], offsets[end - 1] + 1
+        else:
+            continue
+        if start < previous_end or any(
+            left < end and start < right and other != unquote(url)
+            for left, right, other in existing
+        ):
+            continue
+        links.append(dict(link, start=start, end=end))
+        previous_end = end
+    return links
+
+
+def _block_navigation_updates(blocks: list[dict], doc_token: str, doc_url: str, plan: dict) -> list[dict]:
+    """Resolve strict evidence plans or independently verifiable chapter links.
+
     Section headings stay at the root even when the source text is in a callout.
     """
+    partial = plan.get("allow_partial_resolution", False)
     base_url = urldefrag(doc_url)[0]
     parsed = urlsplit(base_url)
     if parsed.scheme not in {"https", "http"} or not parsed.netloc:
@@ -788,7 +1150,7 @@ def _block_navigation_updates(blocks: list[dict], doc_token: str, doc_url: str, 
     body_kinds = ("text", "bullet", "ordered")
     for block in root:
         level = _heading_level(block)
-        if level:
+        if level and _block_text(block).strip():
             heading_kind = f"heading{level}"
             headings.append({"kind": heading_kind, "text": _block_text(block).strip()})
             section += 1
@@ -796,51 +1158,95 @@ def _block_navigation_updates(blocks: list[dict], doc_token: str, doc_url: str, 
                 index_block(block, section, (heading_kind,))
         index_block(block, section, body_kinds)
         root_sections[block["block_id"]] = section
-    if headings != plan["headings"]:
+    same_headings = headings == plan["headings"]
+    if not same_headings and not partial:
         raise ValueError("document headings do not match navigation plan")
     if plan.get("include_nested"):
+        in_table = set()
         for block in _report_body_blocks(blocks, doc_token):
+            if partial and ("table" in block or block.get("block_type") == _BT_TABLE or block.get("parent_id") in in_table):
+                in_table.add(block["block_id"])
+                continue
             if block["block_id"] in root_sections:
                 section = root_sections[block["block_id"]]
             else:
                 index_block(block, section, body_kinds)
+    by_text, by_normalized_text = {}, {}
+    if partial:
+        for (section, kind, text), group in candidates.items():
+            if not same_headings:
+                by_text.setdefault((kind, text), []).extend(group)
+            normalized = (kind, " ".join(text.split()))
+            by_normalized_text.setdefault(normalized, []).extend((section, block) for block in group)
+
     resolved = {}
-    used_ids = set()
+    block_counts = Counter()
+    key_counts = Counter(node["key"] for node in plan["nodes"])
     for node in plan["nodes"]:
-        matches = candidates.get((node["section"], node["kind"], node["text"]), [])
+        kind, text = node["kind"], node["text"]
+        if same_headings:
+            matches = candidates.get((node["section"], kind, text), [])
+        else:
+            matches = by_text.get((kind, text), [])
+        if partial and not matches and node["links"]:
+            normalized = by_normalized_text.get((kind, " ".join(text.split())), [])
+            if len(normalized) == 1 and (not same_headings or normalized[0][0] == node["section"]):
+                matches = [normalized[0][1]]
         if len(matches) != 1 or not matches[0].get("block_id"):
+            if partial:
+                continue
             raise ValueError("missing or ambiguous navigation block")
         block = matches[0]
-        if node["key"] in resolved or block["block_id"] in used_ids:
+        block_counts[block["block_id"]] += 1
+        if key_counts[node["key"]] > 1 or block_counts[block["block_id"]] > 1:
+            if partial:
+                continue
             raise ValueError("duplicate navigation block")
-        elements = block[node["kind"]].get("elements", [])
+        elements = block[kind].get("elements", [])
         if any(set(element) != {"text_run"} for element in elements):
+            if partial:
+                continue
             raise ValueError("unsupported navigation text elements")
-        used_ids.add(block["block_id"])
         resolved[node["key"]] = block
-    targets = {
-        key: quote(f"{base_url}#{quote(block['block_id'], safe='')}", safe="")
-        for key, block in resolved.items()
-    }
-    updates = []
+    # Two plan nodes may collapse onto the same imported text. Neither wins.
+    if partial:
+        resolved = {key: block for key, block in resolved.items() if block_counts[block["block_id"]] == 1}
+    targets = {}
     for node in plan["nodes"]:
-        if node["links"]:
-            block = resolved[node["key"]]
-            elements = block[node["kind"]]["elements"]
-            # Imports may add surrounding whitespace to list paragraphs. Shift
-            # spans without removing any of those characters or relaxing the
-            # complete-text match inside the whitespace.
+        block = resolved.get(node["key"])
+        # A heading can itself contain a link. Relax whitespace for sources only.
+        if block and _block_text(block).strip() == node["text"]:
+            targets[node["key"]] = quote(f"{base_url}#{quote(block['block_id'], safe='')}", safe="")
+    updates = []
+    planned = sum(len(node["links"]) for node in plan["nodes"])
+    confirmed = 0
+    for node in plan["nodes"]:
+        if not node["links"] or node["key"] not in resolved:
+            continue
+        block = resolved[node["key"]]
+        elements = block[node["kind"]]["elements"]
+        if partial:
+            links = _partial_navigation_links(node, elements, targets)
+            if not links:
+                continue
+        else:
+            # Imports may add surrounding whitespace to list paragraphs.
             text = _block_text(block)
             leading = len(text) - len(text.lstrip())
             links = [dict(link, start=link["start"] + leading, end=link["end"] + leading) for link in node["links"]]
-            linked = _link_text_elements(elements, links, targets)
-            if linked != elements:
-                updates.append({"block_id": block["block_id"], "update_text_elements": {"elements": linked}})
+        linked = _link_text_elements(elements, links, targets)
+        confirmed += len(links)  # Includes equivalent links already present on replay.
+        if linked != elements:
+            updates.append({"block_id": block["block_id"], "update_text_elements": {"elements": linked}})
+    if partial and confirmed < planned:
+        if not confirmed:
+            raise ValueError("no resolvable navigation links")
+        runtime_log("飞书导出", "warning", f"已确认 {confirmed} 处章节跳转，另有 {planned - confirmed} 处无法确认，保留原文")
     return updates
 
 
 async def apply_block_navigation(
-    doc_token: str, doc_url: str, plan: dict, *, timeout_seconds: float = 45.0,
+    doc_token: str, doc_url: str, plan: dict, *, timeout_seconds: float = 90.0,
 ) -> bool:
     """Best-effort in-document links with a total budget, including rate limits.
 
@@ -869,11 +1275,19 @@ async def apply_block_navigation(
                         return False
         return True
     except Exception as exc:
-        # Do not log source text, API response bodies, URLs or credentials.
+        # URL parsing and API clients can also raise ValueError with sensitive details.
+        safe_reasons = {
+            "invalid document URL", "incomplete document blocks", "missing document blocks",
+            "document headings do not match navigation plan", "missing or ambiguous navigation block",
+            "duplicate navigation block", "unsupported navigation text elements",
+            "navigation requires plain text runs", "invalid or overlapping navigation span",
+            "missing navigation target", "navigation overlaps an existing link", "no resolvable navigation links",
+        }
+        reason = str(exc) if type(exc) is ValueError and str(exc) in safe_reasons else None
         runtime_log(
             "飞书导出", "warning",
             "文档内跳转链接更新已跳过，正文内容不受影响",
-            error=type(exc).__name__,
+            error=type(exc).__name__, reason=reason,
         )
         return False
 
@@ -1156,6 +1570,8 @@ def _callout_descendants(kind: str, children: list[dict]) -> list[dict]:
 def _background_callout_children(blocks: list[dict], by_id: dict) -> list[dict]:
     children = []
     for block in blocks:
+        if _empty_heading(block):
+            continue
         key = next((key for key in ("text", "bullet", "ordered", "quote") if key in block), None)
         if not key:
             return []
@@ -1192,12 +1608,16 @@ async def _replace_section_with_callout(
     start = matches[occurrence - 1]
     level = _heading_level(blocks[start])
     end = next((i for i in range(start + 1, len(blocks))
-                if 0 < _heading_level(blocks[i]) <= level
+                if (0 < _heading_level(blocks[i]) <= level and not _empty_heading(blocks[i]))
                 or _DETAIL_DIVIDER_RE.fullmatch(_block_text(blocks[i]).strip())), len(blocks))
     index = start + 1
     if kind == "core":
-        while index < end and _is_sample_note(_block_text(blocks[index])):
-            index += 1
+        # A leading sample note stays outside the core card, even after an empty heading.
+        for i in range(index, end):
+            if _is_sample_note(_block_text(blocks[i])):
+                index = i + 1
+            elif not _empty_heading(blocks[i]):
+                break
     originals = blocks[index:end]
     if not originals:
         return False
@@ -1254,6 +1674,16 @@ async def apply_callout_sections(doc_token: str, sections: list[dict]) -> bool:
         return False
 
 
+def _report_label(block: dict, label: str, color: int, *, bold: bool = True) -> dict:
+    """重建卡片标签时只去掉外围空白和装饰线，保留文字原有格式。"""
+    start = _block_text(block).index(label)
+    elements = _element_slice(block["text"]["elements"], start, start + len(label))
+    style = {"text_color": color}
+    if bold:
+        style["bold"] = True
+    return {"block_type": _BT_TEXT, "text": {"elements": _style_text_elements(elements, style), "style": {}}}
+
+
 async def _replace_report_divider(client: httpx.AsyncClient, headers: dict, doc_token: str) -> bool:
     blocks = _report_body_roots(await _list_doc_blocks(client, headers, doc_token), doc_token)
     for index, block in enumerate(blocks):
@@ -1264,7 +1694,8 @@ async def _replace_report_divider(client: httpx.AsyncClient, headers: dict, doc_
         ):
             return True
         divider = {"block_type": _BT_DIVIDER, "divider": {}}
-        hint = _text_block(_DETAIL_DIVIDER_TEXT, element_style={"text_color": _FONT_GRAY}, block_style={"align": 2})
+        hint = _report_label(block, _DETAIL_DIVIDER_TEXT, _FONT_GRAY, bold=False)
+        hint["text"]["style"]["align"] = 2
         if not await _replace_report_blocks(client, headers, doc_token, index, [block], children=[divider, hint, divider]):
             runtime_log("飞书导出", "warning", "详情分割线设置失败，文档仍可查看")
             return False
@@ -1321,7 +1752,7 @@ async def _wrap_chapter_summaries_as_callout(client, headers: dict, doc_token: s
         if end == index + 1:
             continue
         try:
-            children = [_text_block(title, element_style={"bold": True, "text_color": _FONT_BLUE})]
+            children = [_report_label(block, title, _FONT_BLUE)]
             children.extend(_summary_list_block(item, by_id) for item in roots[index + 1:end])
             if await _replace_report_blocks(
                 client, headers, doc_token, index, roots[index:end],
@@ -1349,14 +1780,16 @@ def _style_text_elements(
             continue
         content = run["content"]
         existing = run.get("text_element_style", {})
+        # 手工色优先于语义着色，前景与底色彼此独立。零值代表未指定颜色。
+        colors = {key: existing[key] for key in ("text_color", "background_color") if existing.get(key)}
+        after_style = {**existing, **style, **colors}
         cut = min(len(content), remaining)
         if cut:
             updated.append({**element, "text_run": {**run, "content": content[:cut],
-                            "text_element_style": {**existing, **style, **(prefix_style or {})}}})
+                            "text_element_style": {**after_style, **(prefix_style or {}), **colors}}})
             remaining -= cut
             if cut == len(content):
                 continue
-        after_style = {**existing, **style}
         after = {**run, "content": content[cut:]}
         if after_style:
             after["text_element_style"] = after_style
@@ -1370,7 +1803,9 @@ def _text_elements_update(block: dict, elements: list[dict], updated: list[dict]
     return None
 
 
-async def _batch_report_updates(client, headers: dict, doc_token: str, requests: list[dict], label: str) -> bool:
+async def _batch_report_updates(
+    client, headers: dict, doc_token: str, requests: list[dict], label: str, *, required: bool = False,
+) -> bool:
     url = f"{FEISHU_BASE}/docx/v1/documents/{doc_token}/blocks/batch_update"
     ok = True
     for offset in range(0, len(requests), 50):
@@ -1378,8 +1813,12 @@ async def _batch_report_updates(client, headers: dict, doc_token: str, requests:
             result = await _doc_edit(client, "PATCH", url, headers, {"requests": requests[offset:offset + 50]})
             if result.get("code") == 0:
                 continue
+            if required:
+                raise RuntimeError(f"飞书未接受{label}请求，错误代码 {result.get('code')}")
             runtime_log("飞书导出", "warning", f"部分{label}设置未完成，文档仍可查看", code=result.get("code"))
         except Exception as exc:
+            if required:
+                raise
             runtime_log("飞书导出", "warning", f"部分{label}设置未完成，文档仍可查看",
                         error_type=type(exc).__name__)
         ok = False
@@ -1570,7 +2009,7 @@ def _player_case_children(originals: list[dict], by_id: dict) -> list[dict]:
     label = originals[0]
     if label.get("children") or any("text_run" not in element for element in label["text"].get("elements", [])):
         return []
-    children = [_text_block(_CASE_LABEL, element_style={"bold": True, "text_color": _FONT_GRAY})]
+    children = [_report_label(label, _CASE_LABEL, _FONT_GRAY)]
     for block in originals[1:]:
         if any(key in block for key in _LIST_KEYS):
             child = deepcopy(_summary_list_block(block, by_id))

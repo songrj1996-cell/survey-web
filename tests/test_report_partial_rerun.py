@@ -309,6 +309,66 @@ class PartialRerunContractTests(unittest.TestCase):
         self.assertNotIn("analysis_artifacts", detail)
         self.assertTrue(detail["partial_rerun"]["available"])
         self.assertEqual(detail["partial_rerun"]["questions"][0]["scope_key"], "2")
+        self.assertEqual(detail["partial_rerun"]["questions"][0]["theme_status"], "ok")
+        self.assertEqual(detail["partial_rerun"]["missing_part_indexes"], [])
+
+    def test_session_toolbar_follows_selected_version_and_omits_frozen_material(self):
+        entry = _entry()
+        older = entry["report_versions"][0]
+        current = deepcopy(older)
+        current.update(version=2, kind="regenerate", base_version=1)
+        entry["report_versions"].append(current)
+        entry["active_report_version"] = 2
+        older["analysis_artifacts"]["clustered_themes"].pop("2")
+        with patch.object(survey_service, "get_session", return_value=entry):
+            active = survey_service.get_session_report_versions(entry["id"])
+            selected = survey_service.get_session_report_version(entry["id"], 1)
+        self.assertEqual(active["partial_rerun"]["missing_scope_keys"], [])
+        self.assertEqual(selected["active_version"], 2)
+        self.assertEqual(selected["partial_rerun"]["missing_scope_keys"], ["2"])
+        self.assertNotIn("questions", selected["partial_rerun"])
+        self.assertNotIn("source_fingerprint", selected["partial_rerun"])
+
+
+class PartialIntentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_subjective_retry_and_objective_limits_precede_model(self):
+        with (
+            patch.object(survey_service, "collect_chat_completion", new_callable=AsyncMock) as model,
+            patch.object(survey_service, "runtime_log"),
+        ):
+            for instruction in (
+                "请补齐 Part 2、Part 4 的主观题观点统计",
+                "重新整理开放题主题归类、观点量级、提及人数和占比",
+                "保持原样本筛选，只统计提及观点的玩家人数与占比",
+                "重跑主观题观点统计并重写正文",
+            ):
+                with self.subTest(instruction=instruction):
+                    spec, diag = await survey_service._parse_partial_stats_intent(instruction, {}, {}, None)
+                    self.assertEqual(spec, {"action": "unchanged"})
+                    self.assertEqual(diag["logical_calls"], 0)
+                    self.assertEqual(diag["retry_only"], "重写正文" not in instruction)
+            for instruction in (
+                "重跑观点量级，同时新增地区交叉分组",
+                "只统计付费玩家的主观题观点", "补跑主观题观点统计，并按地区统计各组人数",
+                "主观题照旧，修改样本筛选", "按年龄拆分评分", "把 Part 2 和 Part 4 量表合并",
+                "强合不同量程的评分", "新增满意度均值的置信区间", "合并比较两道量表题",
+            ):
+                with self.subTest(instruction=instruction):
+                    spec, _ = await survey_service._parse_partial_stats_intent(instruction, {}, {}, None)
+                    self.assertEqual(spec, {"action": "unsupported"})
+            model.assert_not_awaited()
+
+    async def test_empty_catalog_rejects_a_model_generated_comparison(self):
+        response = json.dumps({
+            "action": "combine", "question_ids": ["p1-q1", "p2-q2"],
+            "keep_single": False, "keep_cross": True,
+        })
+        with (
+            patch.object(survey_service, "collect_chat_completion", AsyncMock(return_value=(response, "fake"))),
+            patch.object(survey_service, "runtime_log"),
+        ):
+            spec, _ = await survey_service._parse_partial_stats_intent("横向看一下 A 和 B", {}, {}, None)
+        self.assertEqual(spec, {"action": "unsupported"})
 
 
 class PartialRerunAtomicHistoryTests(unittest.TestCase):
@@ -712,3 +772,257 @@ class PartialRerunStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(usage["totals"]["estimated_cost_usd"], 5.6)
         else:
             self.assertNotIn("report_llm_usage", snapshot)
+
+
+class MultiPartialRerunTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        entry = self.entry = _entry()
+        plan = entry["plan"]
+        plan["parts"][1]["column_indexes"].append(4)
+        plan["parts"].extend([
+            {"name": "基本信息", "column_indexes": [0]},
+            {"name": "新手引导", "column_indexes": [5]},
+        ])
+        answers = _open_text()
+        for index, name in ((4, "操作建议"), (5, "引导建议")):
+            plan["open_questions"].append(index)
+            plan["columns"].append({"index": index, "role": "open_text", "name": name})
+            answers[index] = [{"text": name + "的原文", "respondent_key": "玩家ID=A"}]
+        source = report_partial_rerun.build_partial_rerun_source({
+            "plan": plan, "open_text": answers, "stats_md": _stats_md(),
+        })
+        entry["partial_rerun_source"] = source
+        base = entry["report_versions"][0]
+        base["report_md"] = entry["report_md"] = _base_report().replace(
+            "## 行动建议", "## Part 3 基本信息\n\n原样保留。\n\n## Part 4 新手引导\n\n旧引导反馈。\n\n## 行动建议",
+        )
+        base["report_mode"] = "insight"
+        base["input_snapshot"] = {"plan": plan, "partial_rerun_source": source}
+        artifacts = base["analysis_artifacts"]
+        artifacts["source_fingerprint"] = source["source_fingerprint"]
+        artifacts["plan_fingerprint"] = source["plan_fingerprint"]
+        # A legacy empty result is also missing. Dropping it cannot count as recovery.
+        artifacts["clustered_themes"]["4"] = {"themes": []}
+        for key in ("4", "5"):
+            artifacts["open_text_cluster_diagnostics"][key] = {"status": "failed"}
+
+    async def run_selection(self, *, successes=("4", "5"), target_type="part", instruction="", invalid=False,
+                            targets=None, part_tables=None):
+        self.rounds, self.batches, self.syntheses, self.queries = [], [], [], {}
+        if targets is None:
+            targets = ["4", "2", "4"] if target_type == "part" else ["5", "4", "5"]
+
+        async def batch(*args, **kwargs):
+            scopes = kwargs["_scopes_override"]
+            self.batches.append([str(scope[0]) for scope in scopes])
+            yield "analysis_metrics", {"elapsed_seconds": 1.5, "scope_concurrency": 2}
+            yield "diagnostics", {
+                str(key): ({"status": "completed"} if str(key) in successes else
+                           {"status": "failed", "reason": "逐题分析达到总时间预算"})
+                for key, *_ in scopes
+            }
+            yield "result", {
+                int(key): _theme(key, col, index, part["name"], "恢复主题" + str(key))
+                for key, col, index, part, _ in scopes if str(key) in successes
+            }
+
+        async def synthesis(themes, *args, **kwargs):
+            self.syntheses.append(list(themes))
+            yield "diagnostics", {"status": "completed_empty", "stop_reason": "no_shared_viewpoints"}
+            yield "result", []
+
+        async def complete(messages, **kwargs):
+            query = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+            if messages[0]["content"].startswith("仅解析局部重做要求"):
+                self.assertEqual(json.loads(query)["catalog"], [])
+                return '{"action":"unchanged"}', "test"
+            if "<part_theme_catalog>" in query:
+                title = query.split("<base_part>\n## ", 1)[1].split("\n", 1)[0]
+                answer = f"## {title}\n\n**本节总结：** 已更新{title}。"
+                if table := (part_tables or {}).get(title):
+                    answer += f"\n\n{table}"
+                if invalid and title.startswith("Part 4"):
+                    answer += "\n\n## Part 1 概念评价\n\n错误标题。"
+            elif "请仅删除所有客观统计表" in query:
+                # Repeat the offending draft so a real comparison still fails closed.
+                title = "删表纠错"
+                answer = next(m["content"] for m in reversed(messages) if m["role"] == "assistant")
+            elif "核心结论覆盖与表达复核" in query:
+                title, answer = "复核", "PASS"
+            elif "只重新输出行动建议" in query:
+                title, answer = "建议", "## 行动建议\n\n1. **验证操作**（优先级：高）\n   - **核心判断：** 复核。"
+            elif "只重新输出核心结论" in query:
+                title, answer = "核心", "<!--CORE_START-->\n## 核心结论\n\n### 总体判断\n\n新结论。\n<!--CORE_END-->"
+            else:
+                raise AssertionError("非预期的额外写作请求")
+            self.rounds.append(title)
+            self.queries[title] = query
+            return answer, "test"
+
+        with (
+            tempfile.TemporaryDirectory(prefix="partial-multi-") as temp,
+            patch.object(history_storage, "HISTORY_FILE", str(Path(temp) / "history.json")),
+            patch.object(survey_service, "_current_login", AsyncMock(return_value=_login())),
+            patch.object(survey_service, "get_session", side_effect=HTTPException(404)),
+            patch.object(survey_service, "_batch_qualitative_analysis", batch),
+            patch.object(survey_service, "build_report_viewpoint_stats", synthesis),
+            patch.object(survey_service, "collect_chat_completion", complete),
+            patch.object(survey_service, "build_report_charts", AsyncMock(return_value={"items": []})),
+            patch.object(survey_service, "audit_log", AsyncMock()),
+            patch.object(survey_service, "runtime_log"),
+        ):
+            history_storage._save_history([self.entry])
+            path = Path(history_storage.HISTORY_FILE)
+            before = path.read_bytes()
+            self.events = [
+                json.loads(raw.split("data: ", 1)[-1])
+                async for raw in survey_service.partial_report_rerun_stream(
+                    self.entry["id"], object(), base_version=1, target_type=target_type,
+                    target_keys=targets, only_incomplete_scopes=target_type == "part", instruction=instruction,
+                )
+            ]
+            after = path.read_bytes()
+        self.last = self.events[-1]
+        if self.last["type"] == "error":
+            self.assertEqual(after, before)
+            return
+        self.assertEqual(self.last["type"], "partial_rerun_done")
+        stored, = json.loads(after)
+        self.assertEqual(len(stored["report_versions"]), 2)
+        self.assertEqual(stored["report_versions"][0]["report_md"], self.entry["report_md"])
+        self.snapshot = report_versions.resolve_report_version(stored, 2)
+        self.details = self.snapshot["rerun_details"]
+        self.assertEqual(self.last["partial_rerun"], report_partial_rerun.partial_rerun_capability(stored, self.snapshot))
+
+    async def test_two_parts_or_questions_recover_once_with_isolated_evidence_and_one_version(self):
+        for mode in ("part", "question"):
+            with self.subTest(mode=mode):
+                await self.run_selection(target_type=mode)
+                self.assertEqual(self.last["type"], "partial_rerun_done", self.last)
+                self.assertEqual(self.batches, [["4", "5"]])
+                self.assertEqual(self.syntheses, [["2", "3", "4", "5"]])
+                self.assertEqual(self.rounds, ["Part 2 补充反馈", "Part 4 新手引导", "核心", "复核", "建议"])
+                details = self.details
+                self.assertEqual(details["target_keys"], ["2", "4"] if mode == "part" else ["4", "5"])
+                self.assertEqual(details["target_key"], details["target_keys"][0])
+                self.assertEqual(details["target_parts"], self.rounds[:2])
+                self.assertEqual(details["only_incomplete_scopes"], mode == "part")
+                self.assertEqual(details["reused_ok_scope_keys"], ["3"])
+                self.assertEqual(details["recovered_scope_keys"], ["4", "5"])
+                self.assertEqual(details["failed_scope_keys"], [])
+                self.assertEqual(details["changed_sections"], [*self.rounds[:2], "核心结论", "行动建议"])
+                self.assertEqual(self.last["partial_rerun"]["missing_scope_keys"], [])
+                diagnostics = self.snapshot["viewpoint_diagnostics"]
+                self.assertEqual(diagnostics["catalog"]["question_viewpoint_count"], 4)
+                self.assertTrue(diagnostics["writer_context"]["included"])
+                self.assertEqual(diagnostics["synthesis"]["stop_reason"], "no_shared_viewpoints")
+                part2 = self.queries["Part 2 补充反馈"]
+                self.assertIn("操作建议的原文", part2)
+                self.assertIn("教程建议", part2)
+                self.assertNotIn("引导建议的原文", part2)
+                self.assertNotIn("操作建议的原文", self.queries["Part 4 新手引导"])
+                self.assertIn("本轮已补齐", part2)
+                self.assertIn("精确提及人数与占比", self.queries["核心"])
+                self.assertIn("已更新Part 4", self.queries["核心"])
+                self.assertIn("新结论", self.queries["建议"])
+                self.assertIn("原样保留。", self.snapshot["report_md"])
+
+    async def test_subjective_tables_survive_multi_part_rerun_without_stats_repair(self):
+        header = "| 观点 | 提及人数 | 占比 |\n|---|---:|---:|"
+        old_table = f"{header}\n| 教程建议 | 1 | 100.0% |"
+        base = self.entry["report_versions"][0]
+        base["report_md"] = self.entry["report_md"] = base["report_md"].replace(
+            "\n## Part 3", f"\n{old_table}\n\n## Part 3",
+        )
+        tables = {
+            "Part 2 补充反馈": f"{header}\n| 恢复主题4 | 1 | 100.0% |",
+            "Part 4 新手引导": f"{header}\n| 恢复主题5 | 1 | 100.0% |",
+        }
+        await self.run_selection(part_tables=tables)
+
+        self.assertEqual(self.last["type"], "partial_rerun_done", self.last)
+        self.assertEqual(self.last["version"], 2)
+        self.assertEqual(self.rounds, [*tables, "核心", "复核", "建议"])
+        self.assertFalse(any("删表纠错" in event.get("message", "") for event in self.events))
+        self.assertIn(old_table, self.queries["Part 2 补充反馈"])
+        for title, table in tables.items():
+            self.assertIn("本 Part 无可注入的客观统计表", self.queries[title])
+            self.assertNotIn("原 Part 的旧客观统计表已由系统移除", self.queries[title])
+            section = report_partial_rerun.extract_h2_section(self.snapshot["report_md"], title)
+            self.assertEqual(section.count(table), 1)
+
+    async def test_multi_part_still_rejects_a_copied_stats_block_without_comparison(self):
+        self.entry = _entry()
+        title = "Part 1 概念评价"
+        block = survey_service.render_qualitative_stats_by_part(_stats_md(), self.entry["plan"])[title]
+        await self.run_selection(targets=["1", "2"], successes=("2", "3"), part_tables={title: block})
+        self.assertEqual(self.last["type"], "error", self.last)
+        self.assertEqual(self.rounds, [title])
+        self.assertIn("已拒绝重复插表", self.last["message"])
+
+    async def test_inherited_comparison_still_rejects_a_repeated_model_stats_table(self):
+        self.entry = _entry(ratings=True)
+        title = "Part 1 概念评价"
+        self.entry["report_versions"][0]["rerun_details"] = {"stats_layouts": {title: {
+            "action": "combine", "question_ids": ["p1-q4", "p1-q5"],
+            "keep_single": False, "keep_cross": True,
+        }}}
+        for targets in (["1"], ["1", "2"]):
+            with self.subTest(targets=targets):
+                await self.run_selection(
+                    targets=targets, successes=("2", "3"),
+                    part_tables={title: "| 量表题目 | 均值 |\n|---|---:|\n| 曲目 A | 999 |"},
+                )
+                self.assertEqual(self.last["type"], "error", self.last)
+                self.assertEqual(self.rounds, [title, "删表纠错"])
+                self.assertIn("原 Part 的旧客观统计表已由系统移除", self.queries[title])
+                self.assertIn("模型改写了应由 Python 生成的客观统计表", self.last["message"])
+
+    async def test_all_missing_failures_do_not_write_or_consume_a_version(self):
+        for instruction in ("", "补跑主观题观点统计"):
+            with self.subTest(instruction=instruction):
+                await self.run_selection(successes=(), instruction=instruction)
+                self.assertEqual(self.last["type"], "error")
+                for message in ("操作建议", "引导建议", "逐题分析达到总时间预算", "不占用新版本"):
+                    self.assertIn(message, self.last["message"])
+                self.assertEqual(self.syntheses, [])
+                self.assertEqual(self.rounds, [])
+
+    async def test_partial_recovery_preserves_failed_part(self):
+        await self.run_selection(successes=("4",))
+        self.assertEqual(self.last["type"], "partial_rerun_done", self.last)
+        self.assertEqual(self.rounds, ["Part 2 补充反馈", "核心", "复核", "建议"])
+        self.assertEqual(self.details["changed_sections"], ["Part 2 补充反馈", "核心结论", "行动建议"])
+        self.assertEqual(self.details["failed_scope_keys"], ["5"])
+        self.assertEqual(self.last["partial_rerun"]["missing_part_indexes"], [4])
+        self.assertIn("## Part 4 新手引导\n\n旧引导反馈。", self.snapshot["report_md"])
+        self.assertTrue(any(event.get("scope_key") == "5" and event.get("status") == "degraded"
+                            and "时间预算" in event["impact"] for event in self.events))
+
+    async def test_explicit_writing_request_survives_empty_recovery(self):
+        await self.run_selection(successes=(), instruction="请重写正文，强调操作痛点")
+        self.assertEqual(self.last["type"], "partial_rerun_done", self.last)
+        self.assertEqual(self.syntheses, [])
+        self.assertEqual(self.details["failed_scope_keys"], ["4", "5"])
+        self.assertEqual(self.rounds, ["Part 2 补充反馈", "Part 4 新手引导", "核心", "复核", "建议"])
+
+    async def test_cross_part_comparison_rejected_before_clustering(self):
+        await self.run_selection(instruction="补齐主观题统计并合并两个 Part 的量表评分")
+        self.assertEqual(self.last["type"], "error")
+        self.assertIn(survey_service.SCALE_SCOPE_LIMIT + "本次保留原报告。", self.last["message"])
+        self.assertEqual(self.batches, [])
+
+    async def test_statistics_mode_refreshes_question_catalog_without_cross_question_calls(self):
+        self.entry["report_versions"][0]["report_mode"] = "statistics"
+        await self.run_selection()
+        self.assertEqual(self.last["type"], "partial_rerun_done", self.last)
+        self.assertEqual(self.syntheses, [])
+        self.assertIn("[QVIEW:4:T4]", self.queries["核心"])
+        self.assertNotIn("旧目录", self.queries["核心"])
+        self.assertEqual(self.snapshot["viewpoint_diagnostics"]["synthesis"]["status"], "skipped")
+
+    async def test_bad_second_part_does_not_commit_the_first_part(self):
+        await self.run_selection(invalid=True)
+        self.assertEqual(self.last["type"], "error")
+        self.assertIn("不得夹带", self.last["message"])
+        self.assertEqual(self.rounds, ["Part 2 补充反馈", "Part 4 新手引导"])

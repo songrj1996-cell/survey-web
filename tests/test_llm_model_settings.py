@@ -205,6 +205,48 @@ class ModelSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cfg["max_http_attempts"], 1)
         self.assertTrue(all(m["context_tokens"] is None for m in state["configuration"]["models"]))
 
+    async def test_player_translation_catalog_and_published_options_reach_the_model(self):
+        from app.services import report_source_translation as translation
+
+        state = await service.get_model_settings()
+        stages = {"evidence.translation": "观点洞察", "quick.evidence_translation": "快速总结",
+                  "quant.evidence_translation": "统计解读"}
+        self.assertEqual({t["key"]: t["business"] for t in state["tasks"] if t["label"] == "玩家原文翻译"},
+                         {key: f"问卷分析-{mode}" for key, mode in stages.items()})
+        configuration = deepcopy(state["configuration"])
+        for name in ("synthetic-primary", "synthetic-backup"):
+            configuration["models"].append({"id": name, "name": name, "efforts": ["default", "medium", "high"],
+                                            "verified": True, "verification_note": "合成测试"})
+        for i, key in enumerate(stages):
+            configuration["tasks"][key].update(
+                primary={"model": "synthetic-primary", "reasoning": "medium", "max_tokens": 4096 + i},
+                fallbacks=[{"model": "synthetic-backup", "reasoning": "high", "max_tokens": 2048 + i}],
+                timeout_seconds=30 + i, max_http_attempts=2,
+            )
+        saved = await self.publish(state, configuration)
+        self.assertEqual(saved["configuration"]["tasks"]["insight.writer"],
+                         state["configuration"]["tasks"]["insight.writer"])
+        self.enterContext(patch.object(config, "REPORT_SOURCE_TRANSLATIONS_DIR", self.path.parent / "cache"))
+        self.enterContext(patch.object(translation, "_get_prompt_text", return_value="合成翻译提示"))
+        source = {"response_id": "q1/r1", "question_key": "1", "text": "Trail"}
+        response = json.dumps({"schema_version": 1, "translations": [
+            {**source, "offset": 0, "end_offset": 5, "translation_zh": "小径"}]})
+        for i, key in enumerate(stages):
+            with self.subTest(key=key):
+                collect = AsyncMock(return_value=response)
+                result = await translation.translate_report_source_items(
+                    [source], namespace=f"synthetic/{key}/v1", task_key=key, collect=collect)
+                self.assertEqual(result[0]["translation_zh"], "小径")
+                collect.assert_awaited_once()
+                options = collect.await_args.kwargs
+                self.assertEqual(options["model_task_key"], key)
+                self.assertEqual(options["model_config_version"], saved["version"])
+                self.assertEqual(options["models"], ("synthetic-primary", "synthetic-backup"))
+                self.assertEqual(options["timeout_seconds"], 30 + i)
+                self.assertEqual((options["reasoning_effort"], options["max_tokens"]), ("medium", 4096 + i))
+                backup = options["candidate_settings"][1]
+                self.assertEqual((backup["reasoning"], backup["max_tokens"]), ("high", 2048 + i))
+
 
     def legacy_configuration(self, *, retired=False):
         configuration = environment_defaults()

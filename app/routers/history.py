@@ -3,6 +3,7 @@
 列表查询与详情在 services/history_service，改名在 services/report_history。
 """
 import asyncio
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -10,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from app.schemas.requests import (
     HistoryTitleUpdateByIdRequest,
     HistoryTitleUpdateRequest,
+    ManualReportEditRequest,
     PartialReportRerunRequest,
 )
 from app.services.audit import audit_log
@@ -19,6 +21,7 @@ from app.services.report_history import _update_history_title_by_id
 from app.services.survey_service import (
     delete_owned_history_report_version,
     partial_report_rerun_stream,
+    save_manual_report_edit,
 )
 
 from app.services.feature_access import legacy_route_access
@@ -60,6 +63,19 @@ async def get_history_item(
     return entry
 
 
+@router.put("/api/history/{hist_id}/manual-edit")
+async def save_history_manual_edit(hist_id: str, req: ManualReportEditRequest, request: Request):
+    result = save_manual_report_edit(
+        hist_id, await _current_login(request), report_md=req.report_md, base_version=req.base_version,
+        from_history=True,
+    )
+    await audit_log(
+        request, "report", "保存历史报告手工版", f"报告：{hist_id}；基于 V{result['base_version']}",
+        metadata={"history_id": hist_id, "version": result["version"], "base_version": result["base_version"]},
+    )
+    return result
+
+
 @router.post("/api/history/{hist_id}/partial-rerun")
 async def partial_rerun_history_version(
     hist_id: str,
@@ -82,7 +98,7 @@ async def partial_rerun_history_version(
 @router.delete("/api/history/{hist_id}/versions/{version}")
 async def delete_history_version(
     hist_id: str,
-    version: int,
+    version: int | Literal["manual"],
     request: Request,
 ):
     login = await _current_login(request)

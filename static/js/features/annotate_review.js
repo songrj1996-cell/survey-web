@@ -98,7 +98,7 @@
       ...entries().filter(row => row.technical).map(row => row.playerId)]);
   }
   function incomplete() {
-    return gapIds().size > 0 || array(annState.missingTranslationIds).length > 0 || array(annState.missingAiIds).length > 0;
+    return gapIds().size > 0 || array(annState.missingAiIds).length > 0;
   }
   function editable(row) {
     return row && !row.blank && !row.technical && row.hasOriginal && labels.includes(row.final)
@@ -171,7 +171,7 @@
     renderDetail();
   }
   function retryControl() {
-    const canRetry = gapIds().size > 0 || array(annState.missingTranslationIds).length > 0;
+    const canRetry = gapIds().size > 0;
     return `<button type="button" class="btn btn--ghost" data-ar-action="retry"${!annState.sessionId || !canRetry || isBusy() ? ' disabled' : ''}>${annState.qualityReviewRunning ? '正在补齐…' : '重试技术缺项'}</button>`;
   }
   function renderDetail() {
@@ -217,7 +217,10 @@
   }
   function renderExport() {
     const all = entries();
-    find('ar-export-view').innerHTML = `<h3>当前结果预览</h3><p class="ar-footnote">展示当前已返回的 ${all.length} 题，不受复核筛选影响。${incomplete() ? '部分完成：可下载已有结果，未完成项标为待补齐。' : '仅缺信心或待人工核对，不影响下载。'}</p>
+    const notice = incomplete() ? '部分完成：可下载已有结果，未完成项标为待补齐。'
+      : array(annState.missingTranslationIds).length ? '可直接下载。Excel 保留原文，缺少的译文显示为“待补齐”。'
+      : '仅缺信心或待人工核对，不影响下载。';
+    find('ar-export-view').innerHTML = `<h3>当前结果预览</h3><p class="ar-footnote">展示当前已返回的 ${all.length} 题，不受复核筛选影响。${notice}</p>
       <div class="ar-table-wrap"><table><thead><tr><th>玩家 / 题目</th><th>AI 原判</th><th>有效性信心</th><th>当前标签</th><th>人工状态</th></tr></thead><tbody>${all.slice(0, 100).map(row => `<tr><td>${esc(row.playerId)} / ${annState.openTextCols.indexOf(row.col) + 1}</td><td>${esc(row.ai || (row.blank ? 'N/A' : '未提供'))}</td><td>${esc(row.blank ? '不适用' : row.signal.confidence)}</td><td>${esc(row.blank ? 'N/A' : row.final || '待补齐')}</td><td>${esc(statusText(row))}</td></tr>`).join('')}</tbody></table></div>
       <p class="ar-footnote">${all.length > 100 ? '页面仅预览前 100 题；下载不按页面截断。' : ''}此表用于核对页面结果；Excel 沿用现有字段，尚不保证包含逐题信心或独立人工确认记录。</p>
       <button class="btn btn--primary" type="button" data-ar-action="download"${isBusy() ? ' disabled' : ''}>下载结果 Excel</button>`;
@@ -313,7 +316,7 @@
       case 'restore': save(true); break;
       case 'download': download(); break;
       case 'retry':
-        if (!isBusy() && annState.sessionId && (gapIds().size || array(annState.missingTranslationIds).length)) annRunQuality({ preserveReview: true });
+        if (!isBusy() && annState.sessionId && gapIds().size) annRunQuality({ preserveReview: true });
         break;
       case 'next': {
         const rows = filtered(), index = rows.findIndex(row => row.id === ui.selected);

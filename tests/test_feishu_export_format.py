@@ -267,6 +267,55 @@ class _FakeResponse:
 
 
 class FeishuCalloutApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_background_callout_removes_empty_heading_and_keeps_full_sample_note(self):
+        note = "本次调研共收集 109 份有效回复。各题按实际作答人数计算。"
+        blocks = [
+            {"block_id": "background", "parent_id": "doc", "heading2": {"elements": [feishu._text_element("调研背景")]}},
+            {"block_id": "field", "parent_id": "doc", **feishu._text_block("**分析思路**：按反馈归类。")},
+            {"block_id": "empty", "parent_id": "doc", "block_type": 3, "heading1": {"elements": []}},
+            {"block_id": "sample", "parent_id": "doc", **feishu._text_block(f"*{note}*")},
+            {"block_id": "core", "parent_id": "doc", "heading2": {"elements": [feishu._text_element("核心结论")]}},
+        ]
+        client = AsyncMock()
+        client.get.return_value = _FakeResponse({"code": 0, "data": {"items": blocks}})
+        client.request.side_effect = [
+            _FakeResponse({"code": 0, "data": {"children": [{"block_id": "card"}]}}),
+            _FakeResponse({"code": 0}),
+        ]
+        self.assertTrue(await _replace_section_with_callout(client, {}, "doc", "调研背景", [], kind="background"))
+
+        create, delete = client.request.await_args_list
+        payload = create.kwargs["json"]
+        self.assertEqual(payload["index"], 1)
+        card, field, sample = payload["descendants"]
+        self.assertEqual(card["block_type"], _BT_CALLOUT)
+        self.assertEqual(card["children"], [field["block_id"], sample["block_id"]])
+        self.assertEqual(field["text"], blocks[1]["text"])
+        self.assertEqual(sample["text"]["elements"], [
+            feishu._text_element(note, italic=True, text_color=feishu._FONT_GRAY),
+        ])
+        # After inserting the card, delete field, empty heading and sample only.
+        self.assertEqual(delete.args[0], "DELETE")
+        self.assertEqual(delete.kwargs["json"], {"start_index": 2, "end_index": 5})
+
+    async def test_core_ignores_empty_headings_without_deleting_a_leading_sample_note(self):
+        blocks = [
+            {"block_id": "core", "parent_id": "doc", "heading2": {"elements": [feishu._text_element("核心结论")]}},
+            {"block_id": "before", "parent_id": "doc", "heading1": {"elements": []}},
+            {"block_id": "sample", "parent_id": "doc", **feishu._text_block("本次调研共收集 8 份有效回复。")},
+            {"block_id": "first", "parent_id": "doc", **feishu._text_block("第一段")},
+            {"block_id": "middle", "parent_id": "doc", "heading1": {"elements": [feishu._text_element(" ")]}},
+            {"block_id": "last", "parent_id": "doc", **feishu._text_block("第二段")},
+            {"block_id": "rich", "parent_id": "doc", "heading1": {"elements": [{"mention_user": {}}]}},
+        ]
+        with (
+            patch.object(feishu, "_list_doc_blocks", AsyncMock(return_value=blocks)),
+            patch.object(feishu, "_replace_report_blocks", AsyncMock(return_value=True)) as replace,
+        ):
+            self.assertTrue(await _replace_section_with_callout(AsyncMock(), {}, "doc", "核心结论", ["第一段", "第二段"]))
+        self.assertEqual(replace.await_args.args[3:], (3, blocks[3:6]))
+        self.assertEqual([feishu._block_text(b) for b in replace.await_args.kwargs["descendants"][1:]], ["第一段", "第二段"])
+
     async def test_core_heading_and_sample_stay_outside_callout(self):
         blocks = [
             {

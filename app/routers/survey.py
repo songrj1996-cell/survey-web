@@ -4,6 +4,7 @@
 跑数表(crosstab)模式复用本组的 plan/stats/report/qa 流程，仅上传入口在 routers/crosstab。
 """
 from contextlib import aclosing
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, Query
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -19,6 +20,7 @@ from app.schemas.requests import (
     AnalysisPresetApplyRequest,
     ColumnConfirmRequest,
     HistoryQARequest,
+    ManualReportEditRequest,
     PlanConfirmRequest,
     PrepareReportRerunRequest,
     QARequest,
@@ -43,6 +45,7 @@ from app.services.survey_service import (
     columns_stream,
     columns_require_llm,
     cancel_report_run,
+    get_report_player_dossier,
     get_report_sources,
     translate_report_sources,
     prepare_report_history_session,
@@ -62,6 +65,7 @@ from app.services.survey_service import (
     qa_stream,
     report_stream,
     report_style_options,
+    save_manual_report_edit,
     save_qualitative_context,
     set_survey_columns,
     set_survey_analysis_settings,
@@ -307,14 +311,14 @@ async def get_report_options(session_id: str, request: Request):
 async def generate_report(
     session_id: str,
     request: Request,
-    version: int | None = None,
+    version: int | Literal["manual"] | None = None,
     resume: bool = False,
 ):
-    await require_session_request_access(
+    login = await require_session_request_access(
         request, session_id, login_resolver=_current_login,
     )
     if version is not None:
-        return get_session_report_version(session_id, version)
+        return get_session_report_version(session_id, version, login or await _current_login(request))
     validate_report_ready(session_id, allow_uncomputed=True)
     api_key = await require_request_llm_api_key(request)
     return StreamingResponse(
@@ -337,6 +341,19 @@ async def list_report_versions(session_id: str, request: Request):
         request, session_id, login_resolver=_current_login,
     )
     return get_session_report_versions(session_id)
+
+
+@router.put("/api/report/{session_id}/manual-edit")
+async def save_session_manual_edit(session_id: str, req: ManualReportEditRequest, request: Request):
+    result = save_manual_report_edit(
+        session_id, await _current_login(request), report_md=req.report_md, base_version=req.base_version,
+    )
+    await audit_log(
+        request, "report", "保存手工版", f"会话：{session_id}；基于 V{result['base_version']}",
+        metadata={"session_id": session_id, "history_id": result.get("history_id"),
+                  "version": result["version"], "base_version": result["base_version"]},
+    )
+    return result
 
 
 @router.post("/api/report/{session_id}/versions")
@@ -395,10 +412,18 @@ async def abandon_foreground_report(session_id: str, request: Request):
 @router.get("/api/report/{session_id}/sources")
 async def report_sources(session_id: str, request: Request, version: int | None = Query(None, ge=1),
                          history_id: str = "", question_key: str = "", offset: int = Query(0, ge=0),
-                         limit: int = Query(50, ge=1, le=200), q: str = Query("", max_length=500)):
+                         limit: int = Query(50, ge=1, le=200), q: str = Query("", max_length=500),
+                         player: str = Query("", max_length=64)):
     login = await _current_login(request)
     return get_report_sources(session_id, version=version, history_id=history_id, login=login,
-                              question_key=question_key, offset=offset, limit=limit, q=q)
+                              question_key=question_key, offset=offset, limit=limit, q=q, player=player)
+
+
+@router.get("/api/report/{session_id}/sources/player/{player_ref}")
+async def report_player(session_id: str, player_ref: str, request: Request,
+                        version: int | None = Query(None, ge=1), history_id: str = ""):
+    login = await _current_login(request)
+    return get_report_player_dossier(session_id, player=player_ref, version=version, history_id=history_id, login=login)
 
 
 @router.post("/api/report/{session_id}/sources/translate")
@@ -426,7 +451,7 @@ async def report_usage_summary(session_id: str, request: Request, history_id: st
 
 
 @router.delete("/api/report/{session_id}/versions/{version}")
-async def delete_report_version_route(session_id: str, version: int, request: Request):
+async def delete_report_version_route(session_id: str, version: int | Literal["manual"], request: Request):
     login = await require_session_request_access(
         request, session_id, login_resolver=_current_login,
     )

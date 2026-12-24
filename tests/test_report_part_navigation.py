@@ -37,6 +37,124 @@ REPORT = """# 合成报告
 
 
 class PartNavigationExportTests(unittest.IsolatedAsyncioTestCase):
+    def test_feishu_drops_empty_h1_without_losing_core_lines_or_literal_hashes(self):
+        md = (
+            "# 报告\n## 核心结论\n第一段\n#\n#   \n   #\t\n第二段\n"
+            "## 详细分析\n### 小节\n#标签\n\n```md\n#\n```"
+        )
+        prepared = report_render._prep_feishu_export_md(md, include_disclaimer=False)
+        self.assertEqual(prepared, "## 核心结论\n第一段\n第二段\n## 详细分析\n### 小节\n#标签\n\n```md\n#\n```")
+        core, = report_render._extract_feishu_callout_sections(md)
+        self.assertEqual(core["lines"], ["第一段", "第二段"])
+
+    def test_empty_imported_h1_keeps_same_text_links_in_their_own_sections(self):
+        md = (
+            "## 调研背景\n\n调研目的。\n\n*本次调研共收集 8 份有效回复。*\n\n"
+            "## 结论一\n\n[查看详情](#part-1)\n\n## 结论二\n\n[查看详情](#part-2)\n\n"
+            "## Part 1 分析\n\n## Part 2 案例"
+        )
+        body, plan = report_render._prepare_feishu_part_navigation(md)
+        self.assertIs(plan["allow_partial_resolution"], True)
+        blocks = imported_blocks(body.replace("*本次调研", "<h1></h1>\n\n*本次调研"))
+        self.assertTrue(any("heading1" in block for block in blocks))
+        sources = [b["block_id"] for b in blocks if feishu_client._block_text(b) == "查看详情"]
+        targets = [b["block_id"] for b in blocks if feishu_client._block_text(b).startswith("Part ")]
+        self.assertEqual(len(sources), 2)
+        updates = feishu_client._block_navigation_updates(blocks, DOC, URL, plan)
+        self.assertEqual(updated_links(updates), [
+            (source, "查看详情", f"{URL}#{target}") for source, target in zip(sources, targets, strict=True)
+        ])
+
+    def test_long_report_heading_drift_skips_only_unconfirmed_sources_and_targets(self):
+        parts = range(1, 31)
+        md = "## 总览\n\n" + "\n\n".join(f"[查看 Part {i}](#part-{i})" for i in parts)
+        md += "\n\n" + "\n\n".join(f"## Part {i} 详情" for i in parts)
+        body, plan = report_render._prepare_feishu_part_navigation(md)
+        body = body.replace("## 总览", "## 导入后的总览").replace("查看 Part 2\n", "文本有改动\n")
+        body += "\n\n查看 Part 3\n\n## Part 4 详情\n\n查看  Part 5"
+        blocks = imported_blocks(body)
+        by_text = {feishu_client._block_text(b): b for b in blocks}
+        by_text["查看 Part 5"]["text"]["elements"][0]["text_run"]["content"] = "查看\tPart 5"
+        by_text["查看 Part 6"]["text"]["elements"].append({"equation": {}})
+        by_text["Part 7 详情"]["heading2"]["elements"].append({"mention_user": {}})
+        updates = feishu_client._block_navigation_updates(blocks, DOC, URL, plan)
+        self.assertEqual(updated_links(updates), [
+            (by_text[f"查看 Part {i}"]["block_id"], f"查看 Part {i}", f"{URL}#{by_text[f'Part {i} 详情']['block_id']}")
+            for i in parts if i not in {2, 3, 4, 5, 6, 7}
+        ])
+        apply_block_updates(blocks, updates)
+        self.assertEqual(feishu_client._block_navigation_updates(blocks, DOC, URL, plan), [])
+
+    def test_matching_headings_do_not_make_a_missing_or_duplicate_source_fatal(self):
+        md = "## 总览\n\n[查看一](#part-1)\n\n[查看二](#part-1)\n\n## Part 1 详情\n\n查看一"
+        body, plan = report_render._prepare_feishu_part_navigation(md)
+        for replacement in ("修改后的段落", "查看一\n\n查看一"):
+            with self.subTest(replacement=replacement):
+                blocks = imported_blocks(body.replace("查看一", replacement, 1))
+                updates = feishu_client._block_navigation_updates(blocks, DOC, URL, plan)
+                self.assertEqual([label for _, label, _ in updated_links(updates)], ["查看二"])
+
+    def test_heading_drift_does_not_retarget_a_missing_source_to_a_table_cell(self):
+        md = (
+            "## 总览\n\n[查看一](#part-1)\n\n[查看二](#part-1)\n\n## Part 1 详情\n\n"
+            "| 说明 | 内容 |\n| --- | --- |\n| 甲 | 查看一 |"
+        )
+        body, plan = report_render._prepare_feishu_part_navigation(md)
+        blocks = imported_blocks(body.replace("总览", "新增标题").replace("查看一", "改动", 1))
+        updates = feishu_client._block_navigation_updates(blocks, DOC, URL, plan)
+        self.assertEqual([label for _, label, _ in updated_links(updates)], ["查看二"])
+
+    def test_whitespace_mapping_preserves_runs_and_skips_conflicting_or_missing_links(self):
+        md = (
+            "## 总览\n\n🧭 说明 [查看一](#part-1)、[查看 Part 2](#part-2)、[查看三](#part-3)。"
+            "\n\n## Part 1 甲\n\n## Part 2 乙\n\n## Part 3 丙"
+        )
+        body, plan = report_render._prepare_feishu_part_navigation(md)
+        blocks = imported_blocks(body.replace("Part 3 丙", "其他章节"))
+        source = blocks[2]
+        other = "https://example.invalid/other"
+        source["text"]["elements"] = [
+            feishu_client._text_element("  🧭\t  说明  "),
+            feishu_client._text_element("查看一", link={"url": other}),
+            feishu_client._text_element("、查看  ", bold=True),
+            feishu_client._text_element("Part\n2、查看三。 ", italic=True),
+        ]
+        original = feishu_client._block_text(source)
+        target = next(b["block_id"] for b in blocks if feishu_client._block_text(b) == "Part 2 乙")
+        updates = feishu_client._block_navigation_updates(blocks, DOC, URL, plan)
+        self.assertEqual(updated_links(updates), [
+            (source["block_id"], "查看一", other),
+            (source["block_id"], "查看  ", f"{URL}#{target}"),
+            (source["block_id"], "Part\n2", f"{URL}#{target}"),
+        ])
+        apply_block_updates(blocks, updates)
+        self.assertEqual(feishu_client._block_text(source), original)
+        runs = source["text"]["elements"]
+        self.assertTrue(runs[3]["text_run"]["text_element_style"]["bold"])
+        self.assertTrue(runs[4]["text_run"]["text_element_style"]["italic"])
+        self.assertEqual(feishu_client._block_navigation_updates(blocks, DOC, URL, plan), [])
+
+    async def test_no_resolvable_links_logs_only_static_reasons(self):
+        md = "## 总览\n\n[查看一](#part-1)\n\n## Part 1 详情"
+        body, plan = report_render._prepare_feishu_part_navigation(md)
+        blocks = imported_blocks(body.replace("查看一", "private-source"))
+        with self.assertRaisesRegex(ValueError, "^no resolvable navigation links$"):
+            feishu_client._block_navigation_updates(blocks, DOC, URL, plan)
+        with (
+            patch.object(feishu_client, "_app_access_token", AsyncMock(return_value="private-token")),
+            patch.object(feishu_client.httpx, "AsyncClient"),
+            patch.object(feishu_client, "_list_doc_blocks", AsyncMock(side_effect=[blocks, ValueError("private-api-body")])),
+            patch.object(feishu_client, "_doc_edit", AsyncMock()) as edit,
+            patch.object(feishu_client, "runtime_log") as log,
+        ):
+            self.assertFalse(await feishu_client.apply_block_navigation(DOC, URL, plan))
+            self.assertEqual(log.call_args.kwargs["reason"], "no resolvable navigation links")
+            self.assertFalse(await feishu_client.apply_block_navigation(DOC, URL, plan))
+            self.assertEqual(log.call_args.kwargs["error"], "ValueError")
+            self.assertNotIn("private-", str(log.call_args_list))
+            self.assertNotIn(URL, str(log.call_args_list))
+            edit.assert_not_awaited()
+
     async def test_feishu_export_plans_heading_target_alongside_player_cases(self):
         with (
             patch.object(feishu_client, "create_doc_via_bot", AsyncMock(return_value=(URL, DOC, "docx"))) as create,

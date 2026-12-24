@@ -9,7 +9,7 @@ import re
 
 import survey_stats
 
-from app.services.report_engine import _open_text_scopes, clean_writer_output
+from app.services.report_engine import _open_text_scopes, _theme_failure_summary, clean_writer_output
 
 
 PARTIAL_RERUN_SCHEMA_VERSION = 1
@@ -192,12 +192,58 @@ def _scope_rows(plan: dict, source: dict) -> list[dict]:
     return rows
 
 
+def _scope_records(records: dict | None) -> dict[str, dict]:
+    # Live results can use numeric column indexes. JSON versions always have string keys.
+    if not isinstance(records, dict):
+        return {}
+    return {str(key): value for key, value in records.items() if isinstance(value, dict)}
+
+
+def partial_theme_status(scope_key: str, clustered_themes: dict, diagnostics: dict) -> tuple[str, str]:
+    """Derive display state from version artifacts, never from or into the frozen source."""
+    diag = diagnostics.get(scope_key) or {}
+    stop = str(diag.get("stop_reason") or "")
+    reason = str(diag.get("reason") or diag.get("skipped_reason") or "").strip()
+    # Merge failures may include the upstream error. Expose only a short, local explanation.
+    if reason.startswith("主题合并失败："):
+        reason = "主题合并失败，" + _theme_failure_summary(reason)
+    elif reason == "主题提取未返回 themes":
+        reason = "未提取到有效主题"
+    elif not re.fullmatch(r"[\u4e00-\u9fff，。/、（） 0-9]{1,64}", reason):
+        reason = ""
+    if stop in {"no_responses", "identifier_column"} or (
+        diag.get("status") == "skipped" and scope_key not in clustered_themes
+    ):
+        return "skipped", reason or {
+            "no_responses": "没有符合条件的有效回答",
+            "identifier_column": "标识或编号字段，已跳过统计",
+        }.get(stop, "上次已跳过该题")
+
+    result = clustered_themes.get(scope_key) or {}
+    themes = result.get("all_themes") or result.get("themes")
+    if isinstance(themes, list) and themes and diag.get("status") != "failed":
+        if diag.get("quality_status") == "degraded":
+            return "degraded", "部分批次使用兜底结果" + (f"，{reason}" if reason else "")
+        return "ok", f"已有 {len(themes)} 个主题统计"
+    return "missing", reason or {
+        "scope_deadline": "逐题分析达到总时间预算",
+        "rate_limited": "模型服务限流，未取得本题回答的归类结果",
+        "merge_failed": "主题合并失败",
+        "no_themes": "未提取到有效主题",
+        "no_classifications": "分类阶段未产生任何主题归属",
+        "split_failed": "拆批重试后仍未取得有效主题",
+    }.get(stop, "上次未生成主观题观点统计，已回退原文")
+
+
 def partial_rerun_capability(entry: dict, snapshot: dict) -> dict:
     unavailable = {
         "available": False,
         "reason": "该版本生成时尚未保存局部重做所需的受控分析产物。",
         "parts": [],
         "questions": [],
+        "missing_scope_keys": [],
+        "degraded_scope_keys": [],
+        "missing_part_indexes": [],
     }
     if (snapshot.get("input_snapshot") or {}).get("report_engine") == "postwrite-v1":
         return {**unavailable, "reason": "此版本采用先写作后核验，可整份重写或继续未完成核验；暂不支持旧版按章节或题目重做。"}
@@ -221,23 +267,39 @@ def partial_rerun_capability(entry: dict, snapshot: dict) -> dict:
         return {**unavailable, "reason": "报告的数据或分析方案指纹不一致，已拒绝套用旧产物。"}
 
     questions = _scope_rows(plan, source)
-    parts = [
-        {
+    themes = _scope_records(artifacts.get("clustered_themes"))
+    diagnostics = _scope_records(artifacts.get("open_text_cluster_diagnostics"))
+    for question in questions:
+        question["theme_status"], question["theme_status_reason"] = partial_theme_status(
+            question["scope_key"], themes, diagnostics,
+        )
+    parts = []
+    for index, part in enumerate(plan.get("parts") or [], 1):
+        items = [item for item in questions if item["part_index"] == index]
+        keys = {
+            status: [item["scope_key"] for item in items if item["theme_status"] == status]
+            for status in ("missing", "degraded", "ok")
+        }
+        parts.append({
             "part_index": index,
             "part_title": f"Part {index} {part.get('name', '')}".strip(),
-            "scope_keys": [
-                item["scope_key"]
-                for item in questions
-                if item["part_index"] == index
-            ],
-        }
-        for index, part in enumerate(plan.get("parts") or [], 1)
-    ]
+            "scope_keys": [item["scope_key"] for item in items],
+            "missing_scope_keys": keys["missing"],
+            "degraded_scope_keys": keys["degraded"],
+            "ok_scope_keys": keys["ok"],
+            "theme_status": (
+                "missing" if keys["missing"] else "degraded" if keys["degraded"]
+                else "ok" if items else "objective_only"
+            ),
+        })
     return {
         "available": bool(parts),
         "reason": "" if parts else "当前分析方案没有可重写的 Part。",
         "parts": parts,
         "questions": questions,
+        "missing_scope_keys": [key for part in parts for key in part["missing_scope_keys"]],
+        "degraded_scope_keys": [key for part in parts for key in part["degraded_scope_keys"]],
+        "missing_part_indexes": [part["part_index"] for part in parts if part["missing_scope_keys"]],
         "plan_fingerprint": plan_fingerprint,
         "source_fingerprint": source.get("source_fingerprint"),
         "qualitative_mode": artifacts.get("qualitative_mode") or "raw_text",
@@ -249,7 +311,10 @@ def resolve_partial_rerun_target(
     source: dict,
     *,
     target_type: str,
-    target_key: str,
+    target_key: str = "",
+    target_keys: list[str] | None = None,
+    only_incomplete_scopes: bool = False,
+    artifacts: dict | None = None,
 ) -> dict:
     capability = partial_rerun_capability(
         {"plan": plan, "partial_rerun_source": source},
@@ -257,45 +322,70 @@ def resolve_partial_rerun_target(
             "analysis_artifacts": {
                 "plan_fingerprint": source.get("plan_fingerprint"),
                 "source_fingerprint": source.get("source_fingerprint"),
+                **(artifacts or {}),
             }
         },
     )
     target_type = str(target_type or "").strip().lower()
+    # The list is authoritative for new clients. The single key is a compatibility fallback.
+    requested = {str(key).strip() for key in target_keys or [] if str(key).strip()}
+    if not requested and str(target_key).strip():
+        requested = {str(target_key).strip()}
+    if not requested:
+        raise ValueError("请至少选择一个 Part 或一道主观题")
+
+    reused_ok_scope_keys = []
     if target_type == "question":
-        target = next(
-            (item for item in capability["questions"] if item["scope_key"] == str(target_key)),
-            None,
-        )
-        if not target:
+        selected = [q for q in capability["questions"] if q["scope_key"] in requested]
+        keys = [q["scope_key"] for q in selected]
+        if set(keys) != requested:
             raise ValueError("目标题目不属于当前基础版本")
-        return {
-            "target_type": "question",
-            "target_key": target["scope_key"],
-            "target_label": target["question_name"],
-            "part_index": target["part_index"],
-            "part_title": target["part_title"],
-            "scope_keys": [target["scope_key"]],
-        }
-    if target_type == "part":
+        indexes = {q["part_index"] for q in selected}
+        parts = [part for part in capability["parts"] if part["part_index"] in indexes]
+        reused_ok_scope_keys = [
+            key for part in parts for key in part["ok_scope_keys"] if key not in requested
+        ]
+        labels = [q["question_name"] for q in selected]
+        scope_keys = list(keys)
+        only_incomplete_scopes = False
+    elif target_type == "part":
         try:
-            part_index = int(target_key)
+            indexes = {int(key) for key in requested}
         except (TypeError, ValueError) as exc:
             raise ValueError("目标 Part 无效") from exc
-        target = next(
-            (item for item in capability["parts"] if item["part_index"] == part_index),
-            None,
-        )
-        if not target:
+        parts = [part for part in capability["parts"] if part["part_index"] in indexes]
+        if len(parts) != len(indexes):
             raise ValueError("目标 Part 不属于当前基础版本")
-        return {
-            "target_type": "part",
-            "target_key": str(part_index),
-            "target_label": target["part_title"],
-            "part_index": part_index,
-            "part_title": target["part_title"],
-            "scope_keys": list(target["scope_keys"]),
-        }
-    raise ValueError("重做范围必须是 question 或 part")
+        keys = [str(part["part_index"]) for part in parts]
+        labels = [part["part_title"] for part in parts]
+        scope_keys = [key for part in parts for key in part["scope_keys"]]
+        if only_incomplete_scopes:
+            incomplete = set(capability["missing_scope_keys"] + capability["degraded_scope_keys"])
+            to_retry = [key for key in scope_keys if key in incomplete]
+            if to_retry:
+                scope_keys = to_retry
+                reused_ok_scope_keys = [key for part in parts for key in part["ok_scope_keys"]]
+    else:
+        raise ValueError("重做范围必须是 question 或 part")
+
+    return {
+        "target_type": target_type,
+        "target_key": keys[0],
+        "target_keys": keys,
+        "target_label": "、".join(labels),
+        "part_index": parts[0]["part_index"],
+        "part_title": parts[0]["part_title"],
+        "part_indexes": [part["part_index"] for part in parts],
+        "part_titles": [part["part_title"] for part in parts],
+        # Writing needs the whole Part, including questions whose statistics are reused.
+        "target_parts": [
+            {key: part[key] for key in ("part_index", "part_title", "scope_keys")}
+            for part in parts
+        ],
+        "scope_keys": scope_keys,
+        "reused_ok_scope_keys": reused_ok_scope_keys,
+        "only_incomplete_scopes": only_incomplete_scopes,
+    }
 
 
 def scope_tuples_for_keys(plan: dict, source: dict, scope_keys: list[str]) -> list:
