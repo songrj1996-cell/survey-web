@@ -14,7 +14,7 @@ from app.core.config import BRANCH_ANOMALY_MIN_ANSWERS, BRANCH_MAX_LEAKAGE_RATE
 
 
 _PARENT_ROLES = {"single_choice"}
-_SKIP_TARGET_ROLES = {"id", "mlbbid", "ignore"}
+_SKIP_TARGET_ROLES = {"id", "mlbbid", "ignore", "attachment"}
 
 
 def _clean_text(value: Any) -> str:

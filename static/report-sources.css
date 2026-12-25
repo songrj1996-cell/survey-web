@@ -574,3 +574,17 @@
 :is(#report-content, #report-edit-surface) :is(del, s, strike) { text-decoration-line: line-through; }
 :is(#report-content, #report-edit-surface) u { text-decoration-line: underline; }
 :is(#report-content, #report-edit-surface) em { font-style: italic; }
+
+/* Attachments stay inside their owning answer; empty lists have no block. */
+.inline-att { margin-top: 10px; padding-top: 10px; border-top: 1px dashed #dfe3ee; }
+.inline-att-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; color: #667085; }
+.inline-att-head strong { color: #344054; font-weight: 600; }
+.att-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.att-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border: 1px solid #e6e8f2; border-radius: 7px; background: #fff; }
+.att-link { display: flex; align-items: center; gap: 6px; min-width: 0; color: #5b5ce6; font-size: 12px; flex: 1; text-decoration: none; }
+.att-link:hover { text-decoration: underline; }
+.att-tag { flex-shrink: 0; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: #eef0ff; color: #5b5ce6; font-weight: 600; }
+.att-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inline-att .btn-xs, .attachment-card .btn-xs { border: 1px solid #e5e7ef; background: #fff; color: #344054; font-size: 12px; padding: 2px 8px; border-radius: 6px; cursor: pointer; flex-shrink: 0; }
+.inline-att .btn-xs:hover, .attachment-card .btn-xs:hover { border-color: #5b5ce6; color: #5b5ce6; }
+.attachment-manual-copy { width: 100%; margin-top: 6px; font: inherit; }

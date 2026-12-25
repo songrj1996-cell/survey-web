@@ -169,9 +169,9 @@ class QuickModeSourcesTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(player["profile"], {"段位": "金", "地区": "甲"})
                 self.assertEqual(player["open_answers"], [
                     {"response_id": "q1/r14", "question_key": "1", "question": "活动体验",
-                     "question_type": "open_text", "text": "奖励到账慢"},
+                     "question_type": "open_text", "text": "奖励到账慢", "attachments": []},
                     {"response_id": "q2/r14", "question_key": "2", "question": "偏好",
-                     "question_type": "single_choice", "text": "Other: Trail"},
+                     "question_type": "single_choice", "text": "Other: Trail", "attachments": []},
                 ])
                 self.assertEqual(player["objective_answers"], [
                     {"response_id": "q3/r14", "question_key": "3", "question": "评分",

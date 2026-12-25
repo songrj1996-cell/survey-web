@@ -2738,6 +2738,7 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
     } else {
       reportContent.innerHTML = renderMarkdown(preview);
     }
+    secureReportLinks(reportContent);
   } catch (error) {
     console.error('[report] Markdown render failed, falling back to plain text:', error);
     reportContent.textContent = md || '';
@@ -4113,6 +4114,25 @@ function manualPreviewHtml(markdown) {
     }
   });
   return marked.parser(tokens);
+}
+
+// External links share the same safe protocols in generated and edited reports.
+function secureReportLinks(content) {
+  for (const link of content.querySelectorAll('a')) {
+    const href = link.getAttribute('href') || '';
+    for (const attr of [...link.attributes]) {
+      if (/^on/i.test(attr.name)) link.removeAttribute(attr.name);
+    }
+    if (/^https?:\/\//i.test(href)) {
+      try {
+        if (!new URL(href).hostname) throw new Error('missing host');
+        link.setAttribute('target', '_blank');
+        link.setAttribute('rel', 'noopener noreferrer');
+        continue;
+      } catch { /* Render malformed URLs as inert text. */ }
+    }
+    if (!href.startsWith('#')) link.removeAttribute('href');
+  }
 }
 
 // Treat Markdown submitted through the save API as untrusted, even when the

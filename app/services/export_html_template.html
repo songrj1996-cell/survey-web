@@ -467,6 +467,20 @@ body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-si
 }
 <!-- /sources -->
 $palette_css
+
+/* Attachments stay inside their owning answer; empty lists have no block. */
+.inline-att { margin-top: 10px; padding-top: 10px; border-top: 1px dashed #dfe3ee; }
+.inline-att-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; color: #667085; }
+.inline-att-head strong { color: #344054; font-weight: 600; }
+.att-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.att-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border: 1px solid #e6e8f2; border-radius: 7px; background: #fff; }
+.att-link { display: flex; align-items: center; gap: 6px; min-width: 0; color: #5b5ce6; font-size: 12px; flex: 1; text-decoration: none; }
+.att-link:hover { text-decoration: underline; }
+.att-tag { flex-shrink: 0; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: #eef0ff; color: #5b5ce6; font-weight: 600; }
+.att-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inline-att .btn-xs, .attachment-card .btn-xs { border: 1px solid #e5e7ef; background: #fff; color: #344054; font-size: 12px; padding: 2px 8px; border-radius: 6px; cursor: pointer; flex-shrink: 0; }
+.inline-att .btn-xs:hover, .attachment-card .btn-xs:hover { border-color: #5b5ce6; color: #5b5ce6; }
+.attachment-manual-copy { width: 100%; margin-top: 6px; font: inherit; }
 </style>
 </head>
 <body>
@@ -616,6 +630,58 @@ $palette_css
     return block;
   }
 
+  // ATTACHMENT_RENDER_START
+  function attachmentUrls(groups) {
+    const urls = (Array.isArray(groups) ? groups : []).flatMap(group => Array.isArray(group?.urls) ? group.urls : []);
+    return [...new Set(urls.filter(url => {
+      if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false;
+      try { return !!new URL(url).hostname; } catch { return false; }
+    }))];
+  }
+
+  async function copyAttachmentUrls(urls, card, trigger) {
+    try {
+      await navigator.clipboard.writeText(urls.join('\n'));
+      trigger.textContent = '已复制';
+    } catch {
+      card.querySelector('.attachment-manual-copy')?.remove();
+      const input = el('textarea', 'attachment-manual-copy');
+      input.readOnly = true;
+      input.value = urls.join('\n');
+      input.setAttribute('aria-label', '自动复制不可用，请手动复制附件链接');
+      card.append(input);
+      input.select();
+    }
+  }
+
+  function attachmentBlock(groups, standalone = false) {
+    const urls = attachmentUrls(groups);
+    if (!urls.length) return null;
+    const card = el(standalone ? 'section' : 'div', standalone ? 'source-card attachment-card' : 'inline-att');
+    const head = el('div', 'inline-att-head');
+    head.append(el('strong', '', '相关附件 · ' + urls.length));
+    if (urls.length > 1) {
+      const all = button('复制全部', () => copyAttachmentUrls(urls, card, all), 'btn-xs');
+      head.append(all);
+    }
+    const list = el('ul', 'att-list');
+    urls.forEach((url, index) => {
+      const item = el('li', 'att-item');
+      const link = el('a', 'att-link');
+      link.setAttribute('href', url);
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+      link.setAttribute('title', url);
+      link.append(el('span', 'att-tag', '附件 ' + (index + 1)), el('span', 'att-url', url));
+      const copy = button('复制', () => copyAttachmentUrls([url], card, copy), 'btn-xs');
+      item.append(link, copy);
+      list.append(item);
+    });
+    card.append(head, list);
+    return card;
+  }
+  // ATTACHMENT_RENDER_END
+
   function answerCard(answer) {
     const card = el('article', 'source-card');
     const row = el('div', 'source-row');
@@ -625,6 +691,8 @@ $palette_css
     card.append(row);
     if (answer.translation_status === 'failed') card.append(el('p', 'source-error', '未能翻译，以下为原文'));
     card.append(translatedText(answer.text_orig ?? answer.text, answer.text_zh ?? answer.translation_zh));
+    const attachments = attachmentBlock(answer.attachments);
+    if (attachments) card.append(attachments);
     return card;
   }
 
@@ -706,6 +774,8 @@ $palette_css
     dossier.append(playerInfo(player), el('strong', '', '开放题原文 · ' + player.open_answers.length));
     for (const answer of player.open_answers) dossier.append(answerCard(answer));
     if (!player.open_answers.length) dossier.append(el('p', '', '当前版本未记录该玩家的开放题原文'));
+    const unattached = attachmentBlock(player.unattached_attachments, true);
+    if (unattached) dossier.append(unattached);
     const objective = el('details', 'obj-details');
     objective.append(el('summary', '', '客观题作答记录 · ' + player.objective_answers.length));
     for (const answer of player.objective_answers) objective.append(answerCard(answer));

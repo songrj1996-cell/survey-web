@@ -26,6 +26,58 @@ window.QuickReportSources = (() => {
     return el;
   }
 
+  // ATTACHMENT_RENDER_START
+  function attachmentUrls(groups) {
+    const urls = (Array.isArray(groups) ? groups : []).flatMap(group => Array.isArray(group?.urls) ? group.urls : []);
+    return [...new Set(urls.filter(url => {
+      if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false;
+      try { return !!new URL(url).hostname; } catch { return false; }
+    }))];
+  }
+
+  async function copyAttachmentUrls(urls, card, trigger) {
+    try {
+      await navigator.clipboard.writeText(urls.join('\n'));
+      trigger.textContent = '已复制';
+    } catch {
+      card.querySelector('.attachment-manual-copy')?.remove();
+      const input = element('textarea', 'attachment-manual-copy');
+      input.readOnly = true;
+      input.value = urls.join('\n');
+      input.setAttribute('aria-label', '自动复制不可用，请手动复制附件链接');
+      card.append(input);
+      input.select();
+    }
+  }
+
+  function attachmentBlock(groups, standalone = false) {
+    const urls = attachmentUrls(groups);
+    if (!urls.length) return null;
+    const card = element(standalone ? 'section' : 'div', standalone ? 'source-card attachment-card' : 'inline-att');
+    const head = element('div', 'inline-att-head');
+    head.append(element('strong', '', '相关附件 · ' + urls.length));
+    if (urls.length > 1) {
+      const all = button('复制全部', () => copyAttachmentUrls(urls, card, all), 'btn-xs');
+      head.append(all);
+    }
+    const list = element('ul', 'att-list');
+    urls.forEach((url, index) => {
+      const item = element('li', 'att-item');
+      const link = element('a', 'att-link');
+      link.setAttribute('href', url);
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+      link.setAttribute('title', url);
+      link.append(element('span', 'att-tag', '附件 ' + (index + 1)), element('span', 'att-url', url));
+      const copy = button('复制', () => copyAttachmentUrls([url], card, copy), 'btn-xs');
+      item.append(link, copy);
+      list.append(item);
+    });
+    card.append(head, list);
+    return card;
+  }
+  // ATTACHMENT_RENDER_END
+
   function playerRef(original, labels, wrapped) {
     const cluster = labels.length > 1;
     // Review walks the light DOM, ignoring button descendants. Keep the exact
@@ -367,6 +419,8 @@ window.QuickReportSources = (() => {
       question.className = 'source-question';
       header.append(question, element('code', '', item.response_id));
       card.append(header, translatedText(item.text, allowTranslation && item.response_id, item.translation_zh));
+      const attachments = attachmentBlock(item.attachments);
+      if (attachments) card.append(attachments);
       return card;
     }
 
@@ -477,7 +531,8 @@ window.QuickReportSources = (() => {
       details.append(element('summary', '', '客观题作答记录 · ' + player.objective_answers.length));
       for (const item of player.objective_answers) details.append(answerCard(item));
       if (!player.objective_answers.length) details.append(element('p', '', '当前版本未记录客观题作答'));
-      playerBody.replaceChildren(playerInfo(player), open, ...answers, details);
+      const unattached = attachmentBlock(player.unattached_attachments, true);
+      playerBody.replaceChildren(playerInfo(player), open, ...answers, ...(unattached ? [unattached] : []), details);
       bulkIds = [...new Set(Array.from(playerBody.querySelectorAll('[data-source-translation]'),
         card => card.dataset.sourceTranslation))];
       bulkButton = null;

@@ -1213,6 +1213,8 @@ def set_survey_columns(session_id: str, columns: list, selected: list[str] | Non
     sess = get_session(session_id)
     if _report_generation_lock(session_id).locked():
         raise HTTPException(status_code=409, detail="报告正在生成，暂时不能修改题目")
+    from app.core.column_roles import normalize_attachment_bindings
+    columns = normalize_attachment_bindings(columns)
     columns = _reconcile_matrix_ranking_questions(sess.get("rows") or [], columns)
     previous_fingerprint = str(
         sess.get("analysis_preference_fingerprint")

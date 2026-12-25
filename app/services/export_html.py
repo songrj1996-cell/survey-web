@@ -30,6 +30,7 @@ from app.services.report_modes import (
     report_player_dossier, dossier_translation_bindings,
 )
 from app.services.report_postwrite_inputs import is_postwrite
+from app.services.question_detect import extract_attachment_urls
 from app.services.report_render import (
     _CASE_ANALYSIS, _CASE_EXAMPLE_LEAD, _CASE_FOLLOW_UP, _CASE_LABEL,
     _prep_export_md,
@@ -48,7 +49,7 @@ _CASE_PREFIX = re.compile(r"^\s*典型玩家案例(?:\s*[:：｜|]\s*(?=\S)|\s*\
 _CASE_PERSON = re.compile(r"^[RP][0-9]+(?:\s*[:：｜|]|\s*(?:号)?玩家|\s+)", re.IGNORECASE)
 _TAGS = frozenset(
     "h1 h2 h3 h4 h5 h6 p strong b em i del s u span br hr ul ol li blockquote pre code "
-    "table thead tbody tr th td sup sub".split()
+    "table thead tbody tr th td sup sub a".split()
 )
 _SOURCE_ONLY = re.compile(r"<!-- sources -->(.*?)<!-- /sources -->", re.S)
 _PRETRANSLATIONS: set[asyncio.Task] = set()
@@ -248,6 +249,10 @@ class _Body(HTMLParser):
                 self.parts.append(f'<{tag} id="section-{len(self.toc) + 1}">')
                 return
         safe_attrs = color_attributes(attrs) if tag == "span" else ""
+        if tag == "a":
+            href = dict(attrs).get("href") or ""
+            if re.match(r"^https?://", href, re.I) and extract_attachment_urls(href) == [href]:
+                safe_attrs = f' href="{escape(href)}" target="_blank" rel="noopener noreferrer"'
         self.parts.append(f"<{tag}{safe_attrs}>")
 
     def handle_endtag(self, tag):
@@ -279,9 +284,21 @@ class _Body(HTMLParser):
             return
         if self.heading:
             self.heading[2].append(data)
-        if self.literal or not re.search(r"[RP][0-9]", data):
+        if self.literal:
             self.parts.append(escape(data))
             return
+        cursor = 0
+        for match in re.finditer(r"https?://[^\s<>\"'，,；;、]+", data, re.I):
+            urls = extract_attachment_urls(match[0])
+            if not urls:
+                continue
+            self._append_player_text(data[cursor:match.start()])
+            url = urls[0]
+            self.parts.append(f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{escape(url)}</a>')
+            cursor = match.start() + len(url)
+        self._append_player_text(data[cursor:])
+
+    def _append_player_text(self, data):
         cursor = 0
         for match in _SEQUENCE.finditer(data):
             labels = {}
@@ -331,15 +348,13 @@ def _dossiers(snapshot, refs):
 
     players = {}
     for key, spelling in refs.items():
-        if key not in indexed:
-            continue
-        scoped = {"input_snapshot": {**frozen, "source_questions": indexed[key]}}
+        scoped = {"input_snapshot": {**frozen, "source_questions": indexed.get(key, [])}}
         player = report_player_dossier(scoped, key)
         if player["found"]:
             players[key] = {
                 "player_label": spelling,
                 **{field: player[field] for field in (
-                    "source_id", "source_row", "ids", "profile", "profile_items", "open_answers", "objective_answers"
+                    "source_id", "source_row", "ids", "profile", "profile_items", "open_answers", "objective_answers", "unattached_attachments"
                 )},
             }
     return players
