@@ -284,7 +284,7 @@ window.QuickReportSources = (() => {
         const body = card.querySelector('.source-text');
         const displayed = result?.text || card.querySelector('.orig-text').textContent;
         if (body.textContent !== displayed) body.textContent = displayed;
-        card.querySelector('.orig-toggle').hidden = !result?.text;
+        card.querySelector('.orig-toggle').hidden = !result?.text || result.text === card.querySelector('.orig-text').textContent;
 
         const action = card.querySelector('button');
         if (!action) return;
@@ -305,7 +305,7 @@ window.QuickReportSources = (() => {
 
     async function translate(ids) {
       if (!current() || !canEdit()) return;
-      const todo = ids.filter(needsTranslation);
+      const todo = [...new Set(ids)].filter(needsTranslation);
       todo.forEach(id => translations.set(id, {pending: true}));
       refreshTranslations();
       // The existing endpoint accepts at most 50 answers in one request.
@@ -337,26 +337,36 @@ window.QuickReportSources = (() => {
       }
     }
 
-    function answerCard(item, allowTranslation = true) {
-      const card = element('article', 'source-card');
-      const header = element('div', 'source-row');
-      header.append(element('strong', '', item.question), element('code', '', item.response_id));
-      card.append(header, element('p', 'source-text', item.text));
+    function translatedText(text, id, translated, tag = 'div') {
+      text = String(text);
+      const card = element(tag);
+      card.append(element('span', 'source-text', text));
       // As in the translation service, mixed text still needs translation.
-      if (allowTranslation && item.response_id && /[^\P{L}\p{Script=Han}]/u.test(item.text)) {
-        rememberTranslation(item);
-        card.dataset.sourceTranslation = item.response_id;
+      if (id && /[^\P{L}\p{Script=Han}]/u.test(text)) {
+        rememberTranslation({response_id: id, translation_zh: translated});
+        card.dataset.sourceTranslation = id;
         const details = element('details', 'orig-toggle');
-        details.append(element('summary', '', '查看外语原文'), element('p', 'orig-text', item.text));
+        details.append(element('summary', '', '查看外语原文'), element('p', 'orig-text', text));
         card.append(details);
         if (canEdit()) {
           const row = element('div', 'source-translation');
           const output = element('p', 'source-error');
           output.setAttribute('role', 'status');
-          row.append(button('翻译此条', () => translate([item.response_id])), output);
+          row.append(button('翻译此条', () => translate([id])), output);
           card.append(row);
         }
       }
+      return card;
+    }
+
+    function answerCard(item, allowTranslation = true) {
+      const card = element('article', 'source-card');
+      const header = element('div', 'source-row');
+      const question = translatedText(item.question, allowTranslation && item.question_response_id,
+        item.question_translation_zh);
+      question.className = 'source-question';
+      header.append(question, element('code', '', item.response_id));
+      card.append(header, translatedText(item.text, allowTranslation && item.response_id, item.translation_zh));
       return card;
     }
 
@@ -396,8 +406,13 @@ window.QuickReportSources = (() => {
         }));
       }
       const fields = element('dl');
-      for (const [key, value] of [...ids, ...Object.entries(player.profile)]) {
+      for (const [key, value] of ids) {
         fields.append(element('dt', '', key), element('dd', '', value));
+      }
+      const profile = player.profile_items ?? Object.entries(player.profile).map(([label, value]) => ({label, value}));
+      for (const item of profile) {
+        fields.append(translatedText(item.label, item.label_response_id, item.label_zh, 'dt'),
+          translatedText(item.value, item.value_response_id, item.value_zh, 'dd'));
       }
       card.append(title, fields.children.length ? fields : element('p', '', '当前版本未记录额外账号或画像字段'));
       return card;
@@ -457,17 +472,19 @@ window.QuickReportSources = (() => {
       const open = element('div', 'source-row');
       open.append(element('strong', '', '开放题原文 · ' + player.open_answers.length));
       const answers = player.open_answers.map(item => answerCard(item));
-      bulkIds = answers.map(card => card.dataset.sourceTranslation).filter(Boolean);
+      if (!answers.length) answers.push(element('p', '', '当前版本未记录该玩家的开放题原文'));
+      const details = element('details');
+      details.append(element('summary', '', '客观题作答记录 · ' + player.objective_answers.length));
+      for (const item of player.objective_answers) details.append(answerCard(item));
+      if (!player.objective_answers.length) details.append(element('p', '', '当前版本未记录客观题作答'));
+      playerBody.replaceChildren(playerInfo(player), open, ...answers, details);
+      bulkIds = [...new Set(Array.from(playerBody.querySelectorAll('[data-source-translation]'),
+        card => card.dataset.sourceTranslation))];
+      bulkButton = null;
       if (canEdit() && bulkIds.length) {
         bulkButton = button('一键翻译外语原文', () => translate(bulkIds));
         open.append(bulkButton);
       }
-      if (!answers.length) answers.push(element('p', '', '当前版本未记录该玩家的开放题原文'));
-      const details = element('details');
-      details.append(element('summary', '', '客观题作答记录 · ' + player.objective_answers.length));
-      for (const item of player.objective_answers) details.append(answerCard(item, false));
-      if (!player.objective_answers.length) details.append(element('p', '', '当前版本未记录客观题作答'));
-      playerBody.replaceChildren(playerInfo(player), open, ...answers, details);
       refreshTranslations();
     }
 
@@ -498,12 +515,8 @@ window.QuickReportSources = (() => {
       try {
         const player = await request(base + '/player/' + encodeURIComponent(ref) + '?' + new URLSearchParams(scope), {signal});
         if (signal.aborted || !current()) return;
-        if (!samePlayer) return renderPlayer(player);
-        const missing = new Set(bulkIds.filter(needsTranslation));
-        for (const item of player.open_answers) {
-          if (missing.has(item.response_id)) rememberTranslation(item);
-        }
-        refreshTranslations();
+        renderPlayer(player);
+        if (canEdit()) void translate(bulkIds);
       } catch (error) {
         if (signal.aborted || !current() || samePlayer) return;
         playerBody.replaceChildren(element('p', 'source-error', error.message),

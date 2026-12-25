@@ -134,21 +134,22 @@ class QuickModeSourcesTest(unittest.IsolatedAsyncioTestCase):
         js = (static / "js/features/report-sources.js").read_text(encoding="utf-8")
         css = (static / "report-sources.css").read_text(encoding="utf-8")
         card = js.split("function answerCard(", 1)[1].split("return card;", 1)[0]
+        text = js.split("function translatedText(", 1)[1].split("return card;", 1)[0]
         refresh = js.split("function refreshTranslations()", 1)[1].split("if (bulkButton)", 1)[0]
         # Readers receive the same text and disclosure, independently of the optional action button.
         self.assertIn("allowTranslation && item.response_id", card)
-        self.assertLess(card.index("rememberTranslation(item)"), card.index("if (canEdit())"))
+        self.assertLess(text.index("rememberTranslation("), text.index("if (canEdit())"))
         self.assertIn("translations.set(item.response_id, {text: item.translation_zh})", js)
-        self.assertIn("element('details', 'orig-toggle')", card)
-        self.assertIn("element('summary', '', '查看外语原文')", card)
-        self.assertIn("element('p', 'orig-text', item.text)", card)
+        self.assertIn("element('details', 'orig-toggle')", text)
+        self.assertIn("element('summary', '', '查看外语原文')", text)
+        self.assertIn("element('p', 'orig-text', text)", text)
         self.assertIn("const body = card.querySelector('.source-text')", refresh)
         self.assertIn("result?.text || card.querySelector('.orig-text').textContent", refresh)
         self.assertLess(refresh.index("body.textContent = displayed"), refresh.index("if (!action) return"))
         self.assertIn("card.querySelector('.orig-toggle').hidden = !result?.text", refresh)
         self.assertNotIn("译文 · ", js)
         self.assertIn("if (canEdit() && bulkIds.length)", js)
-        self.assertIn("answerCard(item, false)", js)
+        self.assertIn("details.append(answerCard(item))", js)
         toggle = css.split(".source-pane details.orig-toggle {", 1)[1].split("}", 1)[0]
         for rule in ("padding: 0", "border: 0", "background: none"):
             self.assertIn(rule, toggle)
@@ -309,6 +310,109 @@ class QuickModeSourcesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(options["reasoning_effort"], "medium")
         self.assertEqual(options["max_tokens"], 4096)
         self.assertFalse((directory / "models.json").exists())
+
+    def test_full_dossier_translation_sources_are_stable_and_exclude_account_ids(self):
+        report = snapshot()
+        questions = report["input_snapshot"]["source_questions"]
+        questions[0]["question"] = "Event feedback"
+        questions[0]["sources"][0].update(
+            profile={"Region": "Europe", "年龄": "25", "备注": "中文 mixed"},
+            ids={"Account ID": "never-send-this-account"})
+        questions[1]["sources"][0]["profile"] = {"Region": "conflicting later value"}
+        questions[2].update(question="Rating experience")
+        questions[2]["sources"][0]["text"] = "Very good"
+        before = deepcopy(report)
+        player = self.modes.report_player_dossier(report, "P00014")
+        bindings = self.modes.dossier_translation_bindings(player)
+        sources = {item["response_id"]: item for item, _, _ in bindings}
+        self.assertEqual(sources, {item["response_id"]: item for item, _, _ in
+                                  self.modes.dossier_translation_bindings(
+                                      self.modes.report_player_dossier(report, "R14"))})
+        allowed = self.modes.frozen_dossier_translation_sources(report)
+        for ref, source in sources.items():
+            self.assertEqual(allowed[ref], source)
+        self.assertEqual(player["profile"]["Region"], "Europe")
+        self.assertEqual(sources["question/1"]["text"], "Event feedback")
+        self.assertEqual(sources["q3/r14"]["text"], "Very good")
+        self.assertEqual(player["objective_answers"][0]["question_response_id"], "question/3")
+        self.assertTrue(any(ref.startswith("profile/R14/v/") for ref in sources))
+        self.assertTrue(any(ref.startswith("profile_key/") for ref in sources))
+        payload = json.dumps(list(sources.values()))
+        for excluded in ("never-send-this-account", "Account ID", "conflicting later value"):
+            self.assertNotIn(excluded, payload)
+        self.assertFalse(any(item["text"] == "25" for item in sources.values()))
+        self.assertEqual(report, before)
+
+    async def test_full_dossier_endpoint_cache_and_export_share_authoritative_sources(self):
+        from app.core import config
+        from app.services import export_html, report_source_translation as translation
+        from app.storage import prompts
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="full-dossier-")))
+        self.enterContext(patch.multiple(
+            config, REPORT_SOURCE_TRANSLATIONS_DIR=root / "cache",
+            LLM_MODEL_SETTINGS_FILE=str(root / "models.json"),
+            LLM_MODEL_CATALOG_SYNC_FILE=str(root / "catalog.json")))
+        self.enterContext(patch.object(prompts, "PROMPTS_FILE", str(root / "prompts.json")))
+        report = dict(snapshot(), version=2, owner_key="synthetic-owner", report_md="# 反馈 P00014")
+        questions = report["input_snapshot"]["source_questions"]
+        questions[0].update(question="Event feedback")
+        questions[0]["sources"][0].update(text="Late rewards", profile={"Region": "Europe"},
+                                              ids={"Account ID": "keep-account-verbatim"})
+        questions[2].update(question="Rating experience")
+        questions[2]["sources"][0]["text"] = "Very good"
+        before = deepcopy(report)
+        sent = []
+
+        async def collect(messages, **kwargs):
+            fragments = json.loads(messages[1]["content"])["sources"]
+            sent.extend(fragments)
+            return json.dumps({"schema_version": 1, "translations": [
+                {**item, "translation_zh": "中文译文：" + item["response_id"]} for item in fragments
+            ]}), "synthetic-model"
+
+        with (
+            patch.object(self.service, "_report_source_snapshot", return_value=report),
+            patch.object(translation, "_get_prompt_text", return_value="合成翻译"),
+            patch.object(translation, "collect_chat_completion", side_effect=collect) as model,
+            patch.object(export_html, "runtime_log"),
+        ):
+            uncached = self.service.get_report_player_dossier("session", player="R14", version=2)
+            bindings = self.modes.dossier_translation_bindings(uncached)
+            refs = list(dict.fromkeys(item["response_id"] for item, _, _ in bindings))
+            result = await self.service.translate_report_sources("session", version=2, response_ids=refs)
+            self.assertEqual({item["response_id"] for item in result["items"]}, set(refs))
+            self.assertEqual({item["response_id"] for item in sent}, set(refs))
+            self.assertNotIn("keep-account-verbatim", json.dumps(sent))
+            model.reset_mock()
+            with patch.object(translation, "lookup_cached_source_translations",
+                              wraps=translation.lookup_cached_source_translations) as lookup:
+                cached = self.service.get_report_player_dossier("session", player="P00014", version=2)
+            lookup.assert_called_once()
+            for source, target, field in self.modes.dossier_translation_bindings(cached):
+                self.assertEqual(target[field], "中文译文：" + source["response_id"])
+            self.assertEqual(cached["ids"]["Account ID"], "keep-account-verbatim")
+            self.assertEqual(cached["profile"], uncached["profile"])
+            players = export_html._dossiers(report, {"R14": "P00014"})
+            self.assertEqual(await export_html._fill_translations(players, report, "session", "合成", None), 0)
+            self.assertEqual(players["R14"]["profile_items"][0]["value_zh"], cached["profile_items"][0]["value_zh"])
+            self.assertEqual(players["R14"]["objective_answers"][0]["text_zh"], "中文译文：q3/r14")
+            self.assertEqual(players["R14"]["objective_answers"][0]["translation_status"], "complete")
+            model.assert_not_awaited()
+            other_version = self.service.get_report_player_dossier("session", player="R14", version=3)
+            # The snapshot's resolved version is authoritative for GET.
+            self.assertEqual(other_version, cached)
+            report["version"] = 3
+            other_version = self.service.get_report_player_dossier("session", player="R14", version=3)
+            self.assertNotIn("value_zh", other_version["profile_items"][0])
+            report["version"] = 2
+            for bad in (["profile/R999/v/fake"], ["profile_key/fake"], ["question/missing"],
+                        ["Account ID"], [], [f"question/{i}" for i in range(51)]):
+                with self.subTest(bad=bad), self.assertRaises(HTTPException) as caught:
+                    await self.service.translate_report_sources("session", version=2, response_ids=bad)
+                self.assertEqual(caught.exception.status_code, 400)
+            model.assert_not_awaited()
+        self.assertEqual(report, before)
 
     def test_non_quick_and_retired_reports_cannot_join_question_local_numbers(self):
         for mode in ("insight", "statistics", "quick"):

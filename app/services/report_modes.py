@@ -389,7 +389,64 @@ def report_player_dossier(snapshot: dict, player: str) -> dict:
                             result[group].setdefault(name, deepcopy(value))
             answers = "open_answers" if _is_open_answer(question, source) else "objective_answers"
             result[answers].append(_source_answer(question, source))
+    dossier_translation_bindings(result)
     return result
+
+
+def dossier_translation_bindings(dossier: dict) -> list[tuple[dict, dict, str]]:
+    """Authoritative sources and detached display destinations; account IDs never enter here."""
+    from app.services.report_source_translation import _already_chinese
+
+    bindings = []
+
+    def add(target, field, response_id, question_key, question, text):
+        text = str(text)
+        if not _already_chinese(text):
+            bindings.append(({"response_id": response_id, "question_key": question_key,
+                              "question": question, "text": text}, target, field))
+            return response_id
+        return ""
+
+    if "profile_items" not in dossier:
+        dossier["profile_items"] = [{"label": name, "value": deepcopy(value)}
+                                    for name, value in dossier["profile"].items()]
+    for item in dossier["profile_items"]:
+        name = str(item["label"])
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        item["label_response_id"] = add(item, "label_zh", f"profile_key/{digest}",
+                                        "profile_key", "", name)
+        item["value_response_id"] = add(item, "value_zh",
+                                         f"profile/{dossier['player_label']}/v/{digest}",
+                                         f"profile/{name}", name, item["value"])
+    for answer in dossier["open_answers"] + dossier["objective_answers"]:
+        add(answer, "translation_zh", answer["response_id"], answer["question_key"],
+            answer["question"], answer["text"])
+        ref = add(answer, "question_translation_zh", f"question/{answer['question_key']}",
+                  answer["question_key"], "", answer["question"])
+        if ref:
+            answer["question_response_id"] = ref
+    return bindings
+
+
+def frozen_dossier_translation_sources(snapshot: dict) -> dict[str, dict]:
+    """Build all derived IDs in one pass using the same first-value dossier rules."""
+    players = {}
+    for question in frozen_source_questions(snapshot):
+        for source in question.get("sources") or []:
+            number = _source_player_number(source)
+            if number is None:
+                continue
+            label = f"R{number}"
+            player = players.setdefault(label, {"player_label": label, "profile": {},
+                                                "open_answers": [], "objective_answers": []})
+            fields = source.get("profile")
+            if isinstance(fields, dict):
+                for name, value in fields.items():
+                    if value is not None and value not in ([], {}) and str(value).strip():
+                        player["profile"].setdefault(name, value)
+            player["open_answers"].append(_source_answer(question, source))
+    return {item["response_id"]: item for player in players.values()
+            for item, _, _ in dossier_translation_bindings(player)}
 
 
 def evidence_markdown(snapshot: dict) -> str:

@@ -27,7 +27,7 @@ from app.services.report_modes import (
     _source_player_number,
     is_retired_quick_report,
     prepare_report_markdown,
-    report_player_dossier,
+    report_player_dossier, dossier_translation_bindings,
 )
 from app.services.report_postwrite_inputs import is_postwrite
 from app.services.report_render import (
@@ -339,7 +339,7 @@ def _dossiers(snapshot, refs):
             players[key] = {
                 "player_label": spelling,
                 **{field: player[field] for field in (
-                    "source_id", "source_row", "ids", "profile", "open_answers", "objective_answers"
+                    "source_id", "source_row", "ids", "profile", "profile_items", "open_answers", "objective_answers"
                 )},
             }
     return players
@@ -388,23 +388,36 @@ async def _translate(answers, *, namespace, task_key, cache_only=False, backgrou
             if result.get("translation_status") == "complete" and result.get("translation_zh"):
                 answer["text_zh"] = result["translation_zh"]
                 answer["translation_status"] = "complete"
+                for target, field in answer.get("_destinations", []):
+                    target[field] = "complete" if field == "translation_status" else result["translation_zh"]
 
     await asyncio.gather(*(translate_page(answers[start:start + size])
                            for start in range(0, len(answers), size)))
 
 
 def _foreign_answers(players):
-    """Only the detached dossier answers are annotated, never frozen report data."""
-    foreign = []
+    """Annotate detached display data and deduplicate shared labels/questions."""
+    foreign = {}
     for player in players.values():
-        for answer in player["open_answers"]:
-            text = answer.pop("text")
+        # Export labels may preserve P00014; translation IDs always use canonical R14.
+        canonical = {**player, "player_label": f"R{_source_player_number(player)}"}
+        bindings = dossier_translation_bindings(canonical)
+        player["profile_items"] = canonical["profile_items"]
+        for answer in player["open_answers"] + player["objective_answers"]:
+            text = answer["text"]
             is_foreign = not translation._already_chinese(text)
-            answer.update(text_orig=text, text_zh=text, is_foreign=is_foreign,
+            answer.update(text_orig=text, text_zh=answer.get("translation_zh") or text, is_foreign=is_foreign,
                           translation_status="failed" if is_foreign else "complete")
-            if is_foreign:
-                foreign.append(answer)
-    return foreign
+        for source, target, field in bindings:
+            ref = source["response_id"]
+            entry = foreign.setdefault(ref, {**source, "text_orig": source["text"],
+                                            "translation_status": "failed", "_destinations": []})
+            entry["_destinations"].append((target, field))
+            if field == "translation_zh":
+                entry["_destinations"].append((target, "text_zh"))
+                # Keep the legacy answer status used by the offline viewer.
+                entry["_destinations"].append((target, "translation_status"))
+    return list(foreign.values())
 
 
 async def _translation_key(snapshot, request):
@@ -426,7 +439,7 @@ async def _fill_translations(players, snapshot, report_id, title, request, *, ba
     options = dict(namespace=namespace, task_key=business_model_key("evidence_translation", snapshot),
                    background=background)
     if not background:
-        runtime_log("HTML 导出", "progress", f"正在检查译文缓存，补齐 {len(foreign)} 条外语开放题的中文译文")
+        runtime_log("HTML 导出", "progress", f"正在检查译文缓存，补齐 {len(foreign)} 条玩家档案外语内容的中文译文")
     try:
         if request is None:
             await _translate(foreign, **options)
@@ -452,9 +465,9 @@ async def _fill_translations(players, snapshot, report_id, title, request, *, ba
         runtime_log("HTML 导出", "warning", "无法补齐全部译文，缺失处已保留原文", error_type=type(exc).__name__)
     failed = sum(answer["translation_status"] == "failed" for answer in foreign)
     if failed and background:
-        runtime_log("玩家原文预翻译", "warning", f"{failed} 条开放题未能提前翻译，查看或导出时可重试")
+        runtime_log("玩家原文预翻译", "warning", f"{failed} 条玩家档案内容未能提前翻译，查看或导出时可重试")
     elif failed:
-        runtime_log("HTML 导出", "warning", f"{failed} 条开放题没有可用译文，已在文件中标明并保留原文")
+        runtime_log("HTML 导出", "warning", f"{failed} 条玩家档案内容没有可用译文，已保留原文")
     return failed
 
 

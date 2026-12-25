@@ -362,6 +362,7 @@ body:not(.ready) .exp-header__actions { display: none; }
 }
 .source-row > :is(strong, span) { flex: 1 1 90px; }
 .source-row strong { font-size: 13px; font-weight: 600; color: var(--text); }
+.source-row > .source-question { flex: 1 1 90px; min-width: 0; font-size: 13px; font-weight: 600; }
 .source-row code { font-size: 11px; color: var(--text-3); }
 .source-row button { border: 1px solid var(--border); }
 .source-switcher { margin: 10px 0; }
@@ -604,18 +605,26 @@ $palette_css
   });
   narrow.addEventListener('change', () => { if (narrow.matches) setSide(false); });
 
+  function translatedText(original, translated, tag = 'div') {
+    const block = el(tag);
+    block.append(el('span', 'source-text-zh', translated || original));
+    if (translated && translated !== String(original)) {
+      const details = el('details', 'orig-toggle');
+      details.append(el('summary', '', '查看外语原文'), el('p', 'orig-text', original));
+      block.append(details);
+    }
+    return block;
+  }
+
   function answerCard(answer) {
     const card = el('article', 'source-card');
     const row = el('div', 'source-row');
-    row.append(el('strong', '', answer.question), el('code', '', answer.response_id));
+    const question = translatedText(answer.question, answer.question_translation_zh);
+    question.className = 'source-question';
+    row.append(question, el('code', '', answer.response_id));
     card.append(row);
     if (answer.translation_status === 'failed') card.append(el('p', 'source-error', '未能翻译，以下为原文'));
-    card.append(el('p', 'source-text-zh', answer.text_zh ?? answer.text));
-    if (answer.is_foreign) {
-      const details = el('details', 'orig-toggle');
-      details.append(el('summary', '', '查看外语原文'), el('p', 'orig-text', answer.text_orig));
-      card.append(details);
-    }
+    card.append(translatedText(answer.text_orig ?? answer.text, answer.text_zh ?? answer.translation_zh));
     return card;
   }
 
@@ -625,8 +634,12 @@ $palette_css
     row.append(el('strong', '', '玩家信息与账号 ID'));
     const ids = Object.entries(player.ids);
     const fields = el('dl');
-    for (const [label, value] of [...ids, ...Object.entries(player.profile)]) {
+    for (const [label, value] of ids) {
       fields.append(el('dt', '', label), el('dd', '', value));
+    }
+    const profile = player.profile_items ?? Object.entries(player.profile).map(([label, value]) => ({label, value}));
+    for (const item of profile) {
+      fields.append(translatedText(item.label, item.label_zh, 'dt'), translatedText(item.value, item.value_zh, 'dd'));
     }
     if (ids.length) {
       const text = ids.map(([label, value]) => label + '：' + value).join('\n');

@@ -231,6 +231,7 @@
 }
 .source-row > :is(strong,span) { flex: 1 1 90px; }
 .source-row strong { font-size: 13px; font-weight: 600; color: var(--text); }
+.source-row > .source-question { flex: 1 1 90px; min-width: 0; font-size: 13px; font-weight: 600; }
 .source-row code { font-size: 11px; }
 .source-row button { border: 1px solid var(--border); }
 .source-switcher { margin: 10px 0; }

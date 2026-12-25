@@ -602,7 +602,7 @@ class HtmlContentTests(InteractiveHtmlTestCase):
         self.assertEqual(players["R3"]["open_answers"][0]["translation_status"], "complete")
         self.assertIn("1 条未译", page)
 
-    async def test_translation_cache_only_referenced_foreign_open_answers_and_no_mutation(self):
+    async def test_translation_cache_only_referenced_foreign_answers_and_no_mutation(self):
         snapshot = frozen_report("引用 R01/R2/R3。")
         before = deepcopy(snapshot)
         with patch.object(self.config, "REPORT_SOURCE_TRANSLATION_MAX_ITEMS", 2):
@@ -614,7 +614,7 @@ class HtmlContentTests(InteractiveHtmlTestCase):
         self.assertEqual(snapshot, before)
         texts = [fragment["text"] for call in self.model.await_args_list
                  for fragment in json.loads(call.args[0][1]["content"])["sources"]]
-        self.assertCountEqual(texts, ["Too slow", "More rewards", "界面 lag"])
+        self.assertCountEqual(texts, ["Too slow", "More rewards", "界面 lag", "Choice A", "Choice B"])
         self.assertNotIn("excluded", page)
         self.assertNotIn("未公开记录", page)
         self.assertNotIn("synthetic-owner", page)
@@ -631,12 +631,53 @@ class HtmlContentTests(InteractiveHtmlTestCase):
         self.assertGreater(self.model.await_count, calls)
 
     async def test_chinese_does_not_even_enter_translation_service(self):
+        sample = frozen_report("R1")
+        sample["input_snapshot"]["source_questions"][2]["sources"][0]["text"] = "选项甲"
         with patch.object(self.translation, "translate_report_source_items") as translate:
-            _, players = await self.render(frozen_report("R1"))
+            _, players = await self.render(sample)
             translate.assert_not_awaited()
         answer = players["R1"]["open_answers"][0]
         self.assertFalse(answer["is_foreign"])
         self.assertEqual(answer["text_zh"], answer["text_orig"])
+        self.model.assert_not_awaited()
+
+    async def test_profiles_questions_and_objective_answers_export_and_warm_the_reader_cache(self):
+        from app.services import survey_service
+
+        sample = frozen_report("P00001 和 R2")
+        questions = sample["input_snapshot"]["source_questions"]
+        questions[0]["question"] = "Event feedback"
+        questions[2]["question"] = "Favorite mode"
+        for source in questions[0]["sources"][:2]:
+            source["profile"] = {"Region": "Europe", "年龄": "25", "备注": "中文 mixed"}
+            source["ids"] = {"Account ID": "verbatim-account-" + source["source_id"]}
+        before = deepcopy(sample)
+        page, players = await self.render(sample)
+        sent = [item for call in self.model.await_args_list
+                for item in json.loads(call.args[0][1]["content"])["sources"]]
+        refs = [item["response_id"] for item in sent]
+        self.assertEqual(refs.count("question/1"), 1)
+        self.assertEqual(refs.count("question/3"), 1)
+        self.assertEqual(sum(ref.startswith("profile_key/") for ref in refs), 1)
+        self.assertNotIn("verbatim-account", json.dumps(sent))
+        self.assertNotIn("Account ID", json.dumps(sent))
+        for player in players.values():
+            item = player["profile_items"][0]
+            self.assertEqual(item["label_zh"], "译文 " + item["label_response_id"])
+            self.assertEqual(item["value_zh"], "译文 " + item["value_response_id"])
+            self.assertEqual(player["open_answers"][0]["question_translation_zh"], "译文 question/1")
+            answer = player["objective_answers"][0]
+            self.assertEqual(answer["question_translation_zh"], "译文 question/3")
+            self.assertEqual(answer["text_zh"], "译文 " + answer["response_id"])
+            self.assertEqual(answer["translation_status"], "complete")
+        self.assertIn("translatedText(item.label, item.label_zh", page)
+        self.assertEqual(sample, before)
+        self.model.reset_mock()
+        self.assertEqual(await self.render(sample), (page, players))
+        with patch.object(survey_service, "_report_source_snapshot", return_value=sample):
+            player = survey_service.get_report_player_dossier("synthetic-id", player="P00001", version=2)
+        self.assertEqual(player["profile_items"][0]["value_zh"], players["R1"]["profile_items"][0]["value_zh"])
+        self.assertEqual(player["objective_answers"][0]["translation_zh"], "译文 3/r1")
         self.model.assert_not_awaited()
 
     async def test_pretranslation_warms_the_exact_reader_and_export_cache_without_mutating_the_report(self):
@@ -659,8 +700,8 @@ class HtmlContentTests(InteractiveHtmlTestCase):
                 if not repeat:
                     texts = [item["text"] for call in self.model.await_args_list
                              for item in json.loads(call.args[0][1]["content"])["sources"]]
-                    self.assertCountEqual(texts, ["Too slow", "More rewards", "界面 lag"])
-                    self.assertEqual(len(list(self.config.REPORT_SOURCE_TRANSLATIONS_DIR.glob("*.json"))), 3)
+                    self.assertCountEqual(texts, ["Too slow", "More rewards", "界面 lag", "Choice A", "Choice B"])
+                    self.assertEqual(len(list(self.config.REPORT_SOURCE_TRANSLATIONS_DIR.glob("*.json"))), 5)
                     self.assertEqual(usage.await_args.kwargs["history_id"], "synthetic-id")
                     self.assertEqual(usage.await_args.kwargs["action"], "证据翻译")
                     self.model.reset_mock()
@@ -688,7 +729,9 @@ class HtmlContentTests(InteractiveHtmlTestCase):
             patch.object(self.html, "require_request_llm_api_key", side_effect=HTTPException(428)) as key,
             patch.object(self.translation, "translate_report_source_items") as translate,
         ):
-            await schedule(frozen_report("R1"), report_id="synthetic-id", request=request)
+            chinese = frozen_report("R1")
+            chinese["input_snapshot"]["source_questions"][2]["sources"][0]["text"] = "选项甲"
+            await schedule(chinese, report_id="synthetic-id", request=request)
             key.assert_not_awaited()
             await schedule(frozen_report("R2"), report_id="synthetic-id", request=request)
             key.assert_awaited_once_with(request)

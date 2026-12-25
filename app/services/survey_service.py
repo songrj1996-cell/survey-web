@@ -194,6 +194,7 @@ from app.services.report_modes import (
     inherit_report_inputs, mode_fields, resolve_report_mode, selected_question_keys,
     frozen_source_questions, report_player_dossier, report_source_page, source_fingerprint,
     source_display_item, source_metadata_needs_backfill, enrich_source_metadata, freeze_source_player_fields,
+    dossier_translation_bindings, frozen_dossier_translation_sources,
 )
 from app.core.column_roles import question_type
 from app.services.session_access import require_session_access
@@ -2623,14 +2624,15 @@ def get_report_player_dossier(session_id: str, *, player: str, version=None, his
     if not dossier["found"]:
         raise HTTPException(status_code=404, detail="当前版本未找到该玩家的冻结原文")
     resolved_version = snapshot.get("version") or snapshot.get("selected_version") or version or 1
+    bindings = dossier_translation_bindings(dossier)
     cached = lookup_cached_source_translations(
-        dossier["open_answers"],
+        list({item["response_id"]: item for item, _, _ in bindings}.values()),
         namespace=translation_namespace(snapshot, history_id or session_id, resolved_version),
         task_key=business_model_key("evidence_translation", snapshot),
     )
-    for answer in dossier["open_answers"]:
-        if answer["response_id"] in cached:
-            answer["translation_zh"] = cached[answer["response_id"]]
+    for item, target, field in bindings:
+        if item["response_id"] in cached:
+            target[field] = cached[item["response_id"]]
     return dossier
 
 
@@ -2641,11 +2643,17 @@ async def translate_report_sources(session_id: str, *, version: int, response_id
     snapshot = _report_source_snapshot(session_id, version=version, history_id=history_id, login=login)
     questions = frozen_source_questions(snapshot)
     ids = list(dict.fromkeys(response_ids))
+    if not ids or len(ids) > 50:
+        raise HTTPException(status_code=400, detail="所选原文不属于当前报告版本")
     requested = set(ids)
     sources = {str(item["response_id"]): source_display_item(question, item)
                for question in questions for item in question.get("sources") or []
                if str(item["response_id"]) in requested}
-    if not ids or len(ids) > 50 or any(ref not in sources for ref in ids):
+    if (snapshot.get("report_mode") in (None, "", "quick") and not is_retired_quick_report(snapshot)
+            and requested - sources.keys()):
+        derived = frozen_dossier_translation_sources(snapshot)
+        sources.update({ref: derived[ref] for ref in requested - sources.keys() if ref in derived})
+    if any(ref not in sources for ref in ids):
         raise HTTPException(status_code=400, detail="所选原文不属于当前报告版本")
     namespace = translation_namespace(snapshot, history_id or session_id, version)
     items = await translate_report_source_items(
