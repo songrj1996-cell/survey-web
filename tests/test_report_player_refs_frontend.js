@@ -32,6 +32,7 @@ class Element {
   }
   set className(value) { this.classes = new Set(value.split(/\s+/)); }
   get children() { return this.childNodes.filter(child => child instanceof Element); }
+  get childElementCount() { return this.children.length; }
   append(...children) {
     for (const child of children) {
       if (child instanceof Element) { child.remove(); child.parentElement = this; }
@@ -69,7 +70,7 @@ class Element {
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
 
-function fixture() {
+function fixture(options = {}) {
   const nodes = Object.fromEntries(['qa-side', 'report-source-tabs', 'report-player-dossier', 'qa-input']
     .map(id => [id, new Element('div')]));
   nodes['qa-input'].value = '';
@@ -77,7 +78,9 @@ function fixture() {
   tab.dataset.sourceTab = 'player';
   nodes['report-source-tabs'].append(tab);
   const ctx = {reportMode: 'quick', inputSnapshot: {report_engine: 'postwrite-v1'}};
+  if (options.canEdit === false) ctx.canEdit = false;
   const requests = [];
+  const translationRequests = [];
   const document = {
     body: new Element('body'), documentElement: {clientWidth: 1200, clientHeight: 900},
     createElement: tag => new Element(tag),
@@ -89,15 +92,25 @@ function fixture() {
     addEventListener() {},
   };
   const sandbox = vm.createContext({
-    window: {addEventListener() {}, getSelection: () => null}, document, NodeFilter: {SHOW_TEXT: 4},
+    window: {addEventListener() {}, getSelection: () => null,
+      PlatformPermissions: {canUse: () => options.permission !== false}}, document, NodeFilter: {SHOW_TEXT: 4},
     $: id => nodes[id], state: {viewMode: 'history'},
     activeReportId: () => 'synthetic-report', activeReportCtx: () => ctx,
     activeVersionNumber: () => 2, AbortController, URLSearchParams,
     MutationObserver: class { observe() {} disconnect() {} },
-    fetch: async url => {
+    fetch: async (url, init = {}) => {
       requests.push(url);
+      if (url.endsWith('/translate')) {
+        const body = JSON.parse(init.body);
+        translationRequests.push(body);
+        const result = options.translate ? await options.translate(body, translationRequests.length) : {
+          version: 2, items: body.response_ids.map(response_id => ({response_id,
+            translation_status: 'complete', translation_zh: '中文：' + response_id})),
+        };
+        return {ok: true, json: async () => result};
+      }
       const label = new URL(url, 'http://test').pathname.split('/').at(-1);
-      return {ok: true, json: async () => ({
+      return {ok: true, json: async () => options.player || ({
         player_label: label.replace(/^[RP]0*(?=\d)/, 'R'), source_id: label, ids: {}, profile: {},
         open_answers: [], objective_answers: [],
       })};
@@ -110,7 +123,7 @@ function fixture() {
       replaceWith(fragment) { this.fragment = fragment; }};
     return {textNodes: [node], node};
   }
-  return {api: sandbox.window.QuickReportSources, nodes, ctx, requests, content, document};
+  return {api: sandbox.window.QuickReportSources, nodes, ctx, requests, translationRequests, content, document};
 }
 
 test('P/R aliases deduplicate by player while retaining the first spelling and large IDs', () => {
@@ -240,4 +253,147 @@ test('offline export click keys resolve P and R labels to the same embedded doss
   for (const label of ['P00065', 'P65', 'R00065', 'R65', 'p00065']) {
     assert.equal(sandbox.resolveKey(label), 'R65');
   }
+});
+
+function fullPlayer() {
+  return {
+    player_label: 'R65', source_id: 'P00065', ids: {'Account ID': 'verbatim-UID-001'},
+    profile: {Region: 'Europe', 年龄: '25'},
+    profile_items: [
+      {label: 'Region', label_response_id: 'profile_key/region', value: 'Europe', value_response_id: 'profile/R65/v/region'},
+      {label: '年龄', value: '25', label_response_id: '', value_response_id: ''},
+    ],
+    open_answers: [{question: 'Event feedback', question_response_id: 'question/1', question_key: '1',
+      response_id: '1/r65', text: 'Late rewards'}],
+    objective_answers: [{question: 'Favorite mode', question_response_id: 'question/2', question_key: '2',
+      response_id: '2/r65', text: 'Ranked', translation_zh: '排位赛'}],
+  };
+}
+
+async function openFixture(options = {}) {
+  const f = fixture({player: fullPlayer(), ...options});
+  const content = f.content('P00065');
+  f.api.mount(content, f.ctx);
+  f.ref = content.node.fragment.children[0].shadowRoot.children[0];
+  f.ref.click();
+  await new Promise(resolve => setImmediate(resolve));
+  return f;
+}
+
+test('opening a dossier automatically translates every foreign category, excludes IDs and reuses cached answers', async () => {
+  const f = await openFixture();
+  const sent = f.translationRequests.flatMap(body => body.response_ids);
+  assert.deepEqual(sent.slice().sort(), ['profile_key/region', 'profile/R65/v/region', 'question/1', '1/r65', 'question/2'].sort());
+  assert.equal(f.translationRequests[0].version, 2);
+  assert.equal(f.translationRequests[0].history_id, 'synthetic-report');
+  const blocks = f.nodes['report-player-dossier'].querySelectorAll('[data-source-translation]');
+  assert.equal(blocks.length, 6);
+  for (const block of blocks) {
+    const expected = block.dataset.sourceTranslation === '2/r65' ? '排位赛' : '中文：' + block.dataset.sourceTranslation;
+    assert.equal(block.querySelector('.source-text').textContent, expected);
+    assert.equal(block.querySelector('.orig-toggle').hidden, false);
+  }
+  assert.equal(f.nodes['report-player-dossier'].querySelectorAll('button').find(b => b.textContent === '译文已显示').disabled, true);
+  f.ref.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.requests.length, 2, 'a fully translated dossier must not request again');
+});
+
+test('automatic translation deduplicates shared questions and splits large dossiers into batches of at most 50', async () => {
+  const player = fullPlayer();
+  player.profile_items = [];
+  player.open_answers = Array.from({length: 103}, (_, i) => ({
+    question: 'Shared question', question_response_id: 'question/shared',
+    response_id: 'shared/r' + i, text: 'Foreign response ' + i,
+  }));
+  player.objective_answers = [];
+  const f = await openFixture({player});
+  assert.deepEqual(f.translationRequests.map(body => body.response_ids.length), [50, 50, 4]);
+  const sent = f.translationRequests.flatMap(body => body.response_ids);
+  assert.equal(sent.length, new Set(sent).size);
+  assert.equal(sent.filter(id => id === 'question/shared').length, 1);
+  for (const block of f.nodes['report-player-dossier'].querySelectorAll('[data-source-translation]')) {
+    assert.equal(block.querySelector('.source-text').textContent, '中文：' + block.dataset.sourceTranslation);
+  }
+});
+
+test('pending auto translation exposes progress, disables bulk action and prevents duplicate requests', async () => {
+  let finish;
+  const gate = new Promise(resolve => { finish = resolve; });
+  const f = await openFixture({translate: async body => {
+    await gate;
+    return {version: 2, items: body.response_ids.map(response_id => ({response_id,
+      translation_status: 'complete', translation_zh: '已完成'}))};
+  }});
+  const buttons = f.nodes['report-player-dossier'].querySelectorAll('button');
+  assert(buttons.some(b => b.textContent === '翻译中…' && b.disabled));
+  f.ref.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.translationRequests.length, 1);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(buttons.some(b => b.textContent === '译文已显示' && b.disabled));
+});
+
+test('read-only dossiers display all cached translations and original disclosures without making translation requests', async () => {
+  for (const options of [{canEdit: false}, {permission: false}]) {
+    const player = fullPlayer();
+    player.profile_items[0].label_zh = '地区';
+    player.profile_items[0].value_zh = '欧洲';
+    player.open_answers[0].question_translation_zh = '活动反馈';
+    player.open_answers[0].translation_zh = '奖励太慢';
+    player.objective_answers[0].question_translation_zh = '偏好模式';
+    const f = await openFixture({...options, player});
+    assert.equal(f.translationRequests.length, 0);
+    const blocks = f.nodes['report-player-dossier'].querySelectorAll('[data-source-translation]');
+    assert.deepEqual(blocks.map(b => b.querySelector('.source-text').textContent), ['地区', '欧洲', '活动反馈', '奖励太慢', '偏好模式', '排位赛']);
+    for (const block of blocks) {
+      assert.equal(block.querySelector('.orig-toggle').hidden, false);
+      assert.equal(block.querySelector('button'), null);
+    }
+    assert.equal(blocks.some(b => b.querySelector('.orig-text').textContent.includes('UID')), false);
+  }
+});
+
+test('partial failure retains the original and retries only the failed item; unchanged translations hide disclosure', async () => {
+  const f = await openFixture({translate: async (body, count) => ({version: 2, items: body.response_ids.map(response_id =>
+    response_id === '1/r65' && count === 1 ? {response_id, translation_status: 'failed', translation_error: 'call_timeout'}
+      : {response_id, translation_status: 'complete', translation_zh: response_id === '1/r65' ? 'Late rewards' : '中文译文'})})});
+  const block = f.nodes['report-player-dossier'].querySelectorAll('[data-source-translation]').find(b => b.dataset.sourceTranslation === '1/r65');
+  assert.equal(block.querySelector('.source-text').textContent, 'Late rewards');
+  assert.equal(block.querySelector('.orig-toggle').hidden, true);
+  assert.equal(block.querySelector('.source-error').textContent, '翻译超时，请重试');
+  const retry = block.querySelector('button');
+  assert.equal(retry.textContent, '重新翻译');
+  retry.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.translationRequests[1].response_ids, ['1/r65']);
+  assert.equal(block.querySelector('.orig-toggle').hidden, true);
+  assert.equal(retry.hidden, true);
+});
+
+test('offline HTML renders translated profiles, questions and both answer types with original disclosures and verbatim IDs', () => {
+  const sandbox = vm.createContext({el: (tag, cls, text) => {
+    const node = new Element(tag, text);
+    node.className = cls || '';
+    return node;
+  }, button: (label, action) => { const b = new Element('button', label); b.addEventListener('click', action); return b; }});
+  const functions = template.slice(template.indexOf('  function translatedText('), template.indexOf('  function switcher('));
+  vm.runInContext(functions, sandbox);
+  const player = fullPlayer();
+  player.profile_items[0].label_zh = '地区';
+  player.profile_items[0].value_zh = '欧洲';
+  const info = sandbox.playerInfo(player);
+  const allText = node => [node.textContent, ...node.children.flatMap(allText)].join('|');
+  assert.match(allText(info), /Account ID.*verbatim-UID-001/);
+  assert.match(allText(info), /地区.*Region.*欧洲.*Europe/);
+  assert.equal(info.querySelectorAll('.orig-toggle').length, 2);
+  for (const original of [...player.open_answers, ...player.objective_answers]) {
+    const answer = {...original, question_translation_zh: '中文题干', text_zh: '中文作答', text_orig: original.text};
+    const card = sandbox.answerCard(answer);
+    assert.equal(card.querySelectorAll('.orig-toggle').length, 2);
+    assert.match(allText(card), /中文题干/);
+    assert.match(allText(card), /中文作答/);
+  }
+  assert.equal(sandbox.translatedText('Ranked', 'Ranked').querySelectorAll('.orig-toggle').length, 0);
 });
