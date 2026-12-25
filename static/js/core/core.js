@@ -91,6 +91,7 @@ const ROLE_OPTIONS = [
   ['matrix_single', '矩阵单选'],
   ['matrix_multi', '矩阵多选'],
   ['open_text', '开放题'],
+  ['attachment', '附件链接'],
   ['ignore', '忽略此列'],
 ];
 const MATRIX_ROLES = ['matrix_scale', 'matrix_single', 'matrix_multi'];

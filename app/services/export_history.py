@@ -64,7 +64,7 @@ async def prepare_word_history_download(
     """返回 (docx_bytes, safe_title, title)。"""
     entry = get_history_export_entry(history_id, login, version, scope)
     entry_mode = entry.get("mode") or entry.get("plan", {}).get("mode", "")
-    report_md = _prep_export_md(entry.get("report_md", ""), mode=entry_mode)
+    report_md = _prep_export_md(entry.get("report_md", ""), mode=entry_mode, manual=entry.get("kind") == "manual")
     safe = re.sub(r'[\\/:*?"<>|]', "_", entry.get("title", "调研报告"))
     loop = asyncio.get_event_loop()
     docx_bytes = await loop.run_in_executor(None, markdown_to_docx, report_md)
@@ -83,7 +83,7 @@ async def prepare_markdown_history_download(
     if not report_md:
         raise HTTPException(status_code=400, detail="该历史记录没有报告内容")
     entry_mode = entry.get("mode") or entry.get("plan", {}).get("mode", "")
-    report_md = _prep_export_md(report_md, mode=entry_mode)
+    report_md = _prep_export_md(report_md, mode=entry_mode, manual=entry.get("kind") == "manual")
     safe = re.sub(r'[\\/:*?"<>|]', "_", entry.get("title", "调研报告"))
     return report_md.encode("utf-8"), safe, entry.get("title", history_id)
 

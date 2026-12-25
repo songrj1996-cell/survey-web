@@ -6,6 +6,7 @@ import re
 from app.services import llm_cost
 from app.services.llm_model_settings import record_model_snapshot
 from app.core.config import MAX_REPORT_VERSIONS
+from app.core.report_rich_text import inline_text
 from app.core.time_utils import beijing_now_iso
 from app.services.report_modes import is_retired_quick_report, MODE_SNAPSHOT_FIELDS, MODE_OBJECT_FIELDS
 from app.services.report_postwrite_inputs import version_audit_body_index
@@ -414,7 +415,7 @@ def upsert_manual_report_version(
         manual.update(base_version=manual["version"], qa_messages=[], analyst_conv_id="")
     manual.update(
         version=number, kind="manual", instruction="", report_md=report_md,
-        title=_report_title(report_md) or manual["title"], report_status="complete",
+        title=inline_text(_report_title(report_md)) or manual["title"], report_status="complete",
         created_at=created_at or beijing_now_iso(), comparison_validation={},
         qa_context_md=report_md, report_writer_provider="", report_writer_model="",
     )

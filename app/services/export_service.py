@@ -7,6 +7,7 @@ import time
 
 from fastapi import HTTPException
 
+from app.core.report_rich_text import inline_text
 from app.core.runtime_logging import runtime_log
 from app.integrations import feishu_client as feishu_export
 from app.services.feishu_evidence_navigation import prepare_evidence_navigation
@@ -37,6 +38,7 @@ def prepare_feishu_export_data(snapshot: dict, scope: str = "body") -> dict:
     return {
         "report_md": body,
         "evidence_md": full[len(body):],
+        **({"manual": True} if snapshot.get("kind") == "manual" else {}),
         "player_cases": isinstance(audit, dict) and bool(audit),
         "mode": snapshot.get("mode") or plan.get("mode", ""),
         "title": snapshot.get("title") or None,
@@ -45,13 +47,14 @@ def prepare_feishu_export_data(snapshot: dict, scope: str = "body") -> dict:
 
 async def _export_to_feishu(
     report_md: str, login: dict, mode: str = "", title: str | None = None,
-    *, player_cases: bool = False, evidence_md: str = "",
+    *, player_cases: bool = False, evidence_md: str = "", manual: bool = False,
 ) -> str:
     """将报告上传为飞书文档（docx），文档归登录用户所有，并通过机器人发消息通知。"""
-    full = _prep_export_md(report_md, mode=mode)  # 补免责声明 + 去掉 CORE_START/END 标记
+    full = _prep_export_md(report_md, mode=mode, manual=manual)  # 补免责声明 + 去掉 CORE_START/END 标记
     title_m = re.search(r"^#\s+(.+?)$", full, re.MULTILINE)
-    title = _clean_feishu_title(title or (title_m.group(1).strip() if title_m else "调研报告"))
-    body = _prep_feishu_export_md(report_md, mode=mode)
+    heading = title_m.group(1).strip() if title_m else ""
+    title = _clean_feishu_title(inline_text(heading) if not title or title == heading else title)
+    body = _prep_feishu_export_md(report_md, mode=mode, manual=manual)
     callout_sections = _extract_feishu_callout_sections(report_md)
     case_specs = []
     if player_cases:
@@ -83,6 +86,7 @@ async def _export_to_feishu(
         open_id,
         callout_sections=callout_sections,
         apply_report_format=True,
+        **({"preserve_emphasis": True} if manual else {}),
         **({"player_case_specs": case_specs} if case_specs else {}),
         **({"block_navigation": navigation} if navigation else {}),
     )

@@ -45,7 +45,7 @@ _ANALYSIS_FOCUS_FIELDS = frozenset(
 )
 _MATRIX_ROLES = frozenset({"matrix_scale", "matrix_single", "matrix_multi"})
 _SCALE_ROLES = frozenset({"scale", "matrix_scale"})
-_EXCLUDED_ROLE_TOKENS = frozenset({"id", "mlbbid", "ignore"})
+_EXCLUDED_ROLE_TOKENS = frozenset({"id", "mlbbid", "ignore", "attachment"})
 _STANDARD_MODES = frozenset({"", "qualitative", "standard", "survey"})
 
 

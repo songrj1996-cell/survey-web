@@ -1,0 +1,34 @@
+.crew-tabs{margin:0 0 18px}.crew-tabs button span{background:var(--surface-2);border-radius:6px;font-size:11px;padding:2px 6px}
+.crew-groups{display:grid;gap:12px;grid-template-columns:repeat(4,minmax(0,1fr))}
+.crew-groups button{padding:14px;display:flex;gap:10px;align-items:center;text-align:left;min-width:0}
+.crew-groups button:hover,.crew-groups .crew-active{border-color:var(--accent);color:var(--accent);background:var(--soft)}
+.crew-groups .grow{flex:1;min-width:0}.crew-groups .grow b{display:block;line-height:1.45}.crew-groups .hint{margin-top:3px}
+.crew-grid{display:grid;grid-template-columns:clamp(387px,34%,434px) minmax(0,1fr);gap:16px;align-items:start}
+.crew-edit{display:grid;gap:13px;grid-template-columns:minmax(0,1fr);align-content:start}
+.crew-edit .divider{margin:0}.crew-edit .between{gap:6px}.crew-edit .seg button{font-size:12px;padding:5px 12px}
+.crew-edit .btn.link{padding:0;min-height:0;height:auto;font-size:13px}
+.crew-conditions{display:grid;gap:9px}
+.crew-cond{display:grid;align-items:center;grid-template-columns:minmax(114px,1fr) 80px 72px 28px;gap:6px}
+.crew-cond select,.crew-cond .crew-num input[type=number],.crew-schedule select,.crew-schedule input[type=date],.crew-grace input[type=number]{width:100%;min-width:0;padding:6px 8px;font-size:13px;height:36px}
+.crew-cond button{width:28px;height:30px}.crew-num{position:relative}.crew-cond .crew-num input[type=number]{padding-right:25px;appearance:textfield;-moz-appearance:textfield}.crew-num input::-webkit-inner-spin-button{-webkit-appearance:none}
+.crew-num span{font-size:12px;color:var(--muted);position:absolute;right:9px;top:50%;transform:translateY(-50%);pointer-events:none}
+.crew-grace{gap:8px;font-size:13px}.crew-grace input[type=number]{width:72px}.crew-schedule{gap:12px;grid-template-columns:minmax(0,1fr) minmax(159px,1.3fr)}
+.crew-actions{display:flex;gap:10px;margin-top:4px}.crew-actions .btn{flex:auto}
+.crew-results{min-width:0;overflow:hidden}.crew-results .blockHead{padding-bottom:14px}.crew-results .blockHead .hint{margin-top:3px}
+.crew-metrics,.crew-verify{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin:0 20px}
+.crew-metrics button,.crew-verify>div{color:var(--muted);font-size:12px;text-align:left;padding:11px 13px;border-radius:10px;background:var(--surface-2);border:1px solid transparent}
+.crew-metrics button:hover,.crew-metrics button.current{border-color:var(--accent);color:var(--accent);background:var(--soft)}
+.crew-metrics b,.crew-verify b{display:block;color:var(--text);font-size:23px;line-height:1.3;margin-top:3px}
+.crew-metrics .current b,.crew-outcome strong{color:var(--accent)}.crew-verify{grid-template-columns:repeat(3,minmax(0,1fr));margin:0}.crew-verify b{font-size:19px}
+.crew-outcome{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin:15px 20px 0;padding-bottom:15px;border-bottom:1px solid var(--line);font-size:13px}
+.crew-search{padding:14px 20px;gap:8px}.crew-search input[type=search]{width:185px;font-size:13px;height:33px}
+.crew-table{max-height:365px}.crew-table th,.crew-table td{padding:10px 12px}.crew-table th{position:sticky;top:0;z-index:1}
+.crew-table :is(th,td):first-child{padding-left:20px}.crew-table :is(th,td):last-child{padding-right:18px;text-align:right}
+.crew-table td .hint{font-size:12px}.crew-table .hint,.crew-wrap{white-space:normal;overflow-wrap:anywhere;min-width:92px;max-width:228px}
+.crew-low{font-weight:600;color:var(--amber)}.crew-result-foot{padding:13px 20px;border-top:1px solid var(--line)}
+.crew-note{margin:12px 20px 0}.crew-ex{padding:8px;border-bottom:1px solid var(--line);cursor:pointer;overflow-wrap:anywhere}.crew-ex:hover{background:var(--surface-2)}
+@media(max-width:1270px){.crew-groups button{padding:11px;gap:8px}.crew-groups .grow b{font-size:13px}.crew-groups .hint{font-size:11px}.crew-grid{gap:12px}.crew-metrics button{padding:10px 8px}.crew-table :is(td,th){padding-inline:9px}}
+@media(min-width:961px) and (max-width:1160px),(max-width:921px){.crew-grid{grid-template-columns:minmax(0,1fr)}.crew-groups{grid-template-columns:repeat(2,minmax(0,1fr))}.crew-cond{grid-template-columns:minmax(0,2fr) minmax(80px,1fr) minmax(78px,1fr) 28px}.crew-table{max-height:456px}}
+@media(max-width:620px){.crew-tabs{gap:12px}.crew-groups{gap:8px}.crew-groups button{padding:10px}.crew-groups button>:not(.grow){display:none}.crew-metrics{margin:0 12px;gap:5px}.crew-metrics button{font-size:11px;text-align:center;padding:8px 0}.crew-metrics b{font-size:19px}.crew-outcome{margin:12px 12px 0}.crew-search{padding:10px 12px}.crew-search input[type=search]{width:148px}.crew-cond{grid-template-columns:minmax(0,1fr) 69px 60px 23px;gap:4px}.crew-cond select,.crew-cond .crew-num input[type=number]{padding-left:4px;font-size:12px}.crew-cond button{width:23px}.crew-schedule{gap:7px;grid-template-columns:minmax(0,1fr) minmax(140px,1.25fr)}.crew-verify>div{padding:9px}.crew-verify b{font-size:16px}.crew-table :is(td,th):first-child{padding-left:12px}}
+
+@media(min-width:1161px) and (max-width:1359px){.crew-groups button{padding:11px;gap:8px}.crew-groups .hint{font-size:11px}.crew-groups button>svg{display:none}}

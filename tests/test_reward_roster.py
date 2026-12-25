@@ -286,7 +286,7 @@ class RewardRosterRoutePermissionTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(reward_router, "_require_feature", new=AsyncMock(return_value=login)) as require,
             patch.object(reward_router, "get_reward_session", return_value={"id": "session-1"}) as session,
-            patch.object(reward_router, "require_record") as session_access,
+            patch.object(reward_router, "require_import") as session_access,
         ):
             result = await reward_router._require_reward_session(request, "session-1")
 

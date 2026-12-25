@@ -3,6 +3,7 @@
 // ============================================================
 
 $('btn-restart').addEventListener('click', () => {
+  if (currentMode !== 'survey') return;
   if (typeof surveyEntryBusy === 'function' && surveyEntryBusy()) {
     showToast('当前上传或分析设置正在处理，请稍候', 'info');
     return;
@@ -12,21 +13,6 @@ $('btn-restart').addEventListener('click', () => {
     return;
   }
   if (!confirm('确定要重新开始吗？当前会话数据将被清除。')) return;
-  if (currentMode === 'comment') {
-    cmReset();
-    showToast('已重置，请重新上传文件', 'info');
-    return;
-  }
-  if (currentMode === 'reward') {
-    rrReset();
-    showToast('已重置，请重新上传奖励 Excel', 'info');
-    return;
-  }
-  if (currentMode === 'interview') {
-    ivReset();
-    showToast('已重置，请重新上传文件', 'info');
-    return;
-  }
   resetSurveyAnalysis();
   showToast('已重置，请重新上传文件', 'info');
 });
@@ -126,10 +112,11 @@ let currentMode = 'survey'; // 'survey' | 'interview' | 'annotate' | 'comment' |
 
 async function switchMode(mode, {home=false,rewardBatchId=null,fromSurveyNav=false}={}) {
   const leavingPage=mode!==currentMode||home||Boolean(rewardBatchId);
-  if (leavingPage && window.rosterHasDraft?.() && !await window.rosterMayLeave()) return;
+  const isOperations = window.GroupNav?.isPage(mode);
+  if (leavingPage && window.GroupNav && !GroupNav.leave()) return;
   if (leavingPage && window.groupWorkflowHasDraft?.() && !await window.groupWorkflowMayLeave()) return;
   if (window.membersHasDraft?.() && !await window.membersMayLeave()) return;
-  if (window.PlatformPermissions && state.feishu.feature_catalog && !PlatformPermissions.allowed(mode)) return;
+  if (!isOperations && window.PlatformPermissions && state.feishu.feature_catalog && !PlatformPermissions.allowed(mode)) return;
   if (currentMode === 'survey' && mode !== 'survey' && reportInteractionBusy()) {
     showToast('当前报告操作尚未完成，请稍候再切换功能', 'info', 5000);
     return;
@@ -161,9 +148,9 @@ async function switchMode(mode, {home=false,rewardBatchId=null,fromSurveyNav=fal
   annPanels.forEach(p => p.classList.add('panel--hidden'));
   cmPanels.forEach(p => p && p.classList.add('panel--hidden'));
   rrPanels.forEach(p => p && p.classList.add('panel--hidden'));
-  ['group-tasks-panel','roster-sources-panel','reward-batches-panel'].forEach(id => $(id)?.classList.add('panel--hidden'));
-  $('nav-roster')?.classList.toggle('nav-item--active', mode === 'roster');
-  $('btn-restart').style.display = ['annotate','reward','roster'].includes(mode) ? 'none' : '';
+  ['group-tasks-panel','reward-batches-panel'].forEach(id => $(id)?.classList.add('panel--hidden'));
+  $('btn-restart').style.display = isSurvey ? '' : 'none';
+  window.GroupNav?.show(mode);
   if (isSurvey) {
     if (window.ReportJobs?.watching()) {
       window.ReportJobs.showCurrent();
@@ -181,8 +168,6 @@ async function switchMode(mode, {home=false,rewardBatchId=null,fromSurveyNav=fal
     cmGoStep(cmState.currentStep);
   } else if (mode === 'reward') {
     await window.RewardBatches.open({home,batchId:rewardBatchId});
-  } else if (mode === 'roster') {
-    await window.RosterSources.open({home});
   }
   if(home&&!rewardBatchId)document.querySelector('.main').scrollTop=0;
 }
@@ -193,7 +178,6 @@ $('nav-header-interview').addEventListener('click', () => switchMode('interview'
 $('nav-header-annotate').addEventListener('click', () => switchMode('annotate',{home:true}));
 $('nav-header-comment').addEventListener('click', () => switchMode('comment'));
 $('nav-header-reward').addEventListener('click', () => switchMode('reward',{home:true}));
-$('nav-header-roster').addEventListener('click', () => switchMode('roster',{home:true}));
 
 // 设置入口
 $('nav-header-settings').addEventListener('click', async () => {

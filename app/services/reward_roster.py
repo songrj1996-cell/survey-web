@@ -72,18 +72,19 @@ def get_reward_session(session_id: str) -> dict:
         if record and record.get("deleted_at"):
             _SESSIONS.pop(session_id, None)
             raise HTTPException(404, "此表格导入已删除，不能再用于奖励整理")
-        session = _SESSIONS.get(session_id)
-        if not session:
-            session = record
-            if session:
-                session["content"] = workflow_store.read_blob(session_id)
-                if session.get("analysis"):
-                    session["analysis"]["conflict_row_ids"] = set(session["analysis"]["conflict_row_ids"])
-                _SESSIONS[session_id] = session
-        if not session:
+        if not record:
             raise HTTPException(status_code=404, detail="奖励整理任务不存在或已过期，请重新上传 Excel")
-        session["touched_at"] = _now()
-        return session
+        # Peers may update the mapping in another process. Reuse only the upload bytes.
+        cached = _SESSIONS.get(session_id)
+        if cached and cached.get("content_hash") == record.get("content_hash"):
+            record["content"] = cached["content"]
+        else:
+            record["content"] = workflow_store.read_blob(session_id)
+        if record.get("analysis"):
+            record["analysis"]["conflict_row_ids"] = set(record["analysis"]["conflict_row_ids"])
+        record["touched_at"] = _now()
+        _SESSIONS[session_id] = record
+        return record
 
 
 def _display_value(value: object) -> str:
@@ -104,20 +105,31 @@ def _persist_import(session: dict) -> None:
     def save(current):
         if current.get("deleted_at"):
             raise HTTPException(409, "此表格导入已删除，请重新选择来源")
+        if current.get("revision", 0) != record.get("revision", 0):
+            raise HTTPException(409, "其他同事已修改这份导入，请重新打开后核对")
+        record["revision"] = current.get("revision", 0) + 1
         record["content_hash"] = workflow_store.save_blob(session["id"], session["content"])
         current.clear()
         current.update(record)
     workflow_store.mutate("imports", session["id"], save, default={})
+    session.update(revision=record["revision"], content_hash=record["content_hash"])
+
+
+def require_import(session, login, *, write=False):
+    from app.services.feature_access import can_read
+    from app.services.group_access import require_record
+    require_record(session, login, write=write)
+    if not import_is_ready(session) and not can_read(session, login):
+        raise HTTPException(404, "记录不存在或无权访问")
+    return session
 
 
 def delete_import(session_id: str, login) -> dict:
     from app.services.feature_access import require_permission, owner_identity
-    from app.services.group_access import require_record
     require_permission(login, "reward", write=True)
-    # Read access is owner-or-admin; this exception applies only to removing imports.
-    require_record(workflow_store.read("imports", session_id), login)
+    require_import(workflow_store.read("imports", session_id), login, write=True)
     def remove(current):
-        require_record(current, login)
+        require_import(current, login, write=True)
         if not current.get("deleted_at"):
             current.update(deleted_at=beijing_now_iso(timespec="microseconds"), deleted_by=owner_identity(login))
         return {"id": session_id, "deleted": True}

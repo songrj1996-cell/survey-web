@@ -12,10 +12,12 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/style.css?v=116" />
+  <link rel="stylesheet" href="/static/js/features/group-navigation.css?v=1" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
-  <link rel="stylesheet" href="/static/report-sources.css?v=8" />
+  <link rel="stylesheet" href="/static/report-sources.css?v=9" />
   <link rel="stylesheet" href="/static/css/qa.css?v=3" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
+  <link rel="stylesheet" href="/static/mobile-research.css?v=1" />
 </head>
 
 <body>
@@ -122,11 +124,10 @@
           </div>
         </div>
 
-        <div class="nav-item" id="nav-roster"><button type="button" class="nav-item__header" id="nav-header-roster"><svg class="nav-item__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg><span>名单来源</span></button></div>
       </nav>
 
       <div class="sidebar__footer">
-        <button class="sidebar-action sidebar-action--danger" id="btn-restart">
+        <button class="sidebar-action sidebar-action--danger" id="btn-restart" style="display:none">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
             <path d="M3 3v5h5" />
@@ -176,7 +177,9 @@
         <button class="btn btn--ghost" id="btn-report-jobs-history" type="button">历史 / 管理任务</button>
       </section>
       <section class="panel panel--hidden workflow-panel" id="group-tasks-panel" aria-label="质量标注任务"></section>
-      <section class="panel panel--hidden workflow-panel" id="roster-sources-panel" aria-label="名单来源"></section>
+      <section id="group-content" class="panel panel--hidden" aria-label="群组管理">
+        <iframe id="group-frame" title="群组管理"></iframe>
+      </section>
       <section class="panel panel--hidden workflow-panel" id="reward-batches-panel" aria-label="奖励整理"></section>
 
       <!-- STEP 1: Upload -->
@@ -755,7 +758,23 @@
                       <option value="h2">二级标题</option>
                       <option value="h3">三级标题</option>
                     </select>
+                    <span class="report-edit-divider" aria-hidden="true"></span>
                     <button type="button" data-format="bold" aria-pressed="false" aria-label="加粗" title="加粗 (Ctrl+B)">B</button>
+                    <button type="button" data-format="strikeThrough" aria-pressed="false" aria-label="删除线" title="删除线">S</button>
+                    <button type="button" data-format="italic" aria-pressed="false" aria-label="斜体" title="斜体 (Ctrl+I)">I</button>
+                    <button type="button" data-format="underline" aria-pressed="false" aria-label="下划线" title="下划线 (Ctrl+U)">U</button>
+                    <div class="report-edit-color">
+                      <button type="button" data-color-toggle aria-expanded="false" aria-controls="report-edit-palette"
+                        aria-label="字体和背景颜色" title="字体和背景颜色"><span>A</span> ▾</button>
+                      <div id="report-edit-palette" role="group" aria-label="字体和背景颜色" hidden>
+                        <div>字体颜色</div>
+                        <div data-palette="fg"></div>
+                        <div>背景颜色</div>
+                        <div data-palette="bg"></div>
+                        <button type="button" data-color-reset title="清除选区的字体颜色和背景颜色">恢复默认</button>
+                      </div>
+                    </div>
+                    <span class="report-edit-divider" aria-hidden="true"></span>
                     <button type="button" data-format="ul" aria-pressed="false">• 列表</button>
                     <button type="button" data-format="ol" aria-pressed="false">1. 编号</button>
                     <button type="button" data-format="blockquote" aria-pressed="false">❝ 引用</button>
@@ -1706,7 +1725,7 @@
             <span class="rr-selection-count" id="rr-date-selected-count">未选择</span>
           </div>
           <div class="rr-date-tree" id="rr-date-tree"></div>
-          <div class="rr-field-help">只纳入所选日期的奖励；下一步会读取“名单来源”的最新状态，仅发放给在群人员。Excel 原状态仅供对照。<span id="rr-eligible-status" hidden>群内人员</span></div>
+          <div class="rr-field-help">只纳入所选日期的奖励；下一步会按当前名单核对在群状态，仅发放给在群人员。Excel 原状态仅供对照。<span id="rr-eligible-status" hidden>群内人员</span></div>
         </section>
         <section class="rr-surface rr-config-module">
           <div class="rr-config-module__head">
@@ -1949,6 +1968,10 @@
                 <svg class="settings-nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/></svg>
                 <span>成员与权限</span>
               </button>
+              <button type="button" class="settings-nav__item" id="stab-group_log-nav" data-stab="group_log" data-label="群组操作记录" aria-label="群组操作记录" title="群组操作记录" style="display:none">
+                <svg class="settings-nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 2-5M3 3v5h5m4-1v5l3 2"/></svg>
+                <span>群组操作记录</span>
+              </button>
               <button type="button" class="settings-nav__item" id="stab-audit-nav" data-stab="audit" data-label="操作日志" aria-label="操作日志" title="操作日志" style="display:none">
                 <svg class="settings-nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8m-8 5h8m-8 5h5"/></svg>
                 <span>操作日志</span>
@@ -1988,6 +2011,7 @@
               </div>
             </div>
             <div id="stab-content-usage_cost" data-settings-panel style="display:none"></div>
+            <div id="stab-content-group_log" data-settings-panel style="display:none"></div>
             <div id="stab-content-audit" data-settings-panel style="display:none">
               <div class="hist-empty">
                 <div class="spinner" style="margin:0 auto"></div>
@@ -2308,7 +2332,7 @@
   <!-- app.js 已按业务线拆分;顺序固定:core 最先,各 feature 居中(均含原顺序的初始化代码) -->
   <script src="/static/js/core/time.js?v=1"></script>
   <script src="/static/js/core/core.js?v=45"></script>
-  <script src="/static/js/core/feature-permissions.js?v=7"></script>
+  <script src="/static/js/core/feature-permissions.js?v=11"></script>
   <script src="/static/js/core/excel-sheet-picker.js?v=1"></script>
   <script src="/static/js/features/report-sources.js?v=6"></script>
   <script src="/static/js/features/survey.js?v=53"></script>
@@ -2317,23 +2341,24 @@
   <script src="/static/js/features/report-postwrite-review.js?v=11"></script>
   <script src="/static/js/features/admin-cost.js?v=3"></script>
   <script src="/static/js/features/report-charts.js?v=3"></script>
-  <script src="/static/js/features/report-editor.js?v=1"></script>
-  <script src="/static/js/features/report.js?v=91"></script>
+  <script src="/static/js/features/report-editor.js?v=2"></script>
+  <script src="/static/js/features/report.js?v=92"></script>
   <script src="/static/js/features/profile.js?v=5"></script>
-  <script src="/static/js/features/model-settings.js?v=10"></script>
-  <script src="/static/js/features/settings.js?v=51"></script>
+  <script src="/static/js/features/model-settings.js?v=12"></script>
+  <script src="/static/js/features/settings.js?v=53"></script>
   <script src="/static/js/features/history.js?v=45"></script>
   <script src="/static/js/features/interview.js?v=10"></script>
   <script src="/static/js/features/interview-v2.js?v=8"></script>
   <script src="/static/js/features/reward-roster.js?v=5"></script>
-  <script src="/static/js/features/group-tasks.js?v=25"></script>
-  <script src="/static/js/features/roster-sources.js?v=7"></script>
-  <script src="/static/js/features/reward-batches.js?v=11"></script>
+  <script src="/static/js/features/group-tasks.js?v=29"></script>
+  <script src="/static/js/features/group-navigation.js?v=1"></script>
+  <script src="/static/js/features/reward-batches.js?v=15"></script>
   <script src="/static/js/features/report-jobs.js?v=5"></script>
-  <script src="/static/js/features/nav.js?v=49"></script>
+  <script src="/static/js/features/nav.js?v=50"></script>
   <script src="/static/js/features/comment.js?v=29"></script>
 <script src="/static/js/features/annotate.js?v=48"></script>
 <script src="/static/js/features/annotate_review.js?v=4"></script>
+  <script src="/static/js/features/mobile-research.js?v=1"></script>
 </body>
 
 </html>

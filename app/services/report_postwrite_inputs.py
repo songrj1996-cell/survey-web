@@ -7,7 +7,7 @@ import time
 
 import survey_plan
 import survey_stats
-from app.core.column_roles import question_type
+from app.core.column_roles import normalize_attachment_bindings, question_type
 from app.services.report_charts import prepare_scale_distributions
 from app.services.report_modes import analysis_columns, freeze_report_inputs, question_key
 
@@ -32,7 +32,8 @@ def freeze_inputs(source):
     plan = survey_plan.merge_confirmed_into_plan(deepcopy(source_plan or {"parts": []}), columns)
     plan["branch_rules"] = deepcopy(source.get("branch_rules") or [])
     if not plan.get("parts"):
-        plan["parts"] = [{"name": "客观统计", "column_indexes": [c["index"] for c in plan["columns"]]}]
+        plan["parts"] = [{"name": "客观统计", "column_indexes": [c["index"] for c in plan["columns"]
+                         if question_type(c) != "attachment"]}]
     kept_rows, summary = survey_stats.apply_sample_filter(rows, plan)
     if summary["applied"] and not summary["kept_rows"]:
         raise ValueError("全局样本筛选后没有可用答卷，请调整筛选条件或取消筛选。")
@@ -64,9 +65,9 @@ def freeze_inputs(source):
             if preview:
                 scope["condition"] = f"{preview['column_name']} {preview['condition_text']}"
             part_scopes.append(scope)
-    selected = {question_key(c) for c in columns if question_type(c) not in {"id", "mlbbid", "ignore"}}
+    selected = {question_key(c) for c in columns if question_type(c) not in {"id", "mlbbid", "ignore", "attachment"}}
     questions, units, source_questions = [], [], []
-    for ordinal, column in enumerate(source.get("confirmed_columns") or [], 1):
+    for ordinal, column in enumerate(normalize_attachment_bindings(deepcopy(source.get("confirmed_columns") or [])), 1):
         key = question_key(column)
         role = question_type(column)
         indexes = column.get("column_indexes") or [column.get("column_index", column.get("index"))]
@@ -97,11 +98,18 @@ def freeze_inputs(source):
     markdown, _ = survey_stats.compute(rows, plan)
     stats = survey_stats.structured_tables(markdown)
     prepared = {**source, "stats_md": markdown, "stats_blocks": stats}
-    frozen = freeze_report_inputs(prepared, questions=source_questions)
+    frozen = freeze_report_inputs(prepared, questions=source_questions, numbered_rows=numbered_rows)
     packet = {"questions": questions, "source_units": units, "statistics_markdown": markdown, "statistics": stats,
               "players": [f"P{n:05d}" for n in summary["kept_row_numbers"]],
               "research_task": deepcopy(source.get("qualitative_context") or {}), "plan": deepcopy(source_plan or {}),
               "branches": deepcopy(source.get("branch_rules") or [])}
+    attachments = frozen.get("player_attachments")
+    if attachments:
+        packet["player_attachments"] = attachments
+        packet["attachment_guidance"] = (
+            "可按玩家编号（P00015 对应 R15）及 attached_question 所属题目/模块引用真实附件链接。"
+            "报告结构或用户需求涉及附件时，无附件填“未提供”，严禁编造链接。附件不是原文人数核验依据。"
+        )
     if part_scopes:
         packet["part_sample_scopes"] = part_scopes
         packet["sample_scope_guidance"] = (

@@ -1,0 +1,23 @@
+.st-cards,.st-pair{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+.st-pair{grid-template-columns:minmax(0,1.35fr) minmax(0,1fr)}
+.st-cards button,.st-chart button,.st-rank button{font:inherit;text-align:left;cursor:pointer;color:var(--text)}
+.st-cards button{padding:18px 20px;display:grid;gap:8px;color:var(--muted);font-size:13px}
+.st-cards strong{font-size:27px;color:var(--text);font-weight:650;line-height:1.24}
+.st-cards button:not(:disabled):hover{border-color:var(--accent)}
+.st-rank{display:grid;gap:15px;margin-top:20px}
+.st-rank button{display:grid;grid-template-columns:18px minmax(0,1fr) 38px;align-items:center;gap:9px;background:none;border:0;padding:0;font-size:13px}
+.st-rank button>span{color:var(--faint)}
+.st-rank button:hover{color:var(--accent)}
+.st-rank button>div>div:first-child{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin-bottom:6px}
+.st-rank button>b{text-align:right}
+.st-chart{margin:42px 0 37px;height:145px;display:flex;gap:2px;background:repeating-linear-gradient(0deg,var(--line) 0 1px,transparent 1px 25%);border-bottom:1px solid var(--line)}
+.st-chart button{min-width:0;position:relative;display:flex;align-items:flex-end;justify-content:center;padding:0;background:none;border:0;flex:1}
+.st-chart button>span{position:relative;width:57%;max-width:42px;border-radius:6px 6px 0 0;background:color-mix(in srgb,var(--accent) 80%,var(--surface))}
+.st-chart button:hover>span{background:var(--accent)}
+.st-chart b,.st-chart small{position:absolute;left:50%;transform:translateX(-50%);font-size:12px;font-variant-numeric:tabular-nums}
+.st-chart b{top:-22px;font-weight:600}
+.st-chart small{bottom:-24px;color:var(--muted)}
+.st-cards button:disabled,.st-chart button:disabled{cursor:default}
+td.st-title{white-space:normal;overflow-wrap:anywhere;min-width:140px;max-width:340px}
+@media(max-width:1120px){.st-pair{grid-template-columns:minmax(0,1fr)}.st-cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.st-cards{gap:9px}.st-cards button{padding:12px}.st-cards strong{font-size:22px}.st-chart b,.st-chart small{font-size:10px}.st-chart b{transform:translateX(-50%) rotate(-32deg)}.st-chart{margin-top:48px}}

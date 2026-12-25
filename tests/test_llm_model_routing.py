@@ -127,11 +127,12 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         self.network.start()
         self.addCleanup(self.network.stop)
 
-    async def test_all_44_stages_use_their_own_candidate_parameters(self):
+    async def test_all_stages_use_their_own_candidate_parameters(self):
         saved = snapshot()
         collect = AsyncMock(return_value=("synthetic", "test-primary"))
         tasks = saved["configuration"]["tasks"]
-        self.assertEqual(len(tasks), 44)
+        self.assertEqual(len(tasks), 45)
+        self.assertIn("group_operations.announcement_translation", tasks)
         expected_tokens = {key: 4096 + index for index, key in enumerate(tasks)}
         for key, tokens in expected_tokens.items():
             tasks[key]["primary"]["max_tokens"] = tokens

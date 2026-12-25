@@ -56,6 +56,7 @@ class HtmlDriveTests(InteractiveHtmlTestCase):
                     self.response({"file_token": "mock-file"}),
                     self.response(),
                 ]) as post,
+                patch.object(httpx.AsyncClient, "get", return_value=self.response({"items": []})) as lookup,
                 patch.object(httpx.AsyncClient, "patch", side_effect=[self.response(), self.response(code=1)]) as update,
                 patch.object(self.feishu, "runtime_log") as log,
             ):
@@ -80,16 +81,55 @@ class HtmlDriveTests(InteractiveHtmlTestCase):
                 self.assertEqual(bind.args[0], blocks + "file-id")
                 self.assertEqual(bind.kwargs["json"], {"replace_file": {"token": "mock-file"}})
                 self.assertEqual(update.await_count, 2 if child else 1)
+                self.assertEqual(lookup.await_count, 0 if child else 1)
+                self.assertEqual(log.call_args.args[1], "warning")
                 if child:
                     preview = update.await_args_list[1]
                     self.assertEqual(preview.args[0], blocks + "view-id")
                     self.assertEqual(preview.kwargs["json"], {"update_view": {"view_type": 2}})
-                    self.assertEqual(log.call_args.args[1], "warning")
+                    self.assertIn("飞书错误码 1", log.call_args.kwargs["error"])
+                else:
+                    self.assertIn("未找到", log.call_args.kwargs["error"])
                 if owner:
                     transfer = post.await_args_list[-1]
                     self.assertTrue(transfer.args[0].endswith("/drive/v1/permissions/doc-id/members/transfer_owner"))
                     self.assertEqual(transfer.kwargs["params"]["type"], "docx")
                     self.assertEqual(transfer.kwargs["json"], {"member_type": "openid", "member_id": owner})
+
+    async def test_embedded_doc_finds_only_the_bound_files_view_after_binding(self):
+        file = {"block_type": 23, "block_id": "file-id", "parent_id": "unconfirmed-parent"}
+        other = {"block_type": 33, "block_id": "unrelated", "children": ["other-file"]}
+        view = {"block_type": 33, "block_id": "view-id"}
+        for items in (
+            [{**view, "children": ["file-id"]}],
+            [{**view, "children": [file]}],
+            [view, {**file, "parent_id": "view-id"}],
+        ):
+            with (
+                self.subTest(items=items),
+                patch.object(self.feishu, "_app_access_token", return_value="mock"),
+                patch.object(httpx.AsyncClient, "post", side_effect=[
+                    self.response({"document": {"document_id": "doc-id"}}),
+                    self.response({"children": [file]}),
+                    self.response({"file_token": "mock-file"}),
+                ]),
+                patch.object(httpx.AsyncClient, "patch", return_value=self.response()) as update,
+                patch.object(httpx.AsyncClient, "get", side_effect=[
+                    self.response({"items": [other], "has_more": True, "page_token": "next"}),
+                    self.response({"items": items}),
+                ]) as lookup,
+                patch.object(self.feishu, "runtime_log") as log,
+            ):
+                await self.feishu.create_html_embedded_doc_via_bot("合成", b"html")
+                blocks = self.feishu.FEISHU_BASE + "/docx/v1/documents/doc-id/blocks"
+                first, second = lookup.await_args_list
+                self.assertEqual(first.args[0], blocks)
+                self.assertEqual(second.kwargs["params"]["page_token"], "next")
+                bind, preview = update.await_args_list
+                self.assertEqual(bind.kwargs["json"], {"replace_file": {"token": "mock-file"}})
+                self.assertEqual(preview.args[0], blocks + "/view-id")
+                self.assertEqual(preview.kwargs["json"], {"update_view": {"view_type": 2}})
+                log.assert_not_called()
 
     async def test_embedded_doc_requires_successful_binding_and_transfer_before_notifying(self):
         for bind_error in (True, False):
@@ -102,13 +142,19 @@ class HtmlDriveTests(InteractiveHtmlTestCase):
                     self.response({"file_token": "mock-file"}),
                     self.response(code=2),
                 ]) as post,
+                patch.object(httpx.AsyncClient, "get", return_value=self.response(code=1770002)) as lookup,
                 patch.object(httpx.AsyncClient, "patch", return_value=self.response(code=int(bind_error))),
+                patch.object(self.feishu, "runtime_log") as log,
                 patch.object(self.feishu, "send_message_to_user") as notify,
                 patch.object(self.service, "runtime_log"),
                 self.assertRaises(HTTPException) as caught,
             ):
                 await self.service._export_html_doc_to_feishu(b"html", "测试", {"open_id": "synthetic"})
             self.assertEqual(post.await_count, 3 if bind_error else 4)
+            self.assertEqual(lookup.await_count, 0 if bind_error else 1)
+            if not bind_error:
+                self.assertEqual(log.call_args.args[1], "warning")
+                self.assertIn("飞书错误码 1770002", log.call_args.kwargs["error"])
             self.assertEqual(caught.exception.status_code, 502)
             self.assertIn("绑定" if bind_error else "所有权", caught.exception.detail)
             notify.assert_not_awaited()
@@ -359,6 +405,124 @@ class HtmlContentTests(InteractiveHtmlTestCase):
             self.assertIn(f'href="#section-{i}"', page)
         self.assertNotIn("fake-9", page)
 
+    async def test_player_case_cards_keep_clickable_ids_and_clusters(self):
+        sample = frozen_report(
+            "典型玩家案例 | R4：独立反馈。\n\n"
+            "普通分析。\n\n"
+            "> 普通引文。\n>\n> **典型玩家案例 | R4：** 也提及（R1、R2、R3）。\n>\n> 后续引文。\n\n"
+            "典型玩家案例：偏爱简单玩法。\n\n"
+            "- 普通列表项\n- **典型玩家案例**｜R4：列表中的案例。\n"
+        )
+        sample["input_snapshot"]["source_questions"][0]["sources"].append({
+            "response_id": "1/r4", "source_id": "P00004", "text": "合成的第四位玩家答复",
+        })
+        page, players = await self.render(sample)
+        self.assertIn("R4", players)
+        cards = re.findall(r'<section class="report-player-case"[^>]*>(.*?)</section>', page, re.S)
+        self.assertEqual(len(cards), 4)
+        for card in cards:
+            self.assertIn('<span class="report-player-case__label">典型玩家案例</span>', card)
+            self.assertNotRegex(card, "普通分析|普通引文|后续引文|普通列表项")
+        for card in (cards[0], cards[1], cards[3]):
+            self.assertRegex(card, r'<button [^>]*data-player-ref="R4"[^>]*>R4</button>')
+        self.assertIn('data-cluster="R1,R2,R3"', cards[1])
+        self.assertIn("偏爱简单玩法。", cards[2])
+        self.assertRegex(page, r"<blockquote>\s*<p>普通引文。</p>\s*</blockquote>")
+        self.assertRegex(page, r"<blockquote>\s*<p>后续引文。</p>\s*</blockquote>")
+
+    async def test_p_players_share_dossier_keys_and_keep_first_spelling_in_mixed_clusters(self):
+        labels = "P00065, P00097, P00169, P00151"
+        sample = frozen_report(
+            f"P00065、P65 与 R65。\n\n{labels}。\n\n"
+            "（R65/P00065、P00097和R169与P00151及P65等）。\n\n"
+            "AP00486 A_P486 P486b P486_A q1/P486 /P486 _P486 p486 "
+            "`P00486` [P00486](https://example.invalid/P00486)"
+        )
+        sample["input_snapshot"]["source_questions"][0]["sources"].extend([
+            {"response_id": f"1/r{n}", "source_id": f"P{n:05d}", "text": f"合成玩家答复{n}"}
+            for n in (65, 97, 169, 151, 486)
+        ])
+        original = deepcopy(sample)
+        page, players = await self.render(sample)
+        self.assertEqual(list(players), ["R65", "R97", "R169", "R151"])
+        self.assertEqual(players["R65"]["player_label"], "P00065")
+        self.assertEqual(players["R65"]["source_id"], "P00065")
+        for spelling in ("P00065", "P65", "R65"):
+            self.assertIn(f'data-player-ref="{spelling}"', page)
+        self.assertIn('data-cluster="P00065,P00097,P00169,P00151"', page)
+        self.assertIn('data-cluster="R65,P00097,R169,P00151"', page)
+        self.assertIn("P00065 等4人 ▾", page)
+        self.assertIn("4位玩家 ▾", page)
+        self.assertEqual(page.count('class="r-cluster-pill"'), 2)
+        self.assertNotIn('data-player-ref="P00486"', page)
+        self.assertNotIn("R486", players)
+        self.assertEqual(sample, original)
+        self.model.assert_not_called()
+
+    async def test_p_player_case_cards_cover_standalone_mixed_lists_and_follow_up(self):
+        sample = frozen_report(
+            "### 典型玩家案例\n\n- P00065：第一位。\n- R97 玩家第二位。\n\n"
+            "总体而言，普通分析。\n\n"
+            "> **典型玩家案例**\n>\n> P00065：举例：\n>\n> - 具体例子。\n>\n> 这位玩家还补充了一句。\n\n"
+            "典型玩家案例\nP00065：换行的案例。\n\n"
+            "典型玩家案例\n\n- P00065：混合列表。\n- 这条是分析。\n\n"
+            "```text\n典型玩家案例｜P00486：代码。\n```"
+        )
+        sample["input_snapshot"]["source_questions"][0]["sources"].extend([
+            {"response_id": f"1/r{n}", "source_id": f"P{n:05d}", "text": "合成答复"}
+            for n in (65, 97)
+        ])
+        page, players = await self.render(sample)
+        cards = re.findall(r'<section class="report-player-case"[^>]*>(.*?)</section>', page, re.S)
+        self.assertEqual(len(cards), 3)
+        self.assertIn('data-player-ref="P00065"', cards[0])
+        self.assertIn('data-player-ref="R97"', cards[0])
+        self.assertIn("具体例子。", cards[1])
+        self.assertIn("这位玩家还补充了一句。", cards[1])
+        self.assertIn("换行的案例。", cards[2])
+        self.assertNotRegex("".join(cards), "普通分析|混合列表|代码")
+        self.assertEqual(list(players), ["R65", "R97"])
+
+    async def test_unresolved_p_reference_stays_visible_without_hiding_resolved_players(self):
+        sample = frozen_report("P00001, P00002, P00486。")
+        page, players = await self.render(sample)
+        self.assertEqual(list(players), ["R1", "R2"])
+        self.assertNotIn('class="r-cluster-pill"', page)
+        self.assertIn('data-player-ref="P00001"', page)
+        self.assertIn('data-player-ref="P00002"', page)
+        self.assertNotIn('data-player-ref="P00486"', page)
+        self.assertIn(", P00486。", page)
+
+    def test_p_and_r_keys_agree_with_frozen_source_index_without_numeric_rounding(self):
+        for label in ("P00065", "P65", "R00065", "R65"):
+            with self.subTest(label=label):
+                self.assertEqual(self.html._key(label), "R65")
+        large = "123456789012345678901234567890"
+        self.assertEqual(self.html._key("P00" + large), "R" + large)
+
+    async def test_standalone_player_case_boundaries_and_ordinary_quotes(self):
+        sample = frozen_report(
+            "### 典型玩家案例\n\n- R1：第一位。\n- R2 玩家第二位。\n\n"
+            "总体而言，普通分析。\n\n"
+            "> **典型玩家案例**\n>\n> R1：举例：\n>\n> - 具体例子。\n>\n> 这位玩家还补充了一句。\n\n"
+            "典型玩家案例\nR1：换行的案例。\n\n"
+            "典型玩家案例\n\n- R1：混合列表。\n- 这条是分析。\n\n"
+            "这里只是提到典型玩家案例。\n\n> R1：普通引用。\n\n"
+            "```text\n典型玩家案例｜R9：代码。\n```"
+        )
+        page, players = await self.render(sample)
+        cards = re.findall(r'<section class="report-player-case"[^>]*>(.*?)</section>', page, re.S)
+        self.assertEqual(len(cards), 3)
+        self.assertIn('<h3 id="section-1">', cards[0])
+        self.assertIn('href="#section-1"', page)
+        self.assertIn("<ul>", cards[0])
+        self.assertIn('data-player-ref="R2"', cards[0])
+        self.assertIn("具体例子。", cards[1])
+        self.assertIn("这位玩家还补充了一句。", cards[1])
+        self.assertIn("换行的案例。", cards[2])
+        self.assertNotRegex("".join(cards), "普通分析|混合列表|普通引用|代码")
+        self.assertNotIn("R9", players)
+
     def test_suffix_does_not_remove_part_of_a_word(self):
         body = self.html._Body()
         body.feed("<p>_R9，R9_，R01、R2和R3等待补偿。</p>")
@@ -366,7 +530,79 @@ class HtmlContentTests(InteractiveHtmlTestCase):
         self.assertEqual(list(body.refs.values()), ["R01", "R2", "R3"])
         self.assertIn("▾</button>等待补偿。", body.render(body.refs))
 
-    async def test_translation_cache_only_referenced_foreign_open_answers_and_no_mutation(self):
+    async def test_full_width_paper_and_collapsed_player_take_no_reserved_space(self):
+        page, _ = await self.render(frozen_report("## 标题\n\nR1：合成反馈。"))
+        self.assertNotIn("max-width: 780px", page)
+        self.assertNotIn("width: 44px", page)
+        paper = re.search(r"\.exp-paper\s*\{([^}]*)\}", page)[1]
+        self.assertIn("width: 100%", paper)
+        self.assertIn("max-width: none", paper)
+        self.assertNotIn("margin: 0 auto", paper)
+        self.assertRegex(page, r"\.exp-body\s*\{[^}]*flex: 1 1 auto;[^}]*min-width: 0;")
+        self.assertRegex(page, r"\.exp-toc\s*\{[^}]*220px[^}]*flex-shrink: 0;")
+        self.assertRegex(page, r"\.exp-side\s*\{[^}]*width: 400px;[^}]*flex-shrink: 0;")
+        self.assertRegex(page, r'<aside [^>]*id="expSide"[^>]* hidden>')
+        self.assertIn("side.hidden = !open", page)
+        self.assertIn("[hidden] { display: none !important; }", page)
+        self.assertIn("展开玩家档案", page)
+
+    async def test_bulk_pages_overlap_and_queue_time_consumes_neither_page_nor_model_deadline(self):
+        from app.core.llm_context import bind_llm_model_snapshot
+
+        answers = [{"question_key": "1", "question": "体验", "response_id": f"1/r{i}",
+                    "text_orig": "Long synthetic feedback. " * 60} for i in range(16)]
+        started = active = peak = 0
+        third = asyncio.Event()
+
+        async def delayed(messages, **kwargs):
+            nonlocal started, active, peak
+            started += 1
+            active += 1
+            peak = max(peak, active)
+            try:
+                if started == 1:
+                    await third.wait()  # A slow first page must not block the third.
+                if started == 3:
+                    third.set()
+                await asyncio.sleep(0.05)
+                return await self.collect(messages)
+            finally:
+                active -= 1
+
+        key = "quick.evidence_translation"
+        task = {"primary": {"model": "synthetic", "reasoning": "default", "max_tokens": 4096},
+                "fallbacks": [], "timeout_seconds": 0.25, "max_http_attempts": 2}
+        snapshot = {"version": 1, "configuration": {"tasks": {key: task}, "models": [{"id": "synthetic"}]}}
+        self.model.side_effect = delayed
+        with (
+            bind_llm_model_snapshot(snapshot),
+            patch.multiple(self.config, REPORT_SOURCE_TRANSLATION_MAX_ITEMS=1,
+                           REPORT_SOURCE_TRANSLATION_PAGE_TIMEOUT_SECONDS=0.08,
+                           REPORT_SOURCE_TRANSLATION_CONCURRENCY=2, LLM_MODEL_MAX_CONCURRENCY=0),
+        ):
+            await self.html._translate(answers, namespace="synthetic/export", task_key=key)
+        self.assertEqual(peak, 2)
+        self.assertEqual(started, len(answers))
+        for item in answers:
+            self.assertEqual(item.get("text_zh"), "译文 " + item["response_id"])
+
+    async def test_bulk_call_timeout_keeps_original_and_other_pages_complete(self):
+        async def mixed(messages, **kwargs):
+            if json.loads(messages[1]["content"])["sources"][0]["response_id"] == "1/r2":
+                await asyncio.sleep(3)
+            return await self.collect(messages)
+
+        self.model.side_effect = mixed
+        with patch.multiple(self.config, REPORT_SOURCE_TRANSLATION_MAX_ITEMS=1,
+                            REPORT_SOURCE_TRANSLATION_CALL_TIMEOUT_SECONDS=0.1):
+            page, players = await self.render(frozen_report("R2、R3"))
+        slow, other = players["R2"]["open_answers"]
+        self.assertEqual((slow["translation_status"], slow["text_zh"]), ("failed", "Too slow"))
+        self.assertEqual(other["translation_status"], "complete")
+        self.assertEqual(players["R3"]["open_answers"][0]["translation_status"], "complete")
+        self.assertIn("1 条未译", page)
+
+    async def test_translation_cache_only_referenced_foreign_answers_and_no_mutation(self):
         snapshot = frozen_report("引用 R01/R2/R3。")
         before = deepcopy(snapshot)
         with patch.object(self.config, "REPORT_SOURCE_TRANSLATION_MAX_ITEMS", 2):
@@ -378,7 +614,7 @@ class HtmlContentTests(InteractiveHtmlTestCase):
         self.assertEqual(snapshot, before)
         texts = [fragment["text"] for call in self.model.await_args_list
                  for fragment in json.loads(call.args[0][1]["content"])["sources"]]
-        self.assertCountEqual(texts, ["Too slow", "More rewards", "界面 lag"])
+        self.assertCountEqual(texts, ["Too slow", "More rewards", "界面 lag", "Choice A", "Choice B"])
         self.assertNotIn("excluded", page)
         self.assertNotIn("未公开记录", page)
         self.assertNotIn("synthetic-owner", page)
@@ -395,12 +631,53 @@ class HtmlContentTests(InteractiveHtmlTestCase):
         self.assertGreater(self.model.await_count, calls)
 
     async def test_chinese_does_not_even_enter_translation_service(self):
+        sample = frozen_report("R1")
+        sample["input_snapshot"]["source_questions"][2]["sources"][0]["text"] = "选项甲"
         with patch.object(self.translation, "translate_report_source_items") as translate:
-            _, players = await self.render(frozen_report("R1"))
+            _, players = await self.render(sample)
             translate.assert_not_awaited()
         answer = players["R1"]["open_answers"][0]
         self.assertFalse(answer["is_foreign"])
         self.assertEqual(answer["text_zh"], answer["text_orig"])
+        self.model.assert_not_awaited()
+
+    async def test_profiles_questions_and_objective_answers_export_and_warm_the_reader_cache(self):
+        from app.services import survey_service
+
+        sample = frozen_report("P00001 和 R2")
+        questions = sample["input_snapshot"]["source_questions"]
+        questions[0]["question"] = "Event feedback"
+        questions[2]["question"] = "Favorite mode"
+        for source in questions[0]["sources"][:2]:
+            source["profile"] = {"Region": "Europe", "年龄": "25", "备注": "中文 mixed"}
+            source["ids"] = {"Account ID": "verbatim-account-" + source["source_id"]}
+        before = deepcopy(sample)
+        page, players = await self.render(sample)
+        sent = [item for call in self.model.await_args_list
+                for item in json.loads(call.args[0][1]["content"])["sources"]]
+        refs = [item["response_id"] for item in sent]
+        self.assertEqual(refs.count("question/1"), 1)
+        self.assertEqual(refs.count("question/3"), 1)
+        self.assertEqual(sum(ref.startswith("profile_key/") for ref in refs), 1)
+        self.assertNotIn("verbatim-account", json.dumps(sent))
+        self.assertNotIn("Account ID", json.dumps(sent))
+        for player in players.values():
+            item = player["profile_items"][0]
+            self.assertEqual(item["label_zh"], "译文 " + item["label_response_id"])
+            self.assertEqual(item["value_zh"], "译文 " + item["value_response_id"])
+            self.assertEqual(player["open_answers"][0]["question_translation_zh"], "译文 question/1")
+            answer = player["objective_answers"][0]
+            self.assertEqual(answer["question_translation_zh"], "译文 question/3")
+            self.assertEqual(answer["text_zh"], "译文 " + answer["response_id"])
+            self.assertEqual(answer["translation_status"], "complete")
+        self.assertIn("translatedText(item.label, item.label_zh", page)
+        self.assertEqual(sample, before)
+        self.model.reset_mock()
+        self.assertEqual(await self.render(sample), (page, players))
+        with patch.object(survey_service, "_report_source_snapshot", return_value=sample):
+            player = survey_service.get_report_player_dossier("synthetic-id", player="P00001", version=2)
+        self.assertEqual(player["profile_items"][0]["value_zh"], players["R1"]["profile_items"][0]["value_zh"])
+        self.assertEqual(player["objective_answers"][0]["translation_zh"], "译文 3/r1")
         self.model.assert_not_awaited()
 
     async def test_pretranslation_warms_the_exact_reader_and_export_cache_without_mutating_the_report(self):
@@ -423,8 +700,8 @@ class HtmlContentTests(InteractiveHtmlTestCase):
                 if not repeat:
                     texts = [item["text"] for call in self.model.await_args_list
                              for item in json.loads(call.args[0][1]["content"])["sources"]]
-                    self.assertCountEqual(texts, ["Too slow", "More rewards", "界面 lag"])
-                    self.assertEqual(len(list(self.config.REPORT_SOURCE_TRANSLATIONS_DIR.glob("*.json"))), 3)
+                    self.assertCountEqual(texts, ["Too slow", "More rewards", "界面 lag", "Choice A", "Choice B"])
+                    self.assertEqual(len(list(self.config.REPORT_SOURCE_TRANSLATIONS_DIR.glob("*.json"))), 5)
                     self.assertEqual(usage.await_args.kwargs["history_id"], "synthetic-id")
                     self.assertEqual(usage.await_args.kwargs["action"], "证据翻译")
                     self.model.reset_mock()
@@ -452,7 +729,9 @@ class HtmlContentTests(InteractiveHtmlTestCase):
             patch.object(self.html, "require_request_llm_api_key", side_effect=HTTPException(428)) as key,
             patch.object(self.translation, "translate_report_source_items") as translate,
         ):
-            await schedule(frozen_report("R1"), report_id="synthetic-id", request=request)
+            chinese = frozen_report("R1")
+            chinese["input_snapshot"]["source_questions"][2]["sources"][0]["text"] = "选项甲"
+            await schedule(chinese, report_id="synthetic-id", request=request)
             key.assert_not_awaited()
             await schedule(frozen_report("R2"), report_id="synthetic-id", request=request)
             key.assert_awaited_once_with(request)

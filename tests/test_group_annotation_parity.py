@@ -22,7 +22,7 @@ if '--serve' in sys.argv:
 
 from fastapi import HTTPException
 from openpyxl import load_workbook, Workbook
-from test_group_tasks import WorkflowCase, LOGIN, snapshot, entry
+from test_group_tasks import SyntheticSettlementCase, LOGIN, snapshot, entry
 from app.core import config
 from app.schemas.group_tasks import (TaskRules, FeedbackMapping, AnnotationOptions, RunTask,
     ConfirmAI, AIReviewDecision, QualityOverride)
@@ -66,7 +66,7 @@ def seed_results(task, ai=True, quality=False, candidate=True):
     return tasks.task_view(store.read('tasks',task['id']),LOGIN)
 
 
-class AnnotationParityTests(WorkflowCase):
+class AnnotationParityTests(SyntheticSettlementCase):
     def test_shifted_multicolumn_workbooks_review_restore_and_export(self):
         layouts=[(0,[2,4,6,8,10]),(3,[8,16,17,18,19,20,22,23,24]),(5,[0,1,2,3,4,6,7,9,11,13,15,17])]
         for id_col,columns in layouts:

@@ -62,6 +62,7 @@ const STAB_LOADERS = {
   system: loadSystemSettings,
   perms: loadPermsTab,
   audit: loadAuditLogsTab,
+  group_log: () => window.GroupNav.logs(),
   usage_cost: () => window.AdminCostPanel.load(),
 };
 
@@ -73,6 +74,7 @@ const SETTINGS_PAGES = {
   system: ['平台设置', '管理模型目录自动同步与个人查看范围。'],
   perms: ['成员与权限', '维护成员状态和功能授权，核对权限变更记录。'],
   audit: ['操作日志', '查询操作记录，核对时间、结果及失败说明。'],
+  group_log: ['群组操作记录', '查看团队对玩家、排期和违规等记录的修改。'],
   usage_cost: ['全平台费用与预算概览', '按接口平均单价（USD）估算，不代表最终账单。'],
 };
 const SETTINGS_LAST_TAB = 'settings-last-tab';
@@ -1065,11 +1067,12 @@ function formatMemberChangeTime(value) {
 function memberChangeLines(event) {
   const before = event.before, after = event.after || {}, lines = [];
   const features = PlatformPermissions.catalog().flatMap(group => group.children);
-  const name = key => features.find(item => item.key === key)?.label || key;
+  const name = key => key === 'groups' ? '群组管理' : features.find(item => item.key === key)?.label || key;
   const grants = value => {
     const raw = value?.perms || [];
     const pairs = Array.isArray(raw) ? raw.map(key => [key, 'use']) : Object.entries(raw).filter(([, level]) => level);
-    return Object.fromEntries(pairs.map(([key, level]) => [key, features.find(item => item.key === key)?.view_only || ['read', 'readonly', 'read_only'].includes(value?.permission_levels?.[key] || level) ? 'read' : 'use']));
+    const levels = Object.fromEntries(pairs.map(([key, level]) => [key, features.find(item => item.key === key)?.view_only || ['read', 'readonly', 'read_only'].includes(value?.permission_levels?.[key] || level) ? 'read' : 'use']));
+    return Object.fromEntries(PlatformPermissions.memberGrants(Object.keys(levels), levels).map(key => [key, levels[key] || 'use']));
   };
   const previous = grants(before), current = grants(after);
   const describe = (key, source) => name(key) + (source[key] === 'read' ? '（仅查看）' : '');
@@ -1091,16 +1094,20 @@ function renderMemberEditor() {
   if(!user){target.innerHTML='<div class="workflow-empty">选择成员编辑，或新增成员。</div>';return;}
   const existing=memberUi.users.some(item=>item.email===user.email),locked=user.is_admin;
   target.innerHTML=`<section class="workflow-card"><h3>${existing?'编辑成员':'新增成员'}</h3><label class="workflow-field">显示姓名<input id="member-name" value="${esc(user.name||'')}" ${locked?'disabled':''}></label><label class="workflow-field">唯一账号（飞书邮箱或 Open ID）<input id="member-email" value="${esc(user.email||'')}" ${existing?'disabled':''} placeholder="邮箱或 ou_…"></label><label><input id="member-enabled" type="checkbox" ${user.enabled?'checked':''} ${locked?'disabled':''}> 启用成员</label>
-    <div id="member-permission-tree"></div>${Object.values(user.permission_levels||{}).includes('read')?'<p class="workflow-notice">历史只读限制继续保留；勾选功能不会将它升级为可修改。</p>':''}<section class="member-effect"><h3>授权效果</h3><div id="member-effect"></div><details id="member-preview"><summary>预览成员菜单</summary><div id="member-preview-menus"></div><p class="workflow-muted">仅预览菜单与操作权限，不切换账号或读取该成员的业务数据。</p></details></section>${locked?'<p class="workflow-muted">管理员身份由平台配置保护，不能在此修改。</p>':'<div class="workflow-toolbar"><span id="member-save-state" class="workflow-muted"></span><button class="btn btn--primary" id="member-save" disabled>保存修改</button><button class="btn btn--ghost" id="member-cancel" disabled>撤销修改</button></div>'}</section>`;
-  PlatformPermissions.tree($('member-permission-tree'),user.perms||[],!!locked);
+    <div id="member-permission-tree"></div>${Object.values(user.permission_levels||{}).includes('read')?'<p class="workflow-notice">历史只读权限保留。单独开通完整群组管理时，会请你确认是否替换旧的群组权限。</p>':''}<section class="member-effect"><h3>授权效果</h3><div id="member-effect"></div><details id="member-preview"><summary>预览成员菜单</summary><div id="member-preview-menus"></div><p class="workflow-muted">仅预览菜单与操作权限，不切换账号或读取该成员的业务数据。</p></details></section>${locked?'<p class="workflow-muted">管理员身份由平台配置保护，不能在此修改。</p>':'<div class="workflow-toolbar"><span id="member-save-state" class="workflow-muted"></span><button class="btn btn--primary" id="member-save" disabled>保存修改</button><button class="btn btn--ghost" id="member-cancel" disabled>撤销修改</button></div>'}</section>`;
+  PlatformPermissions.tree($('member-permission-tree'),user.perms||[],!!locked,user.permission_levels);
+  const originalGrants = PlatformPermissions.memberGrants(user.perms || [], user.permission_levels);
+  const legacyGroup = $('member-permission-tree').querySelector('[data-permission="groups"]')?.indeterminate;
   const updateEffect = () => {
     const draft={...user,name:$('member-name').value.trim(),enabled:$('member-enabled').checked,perms:PlatformPermissions.selected($('member-permission-tree'))};
     const original=memberUi.users.find(item=>item.email===user.email);
-    const changed=!existing||draft.name!==original.name||draft.enabled!==original.enabled||JSON.stringify([...draft.perms].sort())!==JSON.stringify([...(original.perms||[])].sort());
+    const changed=!existing||draft.name!==original.name||draft.enabled!==original.enabled||JSON.stringify([...draft.perms].sort())!==JSON.stringify([...originalGrants].sort());
     memberUi.dirty=!locked&&changed;
     const changes=memberChangeLines({before:existing?original:null,after:draft});
-    $('member-effect').innerHTML=`<p>${draft.enabled?`已开放 ${draft.perms.length} 项功能。`:'已停用：保留配置和历史记录，不能使用平台功能。'}</p><p class="workflow-muted">${locked?'管理员可查看全员记录；其他人的业务记录保持只读。':'默认处理自己的业务记录；既有账号的查看范围和只读限制保持原设置。'}</p>${memberUi.dirty?`<details open><summary>待保存变更</summary><ul>${changes.map(line=>`<li>${esc(line)}</li>`).join('')}</ul></details>`:''}`;
-    $('member-preview-menus').innerHTML=draft.enabled?PlatformPermissions.catalog().map(group=>{const allowed=group.children.filter(item=>(locked||!item.admin_only)&&draft.perms.includes(item.key));return allowed.length?`<section><strong>${esc(group.label)}</strong><ul>${allowed.map(item=>`<li>${esc(item.label)}${item.view_only||draft.permission_levels?.[item.key]==='read'?' · 仅查看':''}</li>`).join('')}</ul></section>`:'';}).join('')||'<p>尚未开放任何功能。</p>':'<p>账号已停用，不展示功能菜单。</p>';
+    $('member-effect').innerHTML=`<p>${draft.enabled?`已开放 ${draft.perms.length} 项功能。`:'已停用：保留配置和历史记录，不能使用平台功能。'}</p><p class="workflow-muted">${draft.enabled && draft.perms.includes('groups')?'可查看和处理全部群组事务，保存的修改对所有有群组管理权限的同事可见。':'其他业务的查看范围和只读限制保持原设置。'}</p>${memberUi.dirty?`<details open><summary>待保存变更</summary><ul>${changes.map(line=>`<li>${esc(line)}</li>`).join('')}</ul></details>`:''}`;
+    $('member-preview-menus').innerHTML=draft.enabled?PlatformPermissions.catalog().map(group=>{
+      if(group.key==='groups' && draft.perms.includes('groups')) return '<section><strong>群组管理</strong><p>全部群组功能 · 团队共同维护</p></section>';
+      const allowed=group.children.filter(item=>(locked||!item.admin_only)&&draft.perms.includes(item.key));return allowed.length?`<section><strong>${esc(group.label)}</strong><ul>${allowed.map(item=>`<li>${esc(item.label)}${item.view_only||draft.permission_levels?.[item.key]==='read'?' · 仅查看':''}</li>`).join('')}</ul></section>`:'';}).join('')||'<p>尚未开放任何功能。</p>':'<p>账号已停用，不展示功能菜单。</p>';
     if(!locked){$('member-save').disabled=!changed;$('member-cancel').disabled=!changed;$('member-save-state').textContent=changed?'修改尚未保存':'当前配置已保存';}
   };
   target.oninput=updateEffect;target.onchange=updateEffect;updateEffect();
@@ -1136,6 +1143,7 @@ function renderMemberEditor() {
     const body={name:$('member-name').value.trim(),email:$('member-email').value.trim(),enabled:$('member-enabled').checked,perms:PlatformPermissions.selected($('member-permission-tree'))};
     if(!body.name||!body.email){showToast('请填写显示姓名和唯一账号','error');return;}
     if(body.enabled&&!body.perms.length){showToast('启用成员至少需要一项功能权限','error');return;}
+    if(legacyGroup && body.perms.includes('groups') && !await window.workflowConfirm('确定将这位成员的原有群组权限改为完整权限？该成员将能查看并编辑所有群组的记录，包含违规截图、备注、质量标注和奖励。','开通群组管理'))return;
     const button=$('member-save');button.disabled=true;
     if(existing)$('member-delete').disabled=true;
     try{
@@ -2041,8 +2049,8 @@ async function loadSystemSettings(section = 'system') {
       </div>
     ` : data.group_management_preferences ? `
       <div class="uitext-card">
-        <div class="uitext-card__label">群组管理 · 个人查看范围</div>
-        <div class="prompt-card__desc">仅对当前管理员账号生效。勾选后，质量标注、奖励导入、其他奖励和奖励批次仅显示自己创建的记录；取消后可查看并操作全部记录。共享名单配置仍可使用，已启动的后台标注继续执行。</div>
+        <div class="uitext-card__label">质量标注与奖励整理 · 个人查看范围</div>
+        <div class="prompt-card__desc">仅对当前管理员账号生效。勾选后，质量标注、奖励导入、其他奖励和奖励批次仅显示自己创建的记录；取消后可查看并操作全部记录。这个筛选不改变团队授权，也不影响共同维护的名单、排期、备注和违规记录。</div>
         <label class="setting-toggle">
           <input type="checkbox" id="setting-group-only-self" data-revision="${data.group_management_preferences.revision}" ${data.group_management_preferences.only_self ? 'checked' : ''} />
           <span>仅看自己</span>
@@ -2077,12 +2085,12 @@ async function saveGroupManagementScope(input) {
     window.dispatchEvent(new Event('group-management-scope-changed'));
     // Notify other tabs without storing identity or business records in the browser.
     try { localStorage.setItem('group-management-scope-updated', String(Date.now())); } catch {}
-    showToast(data.only_self ? '已保存：群组管理仅看自己' : '已保存：群组管理查看全部', 'success');
+    showToast(data.only_self ? '质量标注与奖励整理已切换为仅看自己' : '质量标注与奖励整理已切换为查看全部', 'success');
   } catch (e) {
     input.checked = !requested;
     // A lost response does not prove that the server rejected the save.
     window.dispatchEvent(new Event('group-management-scope-changed'));
-    showToast(`保存群组管理查看范围失败：${e.message}；请重新打开设置核对已保存范围`, 'error');
+    showToast(`保存质量标注与奖励整理查看范围失败：${e.message}；请重新打开设置核对已保存范围`, 'error');
   } finally { input.disabled = false; }
 }
 

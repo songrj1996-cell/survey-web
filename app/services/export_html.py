@@ -10,11 +10,13 @@ import json
 from pathlib import Path
 import re
 from string import Template
+from xml.etree import ElementTree as ET
 
 from fastapi import HTTPException
 import markdown
 
 from app.core import config
+from app.core.report_rich_text import PALETTE_CSS, ReportInlineExtension, color_attributes
 from app.core.runtime_logging import runtime_log
 from app.services import report_source_translation as translation
 from app.services.auth import _current_login
@@ -25,22 +27,29 @@ from app.services.report_modes import (
     _source_player_number,
     is_retired_quick_report,
     prepare_report_markdown,
-    report_player_dossier,
+    report_player_dossier, dossier_translation_bindings,
 )
 from app.services.report_postwrite_inputs import is_postwrite
-from app.services.report_render import _prep_export_md
+from app.services.question_detect import extract_attachment_urls
+from app.services.report_render import (
+    _CASE_ANALYSIS, _CASE_EXAMPLE_LEAD, _CASE_FOLLOW_UP, _CASE_LABEL,
+    _prep_export_md,
+)
 
 
 # Match report-sources.js. A slash is valid *between* references, never in q1/R2.
 _SEQUENCE = re.compile(
-    r"(?<![A-Za-z0-9_/])R([0-9]+)(?![A-Za-z0-9_])(?:\s*[、，,/和与及]\s*R[0-9]+(?![A-Za-z0-9_]))*"
+    r"(?<![A-Za-z0-9_/])[RP]([0-9]+)(?![A-Za-z0-9_])(?:\s*[、，,/和与及]\s*[RP][0-9]+(?![A-Za-z0-9_]))*"
 )
-_PLAYER = re.compile(r"R[0-9]+")
+_PLAYER = re.compile(r"[RP][0-9]+")
 _TRAILING_DENG = re.compile(r"\s*等(?=$|[\s，。、；：！？,.!?:;）)])")
 _CORE = re.compile(r"^(?:[一二三四五六七八九十0-9]+[、.．)）]\s*)?核心结论[:：]?$")
+_CASE_PREFIX = re.compile(r"^\s*典型玩家案例(?:\s*[:：｜|]\s*(?=\S)|\s*\n\s*(?=[RP]\d+)|(?:\s*[:：])?\s*$)")
+# Match report.js here without changing other export formats' case grouping.
+_CASE_PERSON = re.compile(r"^[RP][0-9]+(?:\s*[:：｜|]|\s*(?:号)?玩家|\s+)", re.IGNORECASE)
 _TAGS = frozenset(
-    "h1 h2 h3 h4 h5 h6 p strong b em i del s br hr ul ol li blockquote pre code "
-    "table thead tbody tr th td sup sub".split()
+    "h1 h2 h3 h4 h5 h6 p strong b em i del s u span br hr ul ol li blockquote pre code "
+    "table thead tbody tr th td sup sub a".split()
 )
 _SOURCE_ONLY = re.compile(r"<!-- sources -->(.*?)<!-- /sources -->", re.S)
 _PRETRANSLATIONS: set[asyncio.Task] = set()
@@ -78,6 +87,135 @@ class _Citation:
         return _PLAYER.sub(single, escape(self.original))
 
 
+def _strip_case_prefix(element, length):
+    """Consume only the leading label, even when emphasis spans the player ID."""
+    text = element.text or ""
+    element.text = text[length:]
+    length -= len(text)
+    for child in list(element):
+        if length <= 0:
+            break
+        length = _strip_case_prefix(child, length)
+        if length >= 0:
+            tail = child.tail or ""
+            element.remove(child)
+            element.text = tail[length:]
+            length -= len(tail)
+    # The prefix can end immediately before a button inside <strong>.
+    return -1 if length == 0 and len(element) else length
+
+
+def _case_box(first, prefix):
+    _strip_case_prefix(first, prefix.end())
+    label = ET.Element("span", {"class": "report-player-case__label"})
+    label.text, label.tail, first.text = _CASE_LABEL, first.text, None
+    first.insert(0, label)
+    return ET.Element("section", {"class": "report-player-case", "aria-label": _CASE_LABEL})
+
+
+def _case_list(block, examples):
+    items = ["".join(item.itertext()).strip() for item in block.findall("li")]
+    if items and all(_CASE_PERSON.match(text) for text in items):
+        return True
+    if not examples or not items:
+        return False
+    for item in block.iter("li"):
+        text = "".join(item.itertext()).strip()
+        if not text or _CASE_PERSON.match(text) or text.startswith(_CASE_LABEL):
+            return False
+        if any(_CASE_ANALYSIS.match(line.strip()) for line in text.splitlines()):
+            return False
+    return True
+
+
+def _case_end(parent, end, inline):
+    has_player = bool(_CASE_PERSON.match(inline))
+    examples = has_player and _CASE_EXAMPLE_LEAD.search(inline)
+    while end < len(parent):
+        block = parent[end]
+        if block.tag == "p":
+            text = "".join(block.itertext()).strip()
+            if not (_CASE_PERSON.match(text) or has_player and _CASE_FOLLOW_UP.match(text)):
+                break
+            examples = _CASE_EXAMPLE_LEAD.search(text)
+        elif block.tag in ("ol", "ul") and _case_list(block, examples):
+            examples = False
+        else:
+            break
+        has_player = True
+        end += 1
+    return end
+
+
+def _group_player_cases(parent):
+    i = 0
+    while i < len(parent):
+        first = parent[i]
+        i += 1
+        if first.tag == "blockquote":
+            _group_player_cases(first)
+            if not any(child.get("class") == "report-player-case" for child in first):
+                continue
+            # Preserve runs of ordinary quotations on either side of a marked case.
+            parts = []
+            quote = ET.Element("blockquote")
+            quote.text = first.text
+            for child in first:
+                if child.get("class") == "report-player-case":
+                    if len(quote) or (quote.text or "").strip():
+                        parts.append(quote)
+                    parts.append(child)
+                    quote = ET.Element("blockquote")
+                else:
+                    quote.append(child)
+            if len(quote):
+                parts.append(quote)
+            parts[-1].tail = (parts[-1].tail or "") + (first.tail or "")
+            parent[i - 1:i] = parts
+            i += len(parts) - 1
+        elif first.tag == "section":
+            _group_player_cases(first)
+        elif first.tag in ("p", "h1", "h2", "h3", "h4", "h5", "h6"):
+            text = "".join(first.itertext())
+            if not (prefix := _CASE_PREFIX.match(text)):
+                continue
+            inline = text[prefix.end():].strip()
+            end = _case_end(parent, i, inline)
+            if inline or end > i:
+                box = _case_box(first, prefix)
+                box.extend(parent[i - 1:end])
+                parent[i - 1:end] = [box]
+
+
+def _player_case_html(content):
+    if _CASE_LABEL not in content:
+        return content
+    # Only parse the inert output of _Body, never raw Markdown or user HTML.
+    xhtml = re.sub(r"<br>\n?", "<br/>\n", content).replace("<hr>", "<hr/>")
+    try:
+        root = ET.fromstring(f"<article>{xhtml}</article>")
+    except ET.ParseError:
+        return content
+    _group_player_cases(root)
+    for item in root.findall(".//li"):
+        first = item[0] if len(item) and item[0].tag == "p" else item
+        # A nested list item cannot supply its parent's label.
+        text = first.text or ""
+        for child in first:
+            if child.tag in ("ul", "ol", "p", "blockquote", "table", "pre"):
+                break
+            text += "".join(child.itertext()) + (child.tail or "")
+        if (prefix := _CASE_PREFIX.match(text)) and text[prefix.end():].strip():
+            box = _case_box(first, prefix)
+            box.text, item.text = item.text, None
+            box.extend(item)
+            item[:] = [box]
+            item.set("class", "report-player-case-list-item")
+    if root.find(".//section[@class='report-player-case']") is None:
+        return content
+    return ET.tostring(root, encoding="unicode", method="html").removeprefix("<article>").removesuffix("</article>")
+
+
 class _Body(HTMLParser):
     """Rebuild Markdown using inert tags only. Read IDs from the same visible text we render."""
 
@@ -110,7 +248,12 @@ class _Body(HTMLParser):
             if tag != "h1":
                 self.parts.append(f'<{tag} id="section-{len(self.toc) + 1}">')
                 return
-        self.parts.append(f"<{tag}>")
+        safe_attrs = color_attributes(attrs) if tag == "span" else ""
+        if tag == "a":
+            href = dict(attrs).get("href") or ""
+            if re.match(r"^https?://", href, re.I) and extract_attachment_urls(href) == [href]:
+                safe_attrs = f' href="{escape(href)}" target="_blank" rel="noopener noreferrer"'
+        self.parts.append(f"<{tag}{safe_attrs}>")
 
     def handle_endtag(self, tag):
         if self.skip:
@@ -141,9 +284,21 @@ class _Body(HTMLParser):
             return
         if self.heading:
             self.heading[2].append(data)
-        if self.literal or "R" not in data:
+        if self.literal:
             self.parts.append(escape(data))
             return
+        cursor = 0
+        for match in re.finditer(r"https?://[^\s<>\"'，,；;、]+", data, re.I):
+            urls = extract_attachment_urls(match[0])
+            if not urls:
+                continue
+            self._append_player_text(data[cursor:match.start()])
+            url = urls[0]
+            self.parts.append(f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{escape(url)}</a>')
+            cursor = match.start() + len(url)
+        self._append_player_text(data[cursor:])
+
+    def _append_player_text(self, data):
         cursor = 0
         for match in _SEQUENCE.finditer(data):
             labels = {}
@@ -168,8 +323,8 @@ class _Body(HTMLParser):
         self.parts.append(escape(data[cursor:]))
 
     def render(self, players):
-        return "".join(part if isinstance(part, str) else part.render(players)
-                       for part in self.parts) + ("</section>" if self.core else "")
+        content = "".join(part if isinstance(part, str) else part.render(players) for part in self.parts)
+        return _player_case_html(content + ("</section>" if self.core else ""))
 
 
 def _dossiers(snapshot, refs):
@@ -193,15 +348,13 @@ def _dossiers(snapshot, refs):
 
     players = {}
     for key, spelling in refs.items():
-        if key not in indexed:
-            continue
-        scoped = {"input_snapshot": {**frozen, "source_questions": indexed[key]}}
+        scoped = {"input_snapshot": {**frozen, "source_questions": indexed.get(key, [])}}
         player = report_player_dossier(scoped, key)
         if player["found"]:
             players[key] = {
                 "player_label": spelling,
                 **{field: player[field] for field in (
-                    "source_id", "source_row", "ids", "profile", "open_answers", "objective_answers"
+                    "source_id", "source_row", "ids", "profile", "profile_items", "open_answers", "objective_answers", "unattached_attachments"
                 )},
             }
     return players
@@ -209,9 +362,11 @@ def _dossiers(snapshot, refs):
 
 def _prepare(snapshot):
     mode = snapshot.get("mode") or (snapshot.get("plan") or {}).get("mode", "")
-    md = _prep_export_md(prepare_report_markdown(snapshot, "body"), mode=mode)
+    md = _prep_export_md(prepare_report_markdown(snapshot, "body"), mode=mode, manual=snapshot.get("kind") == "manual")
     body = _Body()
-    body.feed(markdown.markdown(md, extensions=["tables", "sane_lists", "fenced_code", "nl2br"]))
+    body.feed(markdown.markdown(md, extensions=[
+        "tables", "sane_lists", "fenced_code", "nl2br", ReportInlineExtension(),
+    ]))
     body.close()
     players = _dossiers(snapshot, body.refs)
     title = str(snapshot.get("title") or body.title or "调研报告").strip() or "调研报告"
@@ -225,9 +380,11 @@ async def _cache_only(*args, **kwargs):
 
 @model_operation
 async def _translate(answers, *, namespace, task_key, cache_only=False, background=False):
-    size = config.REPORT_SOURCE_TRANSLATION_MAX_ITEMS
-    for start in range(0, len(answers), size):
-        batch = answers[start:start + size]
+    # Leave room for long answers split across multiple model inputs.
+    size = min(config.REPORT_SOURCE_TRANSLATION_MAX_ITEMS,
+               max(1, config.REPORT_SOURCE_TRANSLATION_MAX_BATCHES // 2))
+
+    async def translate_page(batch):
         try:
             sources = [
                 {"question_key": item["question_key"], "question": item["question"],
@@ -235,31 +392,47 @@ async def _translate(answers, *, namespace, task_key, cache_only=False, backgrou
                 for item in batch
             ]
             results = await translation.translate_report_source_items(
-                sources, namespace=namespace, task_key=task_key,
+                sources, namespace=namespace, task_key=task_key, bulk=True,
                 collect=_cache_only if cache_only else None,
             )
         except Exception as exc:
             runtime_log("玩家原文预翻译" if background else "HTML 导出", "warning",
                         "本批译文暂不可用，已保留原文", error_type=type(exc).__name__)
-            continue
+            return
         for answer, result in zip(batch, results):
             if result.get("translation_status") == "complete" and result.get("translation_zh"):
                 answer["text_zh"] = result["translation_zh"]
                 answer["translation_status"] = "complete"
+                for target, field in answer.get("_destinations", []):
+                    target[field] = "complete" if field == "translation_status" else result["translation_zh"]
+
+    await asyncio.gather(*(translate_page(answers[start:start + size])
+                           for start in range(0, len(answers), size)))
 
 
 def _foreign_answers(players):
-    """Only the detached dossier answers are annotated, never frozen report data."""
-    foreign = []
+    """Annotate detached display data and deduplicate shared labels/questions."""
+    foreign = {}
     for player in players.values():
-        for answer in player["open_answers"]:
-            text = answer.pop("text")
+        # Export labels may preserve P00014; translation IDs always use canonical R14.
+        canonical = {**player, "player_label": f"R{_source_player_number(player)}"}
+        bindings = dossier_translation_bindings(canonical)
+        player["profile_items"] = canonical["profile_items"]
+        for answer in player["open_answers"] + player["objective_answers"]:
+            text = answer["text"]
             is_foreign = not translation._already_chinese(text)
-            answer.update(text_orig=text, text_zh=text, is_foreign=is_foreign,
+            answer.update(text_orig=text, text_zh=answer.get("translation_zh") or text, is_foreign=is_foreign,
                           translation_status="failed" if is_foreign else "complete")
-            if is_foreign:
-                foreign.append(answer)
-    return foreign
+        for source, target, field in bindings:
+            ref = source["response_id"]
+            entry = foreign.setdefault(ref, {**source, "text_orig": source["text"],
+                                            "translation_status": "failed", "_destinations": []})
+            entry["_destinations"].append((target, field))
+            if field == "translation_zh":
+                entry["_destinations"].append((target, "text_zh"))
+                # Keep the legacy answer status used by the offline viewer.
+                entry["_destinations"].append((target, "translation_status"))
+    return list(foreign.values())
 
 
 async def _translation_key(snapshot, request):
@@ -281,7 +454,7 @@ async def _fill_translations(players, snapshot, report_id, title, request, *, ba
     options = dict(namespace=namespace, task_key=business_model_key("evidence_translation", snapshot),
                    background=background)
     if not background:
-        runtime_log("HTML 导出", "progress", f"正在检查译文缓存，补齐 {len(foreign)} 条外语开放题的中文译文")
+        runtime_log("HTML 导出", "progress", f"正在检查译文缓存，补齐 {len(foreign)} 条玩家档案外语内容的中文译文")
     try:
         if request is None:
             await _translate(foreign, **options)
@@ -307,9 +480,9 @@ async def _fill_translations(players, snapshot, report_id, title, request, *, ba
         runtime_log("HTML 导出", "warning", "无法补齐全部译文，缺失处已保留原文", error_type=type(exc).__name__)
     failed = sum(answer["translation_status"] == "failed" for answer in foreign)
     if failed and background:
-        runtime_log("玩家原文预翻译", "warning", f"{failed} 条开放题未能提前翻译，查看或导出时可重试")
+        runtime_log("玩家原文预翻译", "warning", f"{failed} 条玩家档案内容未能提前翻译，查看或导出时可重试")
     elif failed:
-        runtime_log("HTML 导出", "warning", f"{failed} 条开放题没有可用译文，已在文件中标明并保留原文")
+        runtime_log("HTML 导出", "warning", f"{failed} 条玩家档案内容没有可用译文，已保留原文")
     return failed
 
 
@@ -356,7 +529,7 @@ def _document(title, version, body, players, failed):
     toc = "".join(body.toc) or '<li><a class="exp-toc__link" href="#report">报告正文</a></li>'
     return Template(template).substitute(
         title=escape(title), meta=escape(" · ".join(meta)), toc=toc, body=body.render(players),
-        players=embedded,
+        players=embedded, palette_css=PALETTE_CSS,
     ).encode("utf-8")
 
 

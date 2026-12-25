@@ -3,10 +3,11 @@
 纯逻辑:给定 rows/headers,推断每列题型、构建发给 LLM 的题型识别 query。被 survey 与 annotate 共用。
 """
 import re
+from urllib.parse import urlsplit
 from collections import Counter
 from collections.abc import Iterable
 
-from app.core.column_roles import is_profile_grouping, normalize_profile_fields, question_type
+from app.core.column_roles import column_indexes, is_profile_grouping, normalize_attachment_bindings, normalize_profile_fields, question_type
 from app.core.ranking import diagnose_matrix_ranking
 
 
@@ -20,6 +21,7 @@ ROLE_LABEL_MAP = {
     "matrix_single": "矩阵单选",
     "matrix_multi":  "矩阵多选",
     "open_text":     "开放题",
+    "attachment":    "附件链接",
     "ignore":        "忽略此列",
 }
 
@@ -66,12 +68,89 @@ _CONTACT_VALUE = re.compile(
     re.IGNORECASE,
 )
 
+_ATTACHMENT_HEADER = re.compile(
+    r"附件|上传|截图|录屏|视频|图片|文件|\b(?:attachments?|uploads?|screenshots?|videos?|images?|files?|media)\b", re.I,
+)
+_ATTACHMENT_URL = re.compile(r"https?://[^\s<>\"'，,；;、]+", re.I)
+_ATTACHMENT_PLACEHOLDER = re.compile(
+    r"(?:未提供|没有|无附件|not provided|no attachments?|" + _IDENTIFIER_PLACEHOLDER.pattern + r")", re.I,
+)
+_URL_TRAILING = ".,;:!?)]}，。；：！？）】》”’"
+_URL_SEPARATORS = re.compile(r"[\s,，;；、|()\[\]{}<>.。!?！？:：\-–—]*")
+
+
+def extract_attachment_urls(value: str) -> list[str]:
+    """Extract HTTP(S) links in stable order, ignoring surrounding separators."""
+    urls = []
+    for match in _ATTACHMENT_URL.finditer(str(value or "")):
+        url = match[0].rstrip(_URL_TRAILING)
+        try:
+            valid = bool(urlsplit(url).hostname)
+        except ValueError:
+            valid = False
+        if valid and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def _media_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    domains = ("drive.google.com", "dropbox.com", "onedrive.live.com", "1drv.ms", "sharepoint.com",
+               "pan.baidu.com", "aliyundrive.com", "alipan.com", "imgur.com", "ibb.co", "imgbb.com", "postimg.cc")
+    return (any(host == domain or host.endswith("." + domain) for domain in domains)
+            or (host == "docs.google.com" and parsed.path.startswith("/file/"))
+            or (any(host == domain or host.endswith("." + domain) for domain in ("feishu.cn", "larksuite.com"))
+                and parsed.path.startswith("/file/"))
+            or bool(re.search(r"\.(?:png|jpe?g|gif|webp|mp4|mov|webm)$", parsed.path, re.I)))
+
+
+def has_attachment_column_evidence(header: str, values: Iterable[str], *, minimum_ratio: float = 0.8) -> bool:
+    substantive = [str(value).strip() for value in values
+                   if value is not None and str(value).strip()
+                   and not _ATTACHMENT_PLACEHOLDER.fullmatch(str(value).strip())]
+    if not substantive:
+        return False
+    pure = [text for text in substantive if extract_attachment_urls(text)
+            and _URL_SEPARATORS.fullmatch(_ATTACHMENT_URL.sub("", text))]
+    if len(pure) / len(substantive) < minimum_ratio:
+        return False
+    if _ATTACHMENT_HEADER.search(str(header or "").replace("_", " ")):
+        return True
+    return (not re.search(r"账号|帐号|账户|个人主页|邮箱|邮件|联系方式|\b(?:id|uid|account|profile|homepage|email|e-mail|discord|contact)\b", str(header or ""), re.I)
+            and len(pure) == len(substantive)
+            and all(_media_url(url) for text in pure for url in extract_attachment_urls(text)))
+
+
+def reconcile_attachment_bindings(questions: list[dict]) -> list[dict]:
+    """Infer initial bindings from physical column order, then validate them."""
+    opens = [q for q in questions if question_type(q) == "open_text" and column_indexes(q)]
+    ordered = sorted((q for q in questions if column_indexes(q)), key=lambda q: min(column_indexes(q)))
+    for pos, q in enumerate(ordered):
+        if question_type(q) != "attachment" or q.get("attached_to_column_index") is not None:
+            continue
+        index = min(column_indexes(q))
+        if len(opens) == 1 and max(column_indexes(opens[0])) < index:
+            q["attached_to_column_index"] = column_indexes(opens[0])[0]
+        elif len(opens) > 1:
+            for previous in reversed(ordered[:pos]):
+                role = question_type(previous)
+                if role == "open_text":
+                    q["attached_to_column_index"] = column_indexes(previous)[0]
+                    break
+                if role not in {"attachment", "ignore"}:
+                    break
+    return normalize_attachment_bindings(questions)
+
 
 def has_identifier_column_evidence(
     header: str, values: Iterable[str], *, minimum_ratio: float = 0.8,
 ) -> bool:
     """要求表头和实际值同时支持标识用途，反馈题始终放行。"""
     title = str(header or "").replace("_", " ").strip()
+    values = list(values)
+    if has_attachment_column_evidence(header, values, minimum_ratio=minimum_ratio):
+        return False
     # 只移除括号中限定目标 ID 的定语，保留括号内另行征求反馈的文字。
     opinion_title = _HEADER_ASIDE.sub(lambda match: _FEEDBACK_REFERENCE.sub("", match[0]), title)
     if _OPINION_HEADER.search(opinion_title) or not _IDENTIFIER_HEADER.search(title):
@@ -175,11 +254,9 @@ def _choice_structure(values: list[str]) -> dict | None:
 
 
 def _reconcile_question_roles(rows: list[list], questions: list[dict]) -> list[dict]:
-    """用强结构证据校正 LLM 把选择题误判为开放题的结果。"""
+    """Correct attachment/identifier/choice roles using cell evidence, then bind attachments."""
     body = rows[1:]
     for question in questions:
-        if question.get("role") != "open_text":
-            continue
         indexes = question.get("column_indexes") or []
         if len(indexes) != 1 or not isinstance(indexes[0], int):
             continue
@@ -190,6 +267,17 @@ def _reconcile_question_roles(rows: list[list], questions: list[dict]) -> list[d
             str(row[index]) if index < len(row) and row[index] is not None else ""
             for row in body
         ]
+        if has_attachment_column_evidence(rows[0][index], values):
+            question.update(role="attachment", use_as_profile=False)
+            question.pop("profile_scope", None)
+            continue
+        if _ATTACHMENT_HEADER.search(str(rows[0][index]).replace("_", " ")) and not any(
+            value.strip() and not _ATTACHMENT_PLACEHOLDER.fullmatch(value.strip()) for value in values
+        ):
+            question.update(role="ignore", use_as_profile=False)
+            question.pop("profile_scope", None)
+        if question.get("role") != "open_text":
+            continue
         if has_identifier_column_evidence(rows[0][index], values):
             question.update(role="id", low_confidence=True, use_as_profile=False)
             question.pop("profile_scope", None)
@@ -202,7 +290,7 @@ def _reconcile_question_roles(rows: list[list], questions: list[dict]) -> list[d
         question["low_confidence"] = True
         if structure["role"] == "multi_choice":
             question["delimiter"] = structure["delimiter"]
-    return questions
+    return reconcile_attachment_bindings(questions)
 
 
 def _reconcile_matrix_ranking_questions(
@@ -234,6 +322,12 @@ def _reconcile_matrix_ranking_questions(
 
 def _heuristic_type(header: str, values: list[str]) -> str:
     h = header.lower().strip()
+    if has_attachment_column_evidence(header, values):
+        return "attachment"
+    if _ATTACHMENT_HEADER.search(header.replace("_", " ")) and not any(
+        v.strip() and not _ATTACHMENT_PLACEHOLDER.fullmatch(v.strip()) for v in values
+    ):
+        return "ignore"
 
     # ── ID / 忽略 ──
     if has_identifier_column_evidence(header, values):

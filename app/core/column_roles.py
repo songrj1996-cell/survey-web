@@ -14,6 +14,25 @@ PROFILE_LABEL_ROLES = frozenset({
     "open_text",
 })
 PROFILE_GROUPING_ROLES = PROFILE_LABEL_ROLES - {"open_text"}
+NON_ANALYSIS_ROLES = frozenset({"id", "mlbbid", "ignore", "attachment"})
+
+
+def column_indexes(col: dict) -> list[int]:
+    values = col.get("column_indexes") or [col.get("column_index", col.get("index"))]
+    return [value for value in values if type(value) is int and value >= 0]
+
+
+def normalize_attachment_bindings(columns: list[dict]) -> list[dict]:
+    """Validate saved bindings without guessing over an explicit independent choice."""
+    targets = {i for col in columns if question_type(col) == "open_text" for i in column_indexes(col)}
+    for col in columns:
+        if question_type(col) != "attachment":
+            col.pop("attached_to_column_index", None)
+            continue
+        normalize_profile_fields(col)
+        target = col.get("attached_to_column_index")
+        col["attached_to_column_index"] = target if type(target) is int and target in targets else None
+    return columns
 
 
 def question_type(col: dict) -> str:

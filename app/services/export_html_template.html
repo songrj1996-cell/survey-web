@@ -115,12 +115,16 @@ body {
   font-size: 12px;
 }
 .exp-body {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-y: auto;
-  padding: 24px 32px 60px;
+  scroll-padding-top: 24px;
+  padding: 16px 20px 48px;
 }
 .exp-paper {
-  max-width: 780px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: none;
+  overflow-wrap: anywhere;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -130,8 +134,6 @@ body {
 body { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
 .exp-shell { position: relative; min-height: 0; flex: 1; display: flex; }
 .exp-toc { width: min(220px, 80vw); flex-shrink: 0; overflow-wrap: anywhere; }
-.exp-body { flex: 1; min-width: 0; scroll-padding-top: 24px; }
-.exp-paper { overflow-wrap: anywhere; }
 .exp-paper > :first-child { margin-top: 0; }
 .exp-paper h1 { font-size: 22px; line-height: 1.45; }
 .exp-paper h2 { font-size: 18px; margin: 24px 0 10px; border-top: 1px solid var(--border); padding-top: 18px; }
@@ -155,6 +157,26 @@ body { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
 .exp-callout h2 { color: var(--accent); margin-top: 0; padding: 0; border: 0; font-size: 16px; }
 .exp-callout + h2 { border: 0; padding-top: 0; }
 .exp-callout > :last-child { margin-bottom: 0; }
+.report-player-case {
+  margin: 18px 0;
+  padding: 16px 20px;
+  background: #f5f6f7;
+  border: 1px solid #dfe2e6;
+  border-radius: 9px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+.report-player-case > :first-child { margin-top: 0; }
+.report-player-case > :last-child { margin-bottom: 0; }
+.report-player-case > :is(h1,h2,h3,h4,h5,h6) {
+  padding: 0; border: 0; font-size: inherit; line-height: inherit;
+}
+.report-player-case__label {
+  display: block; margin: 0 0 10px; color: var(--text-2);
+  font-size: 15px; font-weight: 700; line-height: 1.5;
+}
+.report-player-case-list-item::marker { color: transparent; }
+.report-player-case-list-item > .report-player-case { margin-block: 8px; }
 button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 body:not(.ready) .exp-header__actions { display: none; }
 @media (max-width: 1100px) {
@@ -201,6 +223,9 @@ body:not(.ready) .exp-header__actions { display: none; }
   border-radius: 999px;
   background: var(--surface-2);
 }
+[data-fg] :is(.r-player-ref, .r-cluster-pill) { color: inherit; }
+[data-bg] .r-cluster-pill { background: transparent; }
+:is(strong, b) :is(.r-player-ref, .r-cluster-pill) { font-weight: inherit; }
 .r-player-ref:hover,
 .r-player-ref:focus-visible,
 .r-player-ref.is-active,
@@ -270,6 +295,8 @@ body:not(.ready) .exp-header__actions { display: none; }
   overflow-y: auto;
 }
 .exp-side {
+  width: 400px;
+  flex-shrink: 0;
   background: var(--surface);
   border-left: 1px solid var(--border);
   display: flex;
@@ -297,8 +324,6 @@ body:not(.ready) .exp-header__actions { display: none; }
   flex-shrink: 0;
 }
 .side-collapse-btn:hover { background: var(--surface-2); }
-.exp-shell.side-collapsed .player-title,
-.exp-shell.side-collapsed .source-pane { display: none; }
 .player-title {
   min-width: 0;
   color: var(--source-accent);
@@ -337,6 +362,7 @@ body:not(.ready) .exp-header__actions { display: none; }
 }
 .source-row > :is(strong, span) { flex: 1 1 90px; }
 .source-row strong { font-size: 13px; font-weight: 600; color: var(--text); }
+.source-row > .source-question { flex: 1 1 90px; min-width: 0; font-size: 13px; font-weight: 600; }
 .source-row code { font-size: 11px; color: var(--text-3); }
 .source-row button { border: 1px solid var(--border); }
 .source-switcher { margin: 10px 0; }
@@ -422,9 +448,6 @@ body:not(.ready) .exp-header__actions { display: none; }
   z-index: 100;
 }
 .toast.show { opacity: 1; }
-.exp-side { width: clamp(340px, 29vw, 390px); flex-shrink: 0; }
-.side-collapsed .exp-side { width: 44px; }
-.side-collapsed .exp-side__header { padding-inline: 7px; }
 .source-pane { overflow-wrap: anywhere; overscroll-behavior: contain; }
 .source-row button:disabled { color: var(--text-3); cursor: default; }
 .source-pane button:hover:not(:disabled,[aria-pressed="true"]) { background: var(--accent-soft); }
@@ -441,9 +464,23 @@ body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-si
 .ready .fallback, body:not(.ready) .exp-side { display: none; }
 @media (max-width: 820px) {
   .exp-side { position: absolute; inset: 0 0 0 auto; z-index: 2; width: min(390px,100%); box-shadow: var(--shadow-lg); }
-  .side-collapsed .exp-side { display: none; }
 }
 <!-- /sources -->
+$palette_css
+
+/* Attachments stay inside their owning answer; empty lists have no block. */
+.inline-att { margin-top: 10px; padding-top: 10px; border-top: 1px dashed #dfe3ee; }
+.inline-att-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; color: #667085; }
+.inline-att-head strong { color: #344054; font-weight: 600; }
+.att-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.att-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px; border: 1px solid #e6e8f2; border-radius: 7px; background: #fff; }
+.att-link { display: flex; align-items: center; gap: 6px; min-width: 0; color: #5b5ce6; font-size: 12px; flex: 1; text-decoration: none; }
+.att-link:hover { text-decoration: underline; }
+.att-tag { flex-shrink: 0; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: #eef0ff; color: #5b5ce6; font-weight: 600; }
+.att-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inline-att .btn-xs, .attachment-card .btn-xs { border: 1px solid #e5e7ef; background: #fff; color: #344054; font-size: 12px; padding: 2px 8px; border-radius: 6px; cursor: pointer; flex-shrink: 0; }
+.inline-att .btn-xs:hover, .attachment-card .btn-xs:hover { border-color: #5b5ce6; color: #5b5ce6; }
+.attachment-manual-copy { width: 100%; margin-top: 6px; font: inherit; }
 </style>
 </head>
 <body>
@@ -454,6 +491,9 @@ body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-si
   </div>
   <div class="exp-header__actions">
     <button type="button" class="btn" id="toggleTocBtn" aria-controls="expToc">隐藏目录</button>
+    <!-- sources -->
+    <button type="button" class="btn" id="reopenSideBtn" aria-controls="expSide" hidden>展开玩家档案</button>
+    <!-- /sources -->
   </div>
 </header>
 <!-- sources -->
@@ -470,7 +510,7 @@ body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-si
   <!-- sources -->
   <aside class="exp-side" id="expSide" aria-labelledby="playerTitle" hidden>
     <div class="exp-side__header">
-      <button type="button" class="side-collapse-btn" id="sideCollapseBtn" aria-controls="panePlayer">»</button>
+      <button type="button" class="side-collapse-btn" id="sideCollapseBtn" title="收起玩家档案" aria-label="收起玩家档案">»</button>
       <strong class="player-title" id="playerTitle" aria-live="polite">玩家档案</strong>
     </div>
     <div class="source-pane" id="panePlayer"></div>
@@ -529,9 +569,9 @@ body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-si
   <!-- sources -->
   const players = JSON.parse(byId('player-data').textContent);
   const keys = Object.keys(players);
-  const keyOf = label => label.toUpperCase().replace(/^R0+(?=\d)/, 'R');
+  const keyOf = label => label.toUpperCase().replace(/^[RP]0*(?=\d)/, 'R');
   const refs = Array.from(reading.querySelectorAll('[data-player-ref], [data-cluster]'));
-  const shell = byId('expShell'), collapse = byId('sideCollapseBtn');
+  const collapse = byId('sideCollapseBtn'), reopen = byId('reopenSideBtn');
   const dossier = byId('panePlayer'), side = byId('expSide');
   const narrow = matchMedia('(max-width: 820px)');
   let selected, group, picker, toastTimer;
@@ -557,11 +597,8 @@ body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-si
     toastTimer = setTimeout(() => box.classList.remove('show'), 2300);
   }
   function setSide(open) {
-    shell.classList.toggle('side-collapsed', !open);
-    collapse.textContent = open ? '»' : '«';
-    collapse.setAttribute('aria-expanded', String(open));
-    collapse.title = open ? '收起玩家档案' : '展开玩家档案';
-    collapse.setAttribute('aria-label', collapse.title);
+    side.hidden = !open;
+    reopen.hidden = open || !selected;
     if (open && compact.matches) showToc(false);
     for (const ref of refs) {
       const active = open && (ref === group?.ref ||
@@ -569,24 +606,93 @@ body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-si
       ref.classList.toggle('is-active', !!active);
     }
   }
-  collapse.addEventListener('click', () => setSide(shell.classList.contains('side-collapsed')));
+  collapse.addEventListener('click', () => {
+    setSide(false);
+    reopen.focus({preventScroll: true});
+  });
+  reopen.addEventListener('click', () => {
+    setSide(true);
+    collapse.focus({preventScroll: true});
+  });
   toggleToc.addEventListener('click', () => {
     if (narrow.matches && !toc.hidden) setSide(false);
   });
   narrow.addEventListener('change', () => { if (narrow.matches) setSide(false); });
 
+  function translatedText(original, translated, tag = 'div') {
+    const block = el(tag);
+    block.append(el('span', 'source-text-zh', translated || original));
+    if (translated && translated !== String(original)) {
+      const details = el('details', 'orig-toggle');
+      details.append(el('summary', '', '查看外语原文'), el('p', 'orig-text', original));
+      block.append(details);
+    }
+    return block;
+  }
+
+  // ATTACHMENT_RENDER_START
+  function attachmentUrls(groups) {
+    const urls = (Array.isArray(groups) ? groups : []).flatMap(group => Array.isArray(group?.urls) ? group.urls : []);
+    return [...new Set(urls.filter(url => {
+      if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false;
+      try { return !!new URL(url).hostname; } catch { return false; }
+    }))];
+  }
+
+  async function copyAttachmentUrls(urls, card, trigger) {
+    try {
+      await navigator.clipboard.writeText(urls.join('\n'));
+      trigger.textContent = '已复制';
+    } catch {
+      card.querySelector('.attachment-manual-copy')?.remove();
+      const input = el('textarea', 'attachment-manual-copy');
+      input.readOnly = true;
+      input.value = urls.join('\n');
+      input.setAttribute('aria-label', '自动复制不可用，请手动复制附件链接');
+      card.append(input);
+      input.select();
+    }
+  }
+
+  function attachmentBlock(groups, standalone = false) {
+    const urls = attachmentUrls(groups);
+    if (!urls.length) return null;
+    const card = el(standalone ? 'section' : 'div', standalone ? 'source-card attachment-card' : 'inline-att');
+    const head = el('div', 'inline-att-head');
+    head.append(el('strong', '', '相关附件 · ' + urls.length));
+    if (urls.length > 1) {
+      const all = button('复制全部', () => copyAttachmentUrls(urls, card, all), 'btn-xs');
+      head.append(all);
+    }
+    const list = el('ul', 'att-list');
+    urls.forEach((url, index) => {
+      const item = el('li', 'att-item');
+      const link = el('a', 'att-link');
+      link.setAttribute('href', url);
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+      link.setAttribute('title', url);
+      link.append(el('span', 'att-tag', '附件 ' + (index + 1)), el('span', 'att-url', url));
+      const copy = button('复制', () => copyAttachmentUrls([url], card, copy), 'btn-xs');
+      item.append(link, copy);
+      list.append(item);
+    });
+    card.append(head, list);
+    return card;
+  }
+  // ATTACHMENT_RENDER_END
+
   function answerCard(answer) {
     const card = el('article', 'source-card');
     const row = el('div', 'source-row');
-    row.append(el('strong', '', answer.question), el('code', '', answer.response_id));
+    const question = translatedText(answer.question, answer.question_translation_zh);
+    question.className = 'source-question';
+    row.append(question, el('code', '', answer.response_id));
     card.append(row);
     if (answer.translation_status === 'failed') card.append(el('p', 'source-error', '未能翻译，以下为原文'));
-    card.append(el('p', 'source-text-zh', answer.text_zh ?? answer.text));
-    if (answer.is_foreign) {
-      const details = el('details', 'orig-toggle');
-      details.append(el('summary', '', '查看外语原文'), el('p', 'orig-text', answer.text_orig));
-      card.append(details);
-    }
+    card.append(translatedText(answer.text_orig ?? answer.text, answer.text_zh ?? answer.translation_zh));
+    const attachments = attachmentBlock(answer.attachments);
+    if (attachments) card.append(attachments);
     return card;
   }
 
@@ -596,8 +702,12 @@ body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-si
     row.append(el('strong', '', '玩家信息与账号 ID'));
     const ids = Object.entries(player.ids);
     const fields = el('dl');
-    for (const [label, value] of [...ids, ...Object.entries(player.profile)]) {
+    for (const [label, value] of ids) {
       fields.append(el('dt', '', label), el('dd', '', value));
+    }
+    const profile = player.profile_items ?? Object.entries(player.profile).map(([label, value]) => ({label, value}));
+    for (const item of profile) {
+      fields.append(translatedText(item.label, item.label_zh, 'dt'), translatedText(item.value, item.value_zh, 'dd'));
     }
     if (ids.length) {
       const text = ids.map(([label, value]) => label + '：' + value).join('\n');
@@ -653,7 +763,6 @@ body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-si
     const player = players[key];
     recent = [key, ...recent.filter(other => other !== key)].slice(0, 6);
     byId('playerTitle').textContent = '玩家档案 ' + player.player_label;
-    side.hidden = false;
     setSide(true);
     dossier.replaceChildren();
     if (group) showGroup();
@@ -665,6 +774,8 @@ body:not(.ready) .r-cluster-pill::before { content: attr(data-original); font-si
     dossier.append(playerInfo(player), el('strong', '', '开放题原文 · ' + player.open_answers.length));
     for (const answer of player.open_answers) dossier.append(answerCard(answer));
     if (!player.open_answers.length) dossier.append(el('p', '', '当前版本未记录该玩家的开放题原文'));
+    const unattached = attachmentBlock(player.unattached_attachments, true);
+    if (unattached) dossier.append(unattached);
     const objective = el('details', 'obj-details');
     objective.append(el('summary', '', '客观题作答记录 · ' + player.objective_answers.length));
     for (const answer of player.objective_answers) objective.append(answerCard(answer));

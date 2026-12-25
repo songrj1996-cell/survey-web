@@ -113,7 +113,7 @@ window.GroupTasks = (() => {
     if(a.phase==='ai_review'||t.status==='awaiting_ai_confirmation')return state('待确认 AI 作答','warning','确认 AI 作答','请完成人工复核，才能继续后续流程。',true);
     if(a.complete||['annotation_done','awaiting_confirmation','confirmed'].includes(t.status)){
       if(t.settlement)return state('已结算','settled','查看结果',settlementNote(t));
-      if(t.status==='confirmed')return state('可结算','neutral','查看结果','可进入任务记录核对并复制结果。');
+      if(t.status==='confirmed')return state('可结算','neutral','查看结果','可进入任务记录核对结果。');
       if(t.status==='annotation_done')return state('标注完成','neutral','查看结果','本任务所选标注已完成。');
       if(t.reward_block_reason)return state('待确认','warning','查看结果',t.reward_block_reason,true);
       return state('待确认','warning','查看结果','请进入任务记录处理待办事项。',true);
@@ -161,7 +161,7 @@ window.GroupTasks = (() => {
     lastCardMarkup='';lastFacetMarkup='';
     task=null;settingsView=false;resultTab='quality';recordNotice='';ruleValidation=null;
     root.classList.remove('workflow-annotation');
-    root.innerHTML = `<div class="workflow-heading"><div><h1 class="panel__title">质量标注</h1><p class="panel__desc">从任务规则到反馈质量与奖励，记录和进度随时可继续。</p></div>${btn('new','新建任务',true,!PlatformPermissions.canUse('annotate'))}</div>
+    root.innerHTML = `<div class="workflow-heading"><div><h1 class="panel__title">质量标注</h1><p class="panel__desc">从任务规则到反馈质量与奖励，记录和进度随时可继续。</p></div><div class="workflow-toolbar">${window.GroupNav?.teamButton('quality')||''}${btn('new','新建任务',true,!PlatformPermissions.canUse('annotate'))}</div></div>
       <div id="gw-list-summary"></div>
       <div id="gw-list-loading" class="workflow-empty" role="status">正在加载…</div>
       <div id="gw-list-content" hidden><div class="workflow-toolbar gw-list-toolbar">
@@ -734,71 +734,50 @@ window.GroupTasks = (() => {
       </article>`).join('')}
       ${rows.map(row=>`<article class="workflow-feedback gw-record-issue"><h3 class="gw-record-issue-title">第 ${row.source_row} 行 · ${h(row.player_id)}</h3><div class="gw-record-issue-body">${row.issues.map(issue=>`<p class="workflow-error">${h(issue.message)}</p>`).join('')}${row.identity_choices?.length>1?`<label class="workflow-field">选择名单身份<select data-fix="candidate_key" ${disabled()}><option value="">请选择</option>${row.identity_choices.map(c=>`<option value="${h(c.key)}" ${row.identity?.key===c.key?'selected':''}>${h(c.group_name)} · ${h(c.ori)} · ${h(c.status)}</option>`).join('')}</select></label>`:`<p class="workflow-muted">${row.annotation_skipped?'可在上方排除本条奖励，或维护名单后重新读取。':row.reward_exclusion_available?'可维护名单后重新读取，或排除该玩家在本任务中的全部奖励；反馈和标注结果保留。':'请维护名单后重新读取；原始反馈中的 ID 不在此修改。'}</p>`}</div><div class="gw-record-issue-actions">${row.identity_choices?.length>1?btn('record-identity','保存身份选择',false,!editable()||recordBusy,`data-id="${h(row.id)}"`):''}${!row.annotation_skipped&&row.reward_exclusion_available?btn('record-exclude','排除该玩家奖励',false,!editable()||recordBusy,`data-id="${h(row.id)}"`):''}</div></article>`).join('')}
       ${duplicates.map(group=>`<article class="workflow-feedback gw-record-issue"><h3 class="gw-record-issue-title">重复账号待核对 · ${group.response_ids.length} 份反馈</h3><div class="gw-record-issue-body">${group.response_ids.map(id=>{const row=task.feedback.find(item=>item.id===id);return `<div class="gw-record-duplicate-choice"><span>第 ${row.source_row} 行 · ${h(row.player_id)}</span>${btn('record-duplicate','保留此份',false,!editable()||recordBusy,`data-group="${h(group.id)}" data-id="${h(id)}"`)}</div>`;}).join('')}</div></article>`).join('')}
-      ${players.map(p=>`<article class="workflow-feedback gw-record-issue"><h3 class="gw-record-issue-title">玩家 ${h(p.player_id)}</h3><div class="gw-record-issue-body">${p.reward_excluded?'<p class="workflow-muted">已排除该玩家在本任务中的全部奖励；反馈与质量标注结果保留，不纳入复制和发奖名单。</p>':(p.issues||[]).map(issue=>`<p class="workflow-error">${h(issue)}</p>`).join('')}${!p.reward_excluded&&p.adv_choices?.length>1?`<div class="gw-record-adv-fields"><label class="workflow-field">确认任务记录中的 ADV<input data-player-adv value="${h(p.adv)}" ${disabled()}></label><label class="workflow-field">处理说明<input data-player-note ${disabled()}></label></div>`:''}</div><div class="gw-record-issue-actions">${p.reward_excluded?btn('record-restore-reward','恢复该玩家奖励',false,!editable()||recordBusy,`data-id="${h(p.response_ids[0])}"`):p.adv_choices?.length>1?btn('record-adv','保存 ADV 决定',false,!editable()||recordBusy,`data-player="${h(p.player_id)}"`):''}</div></article>`).join('')}</div>`;
+      ${players.map(p=>`<article class="workflow-feedback gw-record-issue"><h3 class="gw-record-issue-title">玩家 ${h(p.player_id)}</h3><div class="gw-record-issue-body">${p.reward_excluded?'<p class="workflow-muted">已排除该玩家在本任务中的全部奖励；反馈与质量标注结果保留，不纳入发奖名单。</p>':(p.issues||[]).map(issue=>`<p class="workflow-error">${h(issue)}</p>`).join('')}${!p.reward_excluded&&p.adv_choices?.length>1?`<div class="gw-record-adv-fields"><label class="workflow-field">确认任务记录中的 ADV<input data-player-adv value="${h(p.adv)}" ${disabled()}></label><label class="workflow-field">处理说明<input data-player-note ${disabled()}></label></div>`:''}</div><div class="gw-record-issue-actions">${p.reward_excluded?btn('record-restore-reward','恢复该玩家奖励',false,!editable()||recordBusy,`data-id="${h(p.response_ids[0])}"`):p.adv_choices?.length>1?btn('record-adv','保存 ADV 决定',false,!editable()||recordBusy,`data-player="${h(p.player_id)}"`):''}</div></article>`).join('')}</div>`;
   }
   function renderRecords() {
     const all=task.players||[], groups=[...new Map(all.filter(p=>p.source_id).map(p=>[p.source_id,p.group_name])).entries()];
     if(groupFilter&&!groups.some(([id])=>id===groupFilter))groups.push([groupFilter,'原选群（当前无记录）']);
-    const players=all.filter(p=>!groupFilter||p.source_id===groupFilter), copyPlayers=players.filter(p=>!p.reward_excluded), confirmed=recordsConfirmed();
+    const players=all.filter(p=>!groupFilter||p.source_id===groupFilter), eligiblePlayers=players.filter(p=>!p.reward_excluded), confirmed=recordsConfirmed();
     const scope=groupFilter?groups.find(([id])=>id===groupFilter)[1]:'全部群';
     const total=key=>players.every(p=>p[key]!==null&&p[key]!==undefined)?players.reduce((sum,p)=>sum+p[key],0).toLocaleString():'待补齐';
-    const notice=recordBusy?recordNotice:confirmed?(copyPlayers.length?'当前任务记录已确认，可以复制':'当前任务记录已确认，本范围没有可复制玩家'):task.quality_edit_lock?'当前版本的任务记录尚未确认，锁定期间无法确认或复制':!task.roster_snapshot?'请先读取最新名单，核对玩家账号和群内状态':(task.confirmation_issues||[]).length?'仍有事项待核对，暂不能复制':'当前记录尚未确认或结果已有更新，请核对后确认';
-    const status=task.roster_snapshot?`名单读取时间：${h(workflowTime(task.roster_snapshot.read_at))}`:'读取已配置的名单后，在此处理身份匹配和账号冲突。';
+    const notice=recordBusy?recordNotice:confirmed?'当前任务记录已确认':task.quality_edit_lock?'当前版本的任务记录尚未确认，锁定期间无法确认':!task.roster_snapshot?'请先读取最新平台名单，核对玩家账号和群内状态':(task.confirmation_issues||[]).length?'仍有事项待核对':'当前记录尚未确认或结果已有更新，请核对后确认';
+    const status=task.roster_snapshot?`名单读取时间：${h(workflowTime(task.roster_snapshot.read_at))}`:'读取平台名单后，在此处理身份匹配和账号冲突。';
     const tableRows=players.map(p=>{const cells=[task.rules.payout_date,task.rules.name,p.player_id,p.ori||'待匹配',p.adv||'—',p.reward_excluded?'已排除奖励':p.identity?.status||'待匹配',p.form_valid?'是':'否',p.data_value??'待补齐',p.data_pass===null?'不适用':p.data_pass?'是':'否',p.base??'待补齐',p.excellent??'待补齐',0];return '<tr>'+cells.map(cell=>`<td>${h(cell)}</td>`).join('')+'</tr>';}).join('');
-    $('gw-result-body').innerHTML=`<section class="gw-records"><div class="workflow-heading"><div><h2>任务记录</h2><p class="workflow-muted">一位玩家一行，按固定 12 列复制到现有飞书表格。</p></div>${btn('copy',recordBusy&&recordNotice.includes('复制')?'正在复制…':'复制任务记录',true,!confirmed||recordBusy||!copyPlayers.length)}</div>
-      <div class="gw-record-status" role="status" aria-live="polite"><div><strong>${h(notice)}</strong><p>${status}</p><p>账号与群内状态复制为查询公式，粘贴后跟随人员名单更新。</p>${!recordBusy&&recordNotice?`<p class="gw-record-operation">${h(recordNotice)}</p>`:''}</div><div class="workflow-toolbar">${btn('record-roster',task.roster_snapshot?'重新读取名单':'读取最新名单',false,!editable()||recordBusy)}${!confirmed?btn('record-confirm','确认任务记录',true,!editable()||recordBusy||!!task.confirmation_issues?.length):''}</div></div>
-      <div class="gw-record-filter"><label>所属群 <select data-filter id="gw-group" ${recordBusy?'disabled':''}><option value="">全部群</option>${groups.map(([id,name])=>`<option value="${h(id)}" ${id===groupFilter?'selected':''}>${h(name)}</option>`).join('')}</select></label><span>复制范围：${h(scope)} · ${copyPlayers.length} 位玩家 · 无表头 12 列${players.some(p=>p.reward_excluded)?' · 已排除 '+players.filter(p=>p.reward_excluded).length+' 位玩家奖励':''}</span></div>
+    $('gw-result-body').innerHTML=`<section class="gw-records"><div class="workflow-heading"><div><h2>任务记录</h2><p class="workflow-muted">一位玩家一行，按平台名单核对。</p></div></div>
+      <div class="gw-record-status" role="status" aria-live="polite"><div><strong>${h(notice)}</strong><p>${status}</p><p>可在「奖励整理」中生成发放清单。</p>${!recordBusy&&recordNotice?`<p class="gw-record-operation">${h(recordNotice)}</p>`:''}</div><div class="workflow-toolbar">${btn('record-roster',task.roster_snapshot?'重新读取名单':'读取最新名单',false,!editable()||recordBusy)}${!confirmed?btn('record-confirm','确认任务记录',true,!editable()||recordBusy||!!task.confirmation_issues?.length):''}</div></div>
+      <div class="gw-record-filter"><label>所属群 <select data-filter id="gw-group" ${recordBusy?'disabled':''}><option value="">全部群</option>${groups.map(([id,name])=>`<option value="${h(id)}" ${id===groupFilter?'selected':''}>${h(name)}</option>`).join('')}</select></label><span>核对范围：${h(scope)} · ${eligiblePlayers.length} 位玩家${players.some(p=>p.reward_excluded)?' · 已排除 '+players.filter(p=>p.reward_excluded).length+' 位玩家奖励':''}</span></div>
       <div class="gw-record-summary">${[['玩家人数',players.length+' 位'],['基础奖励',total('base')+' 钻'],['优秀追加',total('excellent')+' 钻'],['合计',total('total')+' 钻']].map(([label,value])=>`<div><span>${label}</span><strong>${value}</strong></div>`).join('')}</div>
       ${recordIssues()}
-      <div class="workflow-table-wrap gw-record-table" tabindex="0" role="region" aria-label="玩家任务记录，固定 12 列"><table class="workflow-table"><thead><tr>${recordColumns.map((label,i)=>`<th scope="col">${h(label)}${[3,5].includes(i)?'<small class="gw-formula-badge">公式</small>':''}</th>`).join('')}</tr></thead><tbody>${tableRows||'<tr><td colspan="12">当前范围没有玩家记录。</td></tr>'}</tbody></table></div>
-      <div class="gw-record-footer"><p class="workflow-muted">复制后直接粘贴到飞书已有表头下；长 ID 保留为文本。${task.rules.allow_repeat?'份数包含保留的无效反馈。':!task.rules.requires_count?'本任务不要求体验次数，该列复制时留空。':''}</p><details><summary>查看 12 列说明</summary><ol class="workflow-copy-columns">${recordColumns.map(label=>`<li>${h(label)}</li>`).join('')}</ol><p class="workflow-muted">ori 与当前群内状态为公式；其他奖励默认 0。不同目标工作簿请按群分别复制。</p></details></div></section>`;
+      <div class="workflow-table-wrap gw-record-table" tabindex="0" role="region" aria-label="玩家任务记录，固定 12 列"><table class="workflow-table"><thead><tr>${recordColumns.map(label=>`<th scope="col">${h(label)}</th>`).join('')}</tr></thead><tbody>${tableRows||'<tr><td colspan="12">当前范围没有玩家记录。</td></tr>'}</tbody></table></div>
+    </section>`;
     $('gw-group').onchange=async e=>{if(!await mayLeave()){e.target.value=groupFilter;return;}groupFilter=e.target.value;recordNotice='';render();};
   }
   async function recordAction(name,button) {
     if(recordBusy)return;
     if(!['record-identity','record-adv','record-exclude','record-restore-reward'].includes(name)&&!await mayLeave())return;
     if(recordBusy)return;
-    if(name==='copy'&&!recordsConfirmed())throw new Error('请先核对并确认当前版本的任务记录');
-    if(name!=='copy'&&!editable())throw new Error('当前任务仅可查看，无法修改记录');
-    const id=task.id, version=task.version, epoch=scopeEpoch, source=groupFilter;
-    const messages={copy:'正在准备复制内容…','record-roster':'正在读取最新名单…','record-confirm':'正在确认任务记录…','record-identity':'正在保存身份选择…','record-duplicate':'正在保存重复账号决定…','record-adv':'正在保存 ADV 决定…','record-exclude':'正在排除该玩家奖励…','record-restore-reward':'正在恢复该玩家奖励…'};
+    if(!editable())throw new Error('当前任务仅可查看，无法修改记录');
+    const id=task.id, version=task.version, epoch=scopeEpoch;
+    const messages={'record-roster':'正在读取最新名单…','record-confirm':'正在确认任务记录…','record-identity':'正在保存身份选择…','record-duplicate':'正在保存重复账号决定…','record-adv':'正在保存 ADV 决定…','record-exclude':'正在排除该玩家奖励…','record-restore-reward':'正在恢复该玩家奖励…'};
     let operation,body={};
     if(name==='record-identity'){const panel=button.closest('.gw-record-issue');body={candidate_key:panel.querySelector('[data-fix="candidate_key"]').value};if(!body.candidate_key)throw new Error('请选择名单身份');operation='feedback/'+button.dataset.id;}
     if(name==='record-adv'){const panel=button.closest('.gw-record-issue');body={player_id:button.dataset.player,adv:panel.querySelector('[data-player-adv]').value,note:panel.querySelector('[data-player-note]').value.trim()};if(!body.note)throw new Error('请填写 ADV 处理说明');operation='player-adv';}
     if(['record-exclude','record-restore-reward'].includes(name)){body={reward_excluded:name==='record-exclude'};operation='feedback/'+button.dataset.id;}
     recordBusy=true;recordNotice=messages[name];render();
     try {
-      if(name==='copy'){
-        if(!navigator.clipboard)throw new Error('浏览器未开放剪贴板，请使用安全连接或本机地址并允许剪贴板访问');
-        const payload=api('/api/group-tasks/'+id+'/clipboard?version='+version+'&source_id='+encodeURIComponent(source)).then(value=>{
-          if(epoch!==scopeEpoch||task?.id!==id||task.version!==version||groupFilter!==source)throw new Error('记录或复制范围已更新，请重新核对后复制');
-          if(value.columns!==12||!value.count)throw new Error('没有可复制的完整 12 列记录');
-          return value;
-        });
-        // Promise-backed ClipboardItems keep the write inside the user's click activation.
-        // Both formats share one server request; no extra confirmation dialog is needed.
-        let copied;
-        try {
-          if(window.ClipboardItem&&navigator.clipboard.write){
-            const item=new window.ClipboardItem({'text/plain':payload.then(v=>new Blob([v.text],{type:'text/plain'})),'text/html':payload.then(v=>new Blob([v.html],{type:'text/html'}))});
-            await navigator.clipboard.write([item]);copied=await payload;
-          }else{copied=await payload;await navigator.clipboard.writeText(copied.text);}
-        }catch(err){await payload.catch(()=>{});throw err;}
-        recordNotice='已复制'+copied.scope+'，'+copied.count+' 行任务记录 · '+workflowTime(new Date().toISOString());
-        showToast(recordNotice,'success');
-      }else{
-        operation=operation||({'record-roster':'roster','record-confirm':'confirm','record-duplicate':'duplicates'}[name]);
-        if(name==='record-duplicate')body={group_id:button.dataset.group,keep_response_id:button.dataset.id};
-        const value=await api('/api/group-tasks/'+id+'/'+operation,{method:['record-identity','record-adv','record-exclude','record-restore-reward'].includes(name)?'PUT':'POST',body:{expected_version:version,...body}});
-        if(epoch!==scopeEpoch||task?.id!==id)return;
-        task=value.task||value;dirty=false;changedFields.clear();
-        if(value.ok===false)throw new Error(task.roster_error||'名单未能读取，请检查名单来源后重试');
-        recordNotice=({'record-roster':'最新名单已读取，请核对后确认任务记录','record-confirm':'当前任务记录已确认','record-identity':'身份选择已保存，请重新核对记录','record-duplicate':'重复账号决定已保存，请重新核对记录','record-adv':'ADV 决定已保存，请重新核对记录','record-exclude':'已排除该玩家奖励，反馈和标注结果已保留','record-restore-reward':'已恢复该玩家奖励，请重新核对名单'})[name]+' · '+workflowTime(new Date().toISOString());
-        showToast(recordNotice,'success');
-      }
+      operation=operation||({'record-roster':'roster','record-confirm':'confirm','record-duplicate':'duplicates'}[name]);
+      if(name==='record-duplicate')body={group_id:button.dataset.group,keep_response_id:button.dataset.id};
+      const value=await api('/api/group-tasks/'+id+'/'+operation,{method:['record-identity','record-adv','record-exclude','record-restore-reward'].includes(name)?'PUT':'POST',body:{expected_version:version,...body}});
+      if(epoch!==scopeEpoch||task?.id!==id)return;
+      task=value.task||value;dirty=false;changedFields.clear();
+      if(value.ok===false)throw new Error(task.roster_error||'请在玩家管理中核对平台名单后重试');
+      recordNotice=({'record-roster':'最新名单已读取，请核对后确认任务记录','record-confirm':'当前任务记录已确认','record-identity':'身份选择已保存，请重新核对记录','record-duplicate':'重复账号决定已保存，请重新核对记录','record-adv':'ADV 决定已保存，请重新核对记录','record-exclude':'已排除该玩家奖励，反馈和标注结果已保留','record-restore-reward':'已恢复该玩家奖励，请重新核对名单'})[name]+' · '+workflowTime(new Date().toISOString());
+      showToast(recordNotice,'success');
     }catch(err){
       if(epoch!==scopeEpoch)return;
-      recordNotice=(name==='copy'?'复制失败：':'任务记录操作失败：')+err.message+(err.status?'（HTTP '+err.status+'）':'')+'；请核对提示后重试。';
+      recordNotice='任务记录操作失败：'+err.message+(err.status?'（HTTP '+err.status+'）':'')+'；请核对提示后重试。';
       if(err.status===409){try{const latest=await api('/api/group-tasks/'+id);if(task?.id===id)task=latest;}catch{}}
       error(new Error(recordNotice));
     }finally{
@@ -844,7 +823,7 @@ const annTemplates = {
   "3": "<div class=\"panel__header\">\n          <h1 class=\"panel__title\">AI 作答识别中…</h1>\n          <p class=\"panel__desc\">正在分批分析受访者回答，请耐心等待</p>\n        </div>\n        <div class=\"ann-progress-block\" id=\"ga-ai-progress\">\n          <div class=\"ann-progress-bar-wrap\">\n            <div class=\"ann-progress-bar\" id=\"ga-ai-progress-bar\" style=\"width:0%\"></div>\n          </div>\n          <div class=\"ann-progress-msg\" id=\"ga-ai-progress-msg\">准备中…</div>\n        </div>\n        <div class=\"ann-warn-log\" id=\"ga-ai-warn-log\"></div>",
   "4": "<div class=\"panel__header ann-ai-confirm-header\">\n          <div>\n            <h1 class=\"panel__title\">AI 作答识别结果确认</h1>\n            <p class=\"panel__desc\" id=\"ga-confirm-desc\">先看候选人风险概览，再进入玩家档案逐题确认</p>\n          </div>\n        </div>\n        <div class=\"ann-ai-confirm-summary\">\n          <div class=\"ann-ai-summary-stat\"><span>待复核</span><strong id=\"ga-ai-review-total\">0 位玩家</strong></div>\n          <div class=\"ann-ai-summary-stat\"><span>系统预选</span><strong id=\"ga-ai-default-total\">0 位 AI 作答</strong></div>\n          <div class=\"ann-ai-summary-stat\"><span>人工进度</span><strong id=\"ga-ai-reviewed-total\">0 / 0</strong></div>\n          <div class=\"ann-ai-summary-progress\" id=\"ga-ai-summary-progress\" role=\"progressbar\" aria-label=\"人工复核进度\"\n            aria-valuemin=\"0\" aria-valuemax=\"0\" aria-valuenow=\"0\"><span id=\"ga-ai-summary-progress-bar\"></span></div>\n        </div>\n        <div class=\"ann-ai-confirm-workspace\" id=\"ga-ai-confirm-workspace\">\n          <aside class=\"ann-ai-candidate-pane\" aria-label=\"候选人概览\">\n            <div class=\"ann-ai-pane-heading\">\n              <div><strong>候选人概览</strong><span>按内容生成概率从高到低排列</span></div>\n            </div>\n            <div class=\"ann-ai-candidate-list\" id=\"ga-ai-candidate-list\"></div>\n          </aside>\n          <section class=\"ann-ai-profile-pane\" aria-label=\"玩家档案\">\n            <div class=\"ann-ai-player-nav\">\n              <button type=\"button\" id=\"ga-ai-prev-player\" aria-label=\"上一位玩家\">\n                <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><polyline points=\"15 18 9 12 15 6\" /></svg>\n              </button>\n              <span id=\"ga-ai-player-index\">玩家 0 / 0</span>\n              <button type=\"button\" id=\"ga-ai-next-player\" aria-label=\"下一位玩家\">\n                <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><polyline points=\"9 18 15 12 9 6\" /></svg>\n              </button>\n            </div>\n            <div class=\"ann-ai-profile-header\">\n              <div class=\"ann-ai-player-identity\">\n                <span>玩家档案</span>\n                <h2 id=\"ga-ai-player-id\">—</h2>\n                <em id=\"ga-ai-review-state\">待人工确认</em>\n              </div>\n              <div class=\"ann-ai-probability-grid\">\n                <div><span>内容生成概率</span><strong id=\"ga-ai-probability\">0%</strong></div>\n                <div><span>润色概率</span><strong id=\"ga-ai-polish-probability\">0%</strong></div>\n              </div>\n            </div>\n            <div class=\"ann-ai-judgement\">\n              <div><strong id=\"ga-ai-suggestion\">AI 建议</strong><span>润色概率仅供参考，不参与违规判断</span></div>\n              <p id=\"ga-ai-reason\"></p>\n            </div>\n            <div class=\"ann-ai-evidence-grid\">\n              <div>\n                <strong>AI 支持证据</strong>\n                <p id=\"ga-ai-evidence\"></p>\n              </div>\n              <div>\n                <strong>反向证据</strong>\n                <p id=\"ga-ai-counter-evidence\"></p>\n              </div>\n            </div>\n            <div class=\"ann-ai-question-panel\">\n              <div class=\"ann-ai-question-heading\">\n                <div><span id=\"ga-ai-question-index\">第 0 / 0 题</span><strong id=\"ga-ai-question-title\">—</strong></div>\n                <div class=\"ann-ai-question-nav\">\n                  <button type=\"button\" id=\"ga-ai-prev-question\">上一题</button>\n                  <button type=\"button\" id=\"ga-ai-next-question\">下一题</button>\n                </div>\n              </div>\n              <div class=\"ann-ai-question-dots\" id=\"ga-ai-question-dots\" aria-label=\"题目列表\"></div>\n              <div class=\"ann-ai-answer-block\"><span>玩家原文</span><p id=\"ga-ai-answer-original\"></p></div>\n              <div class=\"ann-ai-answer-block ann-ai-answer-block--translation\"><span>中文翻译</span><p id=\"ga-ai-answer-translation\"></p></div>\n            </div>\n            <div class=\"ann-ai-decision\" role=\"group\" aria-label=\"对这位玩家的整体人工判定\">\n              <strong>对这位玩家的整体人工判定</strong>\n              <div>\n                <button class=\"ann-ai-decision-btn\" id=\"ga-ai-mark-normal\" type=\"button\">\n                  <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M20 21a8 8 0 0 0-16 0\"/><circle cx=\"12\" cy=\"7\" r=\"4\"/><polyline points=\"16 11 18 13 22 9\"/></svg>\n                  正常反馈\n                </button>\n                <button class=\"ann-ai-decision-btn\" id=\"ga-ai-mark-ai\" type=\"button\">\n                  <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><rect x=\"4\" y=\"7\" width=\"16\" height=\"12\" rx=\"2\"/><path d=\"M9 3h6M12 3v4M8 12h.01M16 12h.01M9 16h6\"/></svg>\n                  AI 作答\n                </button>\n              </div>\n            </div>\n          </section>\n        </div>\n        <div class=\"col-confirm-actions ann-ai-confirm-footer\">\n          <span id=\"ga-ai-confirm-footer-status\">请逐位完成人工确认</span>\n          <button class=\"btn btn--primary\" id=\"ga-btn-confirm-ai\">\n            <svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.5\">\n              <polyline points=\"20 6 9 17 4 12\" />\n            </svg>\n            确认标注结果，继续下一步\n          </button>\n        </div>",
   "5": "<div class=\"panel__header\">\n          <h1 class=\"panel__title\">回答质量打标中…</h1>\n          <p class=\"panel__desc\">正在分批标注每道主观题的回答质量，请耐心等待</p>\n        </div>\n        <div class=\"ann-progress-block\" id=\"ga-quality-progress\">\n          <div class=\"ann-progress-bar-wrap\">\n            <div class=\"ann-progress-bar\" id=\"ga-quality-progress-bar\" style=\"width:0%\"></div>\n          </div>\n          <div class=\"ann-progress-msg\" id=\"ga-quality-progress-msg\">准备中…</div>\n        </div>\n        <div class=\"ann-warn-log\" id=\"ga-quality-warn-log\"></div>",
-  "6": "<div class=\"panel__header gw-m3-results-heading\">\n  <div><h2>标注结果</h2><p class=\"panel__desc\">查看玩家整体与逐题标签，或查看任务记录并复制到飞书。</p></div>\n</div>\n<div class=\"ann-done-block\">\n  <div id=\"ga-done-text\" class=\"gw-m3-annotation-summary\" aria-live=\"polite\"></div>\n  <div class=\"ann-quality-review-header gw-m3-result-toolbar\">\n    <div class=\"ann-quality-filter-toolbar\" id=\"ga-quality-filters\">\n      <select class=\"type-select\" aria-label=\"整体质量\" id=\"ga-quality-overall-filter\">\n        <option value=\"all\">全部整体质量</option><option value=\"无效反馈\">无效反馈</option><option value=\"有效反馈\">有效反馈</option><option value=\"优秀反馈\">优秀反馈</option>\n      </select>\n      <select class=\"type-select\" aria-label=\"逐题标签\" id=\"ga-quality-question-filter\">\n        <option value=\"all\">全部逐题标签</option><option value=\"无效反馈\">含无效反馈</option><option value=\"有效反馈\">含有效反馈</option><option value=\"优秀反馈\">含优秀反馈</option><option value=\"N/A\">含 N/A</option>\n      </select>\n      <select class=\"type-select\" aria-label=\"人工修改状态\" id=\"ga-quality-adjustment-filter\">\n        <option value=\"all\">全部复核状态</option><option value=\"adjusted\">仅看人工改过</option><option value=\"untouched\">尚未修改</option>\n      </select>\n      <span class=\"ann-quality-filter-count\" id=\"ga-quality-filter-count\"></span>\n    </div>\n    <button class=\"btn btn--primary\" type=\"button\" id=\"ga-btn-download\">下载标注结果 Excel</button>\n  </div>\n  <div class=\"ann-review-block\" id=\"ga-quality-preview-block\" hidden>\n    <div class=\"ann-quality-summary-grid\" id=\"ga-quality-summary-grid\" aria-live=\"polite\"></div>\n    <div class=\"ann-ai-confirm-workspace ann-quality-review-workspace\" id=\"ga-quality-review-workspace\">\n      <aside class=\"ann-ai-candidate-pane\" aria-label=\"质量结果玩家列表\">\n        <h3 class=\"gw-m3-list-title\">玩家列表</h3>\n        <div class=\"ann-ai-candidate-list\" id=\"ga-quality-player-list\"></div>\n      </aside>\n      <section class=\"ann-ai-profile-pane ann-quality-profile-pane\" id=\"ga-quality-profile-pane\" aria-label=\"玩家质量档案\"></section>\n    </div>\n  </div>\n</div>"
+  "6": "<div class=\"panel__header gw-m3-results-heading\">\n  <div><h2>标注结果</h2><p class=\"panel__desc\">查看玩家整体与逐题标签，或核对任务记录。</p></div>\n</div>\n<div class=\"ann-done-block\">\n  <div id=\"ga-done-text\" class=\"gw-m3-annotation-summary\" aria-live=\"polite\"></div>\n  <div class=\"ann-quality-review-header gw-m3-result-toolbar\">\n    <div class=\"ann-quality-filter-toolbar\" id=\"ga-quality-filters\">\n      <select class=\"type-select\" aria-label=\"整体质量\" id=\"ga-quality-overall-filter\">\n        <option value=\"all\">全部整体质量</option><option value=\"无效反馈\">无效反馈</option><option value=\"有效反馈\">有效反馈</option><option value=\"优秀反馈\">优秀反馈</option>\n      </select>\n      <select class=\"type-select\" aria-label=\"逐题标签\" id=\"ga-quality-question-filter\">\n        <option value=\"all\">全部逐题标签</option><option value=\"无效反馈\">含无效反馈</option><option value=\"有效反馈\">含有效反馈</option><option value=\"优秀反馈\">含优秀反馈</option><option value=\"N/A\">含 N/A</option>\n      </select>\n      <select class=\"type-select\" aria-label=\"人工修改状态\" id=\"ga-quality-adjustment-filter\">\n        <option value=\"all\">全部复核状态</option><option value=\"adjusted\">仅看人工改过</option><option value=\"untouched\">尚未修改</option>\n      </select>\n      <span class=\"ann-quality-filter-count\" id=\"ga-quality-filter-count\"></span>\n    </div>\n    <button class=\"btn btn--primary\" type=\"button\" id=\"ga-btn-download\">下载标注结果 Excel</button>\n  </div>\n  <div class=\"ann-review-block\" id=\"ga-quality-preview-block\" hidden>\n    <div class=\"ann-quality-summary-grid\" id=\"ga-quality-summary-grid\" aria-live=\"polite\"></div>\n    <div class=\"ann-ai-confirm-workspace ann-quality-review-workspace\" id=\"ga-quality-review-workspace\">\n      <aside class=\"ann-ai-candidate-pane\" aria-label=\"质量结果玩家列表\">\n        <h3 class=\"gw-m3-list-title\">玩家列表</h3>\n        <div class=\"ann-ai-candidate-list\" id=\"ga-quality-player-list\"></div>\n      </aside>\n      <section class=\"ann-ai-profile-pane ann-quality-profile-pane\" id=\"ga-quality-profile-pane\" aria-label=\"玩家质量档案\"></section>\n    </div>\n  </div>\n</div>"
 };
 function annRenderColConfig(headers, idCol, openTextCols, headersZh, matrixIdxs, emptyColIdxs) {
   const zh = headersZh || headers;
@@ -1053,9 +1032,20 @@ function annGoToAiPlayer(index) {
   annRenderAiCandidateList();
   annRenderAiProfile();
 }
+function annMergedTranslations(row) {
+  const merged = {};
+  for (const source of [row.ai?.translations, row.quality?.translations]) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) continue;
+    for (const [key, text] of Object.entries(source)) {
+      if (typeof text === 'string' && text.trim()) merged[key] = text;
+    }
+  }
+  return merged;
+}
 function annErrorDetails(row) {
   const detail = row.annotation_skipped?.detail || row.model_error_detail;
   const items = detail?.details || [];
+  const translations = row.translations ?? annMergedTranslations(row);
   const sample = !items.length && row.answers?.find(answer => String(answer.answer ?? '').trim());
   const fields = items.length ? items : sample ? [{
     col_index:sample.column, col_name:sample.question, content:Array.from(String(sample.answer)).slice(0,160).join(''),
@@ -1064,10 +1054,14 @@ function annErrorDetails(row) {
   return `<div class="gw-stuck-details">
     <div><span>${row.annotation_skipped?'原失败原因':'卡住原因'}</span>
       <strong>${h(row.annotation_skipped?.reason || detail?.reason || row.model_error || '结果校验未通过')}</strong></div>
-    ${fields.length?`<div><span>问题字段与原文内容</span>${fields.map(item=>`<section>
-      <strong>${h(item.issue)}</strong>
-      <div>${Number.isInteger(item.col_index)?`第 ${item.col_index+1} 列 · `:''}${h(item.col_name || task.headers?.[item.col_index] || '整行')}</div>
-      ${item.content?`<p>${h(item.content)}</p>`:''}</section>`).join('')}</div>`:''}
+    ${fields.length?`<div><span>问题字段与原文内容</span>${fields.map(item=>{
+      const translation = Number.isInteger(item.col_index) && translations[`col_${item.col_index}`];
+      return `<section>
+        <strong>${h(item.issue)}</strong>
+        <div>${Number.isInteger(item.col_index)?`第 ${item.col_index+1} 列 · `:''}${h(item.col_name || task.headers?.[item.col_index] || '整行')}</div>
+        ${item.content?`<p>${h(item.content)}</p>`:''}
+        ${translation?`<p>中文参考：${h(Array.from(translation).slice(0,160).join(''))}</p>`:''}</section>`;
+    }).join('')}</div>`:''}
   </div>`;
 }
 function annSkipRewardButton(row) {
@@ -1282,6 +1276,8 @@ function annRenderQualityProfile(results) {
   const overall = annQualityOverallLabel(result);
   const manual = result.manual_quality;
   const skip = result.annotation_skipped;
+  const answerText = skip && emptyAnswer ? '' : original;
+  const translationText = skip && emptyAnswer ? '' : translated || (skip ? '暂无中文翻译' : '');
   const reward = result.outcome?.complete && !annUnverified(result) ? (result.outcome.base ?? 0) + (result.outcome.excellent ?? 0) : null;
   const previousNote = pane.querySelector('[data-ann-quality-overall-note]');
   const noteDraft = previousNote?.dataset.annQualityOverallNote === String(result.id) ? previousNote.value : '';
@@ -1348,11 +1344,11 @@ function annRenderQualityProfile(results) {
         </div>
       </div>
       <div class="ann-ai-question-dots ann-quality-question-dots">${questionDots}</div>
-      ${skip?`<div class="ann-ai-answer-block"><span>主观题原文 · 第 ${col+1} 列</span><p>${h(original || '（未作答）')}</p></div>`:`<div class="ann-quality-answer-grid">
-        <div class="ann-ai-answer-block"><span>玩家原文</span><p>${esc(original || '（未作答）')}</p></div>
-        <div class="ann-ai-answer-block ann-ai-answer-block--translation"><span>中文翻译</span><p>${esc(translated || '（无内容）')}</p></div>
+      <div class="ann-quality-answer-grid">
+        <div class="ann-ai-answer-block"><span>${skip ? `主观题原文 · 第 ${col+1} 列` : '玩家原文'}</span><p>${esc(answerText || '（未作答）')}</p></div>
+        <div class="ann-ai-answer-block ann-ai-answer-block--translation"><span>中文翻译</span><p>${esc(translationText || '（无内容）')}</p></div>
       </div>
-      <div class="ann-quality-evidence-grid">
+      ${skip ? '' : `<div class="ann-quality-evidence-grid">
         <div class="ann-quality-evidence-card">
           <span>AI 原始标签与判断依据</span>
           <strong class="ann-quality-badge ${annQualityLabelClass(baseline.label)}">${esc(baseline.label)}</strong>
@@ -1420,6 +1416,7 @@ function syncAnnotation() {
   for(const row of qualityRows)responseCounts.set(row.player_id,(responseCounts.get(row.player_id)||0)+1);
   annState.qualityResults=qualityRows.map(r=>adapt(r,{
     ...(r.annotation_skipped?{}:r.quality), manual_quality:r.manual_quality, outcome:r.outcome,
+    translations:annMergedTranslations(r),
     annotation_skipped:r.annotation_skipped, reward_excluded:r.reward_excluded, skip_reward_excluded:r.skip_reward_excluded,
     source_row:r.annotation_skipped||responseCounts.get(r.player_id)>1?r.source_row:null,
   }));
@@ -1956,7 +1953,7 @@ for (const filterId of [
       if(button.dataset.tab==='records'&&!recordsAvailable(task))throw new Error('完成质量标注后可查看任务记录');
       if(await mayLeave()){requestedStage='results';resultTab=button.dataset.tab;step=4;render();root.querySelector('#gw-tab-'+resultTab)?.focus();}return;
     }
-    if(['copy','record-roster','record-confirm','record-identity','record-duplicate','record-adv','record-exclude','record-restore-reward'].includes(name)){await recordAction(name,button);return;}
+    if(['record-roster','record-confirm','record-identity','record-duplicate','record-adv','record-exclude','record-restore-reward'].includes(name)){await recordAction(name,button);return;}
     if(name==='annotation-results'){requestedStage='results';resultTab='quality';step=4;render();return;}
     if(name==='open-reward-batch'){
       const lock=task.quality_edit_lock;

@@ -1,4 +1,4 @@
-"""Account-specific viewing scope and record access for group management only."""
+"""Shared group records for team members, with legacy and admin view filters."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -7,7 +7,9 @@ import hashlib
 
 from fastapi import HTTPException
 
-from app.core import security
+from app.core import config, security
+from app.core.feature_permissions import has_group_access
+from app.services import auth
 from app.services.feature_access import owner_identity
 from app.storage import group_workflow as store
 
@@ -59,6 +61,8 @@ class RecordScope:
 def record_scope(login):
     owner = owner_identity(login)["owner_key"]
     admin = security._is_admin(login)
+    if not admin and config.FEISHU_LOGIN_REQUIRED:
+        return RecordScope(owner, has_group_access(auth._get_user_permission_levels(login)))
     # A display preference must not interrupt an already admitted background run.
     preferences = admin_preferences(login) if admin and not _continuing_run.get() else None
     return RecordScope(owner, admin and not (preferences or {}).get("only_self", False))

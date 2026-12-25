@@ -1435,6 +1435,8 @@ for (const [id, action] of [
 function applyCoreHighlight() {
   const content = $('report-content');
   if (!content) return;
+  // Replacing textContent would flatten the manual version's inline markup.
+  const keepFormatting = node => content.dataset?.manual === 'true' && node.children.length;
 
   const detailDividerText = '以下为详细信息，各位可以按需查看';
   const isDetailDivider = el => {
@@ -1446,7 +1448,7 @@ function applyCoreHighlight() {
 
   const detailDivider = Array.from(content.querySelectorAll('p')).find(isDetailDivider) || null;
   if (detailDivider) {
-    detailDivider.textContent = detailDividerText;
+    if (!keepFormatting(detailDivider)) detailDivider.textContent = detailDividerText;
     detailDivider.classList.add('report-detail-divider');
   }
 
@@ -1471,7 +1473,7 @@ function applyCoreHighlight() {
     const match = title.match(/^核心结论\s*(?:（(.+)）|\((.+)\))$/);
     const sampleNote = (match?.[1] || match?.[2] || '').trim();
     // 必须以明确的样本数量开头，避免移动业务限定标题中的普通文字。
-    if (!sampleCountPattern.test(sampleNote)) continue;
+    if (!sampleCountPattern.test(sampleNote) || keepFormatting(h)) continue;
     h.textContent = '核心结论';
     const next = h.nextElementSibling;
     if (!['P', 'BLOCKQUOTE'].includes(next?.tagName) || next.textContent.trim() !== sampleNote) {
@@ -1512,7 +1514,7 @@ function applyCoreHighlight() {
     if (el && el === note) el = el.nextElementSibling;
     while (el && el.tagName !== 'H1' && el.tagName !== 'H2') {
       if (isDetailDivider(el)) break;
-      if (el.tagName === 'H3') {
+      if (el.tagName === 'H3' && !keepFormatting(el)) {
         el.textContent = el.textContent.replace(/\s*[:：]\s*关键发现\s*$/, '').trim();
       }
       toWrap.push(el);
@@ -1552,10 +1554,10 @@ function playerCaseText(element) {
 function playerCaseLabelKind(text) {
   text = text.trim();
   if (/^典型玩家案例\s*[:：]?$/.test(text)) return 'label';
-  return /^典型玩家案例\s*(?:[:：｜|]\s*\S|\n\s*R\d+)/.test(text) ? 'inline' : '';
+  return /^典型玩家案例\s*(?:[:：｜|]\s*\S|\n\s*[RP]\d+)/.test(text) ? 'inline' : '';
 }
 
-const playerCasePerson = /^R[0-9]+(?:\s*[:：｜|]|\s*(?:号)?玩家|\s+)/i;
+const playerCasePerson = /^[RP][0-9]+(?:\s*[:：｜|]|\s*(?:号)?玩家|\s+)/i;
 const playerCaseFollowUp = /^(?:该玩家|这位玩家|这名玩家)\s*(?:(?:也|还|又|进一步|特别|另外|再次)\s*)*(?:说|解释|说明|补充|提到|表示|指出|强调|回忆|描述|反馈|分享)/;
 const playerCaseExampleLead = /(?:例如|比如|如下|举例)\s*[:：]\s*$/;
 const playerCaseAnalysis = /^(?:(?:(?:从|由)\s*)?(?:这个|该|本|这一)(?:玩家)?案例|总体(?:而言|来看)|综上|本节小结|(?:小结|分析|结论|建议)\s*[:：])/;
@@ -2726,13 +2728,16 @@ function renderReportWorkspace(md, { preserveQa = true } = {}) {
 
   const reportContent = $('report-content');
   reportContent.dataset.viewMode = state.viewMode;
+  const manual = ctx.versions?.some(item => item.version === activeVersionNumber(ctx) && item.kind === 'manual');
+  reportContent.dataset.manual = String(!!manual);
   try {
-    const html = renderMarkdown(prepareReportMarkdownForPreview(md));
-    if (ctx.versions?.some(item => item.version === activeVersionNumber(ctx) && item.kind === 'manual')) {
-      renderManualBody(reportContent, html);
+    const preview = prepareReportMarkdownForPreview(md);
+    if (manual) {
+      renderManualBody(reportContent, manualPreviewHtml(preview));
     } else {
-      reportContent.innerHTML = html;
+      reportContent.innerHTML = renderMarkdown(preview);
     }
+    secureReportLinks(reportContent);
   } catch (error) {
     console.error('[report] Markdown render failed, falling back to plain text:', error);
     reportContent.textContent = md || '';
@@ -3490,6 +3495,9 @@ state.feishu = {
 
 function applyPermGating() {
   const allowedModes = window.PlatformPermissions.apply(state.feishu);
+  $('btn-restart').style.display = currentMode === 'survey' && allowedModes.includes('survey') ? '' : 'none';
+  const entry = window.GroupNav?.entry(allowedModes);
+  if (entry) { switchMode(entry, {home:true}); return; }
   if (!allowedModes.includes(currentMode)) {
     if (allowedModes.length) switchMode(allowedModes[0]);
     else {
@@ -4425,6 +4433,54 @@ document.addEventListener('click', event => {
   }
 }, true);
 
+// Let marked identify blocks (including fenced/indented code), then use the
+// editor's pairs for emphasis adjacent to Chinese punctuation and *** runs.
+function manualPreviewHtml(markdown) {
+  const tokens = marked.lexer(markdown);
+  function formatLine(text) {
+    let source = '', offset = 0;
+    for (const token of window.ReportEditor.inlineTokens(text)) {
+      if (!/^[*~_]/.test(token.raw)) continue;
+      source += text.slice(offset, token.index) + token.markup;
+      offset = token.index + token.raw.length;
+    }
+    return source + text.slice(offset);
+  }
+  function format(fragment) {
+    const text = fragment.text;
+    if (!fragment.tokens || !text || !/[*~_]/.test(text)) return;
+    const source = text.split('\n').map(formatLine).join('\n');
+    if (source !== text) fragment.tokens = marked.Lexer.lexInline(source);
+  }
+  marked.walkTokens(tokens, token => {
+    if (['paragraph', 'heading', 'text'].includes(token.type)) format(token);
+    if (token.type === 'table') {
+      token.header.forEach(format);
+      token.rows.forEach(row => row.forEach(format));
+    }
+  });
+  return marked.parser(tokens);
+}
+
+// External links share the same safe protocols in generated and edited reports.
+function secureReportLinks(content) {
+  for (const link of content.querySelectorAll('a')) {
+    const href = link.getAttribute('href') || '';
+    for (const attr of [...link.attributes]) {
+      if (/^on/i.test(attr.name)) link.removeAttribute(attr.name);
+    }
+    if (/^https?:\/\//i.test(href)) {
+      try {
+        if (!new URL(href).hostname) throw new Error('missing host');
+        link.setAttribute('target', '_blank');
+        link.setAttribute('rel', 'noopener noreferrer');
+        continue;
+      } catch { /* Render malformed URLs as inert text. */ }
+    }
+    if (!href.startsWith('#')) link.removeAttribute('href');
+  }
+}
+
 // Treat Markdown submitted through the save API as untrusted, even when the
 // original edit did not go through the plain-text clipboard handler.
 function renderManualBody(content, html) {
@@ -4438,7 +4494,8 @@ function renderManualBody(content, html) {
     }
     for (const attr of [...node.attributes]) {
       if (node.tagName === 'A' && attr.name === 'href' && /^https?:\/\//i.test(attr.value)) continue;
-      if (attr.name === 'align' && /^(center|left|right)$/.test(attr.value)) continue;
+      if (node.tagName === 'SPAN' && window.ReportEditor.isColor(attr.name, attr.value)) continue;
+      if (['TD', 'TH'].includes(node.tagName) && attr.name === 'align' && /^(center|left|right)$/.test(attr.value)) continue;
       if (node.tagName === 'OL' && attr.name === 'start' && /^\d+$/.test(attr.value)) continue;
       node.removeAttribute(attr.name);
     }

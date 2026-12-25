@@ -715,8 +715,8 @@ def _render_column(
     name = col.get("name") or _safe_header(headers, idx)
     title = f"### {name}"
 
-    if role in ("id", "mlbbid", "ignore"):
-        label = {"id": "用户ID", "mlbbid": "MLBB ID", "ignore": "已忽略"}.get(role, "")
+    if role in ("id", "mlbbid", "ignore", "attachment"):
+        label = {"id": "用户ID", "mlbbid": "MLBB ID", "ignore": "已忽略", "attachment": "附件链接"}.get(role, "")
         return f"{title}\n\n（{label}列，不参与统计）"
 
     raw_values = _column_values(body, idx)

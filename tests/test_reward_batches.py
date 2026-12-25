@@ -4,14 +4,14 @@ from unittest.mock import patch, AsyncMock
 
 from fastapi import HTTPException
 
-from test_group_tasks import WorkflowCase, LOGIN, snapshot, entry
+from test_group_tasks import SyntheticSettlementCase, LOGIN, snapshot, entry
 from app.schemas.group_tasks import QualityOverride, TaskRules
 from app.schemas.reward_batches import RewardSelection, BatchGenerate, BatchResolution, OtherRewardCreate, OtherRewardBulkCreate, BatchAction
 from app.services import group_tasks as tasks, reward_batches as rewards
 from app.storage import group_workflow as store
 
 
-class RewardBatchTests(WorkflowCase):
+class RewardBatchTests(SyntheticSettlementCase):
     def test_conflict_scopes_differentiate_same_group_tasks_and_cross_group_accounts(self):
         rows = [
             {'row_id':'a','sheet':'同名群','source_kind':'task','identity':entry(),'account':'10001(2001)',
@@ -227,9 +227,8 @@ class RewardBatchTests(WorkflowCase):
 
     def test_note_group_never_limits_final_roster_identity(self):
         task=self.make_task(labels=('有效反馈',))
-        store.create('sources','notes',{'id':'notes','name':'归属备注','enabled':True})
         from app.schemas.group_tasks import TaskSettingsUpdate
-        task=tasks.update_settings(task['id'],TaskSettingsUpdate(expected_version=task['version'],name=task['rules']['name'],payout_date='2026-10-14',base_reward=100,excellent_reward=100,group_source_id='notes'),LOGIN)
+        task=tasks.update_settings(task['id'],TaskSettingsUpdate(expected_version=task['version'],name=task['rules']['name'],payout_date='2026-10-14',base_reward=100,excellent_reward=100,group_source_id='ops-g1'),LOGIN)
         with patch.object(rewards,'read_roster_snapshot',AsyncMock(return_value=snapshot())):
             preview=asyncio.run(rewards.create_preview(RewardSelection(dates=['2026-10-14'],task_versions={task['id']:task['version']}),LOGIN))
         self.assertTrue(preview['ready'])
@@ -971,7 +970,7 @@ class RewardBatchTests(WorkflowCase):
         self.assertEqual(error.exception.status_code,404)
 
 
-class OtherRewardBulkTests(WorkflowCase):
+class OtherRewardBulkTests(SyntheticSettlementCase):
     generate = RewardBatchTests.generate
 
     def setUp(self):

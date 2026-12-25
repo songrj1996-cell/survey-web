@@ -26,6 +26,58 @@ window.QuickReportSources = (() => {
     return el;
   }
 
+  // ATTACHMENT_RENDER_START
+  function attachmentUrls(groups) {
+    const urls = (Array.isArray(groups) ? groups : []).flatMap(group => Array.isArray(group?.urls) ? group.urls : []);
+    return [...new Set(urls.filter(url => {
+      if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false;
+      try { return !!new URL(url).hostname; } catch { return false; }
+    }))];
+  }
+
+  async function copyAttachmentUrls(urls, card, trigger) {
+    try {
+      await navigator.clipboard.writeText(urls.join('\n'));
+      trigger.textContent = '已复制';
+    } catch {
+      card.querySelector('.attachment-manual-copy')?.remove();
+      const input = element('textarea', 'attachment-manual-copy');
+      input.readOnly = true;
+      input.value = urls.join('\n');
+      input.setAttribute('aria-label', '自动复制不可用，请手动复制附件链接');
+      card.append(input);
+      input.select();
+    }
+  }
+
+  function attachmentBlock(groups, standalone = false) {
+    const urls = attachmentUrls(groups);
+    if (!urls.length) return null;
+    const card = element(standalone ? 'section' : 'div', standalone ? 'source-card attachment-card' : 'inline-att');
+    const head = element('div', 'inline-att-head');
+    head.append(element('strong', '', '相关附件 · ' + urls.length));
+    if (urls.length > 1) {
+      const all = button('复制全部', () => copyAttachmentUrls(urls, card, all), 'btn-xs');
+      head.append(all);
+    }
+    const list = element('ul', 'att-list');
+    urls.forEach((url, index) => {
+      const item = element('li', 'att-item');
+      const link = element('a', 'att-link');
+      link.setAttribute('href', url);
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+      link.setAttribute('title', url);
+      link.append(element('span', 'att-tag', '附件 ' + (index + 1)), element('span', 'att-url', url));
+      const copy = button('复制', () => copyAttachmentUrls([url], card, copy), 'btn-xs');
+      item.append(link, copy);
+      list.append(item);
+    });
+    card.append(head, list);
+    return card;
+  }
+  // ATTACHMENT_RENDER_END
+
   function playerRef(original, labels, wrapped) {
     const cluster = labels.length > 1;
     // Review walks the light DOM, ignoring button descendants. Keep the exact
@@ -55,11 +107,15 @@ window.QuickReportSources = (() => {
     return {host, ref, labels};
   }
 
+  function playerKey(label) {
+    return (label || '').replace(/^[RP]0*(?=\d)/, 'R');
+  }
+
   function distinctPlayers(labels) {
-    // The dossier treats R01 and R1 as the same player. Keep the first spelling.
+    // The dossier treats P00065, P65 and R65 as one player. Keep the first spelling.
     const players = new Map();
     for (const label of labels) {
-      const key = label.replace(/^R0+(?=\d)/, 'R');
+      const key = playerKey(label);
       if (!players.has(key)) players.set(key, label);
     }
     return [...players.values()];
@@ -70,13 +126,13 @@ window.QuickReportSources = (() => {
     const nodes = [];
     let node;
     while ((node = walker.nextNode())) {
-      if (node.data.includes('R') && !node.parentElement.closest('code,pre,a,button,script,style,.r-player-ref,.r-player-host,.r-cluster-host,[data-review-only]')) {
+      if (/[RP]\d/.test(node.data) && !node.parentElement.closest('code,pre,a,button,script,style,.r-player-ref,.r-player-host,.r-cluster-host,[data-review-only]')) {
         nodes.push(node);
       }
     }
     const refs = [];
     // Slash can join player labels, but a standalone path like q1/R2 isn't a reference.
-    const sequence = /(?<![A-Za-z0-9_/])R\d+(?![A-Za-z0-9_])(?:\s*[、，,/和与及]\s*R\d+(?![A-Za-z0-9_]))*/g;
+    const sequence = /(?<![A-Za-z0-9_/])[RP]\d+(?![A-Za-z0-9_])(?:\s*[、，,/和与及]\s*[RP]\d+(?![A-Za-z0-9_]))*/g;
     for (const text of nodes) {
       const fragment = document.createDocumentFragment();
       let start = 0;
@@ -88,7 +144,7 @@ window.QuickReportSources = (() => {
         start = to;
       }
       for (const match of text.data.matchAll(sequence)) {
-        const tokens = [...match[0].matchAll(/R\d+/g)];
+        const tokens = [...match[0].matchAll(/[RP]\d+/g)];
         const labels = distinctPlayers(tokens.map(token => token[0]));
         if (labels.length < 3) {
           for (const token of tokens) {
@@ -191,7 +247,8 @@ window.QuickReportSources = (() => {
       tabs.querySelectorAll('button').forEach(el => el.setAttribute('aria-pressed', String(el.dataset.sourceTab === tab)));
       refs.forEach(entry => {
         const {ref, host} = entry;
-        const active = tab === 'player' && (entry === group || ref.dataset.playerRef === selected);
+        const active = tab === 'player' && (entry === group ||
+          !!ref.dataset.playerRef && playerKey(ref.dataset.playerRef) === playerKey(selected));
         ref.classList.toggle('is-active', active);
         host.classList.toggle('is-active', active);
       });
@@ -262,17 +319,33 @@ window.QuickReportSources = (() => {
       if (picker && !picker.panel.contains(event.target)) placePicker();
     }, {capture: true, signal});
 
+    function rememberTranslation(item) {
+      if (typeof item.translation_zh !== 'string' || !item.translation_zh.trim()) return false;
+      translations.set(item.response_id, {text: item.translation_zh});
+      return true;
+    }
+
+    function needsTranslation(id) {
+      const result = translations.get(id);
+      return !result?.text && !result?.pending;
+    }
+
     function refreshTranslations() {
-      side.querySelectorAll('[data-source-translation]').forEach(row => {
-        const result = translations.get(row.dataset.sourceTranslation);
-        const action = row.querySelector('button');
-        const output = row.querySelector('p');
+      playerBody.querySelectorAll('[data-source-translation]').forEach(card => {
+        const result = translations.get(card.dataset.sourceTranslation);
+        const body = card.querySelector('.source-text');
+        const displayed = result?.text || card.querySelector('.orig-text').textContent;
+        if (body.textContent !== displayed) body.textContent = displayed;
+        card.querySelector('.orig-toggle').hidden = !result?.text || result.text === card.querySelector('.orig-text').textContent;
+
+        const action = card.querySelector('button');
+        if (!action) return;
         action.hidden = !!result?.text;
         action.disabled = !!result?.pending;
         action.textContent = result?.pending ? '翻译中…' : result?.error ? '重新翻译' : '翻译此条';
-        output.hidden = !result?.text && !result?.error;
-        output.classList.toggle('source-error', !!result?.error);
-        output.textContent = result?.error || (result?.text ? '译文 · ' + result.text : '');
+        const output = card.querySelector('.source-error');
+        output.hidden = !result?.error;
+        output.textContent = result?.error || '';
       });
       if (bulkButton) {
         const pending = bulkIds.some(id => translations.get(id)?.pending);
@@ -284,12 +357,14 @@ window.QuickReportSources = (() => {
 
     async function translate(ids) {
       if (!current() || !canEdit()) return;
-      const todo = ids.filter(id => !translations.get(id)?.text && !translations.get(id)?.pending);
+      const todo = [...new Set(ids)].filter(needsTranslation);
       todo.forEach(id => translations.set(id, {pending: true}));
       refreshTranslations();
       // The existing endpoint accepts at most 50 answers in one request.
       for (let i = 0; i < todo.length && current(); i += 50) {
-        const batch = todo.slice(i, i + 50);
+        // Reopening a dossier can supply cached translations while a batch is in flight.
+        const batch = todo.slice(i, i + 50).filter(id => translations.get(id)?.pending);
+        if (!batch.length) continue;
         try {
           const data = await request(base + '/translate', {
             method: 'POST', headers: {'Content-Type': 'application/json'}, signal,
@@ -299,35 +374,53 @@ window.QuickReportSources = (() => {
           if (data.version !== version) throw new Error('译文版本不匹配，请重试');
           const results = new Map(data.items.map(item => [item.response_id, item]));
           for (const id of batch) {
+            if (!translations.get(id)?.pending) continue;
             const item = results.get(id);
-            if (item?.translation_status === 'complete' && item.translation_zh) {
-              translations.set(id, {text: item.translation_zh});
-            } else {
-              translations.set(id, {error: translationErrors[item?.translation_error] || '未能获得完整译文，请重试'});
-            }
+            if (item?.translation_status === 'complete' && rememberTranslation(item)) continue;
+            translations.set(id, {error: translationErrors[item?.translation_error] || '未能获得完整译文，请重试'});
           }
         } catch (error) {
           if (!current()) return;
-          batch.forEach(id => translations.set(id, {error: '翻译失败，' + error.message}));
+          for (const id of batch) {
+            if (translations.get(id)?.pending) translations.set(id, {error: '翻译失败，' + error.message});
+          }
         }
         refreshTranslations();
       }
     }
 
+    function translatedText(text, id, translated, tag = 'div') {
+      text = String(text);
+      const card = element(tag);
+      card.append(element('span', 'source-text', text));
+      // As in the translation service, mixed text still needs translation.
+      if (id && /[^\P{L}\p{Script=Han}]/u.test(text)) {
+        rememberTranslation({response_id: id, translation_zh: translated});
+        card.dataset.sourceTranslation = id;
+        const details = element('details', 'orig-toggle');
+        details.append(element('summary', '', '查看外语原文'), element('p', 'orig-text', text));
+        card.append(details);
+        if (canEdit()) {
+          const row = element('div', 'source-translation');
+          const output = element('p', 'source-error');
+          output.setAttribute('role', 'status');
+          row.append(button('翻译此条', () => translate([id])), output);
+          card.append(row);
+        }
+      }
+      return card;
+    }
+
     function answerCard(item, allowTranslation = true) {
       const card = element('article', 'source-card');
       const header = element('div', 'source-row');
-      header.append(element('strong', '', item.question), element('code', '', item.response_id));
-      card.append(header, element('p', 'source-text', item.text));
-      // As in the translation service, mixed text still needs translation.
-      if (allowTranslation && canEdit() && item.response_id && /[^\P{L}\p{Script=Han}]/u.test(item.text)) {
-        const row = element('div', 'source-translation');
-        row.dataset.sourceTranslation = item.response_id;
-        const output = element('p');
-        output.setAttribute('role', 'status');
-        row.append(button('翻译此条', () => translate([item.response_id])), output);
-        card.append(row);
-      }
+      const question = translatedText(item.question, allowTranslation && item.question_response_id,
+        item.question_translation_zh);
+      question.className = 'source-question';
+      header.append(question, element('code', '', item.response_id));
+      card.append(header, translatedText(item.text, allowTranslation && item.response_id, item.translation_zh));
+      const attachments = attachmentBlock(item.attachments);
+      if (attachments) card.append(attachments);
       return card;
     }
 
@@ -367,8 +460,13 @@ window.QuickReportSources = (() => {
         }));
       }
       const fields = element('dl');
-      for (const [key, value] of [...ids, ...Object.entries(player.profile)]) {
+      for (const [key, value] of ids) {
         fields.append(element('dt', '', key), element('dd', '', value));
+      }
+      const profile = player.profile_items ?? Object.entries(player.profile).map(([label, value]) => ({label, value}));
+      for (const item of profile) {
+        fields.append(translatedText(item.label, item.label_response_id, item.label_zh, 'dt'),
+          translatedText(item.value, item.value_response_id, item.value_zh, 'dd'));
       }
       card.append(title, fields.children.length ? fields : element('p', '', '当前版本未记录额外账号或画像字段'));
       return card;
@@ -404,7 +502,7 @@ window.QuickReportSources = (() => {
         }
       }
       for (const choice of switcher.children) {
-        choice.setAttribute('aria-pressed', String(choice.textContent === selected));
+        choice.setAttribute('aria-pressed', String(playerKey(choice.textContent) === playerKey(selected)));
       }
       if (group) {
         const index = group.labels.indexOf(selected);
@@ -428,23 +526,26 @@ window.QuickReportSources = (() => {
       const open = element('div', 'source-row');
       open.append(element('strong', '', '开放题原文 · ' + player.open_answers.length));
       const answers = player.open_answers.map(item => answerCard(item));
-      bulkIds = answers.map(card => card.querySelector('[data-source-translation]')?.dataset.sourceTranslation).filter(Boolean);
-      if (bulkIds.length) {
-        bulkButton = button('一键翻译外语原文', () => translate(bulkIds));
-        open.append(bulkButton);
-      }
       if (!answers.length) answers.push(element('p', '', '当前版本未记录该玩家的开放题原文'));
       const details = element('details');
       details.append(element('summary', '', '客观题作答记录 · ' + player.objective_answers.length));
-      for (const item of player.objective_answers) details.append(answerCard(item, false));
+      for (const item of player.objective_answers) details.append(answerCard(item));
       if (!player.objective_answers.length) details.append(element('p', '', '当前版本未记录客观题作答'));
-      playerBody.replaceChildren(playerInfo(player), open, ...answers, details);
+      const unattached = attachmentBlock(player.unattached_attachments, true);
+      playerBody.replaceChildren(playerInfo(player), open, ...answers, ...(unattached ? [unattached] : []), details);
+      bulkIds = [...new Set(Array.from(playerBody.querySelectorAll('[data-source-translation]'),
+        card => card.dataset.sourceTranslation))];
+      bulkButton = null;
+      if (canEdit() && bulkIds.length) {
+        bulkButton = button('一键翻译外语原文', () => translate(bulkIds));
+        open.append(bulkButton);
+      }
       refreshTranslations();
     }
 
     async function openPlayer(ref, nextGroup = null) {
       if (!current()) return;
-      const samePlayer = ref === selected;
+      const samePlayer = playerKey(ref) === playerKey(selected);
       const groupChanged = group !== nextGroup;
       group = nextGroup;
       selected = ref;
@@ -453,27 +554,37 @@ window.QuickReportSources = (() => {
       playerTab.textContent = '玩家档案 ' + ref;
       selectTab('player');
       updateSwitcher(groupChanged);
-      dossier.scrollTop = 0;
-      if (samePlayer) return;
-      bulkButton = null;
-      playerHeader.replaceChildren();
-      playerBody.replaceChildren(element('p', '', '正在读取 ' + ref + ' 的冻结原文…'));
+      if (samePlayer) {
+        // HTML export may have populated the cache since the last visit.
+        if (playerRequest || !bulkIds.some(needsTranslation)) return;
+      } else {
+        dossier.scrollTop = 0;
+        bulkButton = null;
+        bulkIds = [];
+        playerHeader.replaceChildren();
+        playerBody.replaceChildren(element('p', '', '正在读取 ' + ref + ' 的冻结原文…'));
+      }
       playerRequest?.abort();
       playerRequest = new AbortController();
       const {signal} = playerRequest;
       try {
         const player = await request(base + '/player/' + encodeURIComponent(ref) + '?' + new URLSearchParams(scope), {signal});
-        if (!signal.aborted && current()) renderPlayer(player);
-      } catch (error) {
         if (signal.aborted || !current()) return;
+        renderPlayer(player);
+        if (canEdit()) void translate(bulkIds);
+      } catch (error) {
+        if (signal.aborted || !current() || samePlayer) return;
         playerBody.replaceChildren(element('p', 'source-error', error.message),
           button('重新读取', () => { selected = ''; openPlayer(ref, group); }));
+      } finally {
+        if (!signal.aborted) playerRequest = null;
       }
     }
 
     tabs.addEventListener('click', event => {
       const tab = event.target.closest('[data-source-tab]');
-      if (tab) selectTab(tab.dataset.sourceTab);
+      if (tab === playerTab && dossier.hidden && selected) openPlayer(selected, group);
+      else if (tab) selectTab(tab.dataset.sourceTab);
     }, {signal});
     for (const entry of refs) {
       const {host, ref} = entry;

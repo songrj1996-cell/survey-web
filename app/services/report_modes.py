@@ -7,14 +7,15 @@ import re
 
 import survey_plan
 import survey_stats
-from app.core.column_roles import is_profile_dim, profile_scope, question_type
+from app.core.column_roles import NON_ANALYSIS_ROLES, column_indexes, is_profile_dim, normalize_attachment_bindings, profile_scope, question_type
 from app.services.branch_logic import branch_rule_for_column, branch_rule_label
+from app.services.question_detect import extract_attachment_urls
 
 
 REPORT_MODES = {"quick", "insight", "statistics"}
 MODE_SNAPSHOT_FIELDS = ("report_mode", "report_status", "input_snapshot", "report_audit")
 MODE_OBJECT_FIELDS = ("input_snapshot", "report_audit")
-_SUPPORT_ROLES = {"id", "mlbbid", "ignore"}
+_SUPPORT_ROLES = NON_ANALYSIS_ROLES
 
 
 def is_retired_quick_report(source: dict) -> bool:
@@ -66,7 +67,7 @@ def selected_question_keys(columns: list[dict], selected=None) -> list[str]:
 
 def analysis_columns(source: dict) -> list[dict]:
     """Keep complete definitions in storage; only mask deselected analysis roles."""
-    columns = deepcopy(source.get("confirmed_columns") or [])
+    columns = normalize_attachment_bindings(deepcopy(source.get("confirmed_columns") or []))
     selected = set(selected_question_keys(columns, source.get("selected_question_keys")))
     for column in columns:
         if not column.get("column_indexes"):
@@ -79,6 +80,35 @@ def analysis_columns(source: dict) -> list[dict]:
 
 def source_fingerprint(rows: list) -> str:
     return hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def collect_player_attachments(source: dict, numbered_rows=None) -> dict:
+    """Freeze attachments by physical player row, separately from evidence units."""
+    columns = normalize_attachment_bindings(deepcopy(source.get("confirmed_columns") or []))
+    attachments = [c for c in columns if question_type(c) == "attachment"]
+    if not attachments:
+        return {}
+    if numbered_rows is None:
+        plan = survey_plan.merge_confirmed_into_plan(deepcopy(source.get("plan") or {"parts": []}), analysis_columns(source))
+        rows, summary = survey_stats.apply_sample_filter(source.get("rows") or [], plan)
+        numbered_rows = zip(summary["kept_row_numbers"], rows[1:])
+    targets = {i: c for c in columns if question_type(c) == "open_text" for i in column_indexes(c)}
+    players = {}
+    for row_number, row in numbered_rows:
+        entries = []
+        for column in attachments:
+            target = targets.get(column.get("attached_to_column_index"))
+            for index in column_indexes(column):
+                urls = extract_attachment_urls(row[index]) if index < len(row) else []
+                if urls:
+                    entries.append({"column": str(column.get("name_zh") or column.get("name") or "附件"),
+                                    "column_index": index,
+                                    "attached_question_key": question_key(target) if target else None,
+                                    "attached_question": str(target.get("name_zh") or target.get("name") or "") if target else None,
+                                    "urls": urls})
+        if entries:
+            players[f"P{row_number:05d}"] = entries
+    return players
 
 
 def collect_source_questions(source: dict) -> list[dict]:
@@ -161,6 +191,9 @@ def collect_source_questions(source: dict) -> list[dict]:
 def freeze_source_player_fields(frozen: dict, source: dict) -> None:
     """Keep player metadata on the evidence copy outside the writer packet."""
     rows = source["rows"]
+    attachments = frozen.get("player_attachments") or collect_player_attachments(source)
+    if attachments:
+        frozen["player_attachments"] = attachments
     fields = {"profile": [], "ids": []}
     for column in survey_plan.expand_confirmed_to_columns(source.get("confirmed_columns") or []):
         role = question_type(column)
@@ -227,6 +260,8 @@ def frozen_source_questions(snapshot: dict) -> list[dict]:
     for question in frozen.get("source_questions") or []:
         column = definitions.get(str(question["question_key"]), {})
         role = question_type(column) or column.get("question_type") or question.get("question_type") or ""
+        if role == "attachment":
+            continue
         questions.append({**question, "definition": column, "question_type": role})
     return questions
 
@@ -299,12 +334,16 @@ def enrich_source_metadata(snapshot: dict, owner_source: dict | None) -> dict:
     return result
 
 
-def freeze_report_inputs(source: dict, *, questions: list | None = None) -> dict:
+def freeze_report_inputs(source: dict, *, questions: list | None = None, numbered_rows=None) -> dict:
     result = {field: deepcopy(source.get(field)) for field in
               ("confirmed_columns", "selected_question_keys", "qualitative_context", "plan", "branch_rules", "stats_md", "stats_blocks")}
     result["report_mode"] = resolve_report_mode(source)
     result["source_fingerprint"] = source_fingerprint(source.get("rows") or [])
     result["source_questions"] = deepcopy(questions if questions is not None else collect_source_questions(source))
+    normalize_attachment_bindings(result.get("confirmed_columns") or [])
+    attachments = collect_player_attachments(source, numbered_rows)
+    if attachments:
+        result["player_attachments"] = attachments
     return result
 
 
@@ -375,7 +414,7 @@ def _is_open_answer(question: dict, source: dict) -> bool:
 def report_player_dossier(snapshot: dict, player: str) -> dict:
     number = _require_player_number(player)
     result = {"found": False, "player_label": f"R{number}", "source_id": "", "source_row": None,
-              "ids": {}, "profile": {}, "open_answers": [], "objective_answers": []}
+              "ids": {}, "profile": {}, "open_answers": [], "objective_answers": [], "unattached_attachments": []}
     for question in frozen_source_questions(snapshot):
         for source in question.get("sources") or []:
             if _source_player_number(source) != number:
@@ -389,7 +428,87 @@ def report_player_dossier(snapshot: dict, player: str) -> dict:
                             result[group].setdefault(name, deepcopy(value))
             answers = "open_answers" if _is_open_answer(question, source) else "objective_answers"
             result[answers].append(_source_answer(question, source))
+    frozen = snapshot.get("input_snapshot") or {}
+    attachments = (frozen.get("player_attachments") or
+                   (frozen.get("postwrite_packet") or {}).get("player_attachments") or {}).get(f"P{number:05d}", [])
+    by_question = {}
+    for answer in result["open_answers"]:
+        answer["attachments"] = []
+        by_question.setdefault(str(answer["question_key"]), answer)
+    for entry in attachments:
+        # Revalidate old/imported metadata; never turn an unsafe scheme into a link.
+        urls = [url for url in entry.get("urls") or [] if isinstance(url, str)
+                and re.match(r"^https?://", url, re.I) and extract_attachment_urls(url) == [url]]
+        if not urls:
+            continue
+        item = {"column": str(entry.get("column") or "附件"), "urls": urls}
+        answer = by_question.get(str(entry.get("attached_question_key")))
+        if answer is not None:
+            answer["attachments"].append(item)
+        else:
+            result["unattached_attachments"].append(item)
+    if attachments and (result["unattached_attachments"] or any(a["attachments"] for a in result["open_answers"])):
+        result.update(found=True, source_id=f"P{number:05d}", source_row=number)
+    dossier_translation_bindings(result)
     return result
+
+
+def dossier_translation_bindings(dossier: dict) -> list[tuple[dict, dict, str]]:
+    """Authoritative sources and detached display destinations; account IDs never enter here."""
+    from app.services.report_source_translation import _already_chinese
+
+    bindings = []
+
+    def add(target, field, response_id, question_key, question, text):
+        text = str(text)
+        if not _already_chinese(text):
+            bindings.append(({"response_id": response_id, "question_key": question_key,
+                              "question": question, "text": text}, target, field))
+            return response_id
+        return ""
+
+    if "profile_items" not in dossier:
+        dossier["profile_items"] = [{"label": name, "value": deepcopy(value)}
+                                    for name, value in dossier["profile"].items()]
+    for item in dossier["profile_items"]:
+        name = str(item["label"])
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        item["label_response_id"] = add(item, "label_zh", f"profile_key/{digest}",
+                                        "profile_key", "", name)
+        item["value_response_id"] = add(item, "value_zh",
+                                         f"profile/{dossier['player_label']}/v/{digest}",
+                                         f"profile/{name}", name, item["value"])
+    for answer in dossier["open_answers"] + dossier["objective_answers"]:
+        if answer.get("question_type") == "attachment":
+            continue
+        add(answer, "translation_zh", answer["response_id"], answer["question_key"],
+            answer["question"], answer["text"])
+        ref = add(answer, "question_translation_zh", f"question/{answer['question_key']}",
+                  answer["question_key"], "", answer["question"])
+        if ref:
+            answer["question_response_id"] = ref
+    return bindings
+
+
+def frozen_dossier_translation_sources(snapshot: dict) -> dict[str, dict]:
+    """Build all derived IDs in one pass using the same first-value dossier rules."""
+    players = {}
+    for question in frozen_source_questions(snapshot):
+        for source in question.get("sources") or []:
+            number = _source_player_number(source)
+            if number is None:
+                continue
+            label = f"R{number}"
+            player = players.setdefault(label, {"player_label": label, "profile": {},
+                                                "open_answers": [], "objective_answers": []})
+            fields = source.get("profile")
+            if isinstance(fields, dict):
+                for name, value in fields.items():
+                    if value is not None and value not in ([], {}) and str(value).strip():
+                        player["profile"].setdefault(name, value)
+            player["open_answers"].append(_source_answer(question, source))
+    return {item["response_id"]: item for player in players.values()
+            for item, _, _ in dossier_translation_bindings(player)}
 
 
 def evidence_markdown(snapshot: dict) -> str:

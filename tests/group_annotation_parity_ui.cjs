@@ -202,6 +202,30 @@ async function checkSkipFlow() {
     feedback:[skipped,{...good,quality_complete:true,quality:{overall:'有效反馈',q_labels:{col_1:'有效反馈'}}}],
     annotation:{...afterSkip.annotation,complete:true,phase:'results',quality_done:1,quality_complete:true}};
   const click=(gw,id)=>t.action({dataset:{gw,id}});
+
+  const qualityDetail={stage:'quality',reason:'质量标签缺失',details:[
+    {col_index:1,col_name:'游戏体验',content:'Lancar',issue:'质量标签缺失'}]};
+  const qualityStuck={...stuck,id:'q',ai_complete:true,model_error_detail:qualityDetail,
+    answers:[{column:1,answer:'Lancar'},{column:2,answer:''}],
+    ai:{translations:{col_1:'运行<流畅>'+'！'.repeat(154)+'全文结尾'}},quality:{translations:{col_1:'  '}}};
+  const completed={...results.feedback[1],ai:{translations:{col_1:'识别译文',col_2:'保留译文'}},
+    quality:{...results.feedback[1].quality,translations:{col_1:'质量译文'}}};
+  t.setTask({...afterSkip,feedback:[qualityStuck,completed],
+    annotation:{...afterSkip.annotation,stuck_ids:['q'],skipped_count:0,quality_total:2,quality_done:1}});
+  t.setStep(4);t.render();
+  const reference=/<p>Lancar<\/p>\s*<p>中文参考：运行&lt;流畅&gt;！{154}<\/p>/;
+  assert.match($('ga-quality-warn-log').innerHTML,reference);
+  const qualitySkipped={...qualityStuck,model_error_detail:null,
+    annotation_skipped:{stage:'quality',reason:qualityDetail.reason,detail:qualityDetail}};
+  t.setTask({...results,feedback:[qualitySkipped,completed]});t.render();
+  await click('show-skipped');
+  const profile=$('ga-quality-profile-pane').innerHTML;
+  assert.match(profile,reference);
+  assert.match(profile,/ann-quality-answer-grid[\s\S]*主观题原文 · 第 2 列[\s\S]*Lancar[\s\S]*中文翻译<\/span><p>运行&lt;流畅&gt;！{154}全文结尾<\/p>/);
+  assert.deepEqual({...t.annState.qualityResults[1].translations},{col_1:'质量译文',col_2:'保留译文'});
+  t.annState.qualityQuestionIndex=1;t.annRenderQualityProfile(t.annState.qualityResults);
+  assert.match($('ga-quality-profile-pane').innerHTML,/主观题原文 · 第 3 列[\s\S]*（未作答）[\s\S]*中文翻译<\/span><p>（无内容）<\/p>/);
+
   const calls=[], replies=[afterSkip,results];
   workflowRequest=async (url,{method,body})=>{
     calls.push({url,method,...body});
@@ -225,6 +249,8 @@ async function checkSkipFlow() {
   assert.match(list.innerHTML,/已跳过 · 未校验/);
   assert.doesNotMatch(list.innerHTML,/data-ann-quality-player-id="b"/);
   assert.match(pane.innerHTML,/AI 作答识别[\s\S]*中文翻译缺失[\s\S]*人工补标整体质量/);
+  assert.match(pane.innerHTML,/ann-quality-answer-grid[\s\S]*主观题原文 · 第 2 列[\s\S]*&lt;sample&gt;[\s\S]*中文翻译<\/span><p>暂无中文翻译/);
+  assert.doesNotMatch(pane.innerHTML,/中文参考：/);
   assert.doesNotMatch(pane.innerHTML,/data-ann-quality-label=|AI 原始标签/);
   pane.listeners.click({target:{closest:selector=>selector==='[data-ann-quality-question-nav]'?
     {dataset:{annQualityQuestionNav:'next'}}:null}});

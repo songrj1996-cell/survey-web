@@ -271,10 +271,20 @@ function columnQuestionKey(c) {
   return indexes.filter(v => v != null).map(Number).filter(Number.isFinite).sort((a,b) => a-b).join(':');
 }
 function isSelectableColumn(c) {
-  return !['ignore', 'id', 'mlbbid'].includes(c.role) && !c.empty_column && !c.is_empty && !!columnQuestionKey(c);
+  return !['ignore', 'id', 'mlbbid', 'attachment'].includes(c.role) && !c.empty_column && !c.is_empty && !!columnQuestionKey(c);
 }
 function isIdentityColumn(c) { return ['id', 'mlbbid'].includes(c.role); }
-function isMainConfirmationColumn(c) { return isSelectableColumn(c) || isIdentityColumn(c); }
+function isMainConfirmationColumn(c) { return isSelectableColumn(c) || isIdentityColumn(c) || c.role === 'attachment'; }
+function normalizeAttachmentBindings(columns) {
+  const targets = new Set(columns.filter(c => c.role === 'open_text').flatMap(c => c.column_indexes || [c.column_index ?? c.index]));
+  for (const c of columns) {
+    if (c.role === 'attachment') {
+      c.use_as_profile = false; delete c.profile_scope;
+      if (!Number.isInteger(c.attached_to_column_index) || !targets.has(c.attached_to_column_index)) c.attached_to_column_index = null;
+    } else delete c.attached_to_column_index;
+  }
+  return columns;
+}
 function isSubjectiveColumn(c) {
   return c.role === 'open_text' || (['single_choice','multi_choice'].includes(c.role) && !!c.other_text && c.other_text.enabled !== false);
 }
@@ -351,6 +361,13 @@ function selectedColumnsForSave(columns, keys) {
 
 let columnEditor = null;
 let columnEditorOpener = null;
+function attachmentBindingHTML(c, i, editor = false) {
+  const choices = state.columns.filter(q => q.role === 'open_text').map(q => {
+    const index = (q.column_indexes || [q.column_index ?? q.index])[0];
+    return '<option value="' + index + '" ' + (c.attached_to_column_index === index ? 'selected' : '') + '>' + esc(q.name_zh || q.name || '开放题') + '</option>';
+  }).join('');
+  return '<div class="attachment-bind-row"><span>关联题目：</span><select aria-label="附件关联题目" ' + (editor ? 'data-edit-attachment' : 'data-question-attachment="' + i + '"') + '><option value="" ' + (c.attached_to_column_index == null ? 'selected' : '') + '>不绑定具体题目（独立显示）</option>' + choices + '</select></div>';
+}
 function columnRowHTML(c, i) {
   const key = columnQuestionKey(c);
   const selected = isSelectableColumn(c) && (state.selectedQuestionKeys || []).includes(key);
@@ -371,6 +388,7 @@ function columnRowHTML(c, i) {
       ${c.partial_source_label ? `<small class="qe-partial-source">部分问卷独有（${esc(c.partial_source_label)}）</small>` : ''}
       ${originalName && originalName !== name ? `<small>原表头：${esc(originalName)}</small>` : ''}
       ${previewHTML}
+      ${c.role === 'attachment' ? attachmentBindingHTML(c, i) : ''}
       ${isIdentityColumn(c) ? '<small>身份字段 · 保留用于对应回答，不计入分析题数</small>' : ''}
       ${isSubjectiveColumn(c) && c.role !== 'open_text' ? '<small>包含已启用的其他填空</small>' : ''}
       ${c.use_as_profile && c.role === 'open_text' ? '<small class="qe-profile-notice">该题型不支持进入画像分析，已按仅标注处理</small>' : ''}
@@ -378,7 +396,7 @@ function columnRowHTML(c, i) {
     <div class="qe-question-controls">
     <span class="qe-response-count">${Number.isFinite(Number(responseCount))&&responseCount!=null?`${Number(responseCount)} 份回复`:''}</span>
     <label class="qe-type-toggle"><span>题型</span><select class="type-select" data-question-type="${i}" aria-label="${esc(name)}的题型">${options}</select></label>
-    <label class="qe-profile-toggle"><span>画像用途</span><select data-question-profile="${i}" ${PROFILE_LABEL_ROLES.includes(c.role)?'':'disabled'} aria-label="${esc(name)}的画像用途">${profileModeOptions(c)}</select></label>
+    <label class="qe-profile-toggle" ${c.role==='attachment'?'hidden':''}><span>画像用途</span><select data-question-profile="${i}" ${PROFILE_LABEL_ROLES.includes(c.role)?'':'disabled'} aria-label="${esc(name)}的画像用途">${profileModeOptions(c)}</select></label>
     <button class="btn btn--ghost btn--sm" type="button" data-question-edit="${i}">编辑</button>
     </div>
   </article>`;
@@ -388,6 +406,7 @@ function visibleQuestionIndexes() {
 }
 function renderQuestionList() {
   if (!state.columns) return;
+  normalizeAttachmentBindings(state.columns);
   const indexes = visibleQuestionIndexes();
   $('col-list').innerHTML = indexes.map(i=>columnRowHTML(state.columns[i],i)).join('') || '<p class="qe-hint">当前列表没有题目。</p>';
   const system = state.columns.map((c,i)=>({c,i})).filter(({c})=>!isMainConfirmationColumn(c));
@@ -425,6 +444,8 @@ $('qe-columns-panel').addEventListener('change',event=>{
   if(selection){const key=columnQuestionKey(state.columns[Number(selection.dataset.questionSelect)]); const keys=new Set(state.selectedQuestionKeys);selection.checked?keys.add(key):keys.delete(key);state.selectedQuestionKeys=[...keys];renderQuestionList();}
   const profile=event.target.closest('[data-question-profile]');
   if(profile){const c=state.columns[Number(profile.dataset.questionProfile)];setColumnProfileMode(c,profile.value);renderQuestionList();}
+  const attachment=event.target.closest('[data-question-attachment]');
+  if(attachment){state.columns[Number(attachment.dataset.questionAttachment)].attached_to_column_index=attachment.value===''?null:Number(attachment.value);}
   const type=event.target.closest('[data-question-type]');
   if(type){const c=state.columns[Number(type.dataset.questionType)];c.role=type.value;normalizeColumnProfile(c);renderQuestionList();}
 });
@@ -442,7 +463,8 @@ function renderColumnEditor() {
   $('qe-editor-title').textContent=c.name_zh||c.name||'编辑题目';
   const type=ROLE_OPTIONS.map(([value,label])=>`<option value="${value}" ${value===c.role?'selected':''}>${label}</option>`).join('');
   const profileNotice = c.use_as_profile && c.role === 'open_text' ? '<p class="qe-profile-notice">该题型不支持进入画像分析，已按仅标注处理</p>' : '';
-  let html=`<label class="qe-editor-field">题目名称<input data-edit-name value="${esc(c.name_zh||c.name||'')}" /></label><label class="qe-editor-field">题型<select data-edit-role>${type}</select></label><label class="qe-editor-field">画像用途<select data-edit-profile ${PROFILE_LABEL_ROLES.includes(c.role)?'':'disabled'}>${profileModeOptions(c)}</select></label>${profileNotice}<p class="qe-hint">进入画像分析会用于画像概览、分群对比和引用标注；仅引用标注只补充原文的受访者背景。对应原始列：${esc((c.column_indexes||[c.index]).join('、'))}。</p>`;
+  let html=`<label class="qe-editor-field">题目名称<input data-edit-name value="${esc(c.name_zh||c.name||'')}" /></label><label class="qe-editor-field">题型<select data-edit-role>${type}</select></label><label class="qe-editor-field" ${c.role==='attachment'?'hidden':''}>画像用途<select data-edit-profile ${PROFILE_LABEL_ROLES.includes(c.role)?'':'disabled'}>${profileModeOptions(c)}</select></label>${profileNotice}<p class="qe-hint">进入画像分析会用于画像概览、分群对比和引用标注；仅引用标注只补充原文的受访者背景。对应原始列：${esc((c.column_indexes||[c.index]).join('、'))}。</p>`;
+  if (c.role === 'attachment') html+=attachmentBindingHTML(c,columnEditor.index,true);
   if (CHOICE_ROLES.includes(c.role)) {
     html+=`<section><div class="qe-editor-section-title"><h3>选项与原值映射</h3><button class="btn btn--ghost" type="button" data-add-option>添加选项</button></div><p class="qe-hint">重命名会保留原值对应关系；勾选多个选项后可合并。</p><div id="qe-option-rows">${c.options.map((v,i)=>editorOptionHTML(v,i,c)).join('')}</div><div class="qe-merge-bar"><label>合并到 <select data-merge-target>${c.options.map((v,i)=>`<option value="${i}">${esc(v)}</option>`).join('')}</select></label><button class="btn btn--ghost" type="button" data-merge-options>合并勾选项</button></div></section>`;
   }
@@ -465,6 +487,7 @@ function renderColumnEditor() {
 function flushColumnEditor() {
   if(!columnEditor) return;
   const c=columnEditor.draft, root=$('qe-editor-body'), value=selector=>root.querySelector(selector)?.value;
+  if(value('[data-edit-attachment]')!=null)c.attached_to_column_index=value('[data-edit-attachment]')===''?null:Number(value('[data-edit-attachment]'));
   c.name_zh=value('[data-edit-name]')?.trim() || c.name_zh || c.name;
   const profile=root.querySelector('[data-edit-profile]');
   if(profile)setColumnProfileMode(c,profile.value);else normalizeColumnProfile(c);

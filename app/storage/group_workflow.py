@@ -20,7 +20,7 @@ from app.core.runtime_logging import runtime_log
 _LOCK = threading.RLock()
 _LOCAL = threading.local()
 _IS_WINDOWS = os.name == "nt"
-_KINDS = {"tasks", "sources", "snapshots", "previews", "other_rewards", "ledger", "members", "imports", "preferences"}
+_KINDS = {"tasks", "sources", "snapshots", "previews", "other_rewards", "ledger", "members", "imports", "preferences", "operations"}
 
 
 def _root() -> Path:
@@ -117,6 +117,13 @@ def read(kind: str, identifier: str) -> dict | None:
         return None
     with locked():
         return _read(_path(kind, identifier))
+
+
+def list_record_ids(kind: str) -> list[str]:
+    if kind not in _KINDS:
+        raise ValueError("无效的存储类型")
+    with locked():
+        return sorted(path.stem for path in (_root() / kind).glob("*.json"))
 
 
 def list_records(kind: str) -> list[dict]:

@@ -49,6 +49,35 @@ def make_member_delete_ui_app():
 
 
 class PlatformHttpPermissionsTests(unittest.IsolatedAsyncioTestCase, WorkflowCase):
+    def test_one_group_switch_and_revocation(self):
+        with patch.object(whitelist, 'WHITELIST_FILE', Path(self.tmp.name) / 'whitelist.json'):
+            detail = admin_users.add_whitelist_user('ou_team', ['groups'], True, '同事', LOGIN)
+            self.assertIn("群组管理", detail)
+            admin_users.update_whitelist_user('ou_team', None, None, '同事甲', 1, LOGIN)
+            user = whitelist._load_whitelist()[0]
+            self.assertEqual(user['perms'], ['groups'])
+            self.assertEqual(permission_levels(user), {'annotate': 'use', 'reward': 'use', 'roster': 'use'})
+            self.assertEqual(user['permission_history'][0]['after']['perms'], ['groups'])
+            admin_users.update_whitelist_user('ou_team', ['survey'], True, expected_revision=2)
+            self.assertEqual(permission_levels(whitelist._load_whitelist()[0]), {'survey': 'use'})
+            with self.assertRaises(HTTPException):
+                admin_users.update_whitelist_user('ou_team', ['groups', 'reward'], True, expected_revision=3)
+
+    def test_legacy_group_restrictions_require_an_explicit_full_grant(self):
+        with patch.object(whitelist, 'WHITELIST_FILE', Path(self.tmp.name) / 'whitelist.json'):
+            legacy = dict(email='ou_team', name='历史用户', enabled=True, perms_v=4, revision=1,
+                          perms={'survey': 'read', 'annotate': 'read', 'reward': 'use'})
+            whitelist._save_whitelist([legacy])
+            admin_users.update_whitelist_user('ou_team', ['survey', 'annotate', 'reward'], True, '改名', 1)
+            self.assertEqual(permission_levels(whitelist._load_whitelist()[0]), legacy['perms'])
+            admin_users.update_whitelist_user('ou_team', ['survey', 'groups'], True, expected_revision=2)
+            self.assertEqual(permission_levels(whitelist._load_whitelist()[0]),
+                             {'survey': 'read', 'annotate': 'use', 'reward': 'use', 'roster': 'use'})
+            whitelist._save_whitelist([dict(legacy, readonly=True)])
+            with self.assertRaises(HTTPException):
+                admin_users.update_whitelist_user('ou_team', ['groups'], True, expected_revision=1)
+            self.assertEqual(set(permission_levels({'perms': ['groups'], 'read_only': True}).values()), {'read'})
+
     async def test_delete_member_endpoint_guards_and_audit(self):
         import httpx
         from contextlib import ExitStack

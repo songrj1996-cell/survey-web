@@ -26,6 +26,7 @@ from app.core.column_roles import (
     is_profile_dim,
     is_profile_grouping,
     normalize_profile_fields,
+    normalize_attachment_bindings,
     profile_scope,
     question_type,
 )
@@ -41,11 +42,12 @@ VALID_ROLES = {
     "matrix_single",
     "matrix_multi",
     "open_text",
+    "attachment",
     "ignore",
 }
 
 # 不参与统计的"标识列"角色（不强制归入某个 part）
-NON_STAT_ROLES = ("id", "mlbbid", "ignore")
+NON_STAT_ROLES = ("id", "mlbbid", "ignore", "attachment")
 # 矩阵题角色（一道题跨多列）
 MATRIX_ROLES = ("matrix_scale", "matrix_single", "matrix_multi")
 ANALYSIS_FOCUS_STRING_FIELDS = (
@@ -142,6 +144,7 @@ def parse_plan_from_llm(
         return None, err
     for column in data["columns"]:
         normalize_profile_fields(column)
+    normalize_attachment_bindings(data["columns"])
     return data, None
 
 
@@ -600,13 +603,14 @@ _ROLE_LABELS: dict[str, tuple[str, str]] = {
     "matrix_single": ("🔘", "矩阵单选"),
     "matrix_multi": ("🧮", "矩阵多选"),
     "open_text": ("💬", "开放题"),
+    "attachment": ("📎", "附件链接"),
     "ignore": ("⏸️", "忽略"),
 }
 
 # 渲染顺序
 _ROLE_ORDER = (
     "id", "mlbbid", "profile_dim", "profile_analysis", "profile_label", "single_choice", "multi_choice",
-    "scale", "matrix_scale", "matrix_single", "matrix_multi", "open_text", "ignore",
+    "scale", "matrix_scale", "matrix_single", "matrix_multi", "open_text", "attachment", "ignore",
 )
 
 
@@ -936,7 +940,7 @@ def parse_columns_from_llm(
                 q["value_aliases"] = clean
             else:
                 q.pop("value_aliases", None)
-    return questions, None
+    return normalize_attachment_bindings(questions), None
 
 
 def expand_confirmed_to_columns(
@@ -948,7 +952,7 @@ def expand_confirmed_to_columns(
     matrix_group / matrix_row / 共享的 options|min|max。
     """
     out: list[dict] = []
-    for q in confirmed:
+    for q in normalize_attachment_bindings(deepcopy(confirmed)):
         normalized = normalize_profile_fields(deepcopy(q))
         role = question_type(normalized) or "single_choice"
         profile = is_profile_dim(normalized)
@@ -998,6 +1002,8 @@ def expand_confirmed_to_columns(
             }
             if profile:
                 col["profile_scope"] = scope
+            if role == "attachment":
+                col["attached_to_column_index"] = normalized.get("attached_to_column_index")
             if role in ("single_choice", "multi_choice"):
                 if normalized.get("options"):
                     col["options"] = list(normalized["options"])

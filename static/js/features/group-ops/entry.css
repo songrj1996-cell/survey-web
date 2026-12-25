@@ -1,0 +1,94 @@
+/* Keep the type and the editable title at the top of every kind of entry. */
+#drawer .sheet:has(#agenda-edit) .sheetbody{flex:1}
+#agenda-edit{gap:17px;font-size:13px}
+#agenda-edit [hidden]{display:none}
+#agenda-edit .agenda-section{display:grid;gap:6px;min-width:0}
+#agenda-edit .entry-info{gap:14px 16px}
+#agenda-edit .entry-info .field>span{min-height:22px}
+#agenda-edit #agenda-ops-field:not([hidden])~.field{grid-column:1/-1}
+#agenda-edit .btn.link{font-size:12px;min-height:22px;padding:0}
+#agenda-edit #agenda-title{font-size:16px;font-weight:600;height:42px}
+#agenda-edit .entry-urgent{align-self:end;min-height:38px}
+#agenda-edit .cal-groups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+#agenda-edit .cal-groups label{display:flex;align-items:center;gap:8px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;cursor:pointer}
+#agenda-edit .cal-groups label:has(:checked){background:var(--soft);border-color:color-mix(in srgb,var(--accent) 44%,var(--line))}
+#agenda-detail{min-height:100px;height:clamp(100px,14vh,180px);resize:vertical;padding:9px 11px;line-height:1.6}
+#agenda-error{color:var(--red);font-weight:500}
+.agenda-original{border-top:1px solid var(--line);padding-top:12px;font-size:13px}
+.agenda-original summary{cursor:pointer;font-weight:500}
+.agenda-original summary .hint{font-weight:400;margin-left:6px}
+.agenda-original dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:9px 16px;margin:14px 0 0}
+.agenda-original dt{color:var(--muted)}
+.agenda-original dd{margin:0;white-space:pre-wrap}
+#agenda-edit .entry-info:has(#agenda-start){align-items:end}
+#agenda-edit .agenda-links{gap:14px}
+#cal-form .entry-details{margin-left:auto}
+#cal-form .entry-details+.entry-close{margin-left:0}
+@media(max-width:420px){
+ #agenda-edit .entry-info{grid-template-columns:minmax(0,1fr);gap:10px}
+ #agenda-edit .cal-groups label{padding-inline:5px;gap:5px}
+ #drawer .sheet:has(#agenda-edit) .sheetfoot .hint{flex-basis:100%}
+}
+#modal .sheet:has(#cal-form)>.sheetheader{display:none}
+#modal .sheet:has(#cal-form) .sheetbody{padding:16px 22px}
+#modal .sheet:has(#cal-form) .sheetfoot{padding:12px 22px;overflow-wrap:anywhere}
+#cal-form{gap:13px;min-width:0}
+#cal-form .cal-types{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+#cal-form .entry-close{margin-left:auto;border-color:transparent;justify-content:center;padding:5px}
+.entry-subject{display:flex;align-items:center;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+#cal-form #cal-title{flex:1;min-width:0;font-size:21px;font-weight:650;padding:2px 0;border:0;border-radius:0;box-shadow:none;background:transparent}
+#cal-title::placeholder{color:var(--muted);opacity:.75}
+.entry-subject:focus-within{border-color:var(--accent)}
+.entry-urgent{display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;white-space:nowrap}
+.entry-urgent:has(:checked){color:var(--red)}
+.entry-info{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+@media(min-width:731px){.entry-info.has-assignee{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.entry-info.has-business{grid-template-columns:minmax(0,1.2fr) repeat(3,minmax(0,1fr))}
+#cal-form .field{gap:6px;min-width:0}
+#cal-form .field>.between{min-height:20px}
+#cal-form .field .btn.link{min-height:0;height:auto;padding:0}
+#cal-form .entry-info :is(input,select){min-width:0;width:100%;height:36px;padding-inline:9px}
+.ops-mention{position:relative}
+.ops-mention>span{position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--accent);pointer-events:none}
+#cal-form .entry-info #cal-owner{padding-left:29px}
+#agenda-edit .ops-person>.between{min-height:22px}
+.ops-suggestions{position:absolute;z-index:3;top:calc(100% + 4px);left:0;width:min(300px,78vw);max-height:200px;overflow:auto;overscroll-behavior:contain;background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:0 5px 16px #15254b18;padding:5px}
+.ops-suggestions .hint{padding:8px}
+.ops-suggestions button{display:block;text-align:left;overflow-wrap:anywhere;width:100%;padding:8px 10px;border:0;border-radius:6px;color:var(--text);background:transparent}
+.ops-suggestions button:is(:hover,[aria-selected=true]){background:var(--soft)}
+#ops-lines{gap:8px}
+.ops-line [aria-pressed=false]{color:var(--green)}
+.ops-line:has([aria-pressed=false]) input{color:var(--muted);background:var(--surface-2)}
+#line-error{color:var(--red)}
+#cal-form .cal-groups{grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+#cal-form .cal-groups label{padding:8px 9px;font-size:13px;border:1px solid var(--line);border-radius:8px}
+#cal-form .cal-groups label:has(:checked){color:var(--accent);background:var(--soft);border-color:color-mix(in srgb,var(--accent) 42%,var(--line))}
+#cal-form #cal-note{min-height:48px;height:50px;padding:7px 10px;resize:vertical}
+.tsk-advanced{border-top:1px solid var(--line);padding-top:12px}
+.tsk-advanced summary{cursor:pointer;font-size:13px;font-weight:600}
+.tsk-advanced summary span{font-weight:400;margin-left:6px}
+.tsk-advanced[open] summary{margin-bottom:12px}
+.sheetfoot:has(#cal-day-toggle:not([hidden]),.cal-cancel) .entry-optional,
+.sheet:has(#task-copy-editor.is-preview,#task-announcement:not([open])) .entry-preview{display:none}
+@media(max-width:730px){
+ #modal .sheet:has(#cal-form) :is(.sheetbody,.sheetfoot){padding:12px 14px}
+ .entry-info.has-business,#cal-form .cal-groups{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .entry-optional{display:none}
+ #cal-form #cal-title{font-size:18px}
+ #cal-form .cal-types{gap:4px}
+}
+@media(max-width:480px){
+ #cal-form .cal-types button{font-size:12px;padding:5px;gap:3px}
+ #cal-form .cal-types i{width:6px}
+ #cal-form .cal-groups label{padding:7px;font-size:12px}
+ .sheetfoot:has([form=cal-form]) .grow:has(#cal-day-toggle:not([hidden])){flex-basis:100%}
+ .sheetfoot:has([form=cal-form]) .btn{font-size:12px;padding-inline:8px}
+}
+@media(min-width:731px) and (max-height:990px){
+ #cal-form{gap:10px}
+ #cal-form .tl-links{gap:5px}
+ #cal-form .tl-compose{gap:7px;padding-top:8px}
+ #cal-form #task-copy-editor .tl-writing textarea{height:95px}
+ #cal-form #cal-note{min-height:42px;height:42px}
+ #modal .sheet:has(#cal-form) .sheetbody{padding-block:12px}
+}
