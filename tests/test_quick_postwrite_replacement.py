@@ -71,9 +71,11 @@ class QuickPostwriteTest(unittest.IsolatedAsyncioTestCase):
         for field in ("draft", "draft_fingerprint", "prompts", "identity", "calls", "usage", "llm_model_snapshot"):
             self.assertIn(field, checkpoint)
         self.assertEqual(done["llm_model_snapshot"], checkpoint["llm_model_snapshot"])
-        qa = json.loads(done["qa_context_md"].split("\n", 1)[1])
-        self.assertEqual(qa["sources"]["plan"], packet["plan"])
-        self.assertNotIn("audit", qa)
+        qa = done["qa_context_md"]
+        self.assertIn("<question_catalog>", qa)
+        self.assertIn("评分比较", qa)
+        self.assertNotIn("source_units", qa)
+        self.assertNotIn('"audit":', qa)
         self.assertNotIn("quick_summary", done)
 
     async def test_initial_quick_requires_plan_but_accepts_optional_analysis_focus(self):

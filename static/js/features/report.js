@@ -2067,11 +2067,18 @@ function saveActiveReportUi() {
 function normalizeQAMessages(messages) {
   if (!Array.isArray(messages)) return [];
   return messages
-    .filter(m => m && ['user', 'ai', 'assistant'].includes(m.role) && String(m.content || '').trim())
+    .filter(m => m && ['user', 'ai', 'assistant'].includes(m.role)
+      && (String(m.content || '').trim() || (m.role !== 'user' && m.qa_clarify?.title)))
     .map(m => ({
       role: m.role === 'assistant' ? 'ai' : m.role,
       content: String(m.content || ''),
       ts: m.ts || '',
+      ...(m.role === 'user' && Array.isArray(m.attachments)
+        ? { attachments: qaAttachmentLabels(m.attachments) } : {}),
+      ...(m.role !== 'user' && Array.isArray(m.qa_meta?.badges)
+        ? { qa_meta: { badges: m.qa_meta.badges.filter(badge => typeof badge === 'string') } } : {}),
+      ...(m.role !== 'user' && m.qa_clarify?.clarify_id && Array.isArray(m.qa_clarify.questions)
+        ? { qa_clarify: m.qa_clarify } : {}),
       ...(m.role !== 'user' && Array.isArray(m.charts?.items) ? { charts: m.charts } : {}),
     }));
 }
@@ -2085,7 +2092,7 @@ function renderQAMessages(messages) {
   const container = $('qa-messages');
   if (!container) return;
   clearQAMessages(container);
-  normalizeQAMessages(messages).forEach((m, index) => appendQABubble(m.role, m.content, false, m.charts, index));
+  normalizeQAMessages(messages).forEach((m, index) => appendQABubble(m.role, m.content, false, m.charts, index, m));
   updateQaBadge();
 }
 
@@ -2203,36 +2210,28 @@ function applyQAAvailability() {
   const input = $('qa-input');
   const btn = $('btn-qa-send');
   if (!input || !btn) return;
-  if (state.reportEdit) {
-    input.placeholder = '保存或放弃本次编辑后可继续追问';
-    input.disabled = btn.disabled = true;
-    return;
+  const history = state.viewMode === 'history';
+  let reason = '';
+  if (state.reportEdit) reason = '保存或放弃本次编辑后可继续追问';
+  else if (window.PlatformPermissions?.canUse('survey') === false || (history && state.historyReport.canEdit === false))
+    reason = '当前报告仅可查看，不能追加追问';
+  else if (state.historyLoading) reason = '正在加载历史报告，请稍候';
+  else if (state.reportVersionLoading) reason = '正在切换报告版本，请稍候';
+  else if (!history && state.sessionReport.running) reason = '报告生成中，暂时不能追问';
+  else if (history && !state.historyReport.reportMd) reason = '该历史记录没有可追问的报告';
+  if (!state.historyLoading && !state.reportVersionLoading && qaDraft.target !== qaTarget()) {
+    if (qaDraft.target) input.value = '';
+    resetQAAttachments();
   }
-  if (window.PlatformPermissions?.canUse('survey') === false || (state.viewMode === 'history' && state.historyReport.canEdit === false)) {
-    input.placeholder = '当前报告仅可查看，不能追加追问';
-    input.disabled = true; btn.disabled = true; return;
+  input.placeholder = reason || qaDefaultPlaceholder;
+  input.disabled = !!reason;
+  btn.disabled = !!reason || state.qaLoading;
+  $('qa-attachments').hidden = !!state.qaLoading;
+  for (const control of document.querySelectorAll('.qa-tools input, .qa-tools .qa-tool, .qa-attachment-remove')) {
+    control.disabled = btn.disabled;
   }
-  if (state.reportVersionLoading || state.historyLoading) {
-    input.placeholder = state.historyLoading ? '正在加载历史报告，请稍候' : '正在切换报告版本，请稍候';
-    input.disabled = true;
-    btn.disabled = true;
-    return;
-  }
-  if (state.viewMode === 'session' && state.sessionReport.running) {
-    input.placeholder = '报告生成中，暂时不能追问';
-    input.disabled = true;
-    btn.disabled = true;
-    return;
-  }
-  if (state.viewMode === 'history') {
-    const canChat = !!state.historyReport.reportMd;
-    input.placeholder = canChat ? '可基于该历史报告发起或继续追问（Enter 发送）' : '该历史记录没有可追问的报告';
-    input.disabled = !canChat;
-    btn.disabled = !canChat || state.qaLoading;
-  } else {
-    input.placeholder = '基于报告或原始数据继续提问…（Enter 发送，Shift+Enter 换行）';
-    input.disabled = false;
-    btn.disabled = state.qaLoading;
+  for (const control of document.querySelectorAll('.qa-clarify:not(.is-resolved) :is(input, button)')) {
+    control.disabled = btn.disabled;
   }
 }
 
@@ -3764,127 +3763,466 @@ document.addEventListener('click', event => {
   if (!$('export-dropdown').contains(event.target)) closeReportExportMenu();
 });
 
-$('btn-qa-send').addEventListener('click', sendQA);
-$('qa-input').addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendQA(); }
-});
+$('btn-qa-send').addEventListener('click', () => sendQA());
+const qaDefaultPlaceholder = $('qa-input').placeholder;
+const qaDraft = { target: '', files: [] };
+const qaFileTypes = {
+  image: { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' },
+  table: { csv: 'text/csv', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+};
 
-async function sendQA() {
-  if (
-    state.reportEdit || state.qaLoading
-    || state.reportVersionLoading
-    || (state.viewMode === 'session' && state.sessionReport.running)
-  ) return;
-  const question = $('qa-input').value.trim();
-  if (!question) return;
+function qaTarget() {
+  return JSON.stringify([state.viewMode, activeReportId(), activeVersionNumber()]);
+}
 
-  state.qaLoading = true;
-  $('btn-qa-send').disabled = true;
-  $('qa-input').value = '';
-  updateReportVersionUi();
+// Keep File objects in the composer only. Never put previews or encoded bytes in report state.
+function qaAttachmentLabels(attachments) {
+  return attachments.filter(a => a && ['image', 'table'].includes(a.kind)).map(a => ({
+    kind: a.kind, name: String(a.name || ''),
+    ...(Array.isArray(a.columns) ? { columns: a.columns.map(String) } : {}),
+  }));
+}
 
-  const qaMode = state.viewMode;
-  const qaCtx = activeReportCtx();
-  const responseIndex = (qaCtx.qaMessages?.length || 0) + 1;
-  const qaReportId = activeReportId();
-  const qaVersion = activeVersionNumber(qaCtx);
-  const isSameQaTarget = () => (
-    state.viewMode === qaMode
-    && activeReportId() === qaReportId
-    && activeVersionNumber(activeReportCtx()) === qaVersion
-  );
-  appendQABubble('user', question);
-  let typingBubble = null;
+function resetQAAttachments() {
+  qaDraft.files.forEach(item => { if (item.preview) URL.revokeObjectURL(item.preview); });
+  qaDraft.files = [];
+  qaDraft.target = qaTarget();
+  $('qa-attachments').replaceChildren();
+}
 
-  const ensureTypingBubble = () => {
-    if (!typingBubble) typingBubble = appendQABubble('ai', null, true);
-    return typingBubble;
-  };
-  ensureTypingBubble();
-
-  try {
-    let answer = '';
-    let finalAnswer = '';
-    let finalCharts;
-
-    const url = qaMode === 'history' ? '/api/history-qa' : '/api/qa';
-    const body = qaMode === 'history'
-      ? { history_id: qaReportId, question, version: qaVersion }
-      : { session_id: qaReportId, question, version: qaVersion };
-
-    await consumeSSEPost(url, body, ev => {
-      if (ev.type === 'qa_scope') {
-        if (!isSameQaTarget()) return;
-        const scopeBubble = appendQABubble('ai', `本次追问的信息范围：${ev.message}`);
-        const typingMessage = typingBubble?.parentElement;
-        if (typingMessage && scopeBubble?.parentElement === $('qa-messages')) {
-          $('qa-messages').insertBefore(scopeBubble.parentElement, typingMessage);
-        }
-      }
-      if (ev.type === 'chunk') {
-        answer += ev.content;
-        if (isSameQaTarget()) {
-          ensureTypingBubble().innerHTML = renderMarkdown(answer);
-          typingBubble.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }
-      }
-      if (ev.type === 'qa_done') {
-        finalAnswer = ev.answer || answer;
-        finalCharts = ev.charts;
-        if (isSameQaTarget()) {
-          renderQABubbleAnswer(ensureTypingBubble(), finalAnswer, finalCharts, responseIndex);
-        }
-      }
-    });
-    finalAnswer = finalAnswer || answer;
-    if (finalAnswer && isSameQaTarget()) {
-      qaCtx.qaMessages = normalizeQAMessages([
-        ...(qaCtx.qaMessages || []),
-        { role: 'user', content: question },
-        { role: 'ai', content: finalAnswer, charts: finalCharts },
-      ]);
-    }
-  } catch (e) {
-    if (String(e.message || '').includes('请先登录飞书')) {
-      await refreshFeishuStatus();
-      const loginUrl = (state.feishu && state.feishu.login_url) || `/api/feishu/login?next=${encodeURIComponent(location.pathname)}`;
-      ensureTypingBubble().innerHTML = `❌ 飞书登录态已失效，请<a href="${esc(loginUrl)}" style="color:var(--accent)">重新登录</a>后再追问`;
-      showToast('飞书登录态已失效，请重新登录', 'error', 8000);
+function renderQAAttachments(container, files, draft = false) {
+  container.replaceChildren();
+  for (const item of files) {
+    const image = item.kind === 'image';
+    const card = document.createElement('div');
+    card.className = 'qa-attachment';
+    const thumb = document.createElement(item.preview ? 'img' : 'span');
+    thumb.className = 'qa-attachment-thumb' + (image ? '' : ' is-table');
+    if (item.preview) {
+      thumb.src = item.preview;
+      thumb.alt = '';
     } else {
-      ensureTypingBubble().textContent = `❌ ${e.message}`;
-      showToast(`追问失败：${e.message}`, 'error');
+      thumb.textContent = image ? '图' : '表';
     }
-  } finally {
-    state.qaLoading = false;
-    if (isSameQaTarget()) saveActiveReportUi();
-    applyQAAvailability();
-    updateReportVersionUi();
-    $('qa-input').focus();
+    const label = document.createElement('span');
+    label.className = 'qa-attachment-name';
+    label.textContent = item.name;
+    card.title = [item.name, image ? '仅本轮识图' : item.columns?.join(' / ')].filter(Boolean).join(' · ');
+    card.append(thumb, label);
+    if (draft) {
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'qa-attachment-remove';
+      remove.textContent = '×';
+      remove.title = '移除 ' + item.name;
+      remove.setAttribute('aria-label', remove.title);
+      remove.onclick = () => {
+        if (item.preview) URL.revokeObjectURL(item.preview);
+        qaDraft.files = qaDraft.files.filter(entry => entry !== item);
+        card.remove();
+        $('qa-input').focus();
+      };
+      card.append(remove);
+    }
+    container.append(card);
   }
 }
 
-function renderQABubbleAnswer(bubble, text, charts, index) {
-  bubble.innerHTML = renderMarkdown(text || '');
-  if (!bubble.querySelector('table')) return;
-  const ctx = activeReportCtx();
-  window.ReportCharts?.enhance(bubble, {
-    mode: ctx.mode,
-    selectedVersion: activeVersionNumber(ctx),
-    reportCharts: charts,
-    qaMessageIndex: index,
-  }, activeReportId());
-  bubble.classList.toggle('qa-message__bubble--charted', Boolean(bubble.querySelector('.report-chart-block')));
+function addQAFileDrafts(kind, files) {
+  applyQAAvailability();
+  if ($('btn-qa-send').disabled) return;
+  const image = kind === 'image';
+  for (const file of files) {
+    const ext = file.name.split('.').pop().toLowerCase();
+    const mime = Object.hasOwn(qaFileTypes[kind], ext) && qaFileTypes[kind][ext];
+    if (!mime || (image && file.type && file.type !== mime)) {
+      showToast(image ? '请选择 PNG、JPG 或 WebP 图片' : '请选择 XLSX 或 CSV 表格模板', 'error');
+      continue;
+    }
+    if (!file.size || file.size > 5 * 1024 * 1024) {
+      showToast('附件不能为空，单个文件最多 5 MB', 'error');
+      continue;
+    }
+    if (qaDraft.files.filter(item => item.kind === kind).length >= (image ? 3 : 1)) {
+      showToast(image ? '每次追问最多添加 3 张图片' : '每次追问最多添加 1 个表格模板', 'error');
+      break;
+    }
+    qaDraft.files.push({ kind, file, name: file.name, mime_type: mime, preview: image ? URL.createObjectURL(file) : '' });
+  }
+  renderQAAttachments($('qa-attachments'), qaDraft.files, true);
+  $('qa-input').focus();
 }
 
-function appendQABubble(role, text, isTyping = false, charts, index) {
+function readQAAttachment({ file, name, kind, mime_type }) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({ kind, name, mime_type, data_base64: reader.result.split(',')[1] });
+    reader.onerror = reader.onabort = () => reject(new Error('无法读取附件，请重新选择文件'));
+    reader.readAsDataURL(file);
+  });
+}
+
+for (const kind of ['image', 'table']) {
+  const picker = $('qa-' + kind + '-input');
+  $('qa-add-' + kind).onclick = () => picker.click();
+  picker.onchange = () => {
+    addQAFileDrafts(kind, picker.files);
+    picker.value = '';
+  };
+}
+
+$('qa-input').addEventListener('paste', e => {
+  const images = Array.from(e.clipboardData?.files || []).filter(file => file.type.startsWith('image/'));
+  if (!images.length) return;
+  e.preventDefault();
+  addQAFileDrafts('image', images);
+});
+
+$('qa-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendQA(); }
+});
+
+function renderQAClarify(bubble, card) {
+  // Server-supplied labels and user notes are always plain text, never HTML.
+  const add = (parent, tag, className, text) => {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text) node.textContent = text;
+    parent.append(node);
+    return node;
+  };
+  const target = qaTarget();
+  const locked = card.status !== 'pending';
+  bubble.replaceChildren();
+  const root = add(bubble, 'section', 'qa-clarify' + (locked ? ' is-resolved' : ''));
+  root.dataset.clarifyId = card.clarify_id;
+  const head = add(root, 'div', 'qa-clarify__head');
+  add(head, 'span', 'qa-clarify__title', card.title);
+  if (locked) add(head, 'span', 'qa-clarify__badge is-confirmed', '已确认');
+  const blocks = card.questions.map((question, i) => {
+    const block = add(root, 'div', 'qa-clarify__block');
+    block.setAttribute('role', 'group');
+    block.setAttribute('aria-label', question.title);
+    const heading = add(block, 'div', 'qa-clarify__question');
+    if (card.questions.length > 1) add(heading, 'span', 'qa-clarify__num', String(i + 1));
+    add(heading, 'span', '', question.title);
+    add(heading, 'span', 'qa-clarify__kind', question.multi ? '多选' : '单选');
+    const saved = card.selected_answers?.find(a => a.question_id === question.id);
+    const recommended = question.options.filter(o => o.recommended);
+    const defaults = question.multi ? recommended : recommended.slice(0, 1);
+    const selected = locked ? (saved?.option_ids || []) : defaults.map(o => o.id);
+    const choices = question.options.map(option => {
+      const label = add(block, 'label', 'qa-clarify__option');
+      const input = add(label, 'input', 'qa-clarify__choice');
+      input.type = question.multi ? 'checkbox' : 'radio';
+      input.name = 'qa-clarify-' + card.clarify_id + '-' + i;
+      input.value = option.id;
+      input.checked = selected.includes(option.id);
+      input.disabled = locked;
+      const body = add(label, 'span', 'qa-clarify__option-body');
+      const title = add(body, 'span', 'qa-clarify__label', option.label);
+      if (option.recommended) add(title, 'span', 'qa-clarify__badge', '推荐');
+      if (option.desc) add(body, 'span', 'qa-clarify__desc', option.desc);
+      return input;
+    });
+    if (locked) {
+      if (saved?.custom_text) add(block, 'div', 'qa-clarify__note', '补充说明：' + saved.custom_text);
+      return;
+    }
+    const custom = add(block, 'div', 'qa-clarify__custom');
+    const note = add(custom, 'input', 'qa-clarify__input');
+    note.type = 'text';
+    note.maxLength = 500;
+    note.placeholder = '其他 / 补充说明（可选）…';
+    note.setAttribute('aria-label', question.title + ' · 补充说明');
+    // A selected radio cannot be deselected natively. A free-form answer can stand alone.
+    if (!question.multi) {
+      const clear = add(custom, 'button', 'qa-clarify__clear', '仅用补充');
+      clear.type = 'button';
+      clear.hidden = true;
+      clear.onclick = () => {
+        choices.forEach(input => { input.checked = false; });
+        clear.hidden = true;
+        note.focus();
+      };
+      block.oninput = () => { clear.hidden = !note.value.trim() || !choices.some(input => input.checked); };
+    }
+    return { question, choices, note };
+  });
+  if (locked) return;
+  const error = add(root, 'div', 'qa-clarify__error');
+  error.setAttribute('role', 'alert');
+  const foot = add(root, 'div', 'qa-clarify__foot');
+  add(foot, 'span', '', card.keep_template || '确认后将按所选口径继续处理');
+  const submit = add(foot, 'button', 'qa-clarify__submit', '确认并继续');
+  submit.type = 'button';
+  submit.onclick = () => {
+    if (state.qaLoading || target !== qaTarget() || !root.isConnected) return;
+    const answers = blocks.map(({ question, choices, note }) => ({
+      question_id: question.id,
+      option_ids: choices.filter(input => input.checked).map(input => input.value),
+      custom_text: note.value.trim(),
+    }));
+    const missing = answers.findIndex(a => !a.option_ids.length && !a.custom_text);
+    if (missing >= 0) {
+      error.textContent = '请为第 ' + (missing + 1) + ' 题选择选项或填写补充说明';
+      blocks[missing].choices[0].focus();
+      return;
+    }
+    error.textContent = '';
+    sendQA({ clarify_id: card.clarify_id, answers }, bubble);
+  };
+}
+
+async function sendQA(clarifyReply = null, cardBubble = null) {
+  applyQAAvailability();
+  if ($('btn-qa-send').disabled) return;
+  const input = $('qa-input');
+  const question = clarifyReply ? '' : input.value.trim();
+  if (!clarifyReply && !question) {
+    input.focus();
+    if (qaDraft.files.length) showToast('请写下想按模板整理的题目或要求');
+    return;
+  }
+
+  const target = qaTarget();
+  const qaCtx = activeReportCtx();
+  const responseIndex = (qaCtx.qaMessages?.length || 0) + (clarifyReply ? 0 : 1);
+  const reportId = activeReportId();
+  const version = activeVersionNumber(qaCtx);
+  const history = state.viewMode === 'history';
+  const files = clarifyReply ? [] : qaDraft.files;
+  let labels = qaAttachmentLabels(files);
+  let scope = '';
+  let meta;
+  let clarify;
+  let pendingRender;
+  const sameReport = () => qaTarget() === target && qaCtx === activeReportCtx();
+  state.qaLoading = true;
+  if (!clarifyReply) input.value = '';
+  applyQAAvailability();
+  updateReportVersionUi();
+  const userBubble = clarifyReply ? null : appendQABubble('user', question, false, null, null, { attachments: labels });
+  const reply = appendQABubble('ai', null, true);
+  const progress = document.createElement('div');
+  progress.className = 'qa-progress';
+  progress.setAttribute('role', 'status');
+  progress.innerHTML = '<div><span></span><strong></strong></div><progress max="100"></progress>';
+  $('qa-messages').insertBefore(progress, reply.parentElement);
+  const showProgress = (message, percent) => {
+    const value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+    progress.querySelector('span').textContent = message || '正在处理追问…';
+    progress.querySelector('strong').textContent = value + '%';
+    progress.querySelector('progress').value = value;
+  };
+  showProgress(clarifyReply ? '正在按你确认的口径继续处理…' : files.length ? '正在读取附件…' : '正在准备报告内容…', 0);
+  $('qa-messages').scrollTop = $('qa-messages').scrollHeight;
+
+  try {
+    const body = history ? { history_id: reportId, question, version } : { session_id: reportId, question, version };
+    if (clarifyReply) body.clarify_reply = clarifyReply;
+    if (files.length) body.attachments = await Promise.all(files.map(readQAAttachment));
+    if (!sameReport()) return;
+    let answer = '';
+    let done = false;
+    await consumeSSEPost(history ? '/api/history-qa' : '/api/qa', body, ev => {
+      if (!sameReport()) return;
+      if (ev.type === 'qa_scope') {
+        scope = ev.message;
+        showProgress(scope, 0);
+      }
+      if (ev.type === 'qa_progress') showProgress(ev.message, ev.percent);
+      if (ev.type === 'qa_meta') meta = ev.qa_meta || ev;
+      if (ev.type === 'qa_clarify') clarify = ev.qa_clarify;
+      if (ev.type === 'chunk') {
+        answer += ev.content;
+        // Large evidence lists can arrive as hundreds of chunks in one read.
+        pendingRender ??= requestAnimationFrame(() => {
+          pendingRender = null;
+          if (done || !sameReport()) return;
+          renderQAMarkdown(reply, answer);
+          reply.scrollIntoView({ block: 'nearest' });
+        });
+      }
+      if (ev.type !== 'qa_done') return;
+      clarify = ev.qa_clarify || clarify;
+      answer = ev.answer || clarify?.title || answer;
+      if (!answer.trim()) throw new Error('未收到回答，请重试');
+      if (ev.qa_meta?.badges?.length) meta = ev.qa_meta;
+      if (!meta?.badges?.length && scope) meta = { badges: [scope] };
+      if (files.length && Array.isArray(ev.attachments) && ev.attachments.length) {
+        labels = qaAttachmentLabels(ev.attachments);
+        renderQAAttachments(userBubble.querySelector('.qa-attachments'), labels);
+      }
+      let messages = qaCtx.qaMessages || [];
+      if (clarifyReply) {
+        const resolved = ev.resolved_clarify;
+        if (resolved?.clarify_id !== clarifyReply.clarify_id || resolved.status !== 'resolved') {
+          throw new Error('未收到确认结果，请重新打开当前版本核对');
+        }
+        messages = messages.map(m => m.qa_clarify?.clarify_id === resolved.clarify_id
+          ? { ...m, qa_clarify: resolved } : m);
+        renderQAClarify(cardBubble, resolved);
+      } else {
+        messages = [...messages, { role: 'user', content: question, attachments: labels }];
+      }
+      if (clarify) renderQAClarify(reply, clarify);
+      else renderQABubbleAnswer(reply, answer, ev.charts, responseIndex, meta);
+      qaCtx.qaMessages = normalizeQAMessages([...messages,
+        { role: 'ai', content: answer, charts: ev.charts, qa_meta: meta, qa_clarify: clarify },
+      ]);
+      done = true;
+      showProgress('已完成', 100);
+      progress.classList.add('is-complete');
+      setTimeout(() => progress.remove(), 300);
+      if (!clarifyReply) resetQAAttachments();
+      reply.scrollIntoView({ block: clarify || answer.length > 400 ? 'start' : 'nearest' });
+    });
+    if (!done && sameReport()) throw new Error('连接已中断，未收到完整回答，请重试');
+  } catch (e) {
+    progress.remove();
+    if (!sameReport()) return;
+    if (!clarifyReply && !input.value) input.value = question;
+    if (String(e.message || '').includes('请先登录飞书')) {
+      await refreshFeishuStatus();
+      const loginUrl = (state.feishu && state.feishu.login_url) || '/api/feishu/login?next=' + encodeURIComponent(location.pathname);
+      reply.innerHTML = '飞书登录态已失效，请<a href="' + esc(loginUrl) + '" style="color:var(--accent)">重新登录</a>后再追问';
+      showToast('飞书登录态已失效，请重新登录', 'error', 8000);
+    } else {
+      const reason = files.length && String(e.message).includes('[object Object]')
+        ? '请检查附件的文件类型、内容和大小后重试' : e.message;
+      const error = cardBubble?.querySelector('.qa-clarify__error');
+      if (error) reply.parentElement.remove();
+      const message = '追问失败：' + reason;
+      (error || reply).textContent = message;
+      if (error) error.scrollIntoView({ block: 'nearest' });
+      showToast(message, 'error');
+    }
+  } finally {
+    if (pendingRender != null) cancelAnimationFrame(pendingRender);
+    state.qaLoading = false;
+    if (sameReport()) saveActiveReportUi();
+    applyQAAvailability();
+    updateReportVersionUi();
+    if (sameReport()) {
+      const focus = reply.querySelector('.qa-clarify__choice') || cardBubble?.querySelector('.qa-clarify__submit');
+      (focus || input).focus({ preventScroll: true });
+    }
+  }
+}
+
+// A player's original answer or a template heading can contain HTML. Keep only Markdown
+// formatting and explicit line breaks, even while receiving a partial response.
+function renderQAMarkdown(bubble, text) {
+  try {
+    const renderer = new marked.Renderer();
+    renderer.html = token => {
+      const raw = token.text ?? token;
+      return /^<br\s*\/?>$/i.test(raw) ? '<br>' : esc(raw);
+    };
+    renderer.link = (token, title, label) => esc(token.text ?? label ?? '');
+    renderer.image = renderer.link;
+    bubble.innerHTML = marked.parse(text, { renderer, gfm: true, breaks: true });
+  } catch {
+    bubble.textContent = text;
+  }
+}
+
+function qaTableClipboard(tables) {
+  const html = [];
+  const plain = [];
+  for (const table of tables) {
+    const rows = Array.from(table.rows, row => Array.from(row.cells, cell => {
+      const copy = cell.cloneNode(true);
+      copy.querySelectorAll('br').forEach(br => br.replaceWith(' '));
+      const value = copy.textContent.replace(/[\r\n\t]+/g, ' ').trim();
+      // Pasting untrusted verbatim answers must not execute spreadsheet formulas.
+      return /^[=+\-@＝＋－＠]/.test(value) ? "'" + value : value;
+    }));
+    plain.push(rows.map(row => row.join('\t')).join('\n'));
+    html.push('<table>' + rows.map((row, i) => {
+      const tag = i ? 'td' : 'th';
+      return '<tr>' + row.map(value => '<' + tag + '>' + esc(value) + '</' + tag + '>').join('') + '</tr>';
+    }).join('') + '</table>');
+  }
+  return { text: plain.join('\n\n'), html: html.join('<br>') };
+}
+
+async function copyQAContent(text, tables) {
+  const payload = tables ? qaTableClipboard(tables) : { text };
+  try {
+    if (payload.html && window.ClipboardItem && navigator.clipboard?.write) {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/plain': new Blob([payload.text], { type: 'text/plain' }),
+        'text/html': new Blob([payload.html], { type: 'text/html' }),
+      })]);
+    } else if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(payload.text);
+    } else {
+      const temp = document.createElement('textarea');
+      temp.value = payload.text;
+      temp.style.cssText = 'position:fixed;opacity:0;top:0';
+      document.body.append(temp);
+      try {
+        temp.select();
+        if (!document.execCommand('copy')) throw new Error();
+      } finally { temp.remove(); }
+    }
+    showToast(tables ? '已复制表格，可粘贴至飞书或 Excel' : '已复制 Markdown', 'success');
+  } catch {
+    showToast('复制失败，请检查浏览器剪贴板权限或手动复制', 'error');
+  }
+}
+
+function renderQABubbleAnswer(bubble, text, charts, index, meta) {
+  renderQAMarkdown(bubble, text || '');
+  const tables = Array.from(bubble.querySelectorAll('table'));
+  if (tables.length) {
+    const ctx = activeReportCtx();
+    for (const table of tables) {
+      const scroll = document.createElement('div');
+      scroll.className = 'report-table-scroll';
+      table.replaceWith(scroll);
+      scroll.append(table);
+    }
+    window.ReportCharts?.enhance(bubble, {
+      mode: ctx.mode,
+      selectedVersion: activeVersionNumber(ctx),
+      reportCharts: charts,
+      qaMessageIndex: index,
+    }, activeReportId());
+    bubble.classList.toggle('qa-message__bubble--charted', Boolean(bubble.querySelector('.report-chart-block')));
+  }
+  if (Array.isArray(meta?.badges) && meta.badges.length) {
+    const badges = document.createElement('div');
+    badges.className = 'qa-meta';
+    meta.badges.forEach(label => {
+      const badge = document.createElement('span');
+      badge.textContent = label;
+      badges.append(badge);
+    });
+    bubble.prepend(badges);
+  }
+  const actions = document.createElement('div');
+  actions.className = 'qa-actions';
+  const addCopy = (label, data) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'qa-tool';
+    button.textContent = label;
+    button.onclick = () => copyQAContent(text, data);
+    actions.append(button);
+  };
+  addCopy('复制 Markdown');
+  if (tables.length) addCopy('复制表格', tables);
+  bubble.append(actions);
+}
+
+function appendQABubble(role, text, isTyping = false, charts, index, message = {}) {
   const container = $('qa-messages');
   const msgDiv = document.createElement('div');
-  msgDiv.className = `qa-message qa-message--${role}`;
-
-  const avatar = document.createElement('div');
-  avatar.className = 'qa-message__avatar';
-  avatar.textContent = role === 'user' ? '我' : 'AI';
-
+  msgDiv.className = 'qa-message qa-message--' + role;
+  msgDiv.setAttribute('aria-label', role === 'user' ? '我的追问' : 'AI 回答');
   const bubble = document.createElement('div');
   bubble.className = 'qa-message__bubble';
 
@@ -3892,12 +4230,20 @@ function appendQABubble(role, text, isTyping = false, charts, index) {
     bubble.innerHTML = '<div class="typing-indicator"><span></span><span></span><span></span></div>';
   } else if (role === 'user') {
     bubble.textContent = text;
+    if (message.attachments?.length) {
+      const labels = document.createElement('div');
+      labels.className = 'qa-attachments';
+      renderQAAttachments(labels, message.attachments);
+      bubble.append(labels);
+    }
   }
 
-  msgDiv.appendChild(avatar);
   msgDiv.appendChild(bubble);
   container.appendChild(msgDiv);
-  if (!isTyping && role !== 'user') renderQABubbleAnswer(bubble, text, charts, index);
+  if (!isTyping && role !== 'user') {
+    if (message.qa_clarify) renderQAClarify(bubble, message.qa_clarify);
+    else renderQABubbleAnswer(bubble, text, charts, index, message.qa_meta);
+  }
   container.scrollTop = container.scrollHeight;
   if (!isTyping) updateQaBadge();
   return bubble;

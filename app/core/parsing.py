@@ -2,18 +2,19 @@
 import csv
 import io
 import zipfile
+from itertools import islice
 from contextlib import closing
 from xml.etree.ElementTree import ParseError
 
 import openpyxl
 
 
-def _parse_csv(content: bytes) -> list[list]:
+def _parse_csv(content: bytes, *, max_rows: int | None = None) -> list[list]:
     for enc in ("utf-8-sig", "utf-8", "gbk", "gb2312"):
         try:
             text = content.decode(enc)
             reader = csv.reader(io.StringIO(text))
-            rows = [list(row) for row in reader]
+            rows = list(islice(reader, max_rows))
             while rows and all(not c.strip() for c in rows[-1]):
                 rows.pop()
             return rows
@@ -115,6 +116,7 @@ def inspect_excel_sheets(filename: str, content: bytes) -> dict:
 
 def _parse_excel(
     content: bytes, *, normalize_integer_numbers: bool = False, sheet_name: str | None = None,
+    max_rows: int | None = None,
 ) -> list[list]:
     with closing(_open_excel(content)) as workbook:
         ws = _select_worksheet(workbook, sheet_name)
@@ -122,7 +124,7 @@ def _parse_excel(
         try:
             rows = [
                 [_excel_cell_text(c, normalize_integer_numbers=normalize_integer_numbers) for c in row]
-                for row in ws.iter_rows(values_only=True)
+                for row in islice(ws.iter_rows(values_only=True), max_rows)
             ]
         except _EXCEL_READ_ERRORS as exc:
             raise ValueError(_EXCEL_READ_ERROR_MESSAGE) from exc
@@ -138,14 +140,15 @@ def _parse_excel(
 
 def _parse_file(
     filename: str, content: bytes, *, normalize_integer_numbers: bool = False,
-    sheet_name: str | None = None,
+    sheet_name: str | None = None, max_rows: int | None = None,
 ) -> list[list]:
     name_lower = filename.lower()
     if name_lower.endswith(".csv"):
-        return _parse_csv(content)
+        return _parse_csv(content, max_rows=max_rows)
     elif name_lower.endswith(".xlsx"):
         return _parse_excel(
             content, normalize_integer_numbers=normalize_integer_numbers, sheet_name=sheet_name,
+            max_rows=max_rows,
         )
     raise ValueError("不支持的文件格式，请上传 .csv 或 .xlsx 文件")
 

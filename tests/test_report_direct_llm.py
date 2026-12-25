@@ -394,7 +394,9 @@ class DirectReportServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(sess["rows_fed"])
         self.assertIn("<report>", sess["qa_context_md"])
         self.assertIn("聊天功能调研", sess["qa_context_md"])
-        self.assertIn("消息会消失", sess["qa_context_md"])
+        self.assertIn("<question_catalog>", sess["qa_context_md"])
+        self.assertNotIn("<rows>", sess["qa_context_md"])
+        self.assertIn("消息会消失", str(sess["input_snapshot"]["partial_rerun_source"]["open_text"]))
         self.assertIn("覆盖审校后的核心判断", sess["report_md"])
         self.assertNotIn("旧核心判断", sess["report_md"])
         streamed_text = _streamed_chunk_text(events)
@@ -905,7 +907,9 @@ class DirectReportServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(answer, "已刷新")
         self.assertEqual(model, "qa-model")
         self.assertNotIn("旧的有损上下文", context)
-        self.assertIn('"满意度": "5"', context)
+        self.assertIn("<stats>", context)
+        self.assertNotIn("<rows>", context)
+        self.assertNotIn('"满意度": "5"', context)
 
     async def test_direct_qa_keeps_cached_context_when_raw_rows_are_unavailable(self):
         cached = "<qa_context><report>历史报告</report><rows>历史上下文</rows></qa_context>"

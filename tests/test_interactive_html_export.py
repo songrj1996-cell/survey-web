@@ -535,7 +535,7 @@ class HtmlContentTests(InteractiveHtmlTestCase):
             patch.object(survey, "PostwriteRunStore") as store,
             patch.object(survey, "run_postwrite_pipeline", side_effect=writer),
             patch.object(survey, "build_report_charts", return_value={}),
-            patch.object(survey, "postwrite_qa_context", return_value=""),
+            patch.object(survey, "_build_qa_context", return_value=""),
             patch.object(survey, "_session_report_version_payload", return_value={}),
             patch.object(survey, "save_session", side_effect=lambda *args: events.append("session")),
             patch.object(survey, "save_to_history", side_effect=lambda *args: events.append("history")) as archive,

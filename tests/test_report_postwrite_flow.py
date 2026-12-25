@@ -1064,7 +1064,8 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(partial_rerun_capability(sess, second)["available"])
         self.assertNotIn("## 核验提示", prepare_report_markdown(second, "evidence"))
         self.assertEqual(prepare_report_markdown(second, "body"), second["report_md"])
-        self.assertIn("冻结问卷材料", second["qa_context_md"])
+        self.assertIn("<question_catalog>", second["qa_context_md"])
+        self.assertNotIn("source_units", second["qa_context_md"])
         self.assertNotIn('"audit":', second["qa_context_md"])
 
     async def test_resume_at_version_limit_reuses_draft_and_keeps_followups(self):

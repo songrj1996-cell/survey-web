@@ -114,8 +114,8 @@ window.ModelSettings = (() => {
     const config = fromDraft ? draft : saved.configuration;
     const exportCandidate = ({model, reasoning, max_tokens}) => ({model, reasoning, max_tokens});
     // Use the configuration schema as an allowlist. Metadata from settings and sync responses stays out.
-    const models = config.models.map(({id, name, efforts, context_tokens, max_output_tokens, verified, verification_note}) =>
-      ({id, name, efforts, context_tokens, max_output_tokens, verified, verification_note}));
+    const models = config.models.map(({id, name, efforts, context_tokens, max_output_tokens, verified, verification_note, supports_vision}) =>
+      ({id, name, efforts, context_tokens, max_output_tokens, verified, verification_note, supports_vision}));
     const tasks = Object.fromEntries(saved.tasks.map(({key}) => {
       const {primary, fallbacks, timeout_seconds, max_http_attempts} = config.tasks[key];
       return [key, {primary: exportCandidate(primary), fallbacks: fallbacks.map(exportCandidate), timeout_seconds, max_http_attempts}];
@@ -280,7 +280,10 @@ window.ModelSettings = (() => {
     const badges = [`<span class="ms-tag ${health.tag}">${dot(health.dot)}${health.text}</span>`];
     if (inCatalog) badges.unshift(tag(verifiedLabel(m), m.verified ? 'green' : 'amber'));
     else if (!m.verified) badges.push(tag('未核实', 'amber'));
-    if ((info.input_capabilities || []).some(v => ['image','vision'].includes(String(v).toLowerCase()))) badges.push(tag('支持图片', 'accent'));
+    if (m.supports_vision === true) badges.push(tag('支持图片识别', 'accent'));
+    else if ((info.input_capabilities || []).some(v => ['image','vision'].includes(String(v).toLowerCase()))) {
+      badges.push(tag('接口显示支持图片 · 目录未勾选'));
+    }
     if (info.deprecated_at) badges.push(tag('已下线', 'red'));
     if (info.missing_since) badges.push(tag('接口已缺失 · 接口已不再返回该模型', 'amber'));
     if (!inCatalog && info.price != null) badges.push(tag(`参考价 ${priceLabel(m.id)}`));
@@ -342,6 +345,24 @@ window.ModelSettings = (() => {
   }
   const taskChanged = key => !equal(draft.tasks[key], saved.configuration.tasks[key]);
   const candidates = route => [route.primary, ...route.fallbacks];
+  function visionWarning(items) {
+    if (!items.length) return '';
+    return `<div class="ms-vision-warning" role="status">
+      <strong>请核对图片识别能力</strong>
+      <ul>${items.map(item => `<li>${html(item)}</li>`).join('')}</ul>
+      上传截图时，这些模型可能无法识图。请更换模型，或核实后在模型目录中勾选「支持图片识别」。仍可继续发布。
+    </div>`;
+  }
+  function visionNotice(stage, cfg) {
+    if (!stage.requires_vision) return '';
+    const missing = candidates(cfg).flatMap(({model:id}, index) => {
+      if (!id || model(id)?.supports_vision === true) return [];
+      const role = index ? `备用模型 ${index}` : '主模型';
+      return [`${role} ${id} 未标记支持图片识别`];
+    });
+    return `<div class="ms-vision-info"><strong>图片识别（多模态）</strong>
+      ${html(stage.capability_hint)}</div>${visionWarning(missing)}`;
+  }
   function editFallbacks(change) {
     startEdit();
     const cfg = current(), count = cfg.fallbacks.length + 1, limit = cfg.max_http_attempts;
@@ -393,6 +414,7 @@ window.ModelSettings = (() => {
         const config = draft.tasks[s.key], modelId = config.primary.model || '尚未配置';
         return `<button type="button" data-ms-task="${html(s.key)}" aria-pressed="${s.key === task}">
           <span class="ms-stage-top"><strong>${html(s.label)}</strong><span class="ms-stage-indicators">
+            ${s.requires_vision ? tag('需识图', 'accent') : ''}
             ${taskChanged(s.key) ? '<span class="ms-dot ms-dot--accent" role="img" aria-label="已修改" title="已修改"></span>' : ''}
             ${taskWarning(s.key) ? '<span class="ms-dot ms-dot--amber" role="img" aria-label="异常引用" title="异常引用"></span>' : ''}
           </span></span>
@@ -415,6 +437,7 @@ window.ModelSettings = (() => {
         <section class="model-settings-editor">
           <header class="ms-editor-head"><div><h3>${html(selected.label)}</h3><p class="model-settings-muted">${html(selected.business)} · 仅调整此环节，其他环节独立配置</p></div>
             ${taskChanged(task) ? button('撤销本环节修改', 'data-ms="discard-task"') : ''}</header>
+          ${visionNotice(selected, cfg)}
           <div class="ms-primary-grid">${candidateFields(cfg.primary, -1)}</div>
           <details class="ms-adv-details" data-ms-advanced ${advanced ? 'open' : ''}>
             <summary>高级设置 <span>输出 ${html(capacityLabel(cfg.primary.max_tokens))} tokens · 等待 ${html(cfg.timeout_seconds == null ? '原规则' : `${cfg.timeout_seconds} 秒`)} · 请求 ${html(attemptLabel(cfg))}</span></summary>
@@ -453,6 +476,7 @@ window.ModelSettings = (() => {
         ${mismatch(m.id)}${m.original ? priceEditor() : ''}
         ${field('支持的推理选项（英文值，以逗号分隔）', `<input name="efforts" aria-label="支持的推理选项" value="${html(m.efforts.join(', '))}" required>`)}
         <p class="model-settings-muted">保留 default（模型默认），其余选项以实际服务支持为准，例如 medium、high。</p>
+        <label class="model-settings-checkbox"><input name="supports_vision" type="checkbox" ${m.supports_vision === true ? 'checked' : ''}>支持图片识别（多模态）</label>
         <label class="model-settings-checkbox"><input name="verified" type="checkbox" ${m.verified ? 'checked' : ''}>已按实际模型服务资料核实以上能力</label>
         ${field('核实依据', `<textarea name="verification_note" aria-label="核实依据" maxlength="1000" placeholder="填写资料来源、版本或核对说明；不要填写密钥">${html(m.verification_note)}</textarea>`)}
         <p class="model-settings-muted">这是管理员声明；本页面不会发起真实模型测试。</p>
@@ -664,6 +688,7 @@ window.ModelSettings = (() => {
       ['上下文容量', m => m.context_tokens, formatCapacity],
       ['最大输出', m => m.max_output_tokens, formatCapacity],
       ['推理选项', m => m.efforts, values => values.map(effortLabel).join(' / ')],
+      ['图片识别（多模态）', m => m.supports_vision ?? null, value => value == null ? '未标记' : value ? '已勾选' : '未勾选'],
       ['核实状态', m => m.verified, value => value ? '已核实' : '未核实'],
       ['核实依据', m => m.verification_note, value => value || '空']
     ];
@@ -699,6 +724,8 @@ window.ModelSettings = (() => {
   }
   function reviewPanel() {
     if (!review) return '';
+    const vision = review.vision_warnings || [];
+    const warnings = review.warnings.filter(w => !vision.includes(w));
     const compatibility = importedDraft?.notes || [];
     const importNotice = compatibility.length
       ? `<div class="model-settings-notice ms-import-notes"><strong>导入兼容提示</strong><ul>${compatibility.map(item => `<li>${html(item)}</li>`).join('')}</ul></div>`
@@ -707,10 +734,11 @@ window.ModelSettings = (() => {
       <section class="model-settings-review" aria-label="发布预览">
         <header><h3 id="ms-review-title" tabindex="-1">发布配置版本 v${html(saved.version+1)}</h3></header>
         ${importNotice}
+        ${visionWarning(vision)}
         <p class="model-settings-notice">发布后，新任务使用新版本；进行中的任务及从检查点恢复的任务沿用各自原有快照。保存配置本身不调用模型。</p>
         <div class="ms-diff-box">${renderStructuredDiff(computeConfigDiff(saved.configuration,draft,saved.tasks))}</div>
         <p class="model-settings-notice">新任务使用这些配置后，换模型可能影响准确性、信息完整性与引用可靠性；推理程度和备用尝试可能增加等待及费用。保存配置本身不调用模型。</p>
-        <details class="ms-adv-details"><summary>查看待核实事项（${review.warnings.length} 项）</summary><ul>${review.warnings.map(w => `<li>${html(w)}</li>`).join('')}</ul></details>
+        <details class="ms-adv-details"><summary>查看待核实事项（${warnings.length} 项）</summary><ul>${warnings.map(w => `<li>${html(w)}</li>`).join('')}</ul></details>
         ${field('修改说明（选填）', `<textarea id="ms-note" maxlength="1000">${html(note)}</textarea>`)}
         ${error ? `<p class="model-settings-error" role="alert">${html(error)}</p>` : ''}
         ${busy ? '<p class="model-settings-status" role="status">正在处理配置，请稍候…</p>' : ''}
@@ -992,7 +1020,7 @@ window.ModelSettings = (() => {
 
     if(editor && e.target.name && e.target.closest('#ms-model-form')){
       const el=e.target;
-      editor[el.name]=el.name==='verified'?el.checked:el.name==='efforts'?el.value.split(/[,，]/).map(v=>v.trim()).filter(Boolean):['context_tokens','max_output_tokens'].includes(el.name)?(el.value===''?null:Number(el.value)):el.value;
+      editor[el.name]=el.type==='checkbox'?el.checked:el.name==='efforts'?el.value.split(/[,，]/).map(v=>v.trim()).filter(Boolean):['context_tokens','max_output_tokens'].includes(el.name)?(el.value===''?null:Number(el.value)):el.value;
     }
   });
   document.addEventListener('submit',e=>{

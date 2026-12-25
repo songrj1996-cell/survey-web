@@ -1,7 +1,7 @@
 """Transport and persisted shapes for administrator model settings."""
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints, model_serializer
 
 
 class StrictShape(BaseModel):
@@ -21,6 +21,15 @@ class ModelDefinition(StrictShape):
     max_output_tokens: TokenLimit | None = None
     verified: StrictBool = False
     verification_note: str = Field(default="", max_length=1000)
+    supports_vision: StrictBool | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        # Preserve the original shape of older task snapshots and their fingerprints.
+        fields = handler(self)
+        if "supports_vision" not in self.model_fields_set:
+            fields.pop("supports_vision", None)
+        return fields
 
 
 class ModelCandidate(StrictShape):

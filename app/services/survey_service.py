@@ -47,7 +47,7 @@ from app.core.parsing import _parse_file
 from app.core.llm_context import current_llm_api_key, current_llm_model_snapshot
 from app.core.responses import sse_event
 from app.core.runtime_logging import runtime_log
-from app.services import llm_cost
+from app.services import llm_cost, qa_workbench
 from app.services.report_charts import (
     build_report_charts, has_model_stats_table, prepare_scale_distributions, scale_table_selections,
     strip_model_stats_tables,
@@ -63,7 +63,7 @@ from app.core.time_utils import beijing_now, beijing_now_iso, parse_to_beijing
 from app.services.llm_model_settings import task_model_settings, call_model, model_operation, task_model_chain, record_model_snapshot, has_task_model, business_model_key, resume_model_snapshot, model_operation_scope, model_call_options
 from app.integrations.llm_client import collect_chat_completion
 from app.core import config as postwrite_config
-from app.services.report_postwrite_inputs import is_postwrite, freeze_inputs as freeze_postwrite_inputs, validate_frozen, qa_context as postwrite_qa_context
+from app.services.report_postwrite_inputs import is_postwrite, freeze_inputs as freeze_postwrite_inputs, validate_frozen
 from app.services.report_checkpoints import ReportCheckpoints, STATS_FIELDS, checkpoint_info
 from app.services.report_postwrite_inputs import validate_audit_selection, version_audit_body_index
 from app.services.report_postwrite_pipeline import run_pipeline as run_postwrite_pipeline
@@ -120,7 +120,6 @@ from app.services.report_engine import (
     _build_plan_revision_query,
     _build_planner_query_with_confirmed,
     _build_planner_sample,
-    _build_qa_context,
     _build_report_generation_instruction_block,
     _build_reused_analysis_preset_block,
     _describe_qa_context_scope,
@@ -166,6 +165,7 @@ from app.services.report_history import (
 from app.services.report_partial_rerun import (
     build_analysis_artifacts,
     build_partial_rerun_source,
+    freeze_qa_open_text,
     extract_h2_section,
     partial_rerun_capability,
     partial_theme_status,
@@ -2367,6 +2367,10 @@ async def _direct_writer_round(
     return answer, model
 
 
+def _build_qa_context(source: dict, report_md: str) -> str:
+    return qa_workbench.current_context({**source, "report_md": report_md, "qa_context_md": ""})
+
+
 def _build_direct_qa_messages(
     source: dict,
     question: str,
@@ -2377,12 +2381,7 @@ def _build_direct_qa_messages(
         {"role": "system", "content": _get_report_qa_system_prompt()},
         {"role": "user", "content": qa_context},
     ]
-    for item in source.get("qa_messages") or []:
-        content = str(item.get("content") or "").strip()
-        if not content:
-            continue
-        role = "user" if item.get("role") == "user" else "assistant"
-        messages.append({"role": role, "content": content})
+    messages.extend(qa_workbench.recent_messages(source))
     options = _qa_scale_options(source)
     if options or _requested_qa_chart(question):
         messages.append({"role": "system", "content": (
@@ -2404,16 +2403,7 @@ async def _answer_qa_direct(
     question: str,
 ) -> tuple[str, str, str]:
     """通过统一直连模型链回答报告追问，并返回实际使用的模型。"""
-    if resolve_report_mode(source) == "quick" and is_postwrite(source):
-        qa_context = postwrite_qa_context(source["report_md"], source["input_snapshot"], quick=True)
-    elif source.get("input_snapshot") and source.get("qa_context_md"):
-        qa_context = str(source["qa_context_md"])
-    elif source.get("rows"):
-        qa_context = _build_qa_context(source)
-    else:
-        qa_context = str(source.get("qa_context_md") or "").strip()
-        if not qa_context:
-            qa_context = _build_qa_context(source)
+    qa_context = source.get("_thin_context") or qa_workbench.current_context(source)
     models = (LLM_QA_MODEL, *LLM_QA_FALLBACK_MODELS)
     answer, model = await call_model(collect_chat_completion, business_model_key("qa", source),
         prepare_glossary_messages(
@@ -2422,6 +2412,7 @@ async def _answer_qa_direct(
         models=models,
         max_tokens=LLM_QA_MAX_TOKENS,
         reasoning_effort=LLM_QA_REASONING or None,
+        **({"on_attempt_event": source["_qa_attempt"]} if source.get("_qa_attempt") else {}),
     )
     return normalize_glossary_terms(answer), model, qa_context
 
@@ -2509,12 +2500,71 @@ async def _finalize_qa_charts(source: dict, question: str, answer: str) -> tuple
     return chart_answer, charts
 
 
-def _qa_turn(question: str, answer: str, charts: dict | None) -> list[dict]:
+def _qa_turn(snapshot: dict, question: str, result: dict) -> list[dict]:
+    """Build a new message list from the latest snapshot, resolving a card only on success."""
     now = beijing_now_iso(timespec="microseconds")
-    return [
-        {"role": "user", "content": question, "ts": now},
-        {"role": "ai", "content": answer, "ts": now, **({"charts": charts} if charts else {})},
-    ]
+    messages = list(snapshot.get("qa_messages") or [])
+    if result.get("resolved_clarify"):
+        messages = qa_workbench.resolve_clarify_messages(messages, result["resolved_clarify"])
+    else:
+        messages.append({"role": "user", "content": question, "ts": now,
+                         **({"attachments": result["attachments"]} if result.get("attachments") else {})})
+    metadata = {k: result[k] for k in ("qa_meta", "qa_tool_cache", "qa_diagnostics", "charts",
+                                       "qa_clarify", "qa_pending_clarify") if result.get(k)}
+    messages.append({"role": "ai", "content": result["answer"], "ts": now, **metadata})
+    return messages
+
+
+def _qa_completion_events(result: dict, version: int | None):
+    """Only offer an interactive card after its private continuation has been saved."""
+    if result.get("qa_clarify"):
+        yield sse_event({"type": "qa_clarify", "qa_clarify": result["qa_clarify"]})
+    yield sse_event({
+        "type": "qa_done",
+        "answer": result["answer"],
+        "qa_meta": result["qa_meta"],
+        "attachments": result["attachments"],
+        **{k: result[k] for k in ("charts", "qa_clarify", "resolved_clarify") if result.get(k)},
+        **({"version": version} if version else {}),
+    })
+
+
+async def _qa_events(source, question, attachments, result, clarify_reply=None):
+    """Translate service progress to SSE and cancel outstanding work on disconnect."""
+    queue = asyncio.Queue()
+
+    def progress(percent, message):
+        queue.put_nowait({"type": "qa_progress", "percent": percent, "message": message})
+
+    work = await asyncio.to_thread(
+        qa_workbench.QAWorkbench, source, question, progress=progress, direct=_answer_qa_direct,
+        chart=bool(_requested_qa_chart(question)),
+    )
+    result["qa_diagnostics"] = work.diagnostics
+    if "<question_catalog>" in work.context:
+        scope = (f"所选版本的报告和统计，按需检索 {len(work.corpus)} 道主观题的全量原文。"
+                 if work.corpus else "所选版本的报告和统计，未保留可检索的主观题原文。")
+    else:
+        scope = _describe_qa_context_scope(work.context)
+    yield sse_event({"type": "qa_scope", "message": scope})
+    job = asyncio.create_task(work.run(attachments or [], clarify_reply=clarify_reply))
+    job.add_done_callback(lambda _: queue.put_nowait(None))
+    try:
+        while (event := await queue.get()) is not None:
+            yield sse_event(event)
+        result.update(await job)
+    finally:
+        if not job.done():
+            job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+    if result["action"] == "clarify":
+        return
+    if result["action"] == "direct_answer":
+        result["answer"], result["charts"] = await _finalize_qa_charts(source, work.question, result["answer"])
+    if result["qa_meta"]:
+        yield sse_event({"type": "qa_meta", **result["qa_meta"]})
+    for event in _content_events(result["answer"]):
+        yield event
 
 
 def cancel_report_run(session_id: str) -> dict:
@@ -2909,6 +2959,7 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
                 selected_ids = validate_audit_selection(selection_blocks, audit_scope)
                 if audit_scope["mode"] == "selection" and selected_ids.issubset(audit.get("completed_claim_ids", [])):
                     yield sse_event({"type": "report_done", **_session_report_version_payload(owner), **base,
+                                     "qa_messages": qa_workbench.public_messages(base.get("qa_messages") or []),
                                      "audit_unchanged": True, **({"history_id": target_id} if target_id else {})})
                     return
             elif audit_scope and audit_scope["mode"] == "selection":
@@ -3020,7 +3071,7 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
                     "report_md": result["draft"], "input_snapshot": frozen, "report_audit": audit, **chart_fields,
                     "comparison_validation": deepcopy(result.get("comparison_validation") or {"status": "not_run"}),
                     "title": result["draft"].splitlines()[0].lstrip("# ")[:150],
-                    "qa_context_md": postwrite_qa_context(result["draft"], frozen, result["audit"], quick=quick),
+                    "qa_context_md": _build_qa_context({"input_snapshot": frozen}, result["draft"]),
                     "qa_messages": [],
                     "report_writer_provider": "direct_llm", "report_writer_model": next((c["actual_model"] for c in result.get("calls", []) if c.get("stage") == "writer" and c.get("actual_model")), (task_model_settings("insight.writer") or {}).get("primary", {}).get("model", postwrite_config.LLM_POSTWRITE_MODEL)),
                     "report_duration_seconds": round(time.perf_counter() - started, 3),
@@ -3073,6 +3124,7 @@ async def _postwrite_report_stream(session_id, request, *, instruction="", base_
                 report_id=target_id or session_id, request=request,
             )
         yield sse_event({"type": "report_done", **_session_report_version_payload(latest), **version,
+                         "qa_messages": qa_workbench.public_messages(version.get("qa_messages") or []),
                          **({"audit_updated": True} if resume_audit else {}),
                          **({"history_id": target_id} if target_id else {})})
     finally:
@@ -4013,7 +4065,6 @@ async def _full_report_stream(
             mention_blocks=viewpoint_output["mention_block_count"],
             status=viewpoint_output["status"],
         )
-        qa_context_md = _build_qa_context(sess, full_report)
         # Apply display totals after the raw numbers have been checked and passed to follow-up.
         full_report = fold_categorical_tables(full_report)
         writer_model = ",".join(dict.fromkeys(writer_models_used))
@@ -4033,6 +4084,12 @@ async def _full_report_stream(
         partial_rerun_source = build_partial_rerun_source(run_input_session)
         if partial_rerun_source:
             frozen_inputs["partial_rerun_source"] = deepcopy(partial_rerun_source)
+        elif is_crosstab:
+            frozen_inputs["qa_open_text"] = freeze_qa_open_text(run_input_session)
+        qa_context_md = _build_qa_context({
+            **run_input_session, "input_snapshot": frozen_inputs,
+            "analysis_artifacts": {"viewpoint_stats_md": viewpoint_stats_md},
+        }, full_report)
         snapshot = {
             "report_style": report_style,
             "report_mode": resolve_report_mode(sess), "report_status": "complete", "input_snapshot": frozen_inputs,
@@ -4184,15 +4241,6 @@ def _partial_part_theme_evidence(clustered_themes: dict, part_index: int) -> str
         if int(data.get("part_index") or 0) == part_index
     }
     return json.dumps(selected, ensure_ascii=False, separators=(",", ":"))
-
-
-def _replace_report_in_qa_context(qa_context: str, report_md: str) -> str:
-    source = str(qa_context or "")
-    pattern = re.compile(r"<report>\n.*?\n</report>", re.DOTALL)
-    replacement = f"<report>\n{report_md.strip()}\n</report>"
-    if len(pattern.findall(source)) == 1:
-        return pattern.sub(lambda _match: replacement, source, count=1)
-    return ""
 
 
 def _partial_stats_rule(instruction: str, options: dict) -> tuple[str, bool]:
@@ -5044,13 +5092,9 @@ async def partial_report_rerun_stream(
             },
         }
         version_instruction = supplement or "未填写补充要求，本次为局部重做"
-        qa_context_md = _replace_report_in_qa_context(
-            base.get("qa_context_md") or "",
-            patched_report,
-        ) or _build_qa_context({
-            "plan": plan,
-            "stats_md": source.get("stats_md") or "",
-            "qualitative_context": source.get("qualitative_context") or {},
+        qa_context_md = _build_qa_context({
+            "input_snapshot": {**frozen, "plan": plan, "partial_rerun_source": source},
+            "analysis_artifacts": updated_artifacts,
         }, patched_report)
         snapshot = {
             "report_md": patched_report,
@@ -5072,9 +5116,9 @@ async def partial_report_rerun_stream(
             "report_completed_at": beijing_now_iso(timespec="milliseconds"),
             "report_duration_seconds": elapsed_seconds,
         }
+        if not frozen.get("partial_rerun_source"):
+            snapshot["input_snapshot"] = {**frozen, "plan": plan, "partial_rerun_source": source}
         if distributions:
-            if not frozen.get("partial_rerun_source"):
-                snapshot["input_snapshot"] = {**frozen, "plan": plan, "partial_rerun_source": source}
             if not frozen.get("scale_distributions") and not source.get("scale_distributions"):
                 snapshot["input_snapshot"]["scale_distributions"] = distributions
         if usage_tracker:
@@ -5176,6 +5220,36 @@ def _report_session_version_source(session_id: str, sess: dict) -> dict:
     return postwrite_session_version_source(session_id, sess, history_loader=_load_history)
 
 
+def _qa_version_source(session_id: str, sess: dict) -> dict:
+    """Refresh cards confirmed in a separate rerun session without replacing the report."""
+    def has_card(version):
+        return any(isinstance(m, dict) and m.get("qa_clarify") for m in version.get("qa_messages") or [])
+
+    source = _report_session_version_source(session_id, sess)
+    versions = source.get("report_versions") or []
+    if source is not sess or not any(has_card(item) for item in versions):
+        return source
+    target = str(source.get("rerun_target_history_id") or session_id).strip()
+    entry = next((item for item in _load_history() if item.get("id") == target
+                  and _history_owner_key(item) == _history_owner_key(source)), None)
+    if not entry:
+        return source
+    # 普通会话保存时会合并所有版本，未选中的旧卡片也不能覆盖已确认状态。
+    archived = {str(item["version"]): item for item in entry.get("report_versions") or []}
+    refreshed = source
+    for current in versions:
+        latest = archived.get(str(current["version"]))
+        if not latest or latest.get("report_md") != current.get("report_md"):
+            continue
+        messages = latest.get("qa_messages") or []
+        if messages == current.get("qa_messages") or not has_card(latest):
+            continue
+        if refreshed is source:
+            refreshed = dict(source)
+        update_report_version(refreshed, current["version"], qa_messages=messages)
+    return refreshed
+
+
 def _can_edit_session_report(sess: dict, login: dict | None) -> bool:
     try:
         require_manual_report_access(sess, login)
@@ -5196,7 +5270,7 @@ def get_session_report_versions(session_id: str) -> dict:
 
 def get_session_report_version(session_id: str, version: int | str, login: dict | None = None) -> dict:
     """读取当前 session 的指定报告版本，不改变 active 版本。"""
-    sess = _report_session_version_source(session_id, get_session(session_id))
+    sess = _qa_version_source(session_id, get_session(session_id))
     if not _uses_report_versions(sess):
         raise HTTPException(status_code=400, detail="该报告类型不支持版本管理")
     try:
@@ -5204,7 +5278,7 @@ def get_session_report_version(session_id: str, version: int | str, login: dict 
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {
-        **snapshot,
+        **qa_workbench.public_snapshot(snapshot),
         "version": snapshot["version"],
         "selected_version": snapshot["version"],
         "can_edit": _can_edit_session_report(sess, login),
@@ -5254,8 +5328,9 @@ def save_manual_report_edit(
         "version_created_at": manual["created_at"],
         "report_engine": (manual.get("input_snapshot") or {}).get("report_engine", ""),
         **{key: manual[key] for key in (
-            "version", "kind", "base_version", "created_at", "report_md", "title", "qa_messages", "report_charts",
+            "version", "kind", "base_version", "created_at", "report_md", "title", "report_charts",
         ) if key in manual},
+        "qa_messages": qa_workbench.public_messages(manual.get("qa_messages") or []),
     }
 
 
@@ -5353,14 +5428,55 @@ def delete_owned_history_report_version(
     return _delete_history_report_version(target_id, version, login)
 
 
+def _history_qa_source(history_id: str, source: dict) -> dict:
+    """Use a still-live historical session only when owner, version and source agree."""
+    frozen = source.get("input_snapshot") or {}
+    if (frozen.get("postwrite_packet") or "partial_rerun_source" in frozen
+            or "qa_open_text" in frozen or source.get("open_text")):
+        return source
+    try:
+        live = get_session(history_id)
+        if _history_owner_key(live) != _history_owner_key(source):
+            return source
+        selected = resolve_report_version(live, source.get("version")) if _uses_report_versions(live) else live
+        if selected.get("report_md") != source.get("report_md"):
+            return source
+        if frozen.get("source_fingerprint"):
+            if source_fingerprint(live.get("rows") or []) != frozen["source_fingerprint"]:
+                return source
+        elif source.get("version", 1) != live.get("active_report_version", 1):
+            return source
+        return {**source, "rows": live.get("rows"), "open_text": live.get("open_text")}
+    except (HTTPException, ValueError):
+        return source
+
+
+def _qa_session_snapshot(sess: dict, version: int | None, login: dict | None) -> dict:
+    snapshot = resolve_report_version(sess, version)
+    target = str(sess.get("rerun_target_history_id") or "").strip()
+    if not target:
+        return snapshot
+    # A separate rerun session can outlive a confirmation made from the archive.
+    archived = _find_history_for_login(_load_history(), target, login)
+    if not archived or _history_owner_key(archived) != _history_owner_key(sess):
+        raise ValueError("原报告不存在或无权访问，请重新打开历史报告")
+    latest = resolve_report_version(archived, snapshot["version"])
+    if latest.get("report_md") != snapshot.get("report_md"):
+        raise ValueError("报告内容已更新，请重新打开该版本后追问")
+    return {**snapshot, "qa_messages": latest.get("qa_messages") or []}
+
+
 @model_operation
 async def qa_stream(
     session_id: str,
     question: str,
     request: Request,
     version: int | None = None,
+    attachments=None,
+    clarify_reply=None,
 ):
     """当前会话 QA SSE 流程（async generator）。"""
+    result = {}
     login = await _current_login(request)
     require_session_access(session_id, login, loader=get_session)
     operation_lock = _report_generation_lock(session_id)
@@ -5372,10 +5488,18 @@ async def qa_stream(
         return
     await operation_lock.acquire()
     completion_lock = None
+    archive_lock = None
     try:
         # 与报告重跑共用同一把锁；锁内重读，避免排队请求回写旧版本快照。
         sess = require_session_access(session_id, login, loader=get_session)
-        sess = _report_session_version_source(session_id, sess)
+        rerun_history_id = str(sess.get("rerun_target_history_id") or "").strip()
+        if rerun_history_id and rerun_history_id != session_id:
+            candidate_lock = _report_generation_lock(rerun_history_id)
+            if candidate_lock.locked():
+                raise ValueError("原报告正在生成或处理追问，请完成后再试")
+            await candidate_lock.acquire()
+            archive_lock = candidate_lock
+        sess = _qa_version_source(session_id, sess)
         if any(is_postwrite(v) for v in normalize_report_versions(sess)):
             candidate_lock = _report_rerun_target_lock(str(sess.get("rerun_target_history_id") or session_id))
             if candidate_lock.locked():
@@ -5385,41 +5509,38 @@ async def qa_stream(
         _assign_session_owner(sess, login)
         uses_versions = _uses_report_versions(sess)
         if uses_versions:
-            try:
-                snapshot = resolve_report_version(sess, version)
-            except ValueError as exc:
-                raise ValueError(str(exc)) from exc
+            snapshot = _qa_session_snapshot(sess, version, login)
             selected_version = snapshot["version"]
             qa_source = dict(sess)
             qa_source.update(snapshot)
             qa_source["input_snapshot"] = snapshot.get("input_snapshot")
+            if sess.get("report_versions"):
+                qa_source["analysis_artifacts"] = snapshot.get("analysis_artifacts")
+                if selected_version != sess.get("active_report_version") and not snapshot.get("input_snapshot"):
+                    qa_source.pop("open_text", None)
+                    qa_source.pop("rows", None)
         else:
             if version not in (None, 1):
                 raise ValueError("该报告不支持版本切换")
             snapshot = sess
             selected_version = None
-            qa_source = sess
-        qa_context = (
-            postwrite_qa_context(qa_source["report_md"], qa_source["input_snapshot"], quick=True)
-            if resolve_report_mode(qa_source) == "quick" and is_postwrite(qa_source)
-            else str(qa_source.get("qa_context_md") or "").strip() or _build_qa_context(qa_source)
-        )
-        yield sse_event({"type": "qa_scope", "message": _describe_qa_context_scope(qa_context)})
-        answer_text, qa_model, qa_context = await _answer_qa_direct(qa_source, question)
-        answer_text, charts = await _finalize_qa_charts(qa_source, question, answer_text)
-        for event in _content_events(answer_text):
-            yield event
+            qa_source = {**sess, "version": 1}
+        async with aclosing(_qa_events(qa_source, question, attachments, result, clarify_reply)) as events:
+            async for event in events:
+                yield event
+        qa_model, qa_context = result["model"], result["context"]
         # 模型回答期间可能发生改名；提交 QA 前重读并在最新版本快照上更新。
         sess = require_session_access(session_id, login, loader=get_session)
-        sess = _report_session_version_source(session_id, sess)
+        if str(sess.get("rerun_target_history_id") or "").strip() != rerun_history_id:
+            raise ValueError("报告归档目标已变化，请重新打开报告后追问")
+        sess = _qa_version_source(session_id, sess)
         precommit_session = deepcopy(sess)
         snapshot = (
-            resolve_report_version(sess, selected_version)
+            _qa_session_snapshot(sess, selected_version, login)
             if uses_versions
             else sess
         )
-        qa_messages = list(snapshot.get("qa_messages") or [])
-        qa_messages.extend(_qa_turn(question, answer_text, charts))
+        qa_messages = _qa_turn(snapshot, question, result)
         if uses_versions:
             update_report_version(
                 sess,
@@ -5437,7 +5558,6 @@ async def qa_stream(
         sess["rows_fed"] = True
         try:
             save_session(session_id, sess)
-            rerun_history_id = str(sess.get("rerun_target_history_id") or "").strip()
             if rerun_history_id:
                 sync_exact_rerun_qa_to_history(
                     rerun_history_id,
@@ -5454,19 +5574,18 @@ async def qa_stream(
             raise
         await audit_log(
             request, "report", "追问当前报告",
-            f"会话：{session_id}；问题：{_short_text(question)}",
+            f"会话：{session_id}；问题：{_short_text(question) if clarify_reply is None else '已按确认选项继续'}",
             metadata={
                 "session_id": session_id,
                 **({"version": selected_version} if selected_version else {}),
             },
         )
-        yield sse_event({
-            "type": "qa_done",
-            "answer": answer_text,
-            **({"charts": charts} if charts else {}),
-            **({"version": selected_version} if selected_version else {}),
-        })
+        for event in _qa_completion_events(result, selected_version):
+            yield event
     except Exception as e:
+        if result.get("qa_diagnostics"):
+            await audit_log(request, "report", "追问当前报告", "本轮追问未完成", status="failed",
+                            metadata={"session_id": session_id, "qa_diagnostics": result["qa_diagnostics"]})
         runtime_log(
             "报告问答", "error", "回答报告追问失败",
             session_id=session_id,
@@ -5476,6 +5595,8 @@ async def qa_stream(
     finally:
         if completion_lock is not None:
             completion_lock.release()
+        if archive_lock is not None:
+            archive_lock.release()
         operation_lock.release()
 
 
@@ -5489,8 +5610,11 @@ async def history_qa_stream(
     history: list,
     request: Request,
     version: int | None = None,
+    attachments=None,
+    clarify_reply=None,
 ):
     """历史报告续聊 QA SSE 流程（async generator）。"""
+    result = {}
     operation_lock = _report_generation_lock(history_id)
     if operation_lock.locked():
         yield sse_event({
@@ -5518,22 +5642,19 @@ async def history_qa_stream(
             qa_source = dict(entry)
             qa_source.update(snapshot)
             qa_source["input_snapshot"] = snapshot.get("input_snapshot")
+            if entry.get("report_versions"):
+                qa_source["analysis_artifacts"] = snapshot.get("analysis_artifacts")
         else:
             if version not in (None, 1):
                 raise ValueError("该报告不支持版本切换")
             snapshot = entry
             selected_version = None
-            qa_source = entry
-        qa_context = (
-            postwrite_qa_context(qa_source["report_md"], qa_source["input_snapshot"], quick=True)
-            if resolve_report_mode(qa_source) == "quick" and is_postwrite(qa_source)
-            else str(qa_source.get("qa_context_md") or "").strip() or _build_qa_context(qa_source)
-        )
-        yield sse_event({"type": "qa_scope", "message": _describe_qa_context_scope(qa_context)})
-        answer_text, qa_model, qa_context = await _answer_qa_direct(qa_source, question)
-        answer_text, charts = await _finalize_qa_charts(qa_source, question, answer_text)
-        for event in _content_events(answer_text):
-            yield event
+            qa_source = {**entry, "version": 1}
+        qa_source = _history_qa_source(history_id, qa_source)
+        async with aclosing(_qa_events(qa_source, question, attachments, result, clarify_reply)) as events:
+            async for event in events:
+                yield event
+        qa_model, qa_context = result["model"], result["context"]
 
         committed_qa_state: dict = {}
 
@@ -5549,8 +5670,7 @@ async def history_qa_stream(
                 if uses_versions
                 else current_entry
             )
-            qa_messages = list(current_snapshot.get("qa_messages") or [])
-            qa_messages.extend(_qa_turn(question, answer_text, charts))
+            qa_messages = _qa_turn(current_snapshot, question, result)
             if uses_versions:
                 update_report_version(
                     current_entry,
@@ -5602,19 +5722,18 @@ async def history_qa_stream(
             pass
         await audit_log(
             request, "report", "追问历史报告",
-            f"历史报告：{history_id}；问题：{_short_text(question)}",
+            f"历史报告：{history_id}；问题：{_short_text(question) if clarify_reply is None else '已按确认选项继续'}",
             metadata={
                 "history_id": history_id,
                 **({"version": selected_version} if selected_version else {}),
             },
         )
-        yield sse_event({
-            "type": "qa_done",
-            "answer": answer_text,
-            **({"charts": charts} if charts else {}),
-            **({"version": selected_version} if selected_version else {}),
-        })
+        for event in _qa_completion_events(result, selected_version):
+            yield event
     except Exception as e:
+        if result.get("qa_diagnostics"):
+            await audit_log(request, "report", "追问历史报告", "本轮追问未完成", status="failed",
+                            metadata={"history_id": history_id, "qa_diagnostics": result["qa_diagnostics"]})
         runtime_log(
             "报告问答", "error", "回答历史报告追问失败",
             history_id=history_id,

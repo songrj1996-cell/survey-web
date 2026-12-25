@@ -469,7 +469,7 @@ async def qa(req: QARequest, request: Request):
     api_key = await require_request_llm_api_key(request)
     return StreamingResponse(
         stream_with_llm_api_key(
-            qa_stream(req.session_id, req.question, request, req.version),
+            qa_stream(req.session_id, req.question, request, req.version, req.attachments, clarify_reply=req.clarify_reply),
             api_key,
             request=request,
             category="survey",
@@ -494,6 +494,8 @@ async def history_qa(req: HistoryQARequest, request: Request):
                 history,
                 request,
                 req.version,
+                req.attachments,
+                clarify_reply=req.clarify_reply,
             ),
             api_key,
             request=request,

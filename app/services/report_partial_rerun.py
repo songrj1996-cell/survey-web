@@ -15,6 +15,7 @@ from app.services.report_engine import _open_text_scopes, _theme_failure_summary
 PARTIAL_RERUN_SCHEMA_VERSION = 1
 _ALLOWED_OPEN_TEXT_FIELDS = (
     "respondent_key",
+    "player_id",
     "ids",
     "profile",
     "segments",
@@ -81,6 +82,14 @@ def _headers_from_session(sess: dict, plan: dict) -> list[str]:
     return headers
 
 
+def freeze_qa_open_text(sess: dict) -> dict:
+    """Evidence only. A crosstab archive never grants partial regeneration."""
+    return {
+        "headers": _headers_from_session(sess, sess.get("plan") or {}),
+        "open_text": _sanitize_open_text(sess.get("open_text") or {}),
+    }
+
+
 def build_partial_rerun_source(sess: dict) -> dict | None:
     """Persist only source material required after the temporary session expires."""
     plan = sess.get("plan")
@@ -92,10 +101,8 @@ def build_partial_rerun_source(sess: dict) -> dict | None:
     ):
         return None
 
-    headers = _headers_from_session(sess, plan)
     source_payload = {
-        "headers": headers,
-        "open_text": _sanitize_open_text(sess.get("open_text") or {}),
+        **freeze_qa_open_text(sess),
         "stats_md": str(sess.get("stats_md") or ""),
         "stats_source": str(sess.get("stats_source") or "python"),
         "scale_distributions": deepcopy(sess.get("scale_distributions") or []),

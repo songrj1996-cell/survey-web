@@ -171,6 +171,23 @@
   min-width: 0;
 }
 .model-settings-editor,.model-settings-history,.model-settings .ms-sync-bar { box-shadow: var(--ms-shadow); }
+.model-settings .ms-vision-info,.model-settings .ms-vision-warning {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--ms-border-act);
+  border-radius: 8px;
+  color: var(--ms-accent);
+  background: var(--ms-accent-soft);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.model-settings .ms-vision-warning {
+  color: var(--ms-amber);
+  border-color: var(--ms-amber-dot);
+  background: var(--ms-amber-bg);
+}
+.model-settings .ms-vision-warning ul { margin: 4px 0; padding-left: 1.4em; }
 .model-settings .ms-editor-head {
   display: flex;
   align-items: flex-start;

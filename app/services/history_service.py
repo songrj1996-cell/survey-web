@@ -23,6 +23,7 @@ from app.services.report_versions import (
     resolve_report_version,
 )
 from app.services.report_partial_rerun import partial_rerun_capability
+from app.services.qa_workbench import public_snapshot
 from app.services.report_modes import MODE_SNAPSHOT_FIELDS
 from app.services.report_modes import is_retired_quick_report
 from app.storage.history import _load_history_with_report_numbers, get_history_cache_token
@@ -301,4 +302,4 @@ def get_history_entry(
             "rerun_details": selected.get("rerun_details") or {},
             "partial_rerun": partial_rerun_capability(entry, selected),
         })
-    return result
+    return public_snapshot(result)

@@ -771,11 +771,19 @@ def normalize_glossary_data(value: Any, *, protected_keys: set[str] | None = Non
     return visit(value)
 
 
+def _text_blocks(content: Any) -> Iterable[dict[str, Any]]:
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                yield block
+
+
 def _message_text(value: Any) -> str:
     if isinstance(value, str):
         return value
     if isinstance(value, list):
-        return "\n".join(_message_text(item) for item in value)
+        # Never search image metadata or base64 for accidental alias matches.
+        return "\n".join(block["text"] for block in _text_blocks(value))
     if isinstance(value, dict):
         return "\n".join(_message_text(item) for item in value.values())
     return ""
@@ -787,8 +795,11 @@ def prepare_glossary_messages(messages: list[dict[str, Any]]) -> list[dict[str, 
     matcher = _matcher()
     found: dict[str, set[str]] = {}
     for message in copied:
-        for canonical, aliases in matcher.find(_message_text(message.get("content"))).items():
+        content = message.get("content")
+        for canonical, aliases in matcher.find(_message_text(content)).items():
             found.setdefault(canonical, set()).update(aliases)
+        for block in _text_blocks(content):
+            block["text"] = matcher.replace(block["text"])
     mappings = [
         {"canonical_zh": canonical, "matched_aliases": sorted(aliases, key=lambda item: (-len(item), item.casefold()))}
         for canonical, aliases in sorted(found.items())

@@ -11,9 +11,10 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=115" />
+  <link rel="stylesheet" href="/static/style.css?v=116" />
   <link rel="stylesheet" href="/static/questionnaire-sources.css?v=4" />
   <link rel="stylesheet" href="/static/report-sources.css?v=8" />
+  <link rel="stylesheet" href="/static/css/qa.css?v=3" />
   <link rel="stylesheet" href="/static/survey-entry.css?v=9" />
 </head>
 
@@ -783,7 +784,7 @@
             </div>
             <aside class="qa-side" id="qa-side">
               <div class="qa-side__header">
-                <span class="qa-side__label">继续追问</span>
+                <span class="qa-side__label">继续追问 <span class="qa-capabilities">按需统计 · 模板整理</span></span>
                 <div class="source-tabs" id="report-source-tabs" role="group" aria-label="报告侧栏" hidden>
                   <button type="button" data-source-tab="qa" aria-pressed="true" aria-controls="qa-messages qa-input">继续追问</button>
                   <button type="button" data-source-tab="player" aria-pressed="false" aria-controls="report-player-dossier" hidden>玩家档案</button>
@@ -803,15 +804,23 @@
                 </button>
               </div>
               <div class="qa-messages" id="qa-messages"></div>
-              <div class="qa-input-row">
-                <textarea class="qa-input" id="qa-input" rows="2"
-                  placeholder="基于报告或原始数据继续提问…（Enter 发送，Shift+Enter 换行）"></textarea>
-                <button class="btn btn--primary btn--send" id="btn-qa-send">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <line x1="22" y1="2" x2="11" y2="13" />
-                    <polygon points="22 2 15 22 11 13 2 9 22 2" />
-                  </svg>
-                </button>
+              <div class="qa-input-row qa-composer">
+                <div class="qa-attachments" id="qa-attachments" aria-live="polite"></div>
+                <textarea class="qa-input" id="qa-input" rows="2" aria-label="继续追问" title="Enter 发送，Shift+Enter 换行"
+                  placeholder="可问观点人数、查玩家原话，或 Ctrl+V 粘贴截图、上传表格模板…"></textarea>
+                <div class="qa-tools">
+                  <input type="file" id="qa-image-input" accept=".png,.jpg,.jpeg,.webp" multiple hidden />
+                  <input type="file" id="qa-table-input" accept=".xlsx,.csv" hidden />
+                  <button type="button" id="qa-add-image" class="qa-tool" title="上传图片或 Ctrl+V 粘贴截图，最多 3 张，每张 5 MB 以内">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m3 18 5-5 4 4 5-6 4 5"/></svg>
+                    上传图片
+                  </button>
+                  <button type="button" id="qa-add-table" class="qa-tool" title="上传表格模板（.xlsx 或 .csv），最多 1 个，5 MB 以内">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M3 14h18M10 9v11"/></svg>
+                    表格模板
+                  </button>
+                  <button type="button" class="btn btn--primary btn--send" id="btn-qa-send" title="Enter 发送，Shift+Enter 换行">发送追问</button>
+                </div>
               </div>
               <section id="report-player-dossier" class="source-pane" aria-label="玩家档案" hidden></section>
             </aside>
@@ -2309,9 +2318,9 @@
   <script src="/static/js/features/admin-cost.js?v=3"></script>
   <script src="/static/js/features/report-charts.js?v=3"></script>
   <script src="/static/js/features/report-editor.js?v=1"></script>
-  <script src="/static/js/features/report.js?v=89"></script>
+  <script src="/static/js/features/report.js?v=91"></script>
   <script src="/static/js/features/profile.js?v=5"></script>
-  <script src="/static/js/features/model-settings.js?v=9"></script>
+  <script src="/static/js/features/model-settings.js?v=10"></script>
   <script src="/static/js/features/settings.js?v=51"></script>
   <script src="/static/js/features/history.js?v=45"></script>
   <script src="/static/js/features/interview.js?v=10"></script>

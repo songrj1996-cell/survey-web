@@ -93,7 +93,11 @@ class TaskSpec:
     reasoning_key: str | None = None
     tokens_key: str | None = None
     fallback_key: str | None = None
+    requires_vision: bool = False
+    capability_hint: str = ""
 
+
+_QA_VISION_HINT = "当前环节支持追问传图按格式整理，主模型与备用模型均建议选择支持图片识别的多模态模型。"
 
 TASKS = (
     TaskSpec("survey.translation", "问卷分析-数据导入与题型识别", "问卷文本翻译", "LLM_COLUMN"),
@@ -104,7 +108,8 @@ TASKS = (
     TaskSpec("insight.meaning", "问卷分析-快速总结", "原意与引用核验", "LLM_POSTWRITE", tokens_key="POSTWRITE_OUTPUT_TOKENS", fallback_key=""),
     TaskSpec("insight.quantity", "问卷分析-快速总结", "人数范围核验", "LLM_POSTWRITE", tokens_key="POSTWRITE_OUTPUT_TOKENS", fallback_key=""),
     TaskSpec("quick.evidence_translation", "问卷分析-快速总结", "玩家原文翻译", "LLM_QUICK_REPORT", tokens_key="REPORT_SOURCE_TRANSLATION_MAX_TOKENS"),
-    TaskSpec("quick.qa", "问卷分析-快速总结", "报告追问", "LLM_QA"),
+    TaskSpec("quick.qa", "问卷分析-快速总结", "报告追问", "LLM_QA",
+             requires_vision=True, capability_hint=_QA_VISION_HINT),
     TaskSpec("survey.plan", "问卷分析-观点洞察", "方案规划", "LLM_PLANNER"),
     TaskSpec("insight.extract", "问卷分析-观点洞察", "主题提炼", "LLM_THEME_EXTRACT"),
     TaskSpec("insight.merge", "问卷分析-观点洞察", "逐题主题合并", "LLM_THEME_MERGE"),
@@ -112,14 +117,16 @@ TASKS = (
     TaskSpec("insight.cross", "问卷分析-观点洞察", "跨题观点筛选", "LLM_THEME_MERGE"),
     TaskSpec("survey.report", "问卷分析-观点洞察", "报告写作", "LLM_REPORT", ""),
     TaskSpec("evidence.translation", "问卷分析-观点洞察", "玩家原文翻译", "LLM_QUICK_REPORT", tokens_key="REPORT_SOURCE_TRANSLATION_MAX_TOKENS"),
-    TaskSpec("survey.qa", "问卷分析-观点洞察", "报告追问", "LLM_QA"),
+    TaskSpec("survey.qa", "问卷分析-观点洞察", "报告追问", "LLM_QA",
+             requires_vision=True, capability_hint=_QA_VISION_HINT),
     TaskSpec("quant.plan", "问卷分析-统计解读", "方案规划", "LLM_PLANNER"),
     TaskSpec("quant.extract", "问卷分析-统计解读", "主题提炼", "LLM_THEME_EXTRACT"),
     TaskSpec("quant.merge", "问卷分析-统计解读", "逐题主题合并", "LLM_THEME_MERGE"),
     TaskSpec("quant.classify", "问卷分析-统计解读", "回答分类", "LLM_CLASSIFY"),
     TaskSpec("quant.report", "问卷分析-统计解读", "报告写作", "LLM_REPORT", ""),
     TaskSpec("quant.evidence_translation", "问卷分析-统计解读", "玩家原文翻译", "LLM_QUICK_REPORT", tokens_key="REPORT_SOURCE_TRANSLATION_MAX_TOKENS"),
-    TaskSpec("quant.qa", "问卷分析-统计解读", "报告追问", "LLM_QA"),
+    TaskSpec("quant.qa", "问卷分析-统计解读", "报告追问", "LLM_QA",
+             requires_vision=True, capability_hint=_QA_VISION_HINT),
     *(TaskSpec("interview." + key, "访谈报告-V1 直接生成", label, "INTERVIEW_" + prefix,
                tokens_key="INTERVIEW_EXTRACT_MAX_TOKENS" if key == "extract" else "LLM_REPORT_MAX_TOKENS", fallback_key="INTERVIEW_FALLBACK_MODELS")
       for key, label, prefix in (("extract", "证据归并", "EXTRACT"), ("report", "报告写作", "REPORT"), ("audit", "报告审校", "AUDIT"), ("repair", "问题修复", "REPAIR"))),
@@ -155,7 +162,8 @@ def fingerprint(value: dict) -> str:
 
 
 def task_catalog() -> list[dict]:
-    return [{"key": s.key, "business": s.business, "label": s.label, "default_group": s.prefix} for s in TASKS]
+    return [{"key": s.key, "business": s.business, "label": s.label, "default_group": s.prefix,
+             "requires_vision": s.requires_vision, "capability_hint": s.capability_hint} for s in TASKS]
 
 
 def environment_defaults() -> dict:
@@ -189,7 +197,7 @@ def active_model_configuration(configuration: dict) -> dict:
 
 def check_configuration(configuration: dict, baseline: dict, *, allow_retired=False) -> dict:
     """Validate declared abilities. Unchanged legacy values remain displayable."""
-    problems, warnings = [], []
+    problems, warnings, vision_warnings = [], [], []
     expected = {s.key for s in TASKS}
     actual = set(configuration["tasks"])
     accepted = [expected]
@@ -212,10 +220,12 @@ def check_configuration(configuration: dict, baseline: dict, *, allow_retired=Fa
         if not m["verified"]:
             warnings.append(f"{m['id']}：模型能力尚未核实，环境原配置可保留；新增的模型选择须先核实")
     labels = {s.key: f"{s.business} / {s.label}" for s in TASKS}
+    vision_tasks = {s.key for s in TASKS if s.requires_vision}
     for key, settings in configuration["tasks"].items():
         label, seen = labels.get(key, key), set()
         old_candidates = [baseline["tasks"][key]["primary"], *baseline["tasks"][key]["fallbacks"]] if key in baseline["tasks"] else []
-        for candidate in [settings["primary"], *settings["fallbacks"]]:
+        unmarked = []
+        for position, candidate in enumerate([settings["primary"], *settings["fallbacks"]]):
             model = candidate["model"]
             legacy = candidate in old_candidates
             if not model and legacy:
@@ -228,12 +238,18 @@ def check_configuration(configuration: dict, baseline: dict, *, allow_retired=Fa
                 problems.append(f"{label}：主模型与备用模型不能重复")
             seen.add(model)
             definition = models[model]
+            if key in vision_tasks and definition.get("supports_vision") is not True:
+                role = "主模型" if position == 0 else f"备用模型 {position}"
+                unmarked.append(f"{role} {model}")
             if candidate["reasoning"] not in definition["efforts"]:
                 problems.append(f"{label}：{model} 不支持目录中所选的推理程度")
             if definition["max_output_tokens"] is not None and candidate["max_tokens"] > definition["max_output_tokens"]:
                 problems.append(f"{label}：输出长度超过 {model} 的目录上限")
             if not legacy and not definition["verified"]:
                 problems.append(f"{label}：请先在模型目录核实 {model} 的能力，再修改其调用设置")
+        if unmarked:
+            vision_warnings.append(f"{label} · {'、'.join(unmarked)} 未标记支持图片识别")
         if settings["fallbacks"] and settings["max_http_attempts"] == 1:
             problems.append(f"{label}：请求上限只有 1 次，无法尝试备用模型")
-    return {"valid": not problems, "errors": problems, "warnings": warnings}
+    return {"valid": not problems, "errors": problems, "warnings": warnings + vision_warnings,
+            "vision_warnings": vision_warnings}

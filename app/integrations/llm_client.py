@@ -11,6 +11,7 @@ import inspect
 import json
 import math
 import random
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -50,6 +51,10 @@ _model_cooldowns: dict[str, float] = {}
 # The server runs one event loop per worker. Keep independent loops' asyncio
 # primitives separate and retain a semaphore only while a caller is using it.
 _model_slots = WeakKeyDictionary()
+
+
+class ImageInputUnsupportedError(RuntimeError):
+    """All attempted model candidates explicitly rejected image input."""
 
 
 def _model_semaphore(model: str) -> asyncio.Semaphore:
@@ -261,18 +266,60 @@ def _content_text(value) -> str:
     return ""
 
 
-def _split_messages(messages: list[dict]) -> tuple[str, list[dict]]:
+def _has_image_input(messages: list[dict]) -> bool:
+    return any(
+        isinstance(block, dict) and block.get("type") == "image_url"
+        for message in messages if isinstance(message.get("content"), list)
+        for block in message["content"]
+    )
+
+
+def _user_blocks(content: list, protocol: _Protocol) -> list[dict]:
+    """Convert OpenAI Chat input blocks without converting image bytes to prompt text."""
+    blocks = []
+    for part in content:
+        if isinstance(part, str):
+            part = {"type": "text", "text": part}
+        if not isinstance(part, dict):
+            raise ValueError("多模态消息内容格式不正确。")
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            blocks.append({"type": "text" if protocol == "messages" else "input_text", "text": part["text"]})
+            continue
+        image = part.get("image_url")
+        if part.get("type") != "image_url" or not isinstance(image, dict):
+            raise ValueError("多模态消息仅支持文字和图片。")
+        url = image.get("url")
+        if not isinstance(url, str) or not url.startswith("data:image/"):
+            raise ValueError("图片需要使用内嵌的 base64 数据。")
+        header, sep, data = url.partition(";base64,")
+        if not sep or not data:
+            raise ValueError("图片数据不完整。")
+        if protocol == "messages":
+            blocks.append({"type": "image", "source": {
+                "type": "base64", "media_type": header[5:], "data": data,
+            }})
+        else:
+            blocks.append({"type": "input_image", "image_url": url})
+    return blocks
+
+
+def _split_messages(messages: list[dict], protocol: _Protocol) -> tuple[str, list[dict]]:
     system_parts: list[str] = []
     conversation: list[dict] = []
     for message in messages:
         role = str(message.get("role") or "user")
-        content = _content_text(message.get("content"))
+        content = message.get("content")
         if role in {"system", "developer"}:
+            content = _content_text(content)
             if content:
                 system_parts.append(content)
             continue
         if role not in {"user", "assistant"}:
             role = "user"
+        if role == "user" and isinstance(content, list):
+            content = _user_blocks(content, protocol)
+        else:
+            content = _content_text(content)
         conversation.append({"role": role, "content": content})
     return "\n\n".join(system_parts), conversation
 
@@ -287,6 +334,38 @@ def _endpoint_incompatible(status: int, body: str) -> bool:
         "method not allowed",
     )
     return status in {404, 405} or any(marker in lowered for marker in markers)
+
+
+def _image_input_unsupported(status: int, body: str) -> bool:
+    if status not in {400, 422}:
+        return False
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        pass
+    else:
+        if isinstance(payload, dict):
+            payload = payload.get("error") or payload.get("detail") or payload.get("message") or payload
+        body = json.dumps(payload, ensure_ascii=False)
+    lowered = body.lower().replace("_", " ").replace("-", " ")
+    # A rejected file format, size or encoding is not a missing model capability.
+    if re.search(r"image (?:file |media )?(?:format|size|type|encoding|resolution)|"
+                 r"mime type|图片(?:格式|类型|大小)|图像(?:格式|类型|大小)", lowered):
+        return False
+    if any(marker in lowered for marker in (
+        "text only", "only supports text", "only text", "只支持文本", "仅支持文本",
+        "仅支持文字", "不支持多模态", "不支持图片", "不支持图像", "不支持识图",
+        "content must be a string", "content should be a string",
+    )):
+        return True
+    return bool(re.search(r"image|vision|multimodal|multi modal|图片|图像", lowered)) and any(
+        marker in lowered for marker in (
+            "not support", "doesn't support", "unsupported", "not allowed", "not permitted",
+            "only supported", "not enabled", "not a vision", "not multimodal", "cannot process",
+            "does not accept", "doesn't accept", "vision is disabled",
+            "不支持", "无法识别图片",
+        )
+    )
 
 
 def _parse_retry_after(value: str | None) -> float | None:
@@ -316,6 +395,7 @@ def _rate_limit_delay(attempt: int, retry_after: float | None) -> float:
 def _http_error(
     model: str, protocol: _Protocol, status: int, body: str,
     retry_after: str | None = None,
+    *, has_images: bool = False, include_usage: bool = False,
 ) -> _LLMRequestError:
     if status == 429:
         return _LLMRequestError(
@@ -326,12 +406,22 @@ def _http_error(
             retry_after=_parse_retry_after(retry_after),
         )
     incompatible = _endpoint_incompatible(status, body)
+    usage_incompatible = include_usage and _chat_usage_option_incompatible(status, body)
+    if has_images and not (incompatible or usage_incompatible) and _image_input_unsupported(status, body):
+        return _LLMRequestError(
+            f"LLM HTTP {status} model={model} protocol={protocol}: image input unsupported",
+            status_code=status, error_category="image_input_unsupported",
+        )
+    if has_images:
+        # Gateways can echo the original request, including the full picture.
+        body = "图片请求失败，已隐藏上游响应正文"
     retryable = not incompatible and (status in {408, 409, 425} or status >= 500)
     return _LLMRequestError(
         f"LLM HTTP {status} model={model} protocol={protocol}: {body or 'empty response'}",
         retryable=retryable,
         status_code=status,
         endpoint_incompatible=incompatible,
+        chat_usage_option_incompatible=usage_incompatible,
         error_category="http_error",
     )
 
@@ -411,17 +501,8 @@ async def _request_chat(
             if response.status_code == 429:
                 raise _http_error(model, protocol, 429, "", response.headers.get("Retry-After"))
             body = _safe_error_text(await response.aread(), api_key)
-            if include_usage and _chat_usage_option_incompatible(
-                response.status_code,
-                body,
-            ):
-                raise _LLMRequestError(
-                    f"LLM HTTP {response.status_code} model={model} "
-                    f"protocol={protocol}: {body or 'empty response'}",
-                    status_code=response.status_code,
-                    chat_usage_option_incompatible=True,
-                )
-            raise _http_error(model, protocol, response.status_code, body)
+            raise _http_error(model, protocol, response.status_code, body,
+                              has_images=_has_image_input(messages), include_usage=include_usage)
 
         chunks: list[str] = []
         finish_reason = ""
@@ -440,7 +521,7 @@ async def _request_chat(
             if not isinstance(data, dict):
                 continue
             if data.get("error"):
-                error_text = _safe_error_text(
+                error_text = "图片请求失败" if _has_image_input(messages) else _safe_error_text(
                     json.dumps(data["error"], ensure_ascii=False),
                     api_key,
                 )
@@ -506,7 +587,7 @@ async def _request_messages(
     api_key: str,
 ) -> _LLMResult:
     protocol: _Protocol = "messages"
-    system, conversation = _split_messages(messages)
+    system, conversation = _split_messages(messages, protocol)
     payload = {
         "model": model,
         "messages": conversation,
@@ -534,7 +615,7 @@ async def _request_messages(
             if response.status_code == 429:
                 raise _http_error(model, protocol, 429, "", response.headers.get("Retry-After"))
             body = _safe_error_text(await response.aread(), api_key)
-            raise _http_error(model, protocol, response.status_code, body)
+            raise _http_error(model, protocol, response.status_code, body, has_images=_has_image_input(messages))
 
         chunks: list[str] = []
         stop_reason = ""
@@ -557,7 +638,7 @@ async def _request_messages(
             event_type = str(data.get("type") or "")
             if event_type == "error" or data.get("error"):
                 error = data.get("error") or data
-                error_text = _safe_error_text(
+                error_text = "图片请求失败" if _has_image_input(messages) else _safe_error_text(
                     json.dumps(error, ensure_ascii=False),
                     api_key,
                 )
@@ -679,7 +760,7 @@ async def _request_responses(
     api_key: str,
 ) -> _LLMResult:
     protocol: _Protocol = "responses"
-    instructions, conversation = _split_messages(messages)
+    instructions, conversation = _split_messages(messages, protocol)
     payload = {
         "model": model,
         "input": conversation,
@@ -702,7 +783,7 @@ async def _request_responses(
             if response.status_code == 429:
                 raise _http_error(model, protocol, 429, "", response.headers.get("Retry-After"))
             body = _safe_error_text(await response.aread(), api_key)
-            raise _http_error(model, protocol, response.status_code, body)
+            raise _http_error(model, protocol, response.status_code, body, has_images=_has_image_input(messages))
 
         chunks: list[str] = []
         final_text = ""
@@ -750,7 +831,7 @@ async def _request_responses(
                     chunks.append(delta)
             elif event_type in {"response.failed", "error"} or data.get("error"):
                 error = data.get("error") or data.get("response") or data
-                error_text = _safe_error_text(
+                error_text = "图片请求失败" if _has_image_input(messages) else _safe_error_text(
                     json.dumps(error, ensure_ascii=False),
                     api_key,
                 )
@@ -788,7 +869,7 @@ async def _request_responses(
     if incomplete_reason:
         raise _LLMRequestError(
             f"LLM stopped before completing output model={model} protocol={protocol}; "
-            f"reason={incomplete_reason}",
+            f"reason={_diagnostic_finish_reason(incomplete_reason) if _has_image_input(messages) else incomplete_reason}",
             status_code=400,
             error_category=(
                 "output_truncated" if incomplete_reason == "max_output_tokens"
@@ -905,6 +986,7 @@ async def collect_chat_completion(
         pool=LLM_CONNECT_TIMEOUT,
     )
     last_error: Exception | None = None
+    image_rejections: set[str] = set()
     requested_model = configured_models[0]
     attempt_number = 0
     request_id = uuid.uuid4().hex
@@ -1141,6 +1223,9 @@ async def collect_chat_completion(
                         if stop_on_truncation_or_timeout and exc.error_category == "output_truncated":
                             raise
                         last_error = exc
+                        if exc.error_category == "image_input_unsupported":
+                            image_rejections.add(model)
+                            break
                         if exc.endpoint_incompatible:
                             switch_protocol = _can_retry_model(model_index)
                             break
@@ -1163,6 +1248,11 @@ async def collect_chat_completion(
                 if not switch_protocol:
                     break
 
+    if len(image_rejections) == len(configured_models):
+        raise ImageInputUnsupportedError(
+            "本轮可用模型均不支持图片输入。请联系管理员在「模型管理」中为追问环节"
+            "配置支持图片识别的多模态模型，并检查备用模型。"
+        ) from last_error
     detail = _safe_error_text(
         str(last_error or "unknown error"),
         request_api_key,
